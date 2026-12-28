@@ -120,8 +120,9 @@ kills owners after a receiver commit and after a receipt save.
 A pipe receiver reads the full request before taking ownership and
 releases the lock before sending its acknowledgement. A stalled delivery
 can no longer block another receiver while waiting for input. On exit 6,
-retry the entire frame. Sender sessions and audit witnesses still hold
-their locks across the exchange.
+retry the entire frame. Senders release ownership while waiting for replies.
+Only the newest reserved session may commit its result. A witness answers
+from one frozen view while other workers can commit new deliveries.
 
 The [liveness proofs](CLAIMS.md#finite-proofs) check when two writers
 finish and when two replicas eventually drain their queues. They assume

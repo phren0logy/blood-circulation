@@ -1,0 +1,61 @@
+namespace workflow
+
+// The sender waits for the first reply. Commit on the same filesystem
+// before making the next question available to the witness.
+priv layer WitnessStreams(delivery: Ticket, next: Vec<u8>): std.sys.Stdio needs { std.sys.Fs, std.sys.Stdio, std.sys.Stdio.CaptureControl } {
+    fn read_in(mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        probe_session_lock("input")?
+        std.sys.Stdio.read_in(mut into)?
+    }
+    fn write_out(bytes: [u8]) fails { std.sys.IoError } {
+        probe_session_lock("output")?
+        if std.sys.Stdio.Capture.stdout_bytes().is_empty() {
+            let ack = commit_message(encode_message("delivery", delivery)) ?? "rejected"
+            if ack != encode_message("ack", delivery) { std.sys.Stdio.eprintln("commit failed") }
+            std.sys.Stdio.Capture.feed(next)
+        }
+        std.sys.Stdio.write_out(bytes)?
+    }
+    ..
+}
+
+test "pipe witness releases state before streaming and keeps one view across a receiver commit" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let records = protocol_records()
+        std.sys.write_text("receiver", ledger(2, 1, records.slice(0, 1)))?
+        let first = probe_ticket(1, records[0])
+        let second = probe_ticket(2, records[1])
+        let next = frame(probe(second)?)?
+        std.sys.Stdio.Capture.feed(frame(probe(first)?)?)
+        provide { WitnessStreams(protocol_ticket(1, 1, 2), next) } {
+            provide { ReceiverFiles } { assert pipe_session("witness")? == 0 }
+        }
+        assert std.sys.Stdio.Capture.stderr_text()? == "input free\nread held\noutput free\ninput free\noutput free\ninput free\n"
+        let replies = std.bytes.Bytes.new()
+        replies.push_bytes(frame(encode_probe("yes", first))?)
+        replies.push_bytes(frame(encode_probe("no", second))?)
+        assert std.sys.Stdio.Capture.stdout_bytes() == std.bytes.Bytes.into_vec(move replies)
+        assert std.sys.Fs.read_text("receiver")? == ledger(2, 2, records.slice(0, 2))
+
+        std.sys.Stdio.Capture.clear_stdout()
+        let fresh = probe_ticket(3, records[1])
+        std.sys.Stdio.Capture.feed(frame(probe(fresh)?)?)
+        assert pipe_session("witness")? == 0
+        assert std.sys.Stdio.Capture.stdout_bytes() == frame(encode_probe("yes", fresh))?
+    }
+}
+
+test "pipe witness needs state only after receiving a question and refuses a busy snapshot" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+        std.sys.write_text("receiver", ledger(2, 0, []))?
+        std.sys.Env.Test.push_arg("--pipe")
+        std.sys.Env.Test.push_arg("witness")
+        let owner = storage.acquire("state")?
+        defer owner.release()
+        assert worker() == 0
+        std.sys.Stdio.Capture.feed(frame(probe(protocol_ticket(1, 0, 1))?)?)
+        assert worker() == BUSY
+        assert std.sys.Stdio.Capture.stdin_left() == 0
+        assert std.sys.Stdio.Capture.stdout_bytes().is_empty()
+    }
+}

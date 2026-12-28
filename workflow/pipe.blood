@@ -5,30 +5,28 @@ namespace workflow
 priv const DISCONNECTED: u8 = 3
 priv const WRONG_ACK: u8 = 4
 
+priv fn session_input() -> Option<str> needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let data = read_frame() catch {
+        Failed { .. } => { return .None },
+        _ => ?
+    }
+    .Some(move data)
+}
+
 priv fn pipe_session(role: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Failed, std.sys.IoError, circulation.Collision, circulation.InvalidLimit } {
     if role == "receiver" {
-        let data = read_frame() catch {
-            Failed { .. } => { return DISCONNECTED },
-            _ => ?
-        }
+        let .Some(data) = session_input()? else { return DISCONNECTED }
         let ack = commit_message(data)?
         std.sys.Stdio.write_out(frame(ack)?)?
         return 0
     }
 
-    // Sender sessions own the outbox, receipt and query counter together.
-    // Witnesses exclude receiver commits while answering a single audit.
-    let owner = storage.acquire("state")?
-    defer std.sys.Fs.Lock.release(move owner)
     if role == "audit" { return audit_sender()? }
     if role == "witness" { witness()?; return 0 }
-    let .Some(ticket) = outgoing()? else { return 0 }
+    let .Some((ticket, generation)) = begin_delivery()? else { return 0 }
     std.sys.Stdio.write_out(frame(encode_message("delivery", ticket))?)?
-    let data = read_frame() catch {
-        Failed { .. } => { return DISCONNECTED },
-        _ => ?
-    }
-    record_ack(ticket, data) catch {
+    let .Some(data) = session_input()? else { return DISCONNECTED }
+    finish_delivery(ticket, generation, data) catch {
         WrongAck { .. } => { return WRONG_ACK },
         _ => ?
     }
@@ -144,19 +142,18 @@ priv fn pipe_drill(exe: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, s
     std.sys.write_text(path, first.payload)?
     std.sys.write_text(tmp.join("receiver/receiver")?, ledger(2, 0, []))?
 
-    // A live sender holds the outbox and receipt while waiting for the ACK.
-    // Another sender or audit must not start from its unconfirmed state.
+    // Leave this sender waiting across a later attempt of the same ticket.
     let pending = pipe_child(root, "sender")?
     defer std.sys.IoChild.abort(move pending)
     let wire = packet(mut pending, "delivery", first)?
     for role in ["audit", "sender"] {
+        let owner = storage.acquire(tmp.join("sender/state")?)?
+        defer owner.release()
         let contender = pipe_child(root, role)?
         defer std.sys.IoChild.abort(move contender)
         contender.close_stdin()
         exited(mut contender, BUSY)?
     }
-    pending.close_stdin()
-    exited(mut pending, DISCONNECTED)?
     p.check(first, 2, 0, 0)?
 
     // While another owner holds the receiver, only a complete request
@@ -188,6 +185,9 @@ priv fn pipe_drill(exe: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, s
     slow.write_all(wire.view_of()[0..wire.len() - 1])?
     std.sys.Stdio.eprintln("pipe: drop and truncate ACK after durable commit")
     let delayed = relay(root, first, .LostAck, [])?
+    pending.write_all(delayed)?
+    pending.close_stdin()
+    exited(mut pending, WRONG_ACK)?
     p.check(first, 3, 2, 0)?
     let _ = relay(root, first, .PartialAck, [])?
     p.check(first, 3, 2, 0)?
@@ -195,9 +195,23 @@ priv fn pipe_drill(exe: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, s
     p.check(first, 3, 2, 2)?
 
     std.sys.Stdio.eprintln("pipe: reject old ACK, retry tail and require silence")
+    // Hold a genuine answer across a new audit and a receipt advance.
+    let older = pipe_child(root, "audit")?
+    defer std.sys.IoChild.abort(move older)
+    let view = pipe_child(root, "witness")?
+    defer std.sys.IoChild.abort(move view)
+    let question = next_packet(mut older)? ?? { fail Failed { reason: "expected delayed question" } }
+    view.write_all(question)?
+    let answer = next_packet(mut view)? ?? { fail Failed { reason: "expected delayed answer" } }
     let _ = relay(root, next, .StaleAck, delayed)?
     p.check(next, 3, 3, 2)?
     let _ = relay(root, next, .Complete, [])?
+    p.check(next, 3, 3, 3)?
+    older.write_all(answer)?
+    older.close_stdin()
+    exited(mut older, INVALID_EVIDENCE)?
+    view.close_stdin()
+    exited(mut view, 0)?
     p.check(next, 3, 3, 3)?
     slow.write_all(wire.view_of()[wire.len() - 1..wire.len()])?
     slow.close_stdin()

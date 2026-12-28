@@ -80,3 +80,21 @@ priv fn outgoing() -> Option<Ticket> needs { std.sys.Fs } fails { Failed, std.sy
     save_outbox(ticket, false)?
     .Some(move ticket)
 }
+
+// A second session can finish this ticket while the first awaits its ACK.
+// An audit may then retire it without issuing the next ticket yet.
+priv fn begin_delivery() -> Option<(Ticket, u64)> needs { std.sys.Fs } fails { Failed, std.sys.IoError, circulation.Collision, circulation.InvalidLimit } {
+    let owner = storage.acquire("state")?
+    defer owner.release()
+    let .Some(ticket) = outgoing()? else { return .None }
+    .Some((move ticket, reserve_queries(1)?))
+}
+
+priv fn finish_delivery(ticket: Ticket, generation: u64, data: str) needs { std.sys.Fs } fails { Failed, WrongAck, std.sys.IoError, circulation.Collision, circulation.InvalidLimit } {
+    let owner = storage.acquire("state")?
+    defer owner.release()
+    if last_query()? != generation { fail WrongAck {} }
+    let saved = read_outbox("outbox")?
+    if saved.ticket != ticket || saved.confirmed { fail WrongAck {} }
+    record_ack(ticket, data)?
+}

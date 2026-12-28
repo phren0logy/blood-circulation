@@ -15,7 +15,8 @@ priv fn last_query() -> u64 needs { std.sys.Fs } fails { Failed, std.sys.IoError
     saved.last
 }
 
-// One coordinator owns the sender directory. Reserve before sending so an
+// Reserve under sender ownership. The last ID also identifies the newest
+// delivery or audit allowed to commit. Reserve before sending so an
 // interrupted audit burns its unused serials instead of reusing them.
 priv fn reserve_queries(count: u64) -> u64 needs { std.sys.Fs } fails { Failed, std.sys.IoError } {
     if count == 0 { fail Failed { reason: "empty query reservation" } }

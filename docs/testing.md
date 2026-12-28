@@ -226,9 +226,8 @@ protocol. Low-level snapshot and receipt writers do not lock by themselves.
 File workers take ownership after their input barriers, recheck the frozen
 slots and read the latest durable state while holding the lock. The receiver
 holds ownership through ACK publication. The sender holds it through receipt
-publication. Pipe senders hold the lock while waiting for replies to keep
-outbox, receipt and query counter updates serialized. A witness keeps the
-receiver snapshot stable throughout its audit. A delivery receiver first
+publication. Pipe workers release ownership before waiting for input or
+writing a reply. A delivery receiver first
 reads and validates a complete frame, then takes ownership to reopen, merge
 and replace the snapshot. It releases ownership before writing the ACK.
 The ACK attests to that commit. A later restore can invalidate the evidence.
@@ -236,7 +235,7 @@ The two directories have separate locks. A full audit and subsequent
 delivery are separate sessions. A caller must still coordinate restores
 and fixture edits outside live sessions.
 
-Busy workers exit 6 without waiting. Callers must retry. A reassigned slot
+Busy workers exit 6 on lock contention. Callers must retry. A reassigned slot
 exits 7 and requires a fresh ticket lookup. Other I/O failures propagate.
 The [real process drill](../workflow/ownership.blood) parks three receivers,
 commits one, checks refusal of a competitor, kills the owner before its ACK
@@ -316,6 +315,30 @@ same pending ticket. Forward the valid reply, then substitute the earlier
 ACK during the next delivery. Check that progress stays put. Retry until
 a fresh sender has no delivery to send.
 
+### Overlapping pipe sessions
+
+A sender takes the state lock to prepare its outbox ticket or freeze its
+receipt and reserve query IDs. The last reserved ID identifies the local
+wait. A delivery reserves one ID, as does an empty audit that sends no
+queries. A nonempty audit uses the end of its existing range. A sender
+with no ticket has no wait and needs no reservation.
+
+On return, reacquire the lock. The latest reservation must still match.
+A delayed ACK also needs the same unretired outbox ticket. An audit must
+still match the current receipt. Superseded workers exit 4 for an ACK or
+5 for audit evidence without changing progress. A later reservation that
+never completes still supersedes an older wait. Retry the pending ticket
+after contention subsides. Repeated starts can starve completion.
+
+The local ID never travels in a delivery frame. A matching ACK replayed
+into the newest attempt of the same ticket is still valid evidence of a
+past commit. Only an audit can check current membership after rollback.
+The witness reads the first question before taking its snapshot lock,
+then serves every question from that immutable copy. Concurrent additions
+can cause harmless retransmission. Coordinate destructive restores outside
+the exchange. A busy witness has consumed the first question, so restart
+the audit rather than continuing its stream.
+
 ### Receiver rollback over pipes
 
 Before each delivery attempt or silence check, a separate [audit](../workflow/audit.blood)
@@ -361,7 +384,7 @@ an earlier checkpoint. It also relays writer 3 through sender 1, loses
 one entry from each writer and checks the exact repair batch. The [reset drill](../workflow/reset.blood) removes
 all sender entries while a delivery is pending. Both preserve the
 receiver's own edit and require exact offline state after each attempt.
-These checks assume a single coordinator, a stable receiver during the
+These rollback checks assume a stable witness view during the
 exchange and an intact sender query counter. They cover writer 1 to peer 2.
 
 ### Restart requirements

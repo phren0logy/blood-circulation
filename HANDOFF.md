@@ -29,7 +29,7 @@ blood run workflow.main -- verify
 The workflow bypasses verdict caching. It runs native cases, then the VM
 schedule and range tests over seeds 0 through 63, checks nine mutations, runs the
 restart and lease drills, lints and builds. The 2026-12-28 baseline is
-155 tests (152 native and three VM), with zero lint findings.
+163 tests (160 native and three VM), with zero lint findings.
 On this host Blood warns about a Clang 23.1.5 loop-vectorization issue at
 `-O2` and `-O3`. Use a corrected compiler before release benchmarking.
 
@@ -212,12 +212,21 @@ is unavailable. A receiver rollback can invalidate a filtered packet
 between planning and delivery. The same proof checks both paths against
 an unchanged receiver and a separate regression demonstrates this race.
 
-## Receiver sessions
+## Pipe sessions
 
 The [message handler](workflow/protocol.blood) now owns receiver storage
 from reopen through replacement. A slow pipe no longer monopolizes the
 directory. A busy worker consumes the request and emits no ACK. Retry the
-whole frame. The sender and audit witness keep session ownership to protect
-the pending ticket and stable audit respectively. The existing ACK proof
+whole frame. The sender and witness also release ownership before waiting.
+The existing ACK proof
 now runs the actual receiver commit on MemFs instead of a direct merge.
 No new ticket, persistent field, public API or selection layer was needed.
+
+[Sender sessions](workflow/session_tests.blood) reuse the last reserved
+query ID to reject replies from superseded waits. Keep the outbox ticket
+for delivery identity across attempts. A [witness](workflow/witness_session_tests.blood)
+freezes one view after reading the first question. The pipe drill holds a
+matching ACK and a genuine audit answer across other sessions. There is no
+new session file or wire field. A new reservation supersedes an older one
+even if the new worker dies. Retry after contention subsides. Coordinate
+restores separately and never roll back the sender counter.

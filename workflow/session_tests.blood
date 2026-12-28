@@ -1,0 +1,176 @@
+namespace workflow
+
+test "a delayed matching ACK cannot undo a completed rollback audit" {
+    provide { std.sys.MemFs } {
+        let source = circulation.Replica.new(1)
+        source.append("a", "first")
+        storage.save_snapshot("sender", source)?
+        let .Some((pending, generation)) = begin_delivery()? else { assert false; return }
+        let reply = encode_message("ack", pending)
+        finish_delivery(pending, generation, reply)?
+        let empty = circulation.Replica.new(1)
+        let (_, last, _) = begin_audit()?
+        assert finish_audit(last, source, empty)? == 0
+        let rejected = try {
+            finish_delivery(pending, generation, reply)?
+            false
+        } catch { WrongAck {} => true, _ => ? }
+        assert rejected
+        assert progress("receipt", 2)?.entry_count() == 0
+        let repair = next_outbox_ticket()?
+        assert repair.serial == 2 && repair.payload == pending.payload
+    }
+}
+
+test "an older negative audit cannot prune after a newer audit kept identical progress" {
+    provide { std.sys.MemFs } {
+        let source = circulation.Replica.new(1)
+        source.append("a", "first")
+        storage.save_snapshot("sender", source)?
+        let .Some((pending, generation)) = begin_delivery()? else { assert false; return }
+        finish_delivery(pending, generation, encode_message("ack", pending))?
+        let (_, old, _) = begin_audit()?
+        let (_, fresh, _) = begin_audit()?
+        assert fresh == old + 1
+        assert finish_audit(old + 1, source, source)? == 0
+        assert finish_audit(old, source, circulation.Replica.new(1))? == INVALID_EVIDENCE
+        assert progress("receipt", 2)?.snapshot() == source.snapshot()
+    }
+}
+
+test "an intervening audit invalidates the delayed ACK of a still pending tail" {
+    provide { std.sys.MemFs } {
+        let source = circulation.Replica.new(1)
+        source.append("a", "first")
+        storage.save_snapshot("sender", source)?
+        let .Some((first, generation)) = begin_delivery()? else { assert false; return }
+        finish_delivery(first, generation, encode_message("ack", first))?
+        let prior = source.clone()
+        source.append("a", "tail")
+        storage.save_snapshot("sender", source)?
+        let .Some((tail, generation)) = begin_delivery()? else { assert false; return }
+        let (_, last, _) = begin_audit()?
+        assert finish_audit(last, prior, circulation.Replica.new(1))? == 0
+        let refused = try {
+            finish_delivery(tail, generation, encode_message("ack", tail))?
+            false
+        } catch { WrongAck {} => true, _ => ? }
+        assert refused
+        assert progress("receipt", 2)?.entry_count() == 0
+        assert next_outbox_ticket()? == tail
+    }
+}
+
+// One trusted sender directory, intact query counter and serialized local
+// writes. After a newer reservation, the old reply must leave all progress
+// unchanged, even if the newer session disappears. A current reply must
+// still work after an append. Vary both session roles, new completion vs
+// abandonment, and an intervening source append. Each starts with two
+// confirmed records and one pending entry, so audits reserve three IDs.
+@derive(Copy)
+priv struct SessionOrder {}
+
+priv fn session_order(bits: u64) -> bool needs { std.sys.Fs } fails { Failed, WrongAck, std.sys.IoError, circulation.Collision, circulation.InvalidLimit } {
+    let source = circulation.Replica.new(1)
+    source.append("a", "one")
+    source.append("a", "two")
+    let prior = source.clone()
+    storage.save_snapshot("sender", source)?
+    let .Some((initial, generation)) = begin_delivery()? else { return false }
+    finish_delivery(initial, generation, encode_message("ack", initial))?
+    source.append("a", "three")
+    storage.save_snapshot("sender", source)?
+    let expected = source.clone()
+    let ticket = next_outbox_ticket()?
+    let reply = encode_message("ack", ticket)
+    let ids: Vec<u64> = []
+    for i in 0..2 {
+        if bits & (1 << i) == 0 {
+            let .Some((pending, id)) = begin_delivery()? else { return false }
+            if pending != ticket { return false }
+            ids.push(id)
+        } else {
+            let (seen, first, count) = begin_audit()?
+            if seen.snapshot() != prior.snapshot() || count != 3 { return false }
+            ids.push(first + 2)
+        }
+    }
+    if ids[0] >= ids[1] { return false }
+    if bits & 8 != 0 {
+        source.append("a", "four")
+        storage.save_snapshot("sender", source)?
+    }
+    let empty = circulation.Replica.new(1)
+    if bits & 4 != 0 {
+        if bits & 2 == 0 {
+            finish_delivery(ticket, ids[1], reply)?
+        } else if finish_audit(ids[1], prior, empty)? != 0 { return false }
+    }
+    let want = if bits & 4 == 0 { prior.snapshot() } else if bits & 2 == 0 { expected.snapshot() } else { empty.snapshot() }
+    if progress("receipt", 2)?.snapshot() != want { return false }
+    let saved = read_data("outbox")?
+    if bits & 1 == 0 {
+        let stale = try {
+            finish_delivery(ticket, ids[0], reply)?
+            false
+        } catch { WrongAck {} => true, _ => ? }
+        if !stale { return false }
+    } else if finish_audit(ids[0], prior, empty)? != INVALID_EVIDENCE { return false }
+    progress("receipt", 2)?.snapshot() == want && last_query()? == ids[1] &&
+        read_data("outbox")? == saved && reopen("sender")?.snapshot() == source.snapshot()
+}
+
+impl verify.Model<u64, u64> for SessionOrder {
+    fn init(_m: SessionOrder, mut out: Vec<u64>) { out.push(0) }
+    fn actions(_m: SessionOrder, _s: u64, mut out: Vec<u64>) {
+        for bit in 0..4 { out.push(bit) }
+    }
+    fn step(_m: SessionOrder, s: u64, bit: u64) -> Option<u64> { .Some(s ^ (1 << bit)) }
+    fn check(_m: SessionOrder, s: u64, mut broken: Vec<verify.FailureId>) {
+        provide { std.sys.MemFs } {
+            let ok = session_order(s) ?? false
+            if !ok { broken.push(verify.FailureId.invariant("session", .Custom("stale reply"))) }
+        }
+    }
+}
+
+test "only the newest session can commit across intervening writes and abandoned waits" {
+    let proof = verify.spec<SessionOrder, u64, u64>(SessionOrder {}).try_explore(verify.ExploreOptions {})
+    proof.verdict.assert_proved()
+    assert proof.space.is_exhausted()
+    assert proof.space.states_len() == 16
+    assert proof.space.generated_edges() == 64
+}
+
+test "an empty audit supersedes a waiting first delivery without losing its ticket" {
+    provide { std.sys.MemFs } {
+        let source = circulation.Replica.new(1)
+        source.append("a", "first")
+        storage.save_snapshot("sender", source)?
+        let .Some((pending, id)) = begin_delivery()? else { assert false; return }
+        let (prior, _, _) = begin_audit()?
+        assert prior.entry_count() == 0
+        let reply = encode_message("ack", pending)
+        let stale = try {
+            finish_delivery(pending, id, reply)?
+            false
+        } catch { WrongAck {} => true, _ => ? }
+        assert stale && !std.sys.Fs.exists("receipt")?
+        let .Some((retry, fresh)) = begin_delivery()? else { assert false; return }
+        assert retry == pending && fresh > id
+        finish_delivery(retry, fresh, reply)?
+        assert progress("receipt", 2)?.snapshot() == source.snapshot()
+    }
+}
+
+test "a sender waiting for its reply leaves the state lock free in both directions" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let ticket = protocol_ticket(1, 0, 2)
+        std.sys.write_text("sender", ticket.payload)?
+        std.sys.Stdio.Capture.feed(frame(encode_message("ack", ticket))?)
+        provide { SessionStreams } { assert pipe_session("sender")? == 0 }
+        assert std.sys.Stdio.Capture.stderr_text()? == "output free\ninput free\ninput free\n"
+        assert std.sys.Stdio.Capture.stdout_bytes() == frame(encode_message("delivery", ticket))?
+        assert progress("receipt", 2)?.snapshot() == ticket.payload
+    }
+}

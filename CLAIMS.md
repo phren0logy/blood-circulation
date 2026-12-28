@@ -2,7 +2,7 @@
 
 Run `blood run workflow.main -- verify` from the workspace root with Blood
 0.0.26. To run just the in-workspace proofs, use
-`blood test sender_retry_tests.blood selected_exchange_tests.blood recovery_install_tests.blood writer_recovery_tests.blood durable_review_tests.blood revision_tests.blood selection_replay_tests.blood merge_laws_tests.blood conformance_tests.blood reconcile/split_proof_tests.blood storage/ownership_proof_tests.blood storage/recovery_proof_tests.blood workflow/interleaved_proof_tests.blood workflow/ack_proof_tests.blood workflow/recovery_model_tests.blood lease_lab/lease_proof_tests.blood --engine native`.
+`blood test workflow/session_tests.blood sender_retry_tests.blood selected_exchange_tests.blood recovery_install_tests.blood writer_recovery_tests.blood durable_review_tests.blood revision_tests.blood selection_replay_tests.blood merge_laws_tests.blood conformance_tests.blood reconcile/split_proof_tests.blood storage/ownership_proof_tests.blood storage/recovery_proof_tests.blood workflow/interleaved_proof_tests.blood workflow/ack_proof_tests.blood workflow/recovery_model_tests.blood lease_lab/lease_proof_tests.blood --engine native`.
 A change to the model, its bounds or its observation function requires
 reviewing the associated claim. A partial exploration fails the proof tests.
 
@@ -10,6 +10,7 @@ reviewing the associated claim. A partial exploration fails the proof tests.
 
 | Claim | Domain and executable evidence |
 | --- | --- |
+| A superseded sender wait cannot change progress even when its successor disappears. | [Session proof](workflow/session_tests.blood) exercises MemFs preparation and completion in 16 fixtures and 64 bit flips. Two ordered waits, each delivery or audit, with optional later append and optional second completion. Two confirmed entries, one pending tail. Assumes serialized state access, intact reservation counter and trusted local files. No wire freshness, continuous-contention liveness or rollback protection for the counter. |
 | Full approved replay and missing-only retry produce identical snapshots for a stable peer. Both refuse missing reviewed history. | [Restart proof](sender_retry_tests.blood) exhausts 128 fixtures and 896 bit flips. Four approval subsets × four prior peer subsets × four surviving sender subsets × two first-delivery outcomes. Two equal payloads, one private gap and a late insertion. Assumes trusted live approval and endpoints, stable encoding, collision-free digests and stable membership during filtering and delivery. A separate rollback example shows when filtering misses an edit. No proof of grant persistence, transport or power loss. |
 | After interrupted two-way exchange, each peer retains all local edits and exactly the other frozen selection. Duplicate delivery adds zero. | [MemFs proof](selected_exchange_tests.blood) exhausts 128 fixtures and 896 bit flips. Each writer selects any subset of two equal edits surrounding a private entry. Four pairs of atomic publication outcomes × two retry orders × 16 selection pairs. Checks packets, reopened ledgers, later private appends and retry counts. Assumes distinct writers, serialized owners and retained batches. No grant enforcement, arbitrary schedules or power-loss claim. |
 | An interrupted import can resume from absent or exact bytes. A stale retry preserves later edits and an activated reservation cannot recreate a missing target. | [Installation proof](recovery_install_tests.blood) exercises the helper on MemFs in 8 states and 24 fixture toggles. Two atomic rename outcomes × exact retry, later edit with stale or activated reservation, or lost activated target. Assumes a frozen backup, serialized provisioning, truthful activation after loss and no path aliases. Disk tests inject both cuts. [Refusal examples](recovery_refusal_tests.blood) cover contention, visible reuse and occupied files. No proof of reservation storage, host crash or power loss. |
@@ -96,8 +97,10 @@ These controlled schedules do not prove arbitrary concurrent behavior.
 [Ownership examples](storage/ownership_tests.blood) check independent paths
 and contention on MemFs and SimFs. The [process drill](workflow/ownership.blood)
 checks postcommit owner death, replay, competing ACKs and slot reassignment.
-The [pipe drill](workflow/pipe.blood) excludes a second sender and an audit
-while a sender awaits a reply. A receiver waiting for its last byte allows
+The [pipe drill](workflow/pipe.blood) delays an ACK across another attempt
+and an audit answer across a receipt advance. Both old workers refuse the
+reply. [Witness probes](workflow/witness_session_tests.blood) commit during
+the first answer and compare the frozen and fresh views. A receiver waiting for its last byte allows
 two deliveries to complete before its late duplicate. [Boundary probes](workflow/receiver_session_tests.blood)
 observe unlocked input and output, locked snapshot read and replacement,
 and a consumed busy request with no reply. These are controlled schedules.

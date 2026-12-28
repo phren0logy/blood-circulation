@@ -11,14 +11,24 @@ priv fn read_turn() -> Option<str> needs { std.sys.Stdio } fails { Failed, std.s
     .None
 }
 
+priv fn witness_view() -> circulation.Replica needs { std.sys.Fs } fails { Failed, std.sys.IoError } {
+    let owner = storage.acquire("state")?
+    defer owner.release()
+    reopen("receiver")?
+}
+
 priv fn witness() needs { std.sys.Fs, std.sys.Stdio } fails { Failed, std.sys.IoError, circulation.Collision } {
+    let .Some(first) = read_turn()? else { return }
     // One immutable view for the entire exchange, including peers with gaps.
-    let target = reopen("receiver")?
+    let target = witness_view()?
     if target.writer_id() != 2 { fail Failed { reason: "wrong audit peer" } }
     let index = circulation.WriterIndex.new(target)
-    while read_turn()? is .Some(query) {
+    let query = move first
+    loop {
         let reply = reconcile.respond(query, 1, target, index) ?? { answer_probe(query, target)? }
         std.sys.Stdio.write_out(frame(reply)?)?
+        let .Some(next) = read_turn()? else { return }
+        query = move next
     }
 }
 
@@ -41,14 +51,22 @@ priv fn question(prior: circulation.Replica, index: circulation.WriterIndex, pla
     .Exact { ticket: Ticket { sender: 1, peer: 2, serial: id, payload: one.snapshot() } }
 }
 
-priv fn audit_sender() -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Failed, std.sys.IoError, circulation.Collision, circulation.InvalidLimit } {
+priv fn begin_audit() -> (circulation.Replica, u64, u64) needs { std.sys.Fs } fails { Failed, std.sys.IoError, circulation.Collision, circulation.InvalidLimit } {
+    let owner = storage.acquire("state")?
+    defer owner.release()
     let prior = progress("receipt", 2)?
-    if prior.entry_count() == 0 { return 0 }
+    if prior.entry_count() == 0 { return (move prior, reserve_queries(1)?, 1) }
     let _ = checked_outbox(reopen("sender")?, prior)?
     // k writer trees cost at most 2n - k queries. Only k > 1 adds a global check.
     let n = prior.entry_count()
     let budget = std.u64.checked_add(n, n - 1) ?? { fail Failed { reason: "audit too large" } }
     let first = reserve_queries(budget)?
+    (move prior, first, budget)
+}
+
+priv fn audit_sender() -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Failed, std.sys.IoError, circulation.Collision, circulation.InvalidLimit } {
+    let (prior, first, budget) = begin_audit()?
+    if prior.entry_count() == 0 { return 0 }
     let index = circulation.WriterIndex.new(prior)
     let plan = reconcile.Plan.indexed(index)
     let i: u64 = 0
@@ -77,8 +95,7 @@ priv fn audit_sender() -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Failed,
     let entries = prior.selected(mask) ?? { fail Failed { reason: "receipt length changed" } }
     let kept = circulation.Replica.new(1)
     let _ = kept.apply(entries)?
-    reconcile_receipt(prior, kept)?
-    0
+    finish_audit(first - 1 + budget, prior, kept)?
 }
 
 @derive(Copy, Eq)
@@ -128,4 +145,14 @@ priv fn audit(root: Worker, cut: AuditCut, delayed: Vec<u8>) -> Vec<u8> needs { 
     exited(mut sender, code)?
     exited(mut receiver, 0)?
     move first
+}
+
+// Even a newer audit which retained identical receipt bytes supersedes
+// the older answers. The query reservation already gives us that ordering.
+priv fn finish_audit(last: u64, prior: circulation.Replica, kept: circulation.Replica) -> u8 needs { std.sys.Fs } fails { Failed, std.sys.IoError, circulation.Collision, circulation.InvalidLimit } {
+    let owner = storage.acquire("state")?
+    defer owner.release()
+    if last_query()? != last { return INVALID_EVIDENCE }
+    reconcile_receipt(prior, kept)?
+    0
 }
