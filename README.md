@@ -52,6 +52,8 @@ The limit bounds entry count per batch, not total memory or byte size.
 
 ## Next experiments
 
+See the [testing design](docs/testing.md) for the evidence required at each step.
+
 1. Persist the writer identity, clock and entries together and test restart.
 2. Add document revisions and preserve concurrent replacements for review.
 3. Test two local processes before adding Tailscale discovery and a Keeper.

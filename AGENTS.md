@@ -8,6 +8,13 @@ Also consult ~/.codex/skills/blood/SKILL.md for upstream changes. Prefer the ins
 The upstream skill at https://github.com/anomalyco/blood/tree/HEAD/skills/blood may change between releases.
 Run `blood run workflow.main -- verify` before finishing. It includes lint, uncached tests and the CLI build. Use disposable data. Start fresh after model changes. Do not add schema migration or compatibility code.
 
-Prefer idiomatic Blood packages, services, test blocks and compiler commands.
-Write new scenarios and assertions in Blood. Track every non-Blood exception
-in lab/REPLACEMENTS.md with its native target and removal checks.
+Use Blood exclusively for implementation, dependencies, tests, test data
+generators, process drills, tooling and automation in this repository. Always
+follow idiomatic Blood conventions. Consult `blood guide style` and
+`blood guide testing`. Prefer native test blocks, typed services and layers,
+and the Blood CLI. Keep scenarios and assertions in Blood.
+
+Only a compelling cryptography or security need can justify a non-Blood
+exception. Record the rationale, scope, Blood replacement target and removal
+checks in lab/REPLACEMENTS.md before introducing one. Convenience, performance
+and test framework availability do not qualify.
