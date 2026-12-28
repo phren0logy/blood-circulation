@@ -46,18 +46,29 @@ priv fn mutations() needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.St
 
         // Restore the core before testing the ACK model against its public API.
         std.sys.write_text(tmp.join(replica.file), replica.original)?
+        let _ = std.sys.Fs.copy_file("snapshot.blood", tmp.join("snapshot.blood"))?
+        let _ = std.sys.Fs.copy_file("selection_tests.blood", tmp.join("selection_tests.blood"))?
+        let selection = MutationTarget { file: "selection.blood", namespace_name: "circulation", original: std.sys.Fs.read_text("selection.blood")? }
+        challenge(dir, selection, Fault { needle: "kept.len() != local.entries.len()",
+            replacement: "kept.len() > local.entries.len()",
+            name: "selection rejects short and long masks without changing the source" })?
+        std.sys.write_text(tmp.join(selection.file), selection.original)?
         let _ = std.sys.Fs.copy_file("ranges_tests.blood", tmp.join("ranges_tests.blood"))?
         let ranges = MutationTarget { file: "ranges.blood", namespace_name: "circulation", original: std.sys.Fs.read_text("ranges.blood")? }
         challenge(dir, ranges, Fault { needle: "frame.push_u64_le(entry.tick)",
             replacement: "frame.push_u64_le(0)",
             name: "repeated payloads under shifted IDs stay distinct" })?
         std.sys.write_text(tmp.join(ranges.file), ranges.original)?
+        let _ = std.sys.Fs.copy_file("writers_tests.blood", tmp.join("writers_tests.blood"))?
+        let writers = MutationTarget { file: "writers.blood", namespace_name: "circulation", original: std.sys.Fs.read_text("writers.blood")? }
+        challenge(dir, writers, Fault { needle: "if idx.order.is_empty() { return local.matches_span(span) }",
+            replacement: "if local.entry_count() > 0 { return local.matches_span(span) }",
+            name: "only the matching writer counts between the ticks" })?
+        std.sys.write_text(tmp.join(writers.file), writers.original)?
         std.sys.write_text(tmp.join("workspace.blood"), "Workspace { members: [\".\", \"workflow\"] }")?
         std.sys.Fs.make_dir_all(tmp.join("workflow"))?
         std.sys.write_text(tmp.join("workflow/package.blood"), "Package { name: \"workflow\", caps: [], deps: [Dep { name: \"circulation\" }] }")?
-        for file in ["snapshot.blood", "workflow/ack_tests.blood"] {
-            let _ = std.sys.Fs.copy_file(file, tmp.join(file))?
-        }
+        let _ = std.sys.Fs.copy_file("workflow/ack_tests.blood", tmp.join("workflow/ack_tests.blood"))?
         let ack = MutationTarget { file: "workflow/ack.blood", namespace_name: "workflow", original: std.sys.Fs.read_text("workflow/ack.blood")? }
         challenge(dir, ack, Fault { needle: "ticket != ack",
             replacement: "ticket.serial != ack.serial",

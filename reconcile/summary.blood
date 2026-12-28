@@ -12,9 +12,17 @@ pub struct Summary {
 }
 
 pub fn Summary.new(source: circulation.Replica, peer: u64, id: u64, window: Window) -> Summary fails { NotFound } {
+    if window.by_writer { fail NotFound {} }
     let span = source.span(window.start, window.end) ?? { fail NotFound {} }
     if id == 0 || span.count < 2 { fail NotFound {} }
     Summary { op: "range", sender: source.writer_id(), peer, id, span: move span }
+}
+
+pub fn Summary.indexed(source: circulation.Replica, index: circulation.WriterIndex, peer: u64, id: u64, window: Window) -> Summary fails { NotFound } {
+    if !window.by_writer { return Summary.new(source, peer, id, window)? }
+    let span = index.span(source, window.start, window.end) ?? { fail NotFound {} }
+    if id == 0 || span.count < 2 { fail NotFound {} }
+    Summary { op: "writer", sender: source.writer_id(), peer, id, span: move span }
 }
 
 pub fn Summary.request(s: Summary) -> str {
@@ -23,7 +31,9 @@ pub fn Summary.request(s: Summary) -> str {
 
 priv fn reply(s: Summary, equal: bool) -> str {
     let answer = s.clone()
-    answer.op = if equal { "equal" } else { "split" }
+    answer.op = if s.op == "writer" {
+        if equal { "writer_equal" } else { "writer_split" }
+    } else if equal { "equal" } else { "split" }
     std.json.encode(answer)
 }
 
@@ -33,9 +43,14 @@ pub fn Summary.result(s: Summary, data: str) -> Option<bool> {
     .None
 }
 
-pub fn respond(data: str, sender: u64, target: circulation.Replica) -> Option<str> {
+pub fn respond(data: str, sender: u64, target: circulation.Replica, index: circulation.WriterIndex) -> Option<str> {
     let s = std.json.decode<Summary>(data) ?? { return .None }
-    if s.op != "range" || s.id == 0 || s.sender != sender || s.peer != target.writer_id() ||
+    if s.id == 0 || s.sender != sender || s.peer != target.writer_id() ||
         s.span.count < 2 || s.request() != data { return .None }
+    if s.op == "writer" {
+        if s.span.first_writer != s.span.last_writer || s.span.first_tick >= s.span.last_tick { return .None }
+        return .Some(reply(s, index.matches_span(target, s.span)))
+    }
+    if s.op != "range" { return .None }
     .Some(reply(s, target.matches_span(s.span)))
 }

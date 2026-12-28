@@ -25,9 +25,9 @@ blood run workflow.main -- verify
 ```
 
 The workflow bypasses verdict caching. It runs native cases, then the VM
-schedule and range tests over seeds 0 through 63, checks seven mutations, runs the
+schedule and range tests over seeds 0 through 63, checks nine mutations, runs the
 restart and lease drills, lints and builds. The 2026-12-28 baseline is
-95 tests (93 native and two VM), with zero lint findings.
+109 tests (106 native and three VM), with zero lint findings.
 On this host Blood warns about a Clang 23.1.5 loop-vectorization issue at
 `-O2` and `-O3`. Use a corrected compiler before release benchmarking.
 
@@ -80,9 +80,9 @@ contain spaces. A superseded run needs a clean rerun.
   general proof of convergence.
 - [Claims and proofs](CLAIMS.md) include independent merge triples, a
   deliberately non-associative merge and a Fibrine OR-Set comparison.
-- [Mutation checks](workflow/mutations.blood) inject a missed gap, text-based
+- [Mutation checks](workflow/mutations.blood) inject a short-mask acceptance, a missed gap, text-based
   deduplication, a clock change on rejection, serial-only ACK matching,
-  missing receiver validation, omitted range ticks and stale receipt retention in temporary copies.
+  missing receiver validation, omitted range ticks, unrelated writers in summaries and stale receipt retention in temporary copies.
   If a refactor changes the targeted source snippets or Blood test output,
   update the checks and confirm the intended assertions still fail.
 - [Restart drill](workflow/drill.blood) runs with `blood run workflow.main -- drill`.
@@ -132,20 +132,20 @@ The [Coag handler campaign](docs/coag.md) now exercises receiver and sender
 yield points in MemFs. Keep the [process drill](workflow/ownership.blood)
 for owner death and real file locks. Follow the [roadmap](docs/ecosystem.md#blood-circulation-roadmap).
 
-## Next milestone — per-writer reconciliation
+## Per-writer reconciliation checkpoint
 
-The [audit baseline](docs/reconciliation-costs.md) found that 1,024 shared
-entries with one extra peer edit per tick require 2,047 queries and 746,550
-framed bytes. An identical log needs one query and 416 bytes. Keep
-[JSON](docs/sera.md) and [fresh summaries](docs/cicatrix.md) while testing
-whether grouping by writer avoids unnecessary subdivision.
+The [measured audit](docs/reconciliation-costs.md) now checks 1,024 shared
+entries interleaved with 1,024 receiver edits in one query and 424 bytes.
+One missing entry takes 21 queries. A mixed receipt gets a whole-log check
+first. Keep ordinary bisection for logs with one entry per writer.
+Build the index from the frozen replica for each audit and discard it afterward.
 
-Compare against the direct intersection after mixed-writer edits and
-rollback. Preserve the one-query equal case and 13-query single gap for
-64 entries from one writer. Include many writers with few entries each.
-Extend the [framed audit proof](workflow/interleaved_proof_tests.blood)
-and [claims ledger](CLAIMS.md). The current proof exhausts 64 states and
-384 transitions with a fixed single-writer sender and two receiver writers.
+The [framed proof](workflow/interleaved_proof_tests.blood) exhausts 4,096
+states and 49,152 transitions. The process drill additionally repairs gaps
+from two writers. See [claims](CLAIMS.md) for scope. Next measure skewed
+writer populations and then investigate editable documents. Preserve the
+query high-water mark, [fresh digests](docs/cicatrix.md) and [JSON](docs/sera.md).
+
 Keep file access in [storage](storage/files.blood) and process I/O in workflow.
 
 There is no persistent demo store, network transport, access control, document

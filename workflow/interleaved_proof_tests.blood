@@ -1,43 +1,58 @@
 namespace workflow
 
-// Frozen, honest peers and distinct immutable keys. Every completed framed
-// audit must select exactly the sender entries present in the peer's mask.
-// Three ticks per writer allow a gap with a newer edit on either side.
-// Toggling one bit represents adding or losing that entry between audits.
+// Frozen honest peers, immutable distinct keys and collision-free summaries.
+// A completed audit must return the intersection in sender order, using zero
+// queries for an empty sender and at most 2n - 1 otherwise.
+// Three ticks per writer allow interior gaps and ties across writers. Each
+// half of the mask independently selects a subset of the same six edits.
+// Toggling a receiver bit models delivery or rollback between audits.
 @derive(Copy)
 priv struct InterleavedAudit {}
 
 priv fn audit_matches_mask(mask: u64) -> bool fails { NotFound, circulation.Collision, Failed } {
     let prior = circulation.Replica.new(1)
-    let local = circulation.Replica.new(2)
     let peer = circulation.Replica.new(2)
     let expected = circulation.Replica.new(1)
-    for i in 0..3 {
-        prior.append("doc", "source $i")
-        local.append("doc", "peer $i")
-        if mask & (1 << i) != 0 {
-            let _ = peer.apply(prior.entry_batch(i)?)?
-            let _ = expected.apply(prior.entry_batch(i)?)?
+    for writer in 1..=2 {
+        let source = circulation.Replica.new(writer)
+        for i in 0..3 {
+            source.append("doc", "writer $writer edit $i")
+            let bit: u64 = 1 << ((writer - 1) * 3 + i)
+            let sent = mask & bit != 0
+            let present = mask & (bit << 6) != 0
+            let entry = source.entry_batch(i)?
+            if sent { let _ = prior.apply(entry)? }
+            if present { let _ = peer.apply(entry)? }
+            if sent && present { let _ = expected.apply(entry)? }
         }
-        if mask & (8 << i) != 0 { let _ = peer.apply(local.entry_batch(i)?)? }
     }
     let cost = measure_audit(prior, peer)?
+    let n = prior.entry_count()
+    let budget = if n == 0 { 0 } else { 2 * n - 1 }
+    // Equal nonempty logs and identical single-writer projections must
+    // finish in one turn, independently of unrelated peer edits.
+    let sent = mask & 63
+    let received = mask >> 6
+    let one_turn = sent == received || (sent < 8 && sent == (received & 7)) ||
+        (sent & 7 == 0 && sent == (received & 56))
+    if n > 0 && one_turn && cost.queries != 1 { return false }
+    // Applying one batch to an empty replica preserves its order and duplicates.
     let actual = circulation.Replica.new(1)
     let _ = actual.apply(cost.selected)?
-    actual.snapshot() == expected.snapshot() && cost.queries <= 5
+    actual.snapshot() == expected.snapshot() && cost.queries <= budget
 }
 
 impl verify.Model<u64, u64> for InterleavedAudit {
     fn init(_m: InterleavedAudit, mut out: Vec<u64>) { out.push(0) }
     fn actions(_m: InterleavedAudit, _mask: u64, mut out: Vec<u64>) {
-        for i in 0..6 { out.push(i) }
+        for i in 0..12 { out.push(i) }
     }
     fn step(_m: InterleavedAudit, mask: u64, i: u64) -> Option<u64> {
         .Some(mask ^ (1 << i))
     }
     fn check(_m: InterleavedAudit, mask: u64, mut broken: Vec<verify.FailureId>) {
         let ok = audit_matches_mask(mask) ?? false
-        if !ok { broken.push(verify.FailureId.invariant("audit", .Custom("interleaved membership"))) }
+        if !ok { broken.push(verify.FailureId.invariant("audit", .Custom("ordered intersection and query bound"))) }
     }
 }
 
@@ -46,6 +61,6 @@ test "framed audit selects the sender intersection despite peer-local edits" {
     let result = spec.try_explore(verify.ExploreOptions {})
     result.verdict.assert_proved()
     assert result.space.is_exhausted()
-    assert result.space.states_len() == 64
-    assert result.space.generated_edges() == 384
+    assert result.space.states_len() == 4096
+    assert result.space.generated_edges() == 49152
 }

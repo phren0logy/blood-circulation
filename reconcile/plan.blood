@@ -4,12 +4,38 @@ namespace reconcile
 pub struct Window {
     pub start: u64
     pub end: u64
+    pub by_writer: bool = false
 }
 
-// Only an exact leaf can establish absence. A failed summary opens both children.
+// Only an exact leaf can establish absence. The optional full-log check
+// sits above the writer trees and can discharge all of them at once.
 pub struct Plan {
     priv pending: Vec<Window>
     priv kept: Vec<bool>
+    priv order: Vec<u64> = []
+    priv whole: bool = false
+}
+
+pub fn Plan.indexed(index: circulation.WriterIndex) -> Plan {
+    // With no multi-entry writer, bisect the global log instead of
+    // forcing a separate exact probe for every writer after one gap.
+    if index.writer_count() == index.len() { return Plan.new(index.len()) }
+    let order: Vec<u64> = if index.writer_count() > 1 { index.order() } else { [] }
+    let widths = index.widths()
+    let pending: Vec<Window> = []
+    let start: u64 = 0
+    for width in widths {
+        pending.push(Window { start, end: start + width, by_writer: true })
+        start += width
+    }
+    pending.reverse()
+    Plan { pending: move pending, kept: Vec.filled(start, false), order: move order, whole: widths.len() > 1 }
+}
+
+pub fn Plan.original(p: Plan, offset: u64) -> u64 fails { NotFound } {
+    if offset >= p.kept.len() { fail NotFound {} }
+    if p.order.is_empty() { return offset }
+    p.order[offset]
 }
 
 pub fn Plan.new(count: u64) -> Plan {
@@ -19,18 +45,30 @@ pub fn Plan.new(count: u64) -> Plan {
 }
 
 pub fn Plan.current(p: Plan) -> Option<Window> {
+    if p.whole { return .Some(Window { start: 0, end: p.kept.len() }) }
     if p.pending.is_empty() { return .None }
     .Some(p.pending[p.pending.len() - 1])
 }
 
 pub fn Plan.answer(mut p: Plan, found: bool) fails { NotFound } {
+    if p.whole {
+        p.whole = false
+        if found {
+            p.pending.clear()
+            for i in 0..p.kept.len() { p.kept[i] = true }
+        }
+        return
+    }
     let w = p.pending.pop()?
     if found {
-        for i in w.start..w.end { p.kept[i] = true }
+        for i in w.start..w.end {
+            let original = p.original(i)?
+            p.kept[original] = true
+        }
     } else if w.end - w.start > 1 {
         let mid = w.end - right_width(w.end - w.start)
-        p.pending.push(Window { start: mid, end: w.end })
-        p.pending.push(Window { start: w.start, end: mid })
+        p.pending.push(Window { start: mid, end: w.end, by_writer: w.by_writer })
+        p.pending.push(Window { start: w.start, end: mid, by_writer: w.by_writer })
     }
 }
 

@@ -15,8 +15,9 @@ priv fn witness() needs { std.sys.Fs, std.sys.Stdio } fails { Failed, std.sys.Io
     // One immutable view for the entire exchange, including peers with gaps.
     let target = reopen("receiver")?
     if target.writer_id() != 2 { fail Failed { reason: "wrong audit peer" } }
+    let index = circulation.WriterIndex.new(target)
     while read_turn()? is .Some(query) {
-        let reply = reconcile.respond(query, 1, target) ?? { answer_probe(query, target)? }
+        let reply = reconcile.respond(query, 1, target, index) ?? { answer_probe(query, target)? }
         std.sys.Stdio.write_out(frame(reply)?)?
     }
 }
@@ -28,13 +29,14 @@ priv enum Question {
     Exact { ticket: Ticket }
 }
 
-priv fn question(prior: circulation.Replica, w: reconcile.Window, id: u64) -> Question fails { Failed, circulation.Collision } {
+priv fn question(prior: circulation.Replica, index: circulation.WriterIndex, plan: reconcile.Plan, w: reconcile.Window, id: u64) -> Question fails { Failed, circulation.Collision } {
     if w.end - w.start > 1 {
-        let summary = reconcile.Summary.new(prior, 2, id, w) ?? { fail Failed { reason: "invalid receipt interval" } }
+        let summary = reconcile.Summary.indexed(prior, index, 2, id, w) ?? { fail Failed { reason: "invalid receipt interval" } }
         return .Range { summary: move summary }
     }
     let one = circulation.Replica.new(1)
-    let entry = prior.entry_batch(w.start) ?? { fail Failed { reason: "invalid receipt index" } }
+    let original = plan.original(w.start) ?? { fail Failed { reason: "invalid writer offset" } }
+    let entry = prior.entry_batch(original) ?? { fail Failed { reason: "invalid receipt index" } }
     let _ = one.apply(entry)?
     .Exact { ticket: Ticket { sender: 1, peer: 2, serial: id, payload: one.snapshot() } }
 }
@@ -43,15 +45,16 @@ priv fn audit_sender() -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Failed,
     let prior = progress("receipt", 2)?
     if prior.entry_count() == 0 { return 0 }
     let _ = checked_outbox(reopen("sender")?, prior)?
-    // The full binary tree has n leaves and at most n - 1 interior nodes.
+    // k writer trees cost at most 2n - k queries. Only k > 1 adds a global check.
     let n = prior.entry_count()
     let budget = std.u64.checked_add(n, n - 1) ?? { fail Failed { reason: "audit too large" } }
     let first = reserve_queries(budget)?
-    let plan = reconcile.Plan.new(n)
+    let index = circulation.WriterIndex.new(prior)
+    let plan = reconcile.Plan.indexed(index)
     let i: u64 = 0
     while plan.current() is .Some(w) {
         if i >= budget { fail Failed { reason: "audit exceeded query budget" } }
-        let q = question(prior, w, first + i)?
+        let q = question(prior, index, plan, w, first + i)?
         i += 1
         let request = match q {
             .Range { summary } => summary.request(),

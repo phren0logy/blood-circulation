@@ -83,3 +83,10 @@ Only a compelling cryptography or security need can justify a non-Blood
 exception. Record the rationale, scope, Blood replacement target and removal
 checks in lab/REPLACEMENTS.md before introducing one. Convenience, performance
 and test framework availability do not qualify.
+
+## Shared project overview
+
+Before handoff or release, refresh [the overview](docs/blood-ecosystem.md)
+verbatim from the working copy of `docs/blood-ecosystem.md` in the
+`blood-language-experiments` workspace on `experiment/next`. Verify the
+files match byte for byte. If the source is unavailable, flag the stale copy.

@@ -1,0 +1,91 @@
+namespace circulation
+
+// Groups a log by writer without copying entries. An index describes only the
+// exact replica it was built from. Pass that same replica to every call and
+// build a new index after any append, receive or apply. Length checks catch
+// growth and truncation but cannot identify a different log of the same size.
+pub struct WriterIndex {
+    priv count: u64
+    // Log indices grouped by ascending writer, then ascending tick.
+    priv order: Vec<u64>
+    // Where each writer's group begins in order.
+    priv starts: Vec<u64>
+}
+
+pub fn WriterIndex.new(local: Replica) -> WriterIndex {
+    let entries = local.entries.view_of()
+    if entries.len() == 0 { return WriterIndex { count: 0, order: [], starts: [] } }
+    let single = for entry in entries {
+        if entry.writer != entries[0].writer { break false }
+    } else {
+        true
+    }
+    if single { return WriterIndex { count: entries.len(), order: [], starts: [0] } }
+    let order = Vec.from_fn(entries.len()) { i => i }
+    // The log is already in tick order, so a stable sort keeps ticks ascending.
+    order.sort_by_key() { i => entries[i].writer }
+    let starts: Vec<u64> = [0]
+    for i in 1..order.len() {
+        if entries[order[i]].writer != entries[order[i - 1]].writer { starts.push(i) }
+    }
+    WriterIndex { count: entries.len(), order: move order, starts: move starts }
+}
+
+pub fn WriterIndex.len(idx: WriterIndex) -> u64 { idx.count }
+pub fn WriterIndex.writer_count(idx: WriterIndex) -> u64 { idx.starts.len() }
+
+// Every original log index, grouped by writer with ticks ascending in a group.
+pub fn WriterIndex.order(idx: WriterIndex) -> Vec<u64> {
+    if idx.order.is_empty() { return Vec.from_fn(idx.count) { i => i } }
+    idx.order.clone()
+}
+
+// The length of each writer's group, in the same sequence as order.
+pub fn WriterIndex.widths(idx: WriterIndex) -> Vec<u64> {
+    [group_end(idx, group) - idx.starts[group] for group in 0..idx.starts.len()]
+}
+
+// Like Replica.span, but start and end are offsets into order. None also when
+// the range covers more than one writer. Requires the indexed replica.
+pub fn WriterIndex.span(idx: WriterIndex, local: Replica, start: u64, end: u64) -> Option<Span> {
+    if local.entry_count() != idx.count || start >= end || end > idx.count { return .None }
+    if idx.order.is_empty() { return local.span(start, end) }
+    let first = local.entries[idx.order[start]]
+    let last = local.entries[idx.order[end - 1]]
+    if first.writer != last.writer { return .None }
+    .Some(Span {
+        first_tick: first.tick
+        first_writer: first.writer
+        last_tick: last.tick
+        last_writer: last.writer
+        count: end - start
+        digest: digest_with(local, start, end) { i => idx.order[i] }
+    })
+}
+
+// Like Replica.matches_span, but only the span's writer counts. Entries from
+// other writers between the two ticks are ignored. A span naming two writers
+// never matches. Requires the indexed replica. The span may be untrusted.
+pub fn WriterIndex.matches_span(idx: WriterIndex, local: Replica, span: Span) -> bool {
+    if local.entry_count() != idx.count || span.first_writer != span.last_writer { return false }
+    if idx.order.is_empty() { return local.matches_span(span) }
+    let group = find_group(idx, local, span.first_writer) ?? { return false }
+    let start = idx.starts[group]
+    let ticks = idx.order.view_of()[start..group_end(idx, group)]
+    let first = find_tick(local, ticks, span.first_tick) ?? { return false }
+    let last = find_tick(local, ticks, span.last_tick) ?? { return false }
+    if first > last || last - first + 1 != span.count { return false }
+    digest_with(local, start + first, start + last + 1) { i => idx.order[i] } == span.digest
+}
+
+priv fn group_end(idx: WriterIndex, group: u64) -> u64 {
+    if group + 1 == idx.starts.len() { idx.count } else { idx.starts[group + 1] }
+}
+
+priv fn find_group(idx: WriterIndex, local: Replica, writer: u64) -> u64 fails { NotFound } {
+    idx.starts.view_of().binary_search_by() { start => local.entries[idx.order[start]].writer.cmp(writer) }?
+}
+
+priv fn find_tick(local: Replica, group: [u64], tick: u64) -> u64 fails { NotFound } {
+    group.binary_search_by() { i => local.entries[i].tick.cmp(tick) }?
+}

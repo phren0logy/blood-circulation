@@ -1,16 +1,59 @@
-# What makes an audit expensive?
+# Per-writer reconciliation costs
 
-The dominant problem in this fixture is unnecessary subdivision. At 1,024
-sender entries, adding one peer-local edit per tick turns a 416-byte audit
-into 746,550 bytes, even though every sender entry is present. The existing
-range comparison includes peer-local entries between the endpoints. A
-count mismatch forces the planner to split, all the way to exact probes.
+For 1,024 shared entries from one writer interleaved with 1,024
+receiver-local edits, the [planner](../reconcile/plan.blood) now sends
+one query and exchanges 424 bytes. The previous global-only planner sent
+2,047 queries and exchanged 746,550 bytes. With one hole the new planner
+uses 21 queries. A writer-local interval excludes unrelated edits while
+retaining exact leaf checks for gaps.
 
-**Next experiment** is to compare summaries within each writer's own
-sequence. Keep exact checks for holes. First prove the selected entries
-match the direct intersection, including mixed-author receipts and rollback.
-Measure the extra queries when many writers have only one edit each.
-No change to the current wire format or planner is included here.
+## Measured results on Blood 0.0.26
+
+| Sender entries | Receiver | Queries | Sender entries hashed | Wire bytes both ways | Heap bytes allocated |
+|---:|---|---:|---:|---:|---:|
+| 64 | Equal | 1 | 64 | 416 | 10,960 |
+| 64 | Gap | 13 | 188 | 5,195 | 47,192 |
+| 64 | Interleaved | 1 | 64 | 416 | 16,104 |
+| 64 | Interleaved with gap | 13 | 188 | 5,195 | 52,336 |
+| 1,024 | Equal | 1 | 1,024 | 424 | 134,832 |
+| 1,024 | Gap | 21 | 3,068 | 8,653 | 192,760 |
+| 1,024 | Interleaved | 1 | 1,024 | 424 | 216,776 |
+| 1,024 | Interleaved with gap | 21 | 3,068 | 8,653 | 274,664 |
+
+The explicit writer scope adds eight bytes per range round trip compared
+with the old global messages. The [index](../writers.blood) stores positions
+and group starts for a mixed log, sorted stably by writer. It skips the
+sort and position vector for a single writer. Build it once per frozen
+snapshot. Rebuild after edits or rollback, even when the length is unchanged.
+The API rejects changed lengths but cannot detect a different same-size log.
+
+| 64-entry operation | Median µs | Instructions | Cycles |
+|---|---:|---:|---:|
+| Equal | 5.87 | 94,399 | 30,968 |
+| Gap | 20.13 | 357,996 | 106,853 |
+| Interleaved | 6.47 | 106,173 | 34,338 |
+| Interleaved with gap | 20.37 | 369,824 | 109,739 |
+| Sender span alone | 2.40 | 37,880 | 12,691 |
+
+Peak process RSS was 2.4 MiB in this run. The compiler warning and memory
+limitations below apply to both runs. Timings are descriptive. Tests gate
+query counts and exact membership independently of machine speed.
+
+## Mixed and singleton writers
+
+The [additional fixtures](../workflow/writer_costs.blood) start each writer
+at tick 1. For two writers with 512 edits each and 512 receiver-local edits,
+the global check splits into two successful writer checks (3 queries,
+1,254 bytes). Restoring a checkpoint missing one interior entry per writer
+takes 39 queries and 16,012 bytes. The [process drill](../workflow/rollback.blood)
+also verifies the resulting repair ticket and the reopened receiver state.
+
+With 1,024 singleton writers, probing every writer after one failed global
+check originally cost 1,025 queries. Ordinary bisection keeps an equal
+log at one query, one extra receiver entry at 21 queries (8,410 bytes)
+and a gap at 21 queries (8,493 bytes). A mixture of many singleton writers
+and a few prolific writers can still cause one query per singleton after
+a mismatch. That distribution remains a performance risk.
 
 ## Reproduce
 
@@ -31,7 +74,7 @@ or “peer” in document “doc”. A gap removes sender tick n/2. Each writer
 starts independently at tick 1. Interleaving adds one local edit at each
 tick before applying the sender entries.
 
-## Native fixture results
+## Historical global-only baseline (d00f49c)
 
 | Sender entries | Receiver | Queries | Sender entries hashed | Wire bytes both ways | Heap bytes allocated |
 |---:|---|---:|---:|---:|---:|
@@ -50,9 +93,9 @@ work. Each sender entry contributes 39 digest input bytes in this fixture.
 The [test](../workflow/costs_tests.blood) checks the query counts and
 compares complete selected snapshots with a direct intersection. The
 [bounded proof](../workflow/interleaved_proof_tests.blood) separately
-checks all 64 receiver masks for three ticks and two writers.
+checks all 4,096 sender and receiver mask pairs for three ticks and two writers.
 
-## CPU and memory
+## Historical CPU and memory
 
 One local optimized benchmark run for 64 entries on 2026-12-28 yielded
 

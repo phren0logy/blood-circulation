@@ -1,0 +1,201 @@
+namespace circulation
+
+// For each full-log mask and previously delivered subset of three opaque
+// operations, replay must add only missing selected identities. The relay
+// starts empty. The receiver keeps its concurrent edit across a restart.
+// Three ticks allow a hole between two equal payloads. Keys are immutable.
+@derive(Copy)
+priv struct SelectedReplay {}
+
+priv fn replay_matches(bits: u64) -> bool fails { Collision, NotFound, InvalidSnapshot } {
+    let source = Replica.new(2)
+    source.append("ref", "tag")
+    source.append("other", "remove")
+    source.append("ref", "tag")
+    let mask = [bits & 1 != 0, bits & 2 != 0, bits & 4 != 0]
+    let held = source.selected(mask)?
+    let target = Replica.new(3)
+    target.append("local", "edit")
+    let added: u64 = 0
+    let selected_count: u64 = 0
+    for i in 0..3 {
+        if mask[i] { selected_count += 1 }
+        if bits & (8 << i) != 0 {
+            let _ = target.apply(source.entry_batch(i)?)?
+        } else if mask[i] { added += 1 }
+    }
+
+    // A lower writer inserts before the selected positions after capture.
+    let early = Replica.new(1)
+    early.append("other", "late arrival")
+    let _ = source.receive(early)?
+    let relay = Replica.new(4)
+    if held.len() != selected_count || relay.apply(held)? != selected_count { return false }
+    let position: u64 = 0
+    for i in 0..3 {
+        if mask[i] {
+            let selected = relay.entries.get(position)?
+            if selected.writer != 2 || selected.tick != i + 1 { return false }
+            position += 1
+        }
+    }
+    if target.receive(relay)? != added { return false }
+    let reopened = Replica.restore(target.snapshot())?
+    let before = reopened.snapshot()
+    if reopened.apply(held)? != 0 || reopened.snapshot() != before { return false }
+
+    // Independent ordered ledger, including the local edit at tick one.
+    let union = (bits & 7) | (bits >> 3)
+    let j: u64 = 0
+    for i in 0..3 {
+        if union & (1 << i) != 0 {
+            let entry = reopened.entries.get(j)?
+            if entry.writer != 2 || entry.tick != i + 1 { return false }
+            if i == 1 {
+                if entry.document != "other" || entry.text != "remove" { return false }
+            } else if entry.document != "ref" || entry.text != "tag" { return false }
+            j += 1
+        }
+        if i == 0 {
+            let entry = reopened.entries.get(j)?
+            if entry.writer != 3 || entry.tick != 1 || entry.document != "local" || entry.text != "edit" { return false }
+            j += 1
+        }
+    }
+    j == reopened.entry_count()
+}
+
+impl verify.Model<u64, u64> for SelectedReplay {
+    fn init(_m: SelectedReplay, mut out: Vec<u64>) { out.push(0) }
+    fn actions(_m: SelectedReplay, _s: u64, mut out: Vec<u64>) {
+        for bit in 0..6 { out.push(bit) }
+    }
+    fn step(_m: SelectedReplay, s: u64, bit: u64) -> Option<u64> { .Some(s ^ (1 << bit)) }
+    fn check(_m: SelectedReplay, s: u64, mut broken: Vec<verify.FailureId>) {
+        let ok = replay_matches(s) ?? false
+        if !ok { broken.push(verify.FailureId.invariant("selection", .Custom("relay replay"))) }
+    }
+}
+
+test "frozen selection survives reordered source, relay, restart and direct replay" {
+    let result = verify.spec<SelectedReplay, u64, u64>(SelectedReplay {}).try_explore(verify.ExploreOptions {})
+    result.verdict.assert_proved()
+    assert result.space.is_exhausted()
+    assert result.space.states_len() == 64
+    assert result.space.generated_edges() == 384
+}
+
+test "selected collision rejects both routes without importing a prefix or advancing the clock" {
+    let source = Replica.new(2)
+    source.append("ref", "new")
+    source.append("other", "excluded")
+    source.append("ref", "remove")
+    source.append("ref", "later")
+    let held = source.selected([true, false, true, true])?
+    let relay = Replica.new(4)
+    assert relay.apply(held)? == 3
+
+    // Change exactly one field at (writer 2, tick 3). The receiver lacks
+    // both the prefix at tick 1 and the clock-advancing suffix at tick 4.
+    for (document, text) in [("other", "remove"), ("ref", "different")] {
+        let fork = Replica.new(2)
+        for _ in 0..3 { fork.append(document, text) }
+        let target = Replica.new(3)
+        assert target.apply(fork.entry_batch(2)?)? == 1
+        let before = target.snapshot()
+        let direct = try {
+            let _ = target.apply(held)?
+            false
+        } catch { Collision { writer, tick } => writer == 2 && tick == 3 }
+        assert direct && target.snapshot() == before
+        let reopened = Replica.restore(target.snapshot())?
+        let retried = try {
+            let _ = reopened.receive(relay)?
+            false
+        } catch { Collision { writer, tick } => writer == 2 && tick == 3 }
+        assert retried && reopened.snapshot() == before
+        reopened.append("local", "next")
+        assert reopened.entry_count() == 2 && reopened.entries[1].tick == 4
+        // A fresh selection omits the conflicting key. It may fill the
+        // earlier gap without replacing the receiver's version or local edit.
+        let retry = source.selected([true, false, false, true])?
+        assert reopened.apply(retry)? == 2
+        let accepted = reopened.snapshot()
+        assert reopened.apply(retry)? == 0 && reopened.snapshot() == accepted
+        assert reopened.entry_count() == 4
+        assert reopened.entries[0].tick == 1 && reopened.entries[0].text == "new"
+        assert reopened.entries[1].document == document && reopened.entries[1].text == text
+        assert reopened.entries[2].writer == 2 && reopened.entries[2].text == "later"
+        assert reopened.entries[3].writer == 3 && reopened.entries[3].text == "next"
+    }
+}
+
+// Comparing the forked key must reject the entire batch without changing
+// the ledger or clock. Excluding it must still allow independent edits.
+// A fixed three-entry log puts a novel edit on either side of the conflict.
+// Vary all eight masks, both single-field changes and three delivery routes.
+@derive(Copy)
+priv struct SelectedConflict {}
+
+priv fn conflict_case(case_id: u64) -> bool fails { Collision, NotFound, InvalidSnapshot } {
+    let source = Replica.new(2)
+    for text in ["p", "q", "r"] { source.append("list", text) }
+    let mask = [case_id & 1 != 0, case_id & 2 != 0, case_id & 4 != 0]
+    let held = source.selected(mask)?
+    source.append("list", "after selection")
+    let route = case_id / 16
+    let relay = Replica.new(4)
+    if route > 0 { let _ = relay.apply(held)? }
+    if route == 2 { relay = Replica.restore(relay.snapshot())? }
+
+    let doc = if case_id & 8 == 0 { "other" } else { "list" }
+    let text = if case_id & 8 == 0 { "q" } else { "changed" }
+    let base = Entry { writer: 1, tick: 1, document: "list", text: "base" }
+    let fork = Entry { writer: 2, tick: 2, document: doc, text }
+    let target = Replica { id: 9, clock: 2, entries: [base.clone(), fork.clone()] }
+    let before = target.snapshot()
+    let outcome: Option<u64> = try {
+        let n = if route == 0 { target.apply(held)? } else { target.receive(relay)? }
+        .Some(n)
+    } catch {
+        Collision { writer, tick } => {
+            if writer != 2 || tick != 2 { return false }
+            .None
+        }
+    }
+    if mask[1] { return outcome.is_none() && target.snapshot() == before }
+    let expected = Replica { id: 9, clock: 2, entries: [move base] }
+    if mask[0] { expected.entries.push(Entry { writer: 2, tick: 1, document: "list", text: "p" }) }
+    expected.entries.push(move fork)
+    if mask[2] {
+        expected.entries.push(Entry { writer: 2, tick: 3, document: "list", text: "r" })
+        expected.clock = 3
+    }
+    if outcome != .Some(expected.entry_count() - 2) || target.snapshot() != expected.snapshot() { return false }
+    let reopened = Replica.restore(target.snapshot())?
+    reopened.apply(held)? == 0 && reopened.snapshot() == expected.snapshot()
+}
+
+impl verify.Model<u64, u64> for SelectedConflict {
+    fn init(_m: SelectedConflict, mut out: Vec<u64>) { out.push(48) }
+    fn actions(_m: SelectedConflict, s: u64, mut out: Vec<u64>) {
+        if s == 48 { for i in 0..48 { out.push(i) } }
+    }
+    fn step(_m: SelectedConflict, s: u64, i: u64) -> Option<u64> {
+        if s == 48 && i < 48 { return .Some(i) }
+        .None
+    }
+    fn check(_m: SelectedConflict, s: u64, mut broken: Vec<verify.FailureId>) {
+        if s == 48 { return }
+        let ok = conflict_case(s) ?? false
+        if !ok { broken.push(verify.FailureId.invariant("selection", .Custom("conflict atomicity"))) }
+    }
+}
+
+test "selected conflict atomicity holds for every mask and relay route" {
+    let result = verify.spec<SelectedConflict, u64, u64>(SelectedConflict {}).try_explore(verify.ExploreOptions {})
+    result.verdict.assert_proved()
+    assert result.space.is_exhausted()
+    assert result.space.states_len() == 49
+    assert result.space.generated_edges() == 48
+}

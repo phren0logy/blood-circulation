@@ -44,8 +44,14 @@ priv fn rollback_drill(exe: str) needs { std.sys.Env, std.sys.Fs, std.sys.Proces
     let checkpoint = std.sys.Fs.read(receiver)?
     let old_ack = relay(root, tail, .Complete, [])?
     rollback_state(h, tail, [1,0,2,3,4], [1,2,3,4])?
-    let positive = audit(root, .Complete, [])?
+    let _ = audit(root, .Complete, [])?
     rollback_state(h, tail, [1,0,2,3,4], [1,2,3,4])?
+
+    // A full writer match now skips all leaves. Lose tick 2 first so a
+    // partial audit captures a real positive leaf for tick 1 without saving.
+    std.sys.write_text(receiver, expected(h, 2, [1,0,3,4]))?
+    let positive = audit(root, .Partial, [])?
+    rollback_state(h, tail, [1,0,3,4], [1,2,3,4])?
 
     // Same highest tick, but two holes across the original batch boundary.
     // A negative first answer is insufficient until the entire audit succeeds.
@@ -78,4 +84,27 @@ priv fn rollback_drill(exe: str) needs { std.sys.Env, std.sys.Fs, std.sys.Proces
     rollback_state(h, retry, [1,0,2,3,4], [1,2,3,4])?
     quiet(root)?
     rollback_state(h, retry, [1,0,2,3,4], [1,2,3,4])?
+
+    // Relay two edits from writer 3. The next rollback removes one key
+    // from each source writer while leaving the receiver's own edit intact.
+    std.sys.Stdio.eprintln("rollback: repair holes in two writers through the same pipe")
+    h.records.push(Record { writer: 3, tick: 1, document: "a", text: "same" })
+    h.records.push(Record { writer: 3, tick: 2, document: "b", text: "kept" })
+    let all = expected(h, 1, [1,5,2,6,3,4])
+    std.sys.write_text(tmp.join("sender/sender")?, all)?
+    let forwarded = Ticket { sender: 1, peer: 2, serial: 5, payload: expected(h, 1, [5,6]) }
+    let _ = relay(root, forwarded, .Complete, [])?
+    let receipt = tmp.join("sender/receipt")?
+    if progress(receipt, 2)?.snapshot() != all { fail Failed { reason: "missing forwarded receipt" } }
+    std.sys.write_text(receiver, expected(h, 2, [1,0,6,3,4]))?
+    let _ = audit(root, .Complete, [])?
+    if progress(receipt, 2)?.snapshot() != expected(h, 1, [1,6,3,4]) {
+        fail Failed { reason: "mixed writer rollback selected wrong entries" }
+    }
+    let mixed = Ticket { sender: 1, peer: 2, serial: 6, payload: expected(h, 1, [5,2]) }
+    let _ = relay(root, mixed, .Complete, [])?
+    quiet(root)?
+    if progress(receipt, 2)?.snapshot() != all || reopen(receiver)?.snapshot() != expected(h, 2, [1,0,5,2,6,3,4]) {
+        fail Failed { reason: "mixed writer repair lost entries" }
+    }
 }

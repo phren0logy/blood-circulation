@@ -22,7 +22,7 @@ priv fn audit(source: circulation.Replica, target: circulation.Replica) -> Audit
             plan.answer(leaf.shared_entries(target)?.len() == 1)?
         } else {
             let query = Summary.new(source, target.writer_id(), queries, w)?
-            let data = respond(query.request(), source.writer_id(), target) ?? { fail NotFound {} }
+            let data = respond(query.request(), source.writer_id(), target, circulation.WriterIndex.new(target)) ?? { fail NotFound {} }
             let equal = query.result(data) ?? { fail NotFound {} }
             plan.answer(equal)?
         }
@@ -87,16 +87,36 @@ test "summary replies are specific to the route, query id and interval" {
     let first = Window { start: 0, end: 2 }
     let query = Summary.new(source, 2, 1, first)?
     let request = query.request()
-    let .Some(data) = respond(request, 1, target) else { assert false; return }
+    let .Some(data) = respond(request, 1, target, circulation.WriterIndex.new(target)) else { assert false; return }
     assert query.result(data) == .Some(true)
-    assert respond(request, 3, target) is .None
-    assert respond(request, 1, source) is .None
-    assert respond(data, 1, target) is .None
-    assert respond(" $request", 1, target) is .None
+    assert respond(request, 3, target, circulation.WriterIndex.new(target)) is .None
+    assert respond(request, 1, source, circulation.WriterIndex.new(source)) is .None
+    assert respond(data, 1, target, circulation.WriterIndex.new(target)) is .None
+    assert respond(" $request", 1, target, circulation.WriterIndex.new(target)) is .None
     assert query.result(request) is .None
     assert query.result("$data ") is .None
     assert Summary.new(source, 3, 1, first)?.result(data) is .None
     assert Summary.new(source, 2, 2, first)?.result(data) is .None
     let shifted = Window { start: 1, end: 3 }
     assert Summary.new(source, 2, 1, shifted)?.result(data) is .None
+}
+
+test "writer evidence cannot answer a global query with the same keys and serial" {
+    let source = history(3)
+    let index = circulation.WriterIndex.new(source)
+    let target = circulation.Replica.new(2)
+    target.append("doc", "local")
+    let _ = target.receive(source)?
+    let peer = circulation.WriterIndex.new(target)
+    let global = Summary.new(source, 2, 1, Window { start: 0, end: 3 })?
+    let writer = Summary.indexed(source, index, 2, 1, Window { start: 0, end: 3, by_writer: true })?
+    let .Some(split) = respond(global.request(), 1, target, peer) else { assert false; return }
+    let .Some(equal) = respond(writer.request(), 1, target, peer) else { assert false; return }
+    assert global.result(split) == .Some(false)
+    assert writer.result(equal) == .Some(true)
+    assert global.result(equal).is_none()
+    assert writer.result(split).is_none()
+    assert respond(equal, 1, target, peer).is_none()
+    let stale = Summary.indexed(source, index, 2, 2, Window { start: 0, end: 3, by_writer: true })?
+    assert stale.result(equal).is_none()
 }

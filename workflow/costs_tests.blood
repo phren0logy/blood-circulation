@@ -1,22 +1,54 @@
 namespace workflow
 
+priv fn check_audit_cost(label: str, prior: circulation.Replica, peer: circulation.Replica, queries: u64, retained: u64) needs { std.sys.Stdio, std.r#test.Asserts } fails { Failed, circulation.Collision, NotFound } {
+    let before = std.perf.heap_bytes()
+    let cost = measure_audit(prior, peer)?
+    let allocated = std.perf.heap_bytes() - before
+    let actual = circulation.Replica.new(1)
+    let expected = circulation.Replica.new(1)
+    assert actual.apply(cost.selected)? == retained
+    assert expected.apply(prior.shared_entries(peer)?)? == retained
+    assert actual.snapshot() == expected.snapshot()
+    assert cost.queries == queries
+    std.sys.Stdio.eprintln("$label queries=${cost.queries} hashed=${cost.sender_hashed_entries} sent=${cost.sent} received=${cost.received} allocated=$allocated")
+}
+
 test "audit cost fixtures retain exactly the direct intersection" {
     provide { std.sys.SystemStdio } {
         for (width, extras, gap, queries) in [
-            (64u64, 0u64, false, 1u64), (64, 0, true, 13), (64, 64, false, 127), (64, 64, true, 127),
-            (1024, 0, false, 1), (1024, 0, true, 21), (1024, 1024, false, 2047), (1024, 1024, true, 2047)
+            (64u64, 0u64, false, 1u64), (64, 0, true, 13), (64, 64, false, 1), (64, 64, true, 13),
+            (1024, 0, false, 1), (1024, 0, true, 21), (1024, 1024, false, 1), (1024, 1024, true, 21)
         ] {
             let (prior, peer) = cost_pair(width, extras, gap)?
-            let before = std.perf.heap_bytes()
-            let cost = measure_audit(prior, peer)?
-            let allocated = std.perf.heap_bytes() - before
-            let actual = circulation.Replica.new(1)
-            let expected = circulation.Replica.new(1)
-            let _ = actual.apply(cost.selected)?
-            let _ = expected.apply(prior.shared_entries(peer)?)?
-            assert actual.snapshot() == expected.snapshot()
-            assert cost.queries == queries
-            std.sys.Stdio.eprintln("width=$width extras=$extras gap=$gap queries=${cost.queries} hashed=${cost.sender_hashed_entries} sent=${cost.sent} received=${cost.received} allocated=$allocated")
+            check_audit_cost("width=$width extras=$extras gap=$gap", prior, peer, queries, if gap { width - 1 } else { width })?
+        }
+    }
+}
+
+test "mixed writer audit finds sparse rollback holes below unchanged high ticks" {
+    provide { std.sys.SystemStdio } {
+        for (ticks, first, second, queries) in [(32u64, 14u64, 47u64, 23u64), (512, 254, 767, 39)] {
+            // Sorted by tick then writer. Lose writer 1 at 1/4 and writer 3 at 3/4.
+            let (prior, peer) = writer_pair(2, ticks, ticks, [first, second])?
+            let checkpoint = peer.snapshot()
+            assert peer.receive(prior)? == 2
+            let width = 2 * ticks
+            check_audit_cost("width=$width mixed interleaved", prior, peer, 3, width)?
+            let restored = circulation.Replica.restore(checkpoint)?
+            check_audit_cost("width=$width mixed rollback", prior, restored, queries, width - 2)?
+        }
+    }
+}
+
+test "singleton writers retain logarithmic subdivision for a single mismatch" {
+    provide { std.sys.SystemStdio } {
+        for (width, split) in [(64u64, 13u64), (1024, 21)] {
+            let (prior, equal) = writer_pair(width, 1, 0, [])?
+            check_audit_cost("width=$width singleton equal", prior, equal, 1, width)?
+            let (prior, extra) = writer_pair(width, 1, 1, [])?
+            check_audit_cost("width=$width singleton extra", prior, extra, split, width)?
+            let (prior, gap) = writer_pair(width, 1, 0, [width / 2 - 1])?
+            check_audit_cost("width=$width singleton gap", prior, gap, split, width - 1)?
         }
     }
 }

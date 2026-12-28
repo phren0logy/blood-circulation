@@ -11,14 +11,16 @@ priv struct AuditCost {
 // Measure a frozen pair. Keep fixture generation and the independent
 // intersection outside the timed exchange. Both directions use real frames.
 priv fn measure_audit(prior: circulation.Replica, peer: circulation.Replica) -> AuditCost fails { Failed, circulation.Collision, NotFound } {
-    let plan = reconcile.Plan.new(prior.entry_count())
+    let index = circulation.WriterIndex.new(prior)
+    let witness = circulation.WriterIndex.new(peer)
+    let plan = reconcile.Plan.indexed(index)
     let queries: u64 = 0
     let hashed: u64 = 0
     let sent: u64 = 0
     let received: u64 = 0
     while plan.current() is .Some(w) {
         queries += 1
-        let q = question(prior, w, queries)?
+        let q = question(prior, index, plan, w, queries)?
         let request = match q {
             .Range { summary } => {
                 hashed += w.end - w.start
@@ -29,7 +31,7 @@ priv fn measure_audit(prior: circulation.Replica, peer: circulation.Replica) -> 
         let outbound = frame(request)?
         sent += outbound.len()
         let data = unframe(outbound)? ?? { fail NotFound {} }
-        let reply = reconcile.respond(data, 1, peer) ?? { answer_probe(data, peer)? }
+        let reply = reconcile.respond(data, 1, peer, witness) ?? { answer_probe(data, peer)? }
         let inbound = frame(reply)?
         received += inbound.len()
         let text = unframe(inbound)? ?? { fail NotFound {} }

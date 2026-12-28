@@ -4,6 +4,8 @@ A local-first replication experiment written in Blood. The first prototype
 replicates append-only lists between in-memory replicas without a server.
 The Blood package and namespace remain `circulation`.
 
+See [How the phren0logy Blood projects fit together](docs/blood-ecosystem.md) for Circulation’s role and planned integrations.
+
 ## Run
 
 Use Blood 0.0.26 from the repository root.
@@ -58,8 +60,10 @@ The limit bounds entry count per batch, not total memory or byte size.
 ## Receiver rollback
 
 In the pipe drill, a sender checks what the receiver still holds before
-trusting a saved receipt. It compares a range of entries at once, splits
-mismatches in half and checks individual entries at the leaves. Only a
+trusting a saved receipt. It compares each writer’s edits independently,
+so unrelated peer edits no longer force individual probes. Mixed receipts
+start with a whole-log check. When every writer contributed just one entry,
+the planner bisects the log directly. Only a
 complete audit can remove entries from a receipt. A matching digest assumes
 trusted peers and no hash collision. See [the protocol and cost](docs/testing.md#receiver-rollback-over-pipes).
 
@@ -95,7 +99,7 @@ to check what actually reaches disk.
 
 The verification workflow runs native examples, exhaustive two-writer
 conformance, 64 VM schedules, all 90 legal commit and acknowledgement
-orders for three deliveries, seven deliberate faults in disposable copies,
+orders for three deliveries, nine deliberate faults in disposable copies,
 simulated storage failures and [restart drills](docs/testing.md#restart-evidence)
 with independent receipts for two peers.
 Blood's `verify` checks the real merge on all 512 ordered triples of logs
@@ -130,7 +134,7 @@ outbox. Run `blood run lease_lab.main` to reproduce the disposable drill.
 See the [roadmap](docs/ecosystem.md#blood-circulation-roadmap) and
 [testing design](docs/testing.md) for priorities and acceptance criteria.
 
-1. Compare per-writer summaries against the [measured audit baseline](docs/reconciliation-costs.md). Interleaved edits forced 2,047 queries for 1,024 shared entries. Keep [JSON](docs/sera.md) while testing ways to avoid those round trips.
+1. Exercise [per-writer audits](docs/reconciliation-costs.md) with skewed histories where a few writers contribute most entries. Keep [JSON](docs/sera.md) while evaluating round trips.
 2. Add document revisions and preserve concurrent replacements for review.
 3. Test two local processes before adding Tailscale discovery and a Keeper.
 

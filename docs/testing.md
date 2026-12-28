@@ -4,6 +4,63 @@ Blood 0.0.26. The [original tests](../replica_tests.blood), [schedule harness](.
 
 **Two replicas can agree because both lost the same edit.** We need independent evidence of what each replica should contain, when delivery must finish and what survives a restart. Start with the in-memory model before adding storage.
 
+## Selection and replay for Fibril
+
+The [selected replay proof](../selection_replay_tests.blood) checks a
+specific risk for an export log. A late operation can sort before an entry
+the caller chose. Build the full-length mask and call `selected` against
+the same frozen log. Keep the resulting owned batch for retries. The API
+rejects a wrong length but cannot recognize a stale mask of the same length.
+Selection copies the whole document and text. Fibril decides what enters
+its dedicated export log and must keep grants, locators and search data local.
+
+### Direct predecessor and related application designs
+
+- **Continuum** is the direct design predecessor for scoped transfer.
+  Reviewed the archived [design](https://github.com/phren0logy/blood-language-experiments/blob/b7b5165d94f1f06d4082f36fe88ee29b73c68f28/DESIGN.md),
+  [journal](https://github.com/phren0logy/blood-language-experiments/blob/b7b5165d94f1f06d4082f36fe88ee29b73c68f28/journal.blood)
+  and [tests](https://github.com/phren0logy/blood-language-experiments/blob/b7b5165d94f1f06d4082f36fe88ee29b73c68f28/journal_tests.blood).
+  Keep the distinction between the reviewed revision and a later edit.
+  Leave journal ancestry, review UI and the permission decision to the caller.
+- **Heddly** precedes Fibril. Its [exchange and idle tests](https://github.com/phren0logy/heddly/blob/cf0a18234c72e40829770033c46b265235dfc3d3/src/sync.rs)
+  separate durable integration from remote confirmation. Keep distinct
+  writer IDs and retry after lost confirmation. Circulation can test this
+  boundary without adopting Heddly’s session or discovery machinery.
+- **Dashtext** precedes the draft editor. Its [merge and replay cases](https://github.com/phren0logy/dashtext/blob/032a362ab8c44fcd1c9ed3185945ba9612f884f9/crates/dashtext/src/sync/merge.rs)
+  retain concurrent local edits and distinguish stale review decisions.
+  Keep the local edit in the oracle. Leave draft fields and trash conflicts
+  outside the replication layer.
+
+### Comparable systems and new evidence
+
+The pinned Automerge and Syncthing cases below are comparisons. Combine
+Automerge’s in-flight edit and triangle routes with Syncthing’s independent
+post-reconnect checks. Blood’s finite model varies every mask against every
+already-delivered subset of three operations. It checks the relay identities,
+added count and ordered receiver ledger after a snapshot round trip and
+duplicate delivery. An independent example puts a collision after a novel
+prefix and before a higher tick. It checks document-only and text-only
+conflicts through direct apply and relay after restore. Neither failure may
+change the clock or log. A new selection excluding the conflict fills the
+gap once, preserving both the receiver’s version and a concurrent local edit.
+
+A [second proof](../selection_replay_tests.blood) varies all eight masks,
+two conflict types and three routes, including a restored relay. A conflict
+outside the selected batch is never compared. Full-log planning still fails
+when it encounters that key, even with a batch limit of one. A rejected
+import leaves the log and clock intact. A successful import followed by a
+crash before durable acknowledgement may still be retried. These in-memory
+checks assume the saved snapshot survived and make no disk guarantee.
+
+[Mask tests](../selection_tests.blood) reject short and long masks. The
+mutation workflow deliberately accepts short masks to check this regression.
+
+This gives Fibril a regression for replay after catalogue changes. Replaying
+an operation cannot authorize a pending search. Fibril must recheck scope
+and freshness before display. The proof covers neither that application
+decision nor a host crash. These are source reviews, with only the local
+Blood checks executed.
+
 ## Lessons from two working systems
 
 These are source reviews at fixed commits. We have not run either external suite. Use the questions they ask and write our own scenarios in Blood.
@@ -254,10 +311,20 @@ The [range summary](../ranges.blood) binds both endpoint keys and the count
 to a BLAKE3 digest of ordered entries. Each entry includes little-endian
 64-bit tick and writer, then document and text with 64-bit byte lengths.
 Equality assumes honest local workers and collision-free digests for this run.
-The [planner](../reconcile/plan.blood) splits a mismatch until ranges agree
-or an exact single-entry probe resolves membership. Extra receiver entries
-inside a range can force more splits. A conflicting payload under an existing
-key fails the exact probe.
+The [planner](../reconcile/plan.blood) uses [writer indexes](../writers.blood)
+built once per frozen snapshot. Mixed receipts first try the global range.
+On mismatch the planner visits each writer in ascending ID order, bisecting
+within that writer. The receiver compares only that writer’s inclusive tick
+interval. A same-writer extra entry can still force subdivision. If every
+writer has just one entry, use global bisection throughout.
+
+The `writer` request binds its scope with `writer_equal` or `writer_split`
+replies. Global `range` requests retain `equal` and `split`. Each leaf maps
+back to its original log position for an exact probe. A conflicting payload
+fails the probe. The selected mask always uses the original log order.
+A mismatch alone cannot authorize pruning. With k writer groups and n
+entries the forest costs at most 2n − k queries, plus one whole-log check
+when k > 1. Global bisection uses at most 2n − 1.
 
 For 64 matching entries the [fixture](../reconcile/plan_tests.blood) uses one
 exchange, or thirteen with one missing entry. For n positive entries the
@@ -272,7 +339,8 @@ sizing reserves space for the longest future serial.
 
 The [rollback drill](../workflow/rollback.blood) loses ticks 1 and 3 while
 retaining 2 and 4, drops a repair acknowledgement and separately restores
-an earlier checkpoint. The [reset drill](../workflow/reset.blood) removes
+an earlier checkpoint. It also relays writer 3 through sender 1, loses
+one entry from each writer and checks the exact repair batch. The [reset drill](../workflow/reset.blood) removes
 all sender entries while a delivery is pending. Both preserve the
 receiver's own edit and require exact offline state after each attempt.
 These checks assume a single coordinator, a stable receiver during the
