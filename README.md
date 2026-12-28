@@ -50,6 +50,12 @@ tick seen and includes any changes made since the previous snapshot.
 Planning still reads both logs and materializes all missing entries in memory.
 The limit bounds entry count per batch, not total memory or byte size.
 
+## Testing
+
+The verification workflow runs native examples, exhaustive two-writer
+conformance, 64 VM schedules and three deliberate faults in disposable
+copies. See [the handoff](HANDOFF.md) for replay and the next milestone.
+
 ## Next experiments
 
 See the [testing design](docs/testing.md) for the evidence required at each step.

@@ -2,12 +2,9 @@ namespace workflow
 
 priv struct Failed { reason: str }
 
-priv fn run(move args: Vec<str>) needs { std.sys.Process, std.sys.Stdio, std.sys.Env } fails { Failed, std.sys.IoError } {
-    std.sys.Stdio.eprintln("blood ${std.text.join(args," ")}")
+priv fn uncached(move args: Vec<str>) -> std.sys.Command needs { std.sys.Env } {
     let cmd = std.sys.command("blood")
     cmd.args = move args
-    cmd.stdout = .Inherit
-    cmd.stderr = .Inherit
     let env: Vec<str> = ["BLOOD_NO_VERDICT_CACHE=1"]
     for entry in std.sys.Env.vars_bytes() {
         let name = entry.key.to_str() ?? { continue }
@@ -16,6 +13,14 @@ priv fn run(move args: Vec<str>) needs { std.sys.Process, std.sys.Stdio, std.sys
         env.push("$name=$value")
     }
     cmd.env = .Some(move env)
+    move cmd
+}
+
+priv fn run(move args: Vec<str>) needs { std.sys.Process, std.sys.Stdio, std.sys.Env } fails { Failed, std.sys.IoError } {
+    std.sys.Stdio.eprintln("blood ${std.text.join(args," ")}")
+    let cmd = uncached(move args)
+    cmd.stdout = .Inherit
+    cmd.stderr = .Inherit
     let _ = std.sys.Process.run(cmd) catch {
         std.sys.Nonzero { .. } => { fail Failed { reason: "blood failed" } },
         _ => ?
@@ -31,7 +36,9 @@ pub fn main() -> u8 {
         }
         try {
             run(["check"])?
-            run(["test"])?
+            run(["test","--engine","native","--skip-tag","schedule"])?
+            run(["test","--engine","vm","--tag","schedule","--seeds","0:64"])?
+            mutations()?
             run(["lint"])?
             run(["build","demo.main","-o","circulation-demo"])?
             0

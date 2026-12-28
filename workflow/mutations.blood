@@ -1,0 +1,53 @@
+namespace workflow
+
+// Mutate only an isolated copy. A compile error, refusal, timeout or the
+// wrong test failing must never count as detecting a replication bug.
+priv struct Fault { needle: str, replacement: str, name: str }
+
+priv fn challenge(dir: str, original: str, fault: Fault) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { Failed, std.sys.IoError } {
+    let Fault { needle, replacement, name } = fault
+    if original.split(needle).len() != 2 {
+        fail Failed { reason: "expected exactly one mutation site for $name" }
+    }
+    std.sys.write_text(std.path.join(dir, "replica.blood"), original.replace(needle, replacement))?
+    let cmd = uncached(["test", "--engine", "vm", "-k", name.clone()])
+    cmd.cwd = dir.clone()
+    cmd.timeout_ns = 30000000000
+    let result = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { output } => output,
+        _ => ?
+    }
+    let report = result.stdout.clone()
+    report.push(result.stderr)
+    if result.status != (.Code { code: 1 }) || !report.contains("circulation.$name") ||
+        !report.contains("assertion_failed") || !report.contains("picked=1 executed=1 passed=0 failed=1") {
+        fail Failed { reason: "expected a failing assertion for $name\n$report" }
+    }
+    std.sys.Stdio.eprintln("fault detected by $name")
+}
+
+priv fn mutations() needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { Failed, std.sys.IoError } {
+    let tmp = std.r#test.TempDir.with_prefix("circulation")?
+    let dir = tmp.path()
+    let outcome: Option<str> = try {
+        std.sys.write_text(tmp.join("package.blood"), "Package { name: \"circulation\", caps: [] }")?
+        std.sys.write_text(tmp.join("schedule_tests.blood"), std.sys.Fs.read_text("schedule_tests.blood")?)?
+        let original = std.sys.Fs.read_text("replica.blood")?
+        challenge(dir, original, Fault { needle: "pending.push(entry.clone())",
+            replacement: "if entry.tick > target.clock { pending.push(entry.clone()) }",
+            name: "a later edit cannot hide a cross-document gap" })?
+        challenge(dir, original, Fault { needle: "merged.push(incoming[j].clone())",
+            replacement: "if merged.is_empty() || merged[merged.len() - 1].text != incoming[j].text { merged.push(incoming[j].clone()) }",
+            name: "equal text from two writers survives relay and direct replay" })?
+        challenge(dir, original, Fault { needle: "let merged: Vec<Entry> = []",
+            replacement: "if !incoming.is_empty() { local.clock = incoming[incoming.len() - 1].tick }\n    let merged: Vec<Entry> = []",
+            name: "rejected prefix and higher suffix leave the clock unchanged" })?
+        .None
+    } catch {
+        Failed { reason } => .Some(reason),
+        std.sys.IoError { path, kind } => .Some("$path: ${kind.message()}"),
+        std.Malformed { .. } => .Some("invalid UTF-8 in test inputs")
+    }
+    std.r#test.TempDir.close(move tmp)?
+    if outcome is .Some(reason) { fail Failed { reason } }
+}

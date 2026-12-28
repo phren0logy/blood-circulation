@@ -1,0 +1,141 @@
+namespace circulation
+
+// Each writer can author one record. Zero means absent, otherwise the
+// value is the record's logical tick. A send freezes one outbound batch.
+@derive(Copy, Eq, Hash)
+priv struct Side {
+    own: u64 = 0
+    seen: u64 = 0
+    pending: u64 = 0
+}
+
+@derive(Copy, Eq, Hash)
+priv struct Pair {
+    left: Side = Side {}
+    right: Side = Side {}
+}
+
+@derive(Copy, Show)
+priv enum Step { Write, Send, Drop, Deliver }
+
+@derive(Copy, Show)
+priv struct Action { left: bool, step: Step }
+
+@derive(Copy)
+priv struct Protocol {}
+
+impl verify.Named<Action> for Protocol {
+    fn action_name(_m: Protocol, a: Action) -> str { "$a" }
+}
+
+impl verify.Model<Pair, Action> for Protocol {
+    fn init(_m: Protocol, mut out: Vec<Pair>) { out.push(Pair {}) }
+
+    fn actions(_m: Protocol, p: Pair, mut out: Vec<Action>) {
+        for left in [true, false] {
+            let src = if left { p.left } else { p.right }
+            let dst = if left { p.right } else { p.left }
+            if src.own == 0 { out.push(Action { left, step: .Write }) }
+            if src.pending > 0 {
+                out.push(Action { left, step: .Drop })
+                out.push(Action { left, step: .Deliver })
+            } else if src.own > 0 && dst.seen == 0 {
+                out.push(Action { left, step: .Send })
+            }
+        }
+    }
+
+    fn step(_m: Protocol, p: Pair, a: Action) -> Option<Pair> {
+        let src = if a.left { p.left } else { p.right }
+        let dst = if a.left { p.right } else { p.left }
+        match a.step {
+            .Write => {
+                if src.own != 0 { return .None }
+                src.own = src.seen + 1
+            },
+            .Send => {
+                if src.pending > 0 || src.own == 0 || dst.seen > 0 { return .None }
+                src.pending = src.own
+            },
+            .Drop => {
+                if src.pending == 0 { return .None }
+                src.pending = 0
+            },
+            .Deliver => {
+                if src.pending == 0 { return .None }
+                dst.seen = src.pending
+                src.pending = 0
+            },
+        }
+        if a.left { .Some(Pair { left: src, right: dst }) }
+        else { .Some(Pair { left: dst, right: src }) }
+    }
+
+    fn check(_m: Protocol, p: Pair, mut broken: Vec<verify.FailureId>) {
+        for left in [true, false] {
+            let src = if left { p.left } else { p.right }
+            let dst = if left { p.right } else { p.left }
+            if src.own > 2 || (src.pending > 0 && src.pending != src.own) ||
+                (dst.seen > 0 && dst.seen != src.own) {
+                broken.push(verify.FailureId.invariant("origin", .Custom("unreachable tick")))
+            }
+        }
+    }
+}
+
+priv struct Endpoint {
+    node: Replica
+    outbound: Vec<Batch> = []
+}
+
+priv fn observe_side(e: Endpoint) -> Side {
+    let side = Side {}
+    for entry in e.node.entries {
+        if entry.writer == e.node.id { side.own = entry.tick }
+        else { side.seen = entry.tick }
+    }
+    if !e.outbound.is_empty() { side.pending = e.outbound[0].entries[0].tick }
+    side
+}
+
+priv struct Link {
+    left: Endpoint = Endpoint { node: Replica.new(1) }
+    right: Endpoint = Endpoint { node: Replica.new(2) }
+}
+
+priv fn advance(mut src: Endpoint, mut dst: Endpoint, step: Step) fails { verify.Refused } {
+    match step {
+        .Write => src.node.append("a", "item"),
+        .Send => {
+            src.outbound = src.node.batches_for(dst.node, 1) ?? { fail verify.Refused {} }
+            if src.outbound.len() != 1 || src.outbound[0].len() != 1 { fail verify.Refused {} }
+        },
+        .Drop => src.outbound.clear(),
+        .Deliver => {
+            let batch = src.outbound.pop() ?? { fail verify.Refused {} }
+            let added = dst.node.apply(batch) ?? { fail verify.Refused {} }
+            if added != 1 { fail verify.Refused {} }
+        },
+    }
+}
+
+impl verify.Sut<Pair, Action> for Link {
+    fn reset(mut link: Link) { link = Link {} }
+    fn apply(mut link: Link, a: Action) fails { verify.Refused } {
+        if a.left { advance(mut link.left, mut link.right, a.step)? }
+        else { advance(mut link.right, mut link.left, a.step)? }
+    }
+    fn observe(link: Link) -> Pair {
+        Pair { left: observe_side(link.left), right: observe_side(link.right) }
+    }
+}
+
+test "two writers conform on every reachable transition" {
+    let spec = verify.spec<Protocol, Pair, Action>(Protocol {})
+    let graph = spec.explore(verify.ExploreOptions { max_states: .Some(128) })
+    assert graph.is_exhausted()
+    assert graph.states_len() == 22
+    assert graph.generated_edges() == 38
+    let link = Link {}
+    spec.conform(graph, mut link, verify.ConformOptions {})
+}

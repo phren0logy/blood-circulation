@@ -1,6 +1,6 @@
-# How Circulation will test replication
+# How Circulation tests replication
 
-Design proposal for Blood 0.0.25. The [six current tests](../replica_tests.blood) exercise in-memory append-only logs. The model, generated schedules and recovery drills below are planned work.
+Blood 0.0.25. The [original tests](../replica_tests.blood), [schedule harness](../schedule_tests.blood), [finite conformance test](../conformance_tests.blood) and [mutation checks](../workflow/mutations.blood) cover in-memory append-only logs. Process recovery, networking and library isolation remain future gates.
 
 **Two replicas can agree because both lost the same edit.** We need independent evidence of what each replica should contain, when delivery must finish and what survives a restart. Start with the in-memory model before adding storage.
 
@@ -52,7 +52,7 @@ Use only Blood code for the harness, models, fixtures, generators, process contr
 - Put schedule exploration in a test with `(seed: u64, mut t: std.Tape)` and `@tag("schedule")`. Draw choices with `t.pick`. Run in the VM for replay and shrinking. Keep process I/O outside that test. Use virtual time for retry deadlines, never wall-clock sleeps as evidence of progress.
 - Convert unexpected typed failures into failed assertions with event context so the VM can shrink them. Retain compiler version, commit, seed, quoted replay token, failing invariant, event index and expected versus actual records. Log resolved actions with stable message IDs, endpoints and frozen tuples. A smaller tape can select different messages. Replay the reduction and retain the original trace if the invariant changes. Capture the schedule in a named Blood regression before fixing the bug.
 
-Once the tag exists, use these commands for exploration. The repository workflow should run the fixed cases and a small deterministic schedule sweep on every verification. Separate VM-only and native-only cases explicitly as the suite grows.
+Use these commands for exploration. The repository workflow runs fixed cases and a deterministic schedule sweep on every verification. Separate VM-only and native-only cases explicitly as the suite grows.
 
 ```sh
 blood test --engine native --skip-tag schedule
@@ -61,13 +61,13 @@ blood test --engine vm --tag schedule --fuzz 1000
 blood test --engine vm --replay 'TOKEN'
 ```
 
-Copy the complete quoted token from the compiler’s rerun command, including spaces. Add the first two commands as explicit uncached steps in the Blood workflow with the first schedule test. Fuzzing and replay are investigative commands. A VM run cannot validate real process interruption.
+Copy the complete quoted token from the compiler’s rerun command, including spaces. The first two commands run uncached in the Blood workflow. Fuzzing and replay are investigative commands. A VM run cannot validate real process interruption.
 
-### When to add Blood’s model checker
+### Finite model checking
 
-Start with built-in test blocks and tape generation. Once the reference model is stable, use [Blood’s verify package](https://github.com/anomalyco/blood/blob/v0.0.25/pkg/verify/README.md) as a test dependency for a tiny finite case. Limit it to two writers, one append each, one document and one queued batch per direction. Keep the queue contents in the state. Define `Model.check` explicitly and explore the exact state space with `Spec.explore`. Then use `Spec.conform` to replay the edges against real replicas from fresh state. Exploring the model alone cannot validate the implementation.
+The finite test uses [Blood’s verify package](https://github.com/anomalyco/blood/blob/v0.0.25/pkg/verify/README.md) as a test dependency. The explored case has two writers, one append each, one document and one queued batch per direction. Keep the queue contents in the state. Define `Model.check` explicitly and explore the exact state space with `Spec.explore`. Then use `Spec.conform` to replay the edges against real replicas from fresh state. Exploring the model alone cannot validate the implementation.
 
-Require an exhausted search for that finite claim. Report a state or depth cutoff as bounded, a random campaign as sampled and an unknown result as inconclusive. Never count a non-asserting `try_*` call as a pass without checking its verdict. Record the scope and state count alongside results.
+The test requires an exhausted search with 22 states and 38 generated edges, under a 128-state ceiling. The model projects each side to its own, observed and queued ticks. The schedule tests check full payloads and ordering. Report a state or depth cutoff as bounded, a random campaign as sampled and an unknown result as inconclusive. Never count a non-asserting `try_*` call as a pass without checking its verdict. Record the scope and state count alongside results.
 
 ## Restart evidence
 
