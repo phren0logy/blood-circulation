@@ -134,7 +134,7 @@ outbox. Run `blood run lease_lab.main` to reproduce the disposable drill.
 See the [roadmap](docs/ecosystem.md#blood-circulation-roadmap) and
 [testing design](docs/testing.md) for priorities and acceptance criteria.
 
-1. Exercise [per-writer audits](docs/reconciliation-costs.md) with skewed histories where a few writers contribute most entries. Keep [JSON](docs/sera.md) while evaluating round trips.
+1. Reduce singleton probes in [skewed histories](docs/reconciliation-costs.md#skewed-histories) while keeping the query budget.
 2. Add document revisions and preserve concurrent replacements for review.
 3. Test two local processes before adding Tailscale discovery and a Keeper.
 

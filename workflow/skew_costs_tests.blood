@@ -1,0 +1,45 @@
+namespace workflow
+
+test "skewed writer audit accepts equal logs in one query" {
+    provide { std.sys.SystemStdio } {
+        for ticks in [32u64, 128] {
+            let (prior, peer) = skew_pair(ticks, .Equal)?
+            check_audit_cost("ticks=$ticks skew equal", prior, peer, 1, 2 * ticks)?
+        }
+    }
+}
+
+test "skewed writer audit retains all sender entries despite extra peer edits" {
+    provide { std.sys.SystemStdio } {
+        // One global mismatch, one successful writer range and one probe per singleton.
+        for (ticks, queries) in [(32u64, 34u64), (128, 130)] {
+            let (prior, peer) = skew_pair(ticks, .Extra)?
+            check_audit_cost("ticks=$ticks skew extra", prior, peer, queries, 2 * ticks)?
+        }
+    }
+}
+
+test "skewed writer audit finds a rollback gap in the prolific writer below its last tick" {
+    provide { std.sys.SystemStdio } {
+        // Descending five or seven levels adds two queries per level.
+        for (ticks, queries) in [(32u64, 44u64), (128, 144)] {
+            let (prior, peer) = skew_pair(ticks, .ProlificGap)?
+            let checkpoint = peer.snapshot()
+            assert peer.receive(prior)? == 1
+            let restored = circulation.Replica.restore(checkpoint)?
+            check_audit_cost("ticks=$ticks skew prolific gap", prior, restored, queries, 2 * ticks - 1)?
+        }
+    }
+}
+
+test "skewed writer audit finds a rollback gap that removes a singleton writer" {
+    provide { std.sys.SystemStdio } {
+        for (ticks, queries) in [(32u64, 34u64), (128, 130)] {
+            let (prior, peer) = skew_pair(ticks, .SingletonGap)?
+            let checkpoint = peer.snapshot()
+            assert peer.receive(prior)? == 1
+            let restored = circulation.Replica.restore(checkpoint)?
+            check_audit_cost("ticks=$ticks skew singleton gap", prior, restored, queries, 2 * ticks - 1)?
+        }
+    }
+}

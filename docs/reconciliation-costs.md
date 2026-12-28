@@ -120,3 +120,29 @@ work without eliminating any of the interleaved queries.
 
 See the [Sera comparison](sera.md) for request size savings. Smaller
 envelopes still leave the same number of round trips.
+
+## Skewed histories
+
+In the [skew fixture](../workflow/skew_costs.blood), writer 1 authors half
+the entries. Each other source writer contributes one at tick one. Except
+in the equal case, peer 2 adds an edit per tick. The [tests](../workflow/skew_costs_tests.blood)
+restore a snapshot missing one edit for each rollback case, then compare
+the full selected snapshot against a direct intersection.
+
+| Receiver | 64 entries, queries / bytes | 256 entries, queries / bytes | 64 entries, median µs |
+|---|---:|---:|---:|
+| Equal | 1 / 408 | 1 / 412 | 6.67 |
+| Extra edits | 34 / 10,524 | 130 / 39,840 | 61.66 |
+| Prolific writer gap | 44 / 14,473 | 144 / 45,505 | 70.98 |
+| Singleton gap | 34 / 10,523 | 130 / 39,839 | 61.42 |
+
+Run `blood test workflow/skew_costs_tests.blood --engine native --show-output`
+and `blood bench -k bench_audit_skew --samples 12 --hw`. Peak process RSS
+was 2.4 MiB. The 256-entry extra-edits run allocated 658,960 cumulative
+heap bytes. The timing caveats above apply.
+
+One failed global query triggers a writer-range check and a probe per
+singleton. A missing edit in the long range adds two queries per split
+level. Keep the existing planner for this measurement. A future grouping
+strategy must handle unrelated writers between singleton keys and preserve
+the query budget. A second wire codec would leave this query count intact.

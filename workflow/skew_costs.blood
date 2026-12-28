@@ -1,0 +1,33 @@
+namespace workflow
+
+@derive(Copy, Eq)
+priv enum SkewCase { Equal, Extra, ProlificGap, SingletonGap }
+
+// Half the entries come from writer 1. Each remaining writer contributes
+// one entry at tick 1. Writer 2 adds a local edit per tick except for Equal.
+priv fn skew_pair(ticks: u64, scenario: SkewCase) -> (circulation.Replica, circulation.Replica) fails { circulation.Collision, NotFound } {
+    let extras = if scenario == .Equal { 0 } else { ticks }
+    let (prior, peer) = cost_pair(ticks, extras, scenario == .ProlificGap)?
+    for i in 0..ticks {
+        let writer = circulation.Replica.new(i + 3)
+        writer.append("doc", "edit")
+        let _ = prior.receive(writer)?
+        if scenario != .SingletonGap || i != ticks / 2 { let _ = peer.receive(writer)? }
+    }
+    (move prior, move peer)
+}
+
+priv fn skew_benchmark(mut b: std.perf.Bencher, scenario: SkewCase) -> u64 {
+    let (prior, peer) = skew_pair(32, scenario) ?? { assert false; return 0 }
+    let total: u64 = 0
+    while b.step() {
+        let cost = measure_audit(prior, peer) ?? { assert false; return 0 }
+        total += cost.sent + cost.received + cost.selected.len()
+    }
+    total
+}
+
+pub fn bench_audit_skew_equal(mut b: std.perf.Bencher) -> u64 { skew_benchmark(mut b, .Equal) }
+pub fn bench_audit_skew_extra(mut b: std.perf.Bencher) -> u64 { skew_benchmark(mut b, .Extra) }
+pub fn bench_audit_skew_prolific_gap(mut b: std.perf.Bencher) -> u64 { skew_benchmark(mut b, .ProlificGap) }
+pub fn bench_audit_skew_singleton_gap(mut b: std.perf.Bencher) -> u64 { skew_benchmark(mut b, .SingletonGap) }
