@@ -26,6 +26,33 @@ Run `blood check` and `blood test --skip-tag desktop` after edits.
 The upstream skill at https://github.com/anomalyco/blood/tree/HEAD/skills/blood may change between releases.
 Run `blood run workflow.main -- verify` before finishing. It includes lint, uncached tests and the CLI build. Use disposable data. Start fresh after model changes. Do not add schema migration or compatibility code.
 
+## Testing and verification
+
+- Keep the compiler pinned and commit `package.lock` with dependency changes.
+  Check a fresh checkout with `blood pkg fetch --frozen`.
+- Test observable behavior against independently derived expectations.
+  Cover boundaries, invalid inputs and unchanged state after rejected writes.
+  Avoid copying production logic into the test oracle.
+- Run focused native tests while editing. Give parallel contributors
+  separate files and agree on shared interfaces first. Run the full uncached
+  workflow after integration on a stable checkout. Repeat superseded runs.
+- Label evidence as proved, sampled, observed or inconclusive. Record the
+  revision, toolchain, seed or replay token and failing invariant. Reproduce
+  and minimize failures, then keep each as a named regression.
+
+### Choose tools by risk
+
+- Use seeded VM tests for generated histories and Coag for longer campaigns
+  or replayable schedules. A replay checks a specific history.
+- Use MemFs or SimFs for deterministic fault injection. Exercise real locks,
+  process termination and restarts with disposable files. A process kill
+  cannot establish power-loss durability.
+- Use negative controls or mutations to check important invariants. Require
+  the intended assertion to fail. Build errors and timeouts do not count.
+- Use `blood bench` and `blood profile` for performance decisions. Hold the
+  workload, compiler and machine constant. Report cumulative allocation,
+  peak process memory and retained data separately when measured.
+
 ## Proof requirements
 
 - For every new or changed replication, delivery, reconciliation or
