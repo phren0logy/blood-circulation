@@ -133,3 +133,7 @@ See the [roadmap](docs/ecosystem.md#blood-circulation-roadmap) and
 1. Compare per-writer summaries against the [measured audit baseline](docs/reconciliation-costs.md). Interleaved edits forced 2,047 queries for 1,024 shared entries. Keep [JSON](docs/sera.md) while testing ways to avoid those round trips.
 2. Add document revisions and preserve concurrent replacements for review.
 3. Test two local processes before adding Tailscale discovery and a Keeper.
+
+## License
+
+[MIT](LICENSE) © 2026 Andrew Nanton.

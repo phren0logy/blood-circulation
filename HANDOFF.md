@@ -1,14 +1,14 @@
 # blood-circulation handoff
 
-The private repository is `phren0logy/blood-circulation`, branch `main`. Use Blood
+The repository is `phren0logy/blood-circulation`, branch `main`. Use Blood
 0.0.26 from the workspace root. Read [AGENTS.md](AGENTS.md) first. All project
 code and automation use Blood. [package.lock](package.lock) pins Blood’s
 `verify`, Coag and Fibrine as test dependencies. No security exceptions were needed.
 See [the roadmap](docs/ecosystem.md#blood-circulation-roadmap), [Coag campaigns](docs/coag.md)
 and [upgrade checklist](docs/upgrading.md). Blood Oath 0.7.3 embeds 0.0.25.
 
-The T3 project and checkout are now `blood-circulation`. The local root is
-`/home/andy/github/blood-circulation`. Keep the Blood package and namespace
+The T3 project and checkout are now `blood-circulation`.
+Keep the Blood package and namespace
 `circulation`, the `circulation-demo` binary and existing replay suite IDs.
 The root lockfile also covers Hemocyte and SQLite for the lease experiment.
 Keep optional library checkouts disposable and replaceable. Do not archive
