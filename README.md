@@ -1,7 +1,8 @@
-# Circulation
+# blood-circulation
 
 A local-first replication experiment written in Blood. The first prototype
 replicates append-only lists between in-memory replicas without a server.
+The Blood package and namespace remain `circulation`.
 
 ## Run
 
@@ -112,11 +113,23 @@ package](comparison/differential_tests.blood) uses its pinned OR-Set as a
 test-only peer for add-only membership. The demo and library have no
 Fibrine dependency.
 
+[Recovery diagnostics and dependency lifetime](docs/diagnostics.md) explains how to replay a membership mismatch and run the optional Thrombin and blood-cassette lab.
+
+The [audit measurements](docs/reconciliation-costs.md) include CPU, allocation,
+framed traffic and a [bounded intersection proof](workflow/interleaved_proof_tests.blood).
+Keep [fresh range summaries](docs/cicatrix.md) for short entries.
+The [handler campaign](docs/coag.md#interruptions-inside-the-handlers) exercises interruptions before and after
+saving receiver state and acknowledgements.
+
 ## Next experiments
 
-See the [roadmap](docs/ecosystem.md#circulation-roadmap) and
+The [Hemocyte investigation](docs/hemocyte.md) confirmed transactional
+enqueue and lease recovery with SQLite. We retained the log-derived
+outbox. Run `blood run lease_lab.main` to reproduce the disposable drill.
+
+See the [roadmap](docs/ecosystem.md#blood-circulation-roadmap) and
 [testing design](docs/testing.md) for priorities and acceptance criteria.
 
-1. Measure bytes and CPU cost for larger logs and interleaved receiver edits.
+1. Compare per-writer summaries against the [measured audit baseline](docs/reconciliation-costs.md). Interleaved edits forced 2,047 queries for 1,024 shared entries. Keep [JSON](docs/sera.md) while testing ways to avoid those round trips.
 2. Add document revisions and preserve concurrent replacements for review.
 3. Test two local processes before adding Tailscale discovery and a Keeper.

@@ -1,0 +1,105 @@
+namespace adapter
+
+priv fn all_windows(start: u64, end: u64, mut out: Vec<(u64, u64)>) {
+    if start >= end { return }
+    out.push((start, end))
+    if end - start == 1 { return }
+    let mid = middle(start, end)
+    all_windows(start, mid, mut out)
+    all_windows(mid, end, mut out)
+}
+
+priv fn expected(local: circulation.Replica, log: Vec<Vec<u8>>, shape: Shape, windows: Vec<(u64, u64)>) -> Vec<str> fails { NotFound } {
+    let out: Vec<str> = []
+    for w in windows {
+        match shape {
+            .Flat => {
+                let span = local.span(w.0, w.1) ?? { fail NotFound {} }
+                out.push(span.digest)
+            },
+            .Tree => out.push(fresh_tree(log, w.0, w.1)),
+        }
+    }
+    out
+}
+
+test "every planner window equals a fresh rebuild after appends, inserts and rollbacks" (seed: u64) {
+    provide { std.sys.MemFs } {
+        let random = std.rand.seeded(seed)
+        let rt = open()?
+        defer close(move rt)
+        let peer = circulation.Replica.new(2)
+        for i in 0..40 { peer.append("shared", "remote $i") }
+        let local = circulation.Replica.new(1)
+        let saved = local.snapshot()
+        let old: Vec<Vec<u8>> = []
+        let rollbacks: u64 = 0
+        for step in 0..60 {
+            let choice = random.range_u64(0, 8)
+            if choice == 0 {
+                local = circulation.Replica.restore(saved)?
+                rollbacks += 1
+            } else if choice == 1 {
+                saved = local.snapshot()
+            } else if choice < 5 {
+                local.append("shared", "local $step")
+            } else {
+                let _ = local.apply(peer.entry_batch(random.range_u64(0, 40))?)?
+            }
+            let log = frames(local)?
+            apply(mut rt, changes(old, log))?
+            let windows: Vec<(u64, u64)> = []
+            all_windows(0, log.len(), mut windows)
+            assert digests(rt, .Flat, windows)? == expected(local, log, .Flat, windows)?
+            assert digests(rt, .Tree, windows)? == expected(local, log, .Tree, windows)?
+            if old.len() > log.len() {
+                assert (try digests(rt, .Flat, [(0, old.len())])).is_err()
+                assert (try digests(rt, .Tree, [(0, old.len())])).is_err()
+            }
+            old = move log
+        }
+        assert rollbacks > 0
+    }
+}
+
+test "without tombstones a rolled back range is still served" {
+    provide { std.sys.MemFs } {
+        let rt = open()?
+        defer close(move rt)
+        let local = circulation.Replica.new(1)
+        for i in 0..4 { local.append("shared", "$i") }
+        let saved = local.snapshot()
+        local.append("shared", "lost")
+        let full = frames(local)?
+        apply(mut rt, changes([], full))?
+        let before = digests(rt, .Flat, [(0, 5)])?
+        local = circulation.Replica.restore(saved)?
+        assert local.span(0, 5) is .None
+        assert digests(rt, .Flat, [(0, 5)])? == before
+        apply(mut rt, changes(full, frames(local)?))?
+        assert (try digests(rt, .Flat, [(0, 5)])).is_err()
+    }
+}
+
+test "one changed entry re-executes one flat span or one tree path" {
+    provide { std.sys.MemFs } {
+        for shape in [Shape.Flat, Shape.Tree] {
+            let rt = open()?
+            defer close(move rt)
+            let local = circulation.Replica.new(1)
+            for i in 0..64 { local.append("shared", "$i") }
+            let log = frames(local)?
+            apply(mut rt, changes([], log))?
+            let _ = digests(rt, shape, [(0, 64)])?
+            let cold = rt.stats().executions
+            log[63] = frames(local)?[0].clone()
+            apply(mut rt, [Change { index: 63, frame: log[63].clone() }])?
+            let _ = digests(rt, shape, [(0, 64)])?
+            let warm = rt.stats().executions - cold
+            match shape {
+                .Flat => { assert cold == 1 && warm == 1 },
+                .Tree => { assert cold == 127 && warm == 7 },
+            }
+        }
+    }
+}

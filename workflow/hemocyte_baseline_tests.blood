@@ -1,0 +1,90 @@
+namespace workflow
+
+@derive(Copy, Eq, Show)
+priv struct FileTraffic {
+    writes: u64 = 0
+    bytes: u64 = 0
+}
+
+// Count complete replacement payloads, including unchanged rewrites. MemFs
+// does not measure wire traffic, filesystem metadata, flushes or device I/O.
+priv layer MeasureWrites(move meter: std.sync.Shared<std.sync.Mutex<FileTraffic>>): std.sys.Fs needs { std.sys.Fs } {
+    fn write(path: str, bytes: Vec<u8>) fails { std.sys.IoError } {
+        meter.with_mutex { mut traffic =>
+            traffic.writes += 1
+            traffic.bytes += bytes.len()
+        }
+        std.sys.Fs.write(path, bytes)?
+    }
+    ..
+}
+
+priv fn measure_phase(meter: std.sync.Shared<std.sync.Mutex<FileTraffic>>, mut total: FileTraffic, phase: str) -> FileTraffic needs { std.sys.Stdio } {
+    let now = meter.with_mutex { mut traffic => traffic }
+    let delta = FileTraffic { writes: now.writes - total.writes, bytes: now.bytes - total.bytes }
+    total = now
+    std.sys.Stdio.eprintln("file baseline $phase: $delta")
+    delta
+}
+
+test "Hemocyte file baseline measures interrupted delivery, retry and late acknowledgements" {
+    provide { std.sys.MemFs, std.sys.SystemStdio } {
+        storage.save_snapshot("sender", circulation.Replica.new(1))?
+        storage.save_snapshot("receiver", circulation.Replica.new(2))?
+        let meter = std.sync.Shared.new_mutex(FileTraffic {})
+        defer std.sync.Shared.release_mutex(move meter)
+        let total = FileTraffic {}
+        provide { MeasureWrites(meter.share()) } {
+            let sender = reopen("sender")?
+            sender.append("a", "same")
+            storage.save_snapshot("sender", sender)?
+            assert measure_phase(meter, mut total, "source edit") == FileTraffic { writes: 1, bytes: 81 }
+            let first = next_outbox_ticket()?
+            assert first.serial == 1
+            assert first.payload == sender.snapshot()
+            assert measure_phase(meter, mut total, "outbox") == FileTraffic { writes: 1, bytes: 173 }
+
+            // Interrupt the exchange after receiver commit, before sender ACK processing.
+            let delayed = commit_message(encode_message("delivery", first))?
+            let committed = reopen("receiver")?
+            assert committed.lines("a") == ["same"]
+            assert !std.sys.Fs.exists("receipt")?
+            assert measure_phase(meter, mut total, "first commit") == FileTraffic { writes: 1, bytes: 81 }
+
+            let retry = next_outbox_ticket()?
+            assert retry == first
+            assert measure_phase(meter, mut total, "reopen pending outbox") == FileTraffic {}
+            let reply = commit_message(encode_message("delivery", retry))?
+            assert reopen("receiver")?.snapshot() == committed.snapshot()
+            assert reply == delayed
+            assert measure_phase(meter, mut total, "retry commit") == FileTraffic { writes: 1, bytes: 81 }
+
+            // A retry has no new lease or serial. The original ACK still matches.
+            record_ack(retry, delayed)?
+            assert progress("receipt", 2)?.snapshot() == sender.snapshot()
+            assert outgoing()?.is_none()
+            assert measure_phase(meter, mut total, "delayed ACK") == FileTraffic { writes: 1, bytes: 123 }
+            record_ack(retry, reply)?
+            assert progress("receipt", 2)?.snapshot() == sender.snapshot()
+            assert measure_phase(meter, mut total, "duplicate ACK") == FileTraffic { writes: 1, bytes: 123 }
+
+            // Only serial 1 was issued. Probe the stale-ACK guard against a
+            // synthetic next ticket without creating a second edit or outbox.
+            let next = first.clone()
+            next.serial += 1
+            let rejected = try {
+                record_ack(next, delayed)?
+                false
+            } catch {
+                WrongAck { .. } => true,
+                _ => ?
+            }
+            assert rejected
+            assert progress("receipt", 2)?.snapshot() == sender.snapshot()
+            assert outgoing()?.is_none()
+            assert measure_phase(meter, mut total, "stale ACK") == FileTraffic {}
+            std.sys.Stdio.eprintln("file baseline total: $total")
+            assert total == FileTraffic { writes: 6, bytes: 662 }
+        }
+    }
+}

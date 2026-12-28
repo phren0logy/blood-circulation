@@ -56,6 +56,7 @@ pub fn main() -> u8 {
             run(["test","--engine","vm","--tag","schedule","--seeds","0:64"])?
             mutations()?
             drill()?
+            run(["run", "lease_lab.main"])?
             run(["lint"])?
             run(["build","demo.main","-o","circulation-demo"])?
             0

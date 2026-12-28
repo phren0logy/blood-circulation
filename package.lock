@@ -1,6 +1,16 @@
 Lock {
   deps: [
     LockedDep {
+      name: "bsqlite"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.26"
+      commit: "5e39bf1df33b6f948a10ad29dc8060682bf0233d"
+      hash: "blake3:bfa154fc1d93e5fe45e89a6c3e4e7de5e4746764765cc8b4b2e58fea6792392b"
+      path: "pkg/bsqlite"
+      caps: [.Clock, .Fs, .Stdio]
+    }
+    LockedDep {
       name: "coag.campaign"
       url: "https://github.com/elcoosp/coag.git"
       version: "0.1.0"
@@ -60,6 +70,37 @@ Lock {
       hash: "blake3:6d26f341c74c63785a6a281874a91fd60558a1240605bb7b1ce72872413eec9d"
       path: "fibrine.core"
       test_only: true
+    }
+    LockedDep {
+      name: "hemocyte"
+      url: "https://github.com/Fred-grais/hemocyte.git"
+      version: "0.1.0"
+      commit: "8628c85f382adc8863b89e11bfea6d0fcd464df4"
+      hash: "blake3:e286f0379986dbfc1254c03a9eb7c501f6211a537058f64b00662e4272a56e6e"
+      path: "hemocyte"
+      deps: ["sql"]
+      caps: [.Clock, .Process, .Scheduler]
+    }
+    LockedDep {
+      name: "sql"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.26"
+      commit: "5e39bf1df33b6f948a10ad29dc8060682bf0233d"
+      hash: "blake3:5074926454aa0900626932471f7507b23b9199cf91fd931eaf8a64c43e6b935e"
+      path: "pkg/sql"
+      caps: [.Clock]
+    }
+    LockedDep {
+      name: "sql.sqlite"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.26"
+      commit: "5e39bf1df33b6f948a10ad29dc8060682bf0233d"
+      hash: "blake3:2bbdfe041f56178571f762276bed48801dc29a8426848869c890bb64817b4531"
+      path: "pkg/sql/sqlite"
+      deps: ["bsqlite", "sql"]
+      caps: [.Clock, .Fs, .Stdio]
     }
     LockedDep {
       name: "verify"

@@ -56,6 +56,52 @@ The harness rejects tokens for other suites and checks strict draw consumption.
 A reproduced defect exits unsuccessfully. Preserve a failing replay as a
 named regression, then verify the same tape passes after the fix.
 
+## Interruptions inside the handlers
+
+Run the [handler experiment](../workflow/handler_schedule_tests.blood)
+and its matching [process drill](../workflow/ownership.blood) from the root.
+
+```sh
+BLOOD_NO_VERDICT_CACHE=1 blood test workflow/handler_schedule_tests.blood --engine native --show-output
+blood run workflow.main -- drill
+```
+
+Each trial stages two frozen batches from the same five-edit history as
+the ownership drill. The first [worker](../workflow/worker.blood) yields
+once during delivery and once during ACK handling. At each yield, the
+second worker runs the same role on the same MemFs with its own pipes
+simulated by Blood's capture layer. It must exit busy while the first
+worker holds the lock and finish successfully otherwise. The tape then
+lets the first worker resume or interrupts it with a timeout. The test
+checks the reopened logs against the drill's independent ledger, checks
+ACK publication and retries busy and interrupted work.
+
+The suite `circulation-handlers-v1` draws two values from 0 through 7,
+receiver first. Even draws interrupt and odd draws resume.
+
+| Draw | Receiver | ACK handler |
+| --- | --- | --- |
+| 0, 1 | C, snapshot saved before ACK publication | S, receipt saved |
+| 2, 3 | P, immediately before snapshot replacement | P, immediately before receipt replacement |
+| 4, 5 | B, ticket read before acquisition | W, waiting for ACK |
+| 6, 7 | A, ACK published and lock released | R, ACK read before acquisition |
+
+P comes from a test filesystem layer. All other markers are worker pipe
+barriers. The test runs 32 disposable trials and strictly replays all 64
+draw pairs. The all-zero tape `bt1_23_circulation-handlers-v1_42_z2`
+matches the drill's two contention cuts. At C the receiver dies before
+publishing its ACK. At S the sender dies after saving its receipt. The
+drill uses SIGKILL and real files. The test unwinds the handler and also
+retries the interrupted sender, exercising a duplicate ACK.
+
+In a disposable copy, expecting the contender to succeed at P produced
+exit 6 (busy) and replay reproduced the same failure ID and detail.
+Coverage counts draw pairs. Coag reports `Sampled`. These fixed
+interleavings leave arbitrary timing, additional contenders and power
+loss outside the experiment. Replacing Coag only requires a driver for
+the two choices and replay checks. The worker, ledger and schedule
+checks use Blood directly.
+
 ## Historical pilot for sparse receipts
 
 [Coag](https://github.com/elcoosp/coag/tree/de60d4c096b4d5224091556265917881773c158a)

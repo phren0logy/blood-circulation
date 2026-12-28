@@ -1,0 +1,50 @@
+namespace adapter
+
+@derive(Copy, thrombin.Error, std.Json)
+priv enum TraceError {
+    @thrombin.Error(error: "Recovery trace diverged", code: "REC-TRACE")
+    Diverged
+}
+
+priv fn replay(c: core.Cassette, steps: Vec<core.ObservedStep>) -> core.Receipt {
+    core.replay_trace(c, core.ObservedTrace { cassette_id: c.cassette_id.clone(), steps: steps.clone() })
+}
+
+test "cassette checks the recovery fixture and Thrombin renders the first difference" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio } {
+        let trace = std.sys.Fs.read_text("../../docs/fixtures/recovery.ndjson")?
+        let steps: Vec<core.ToolStep> = []
+        let observed: Vec<core.ObservedStep> = []
+        for line in trace.split("\n") {
+            if line == "" { continue }
+            let i = steps.len()
+            let step = core.ToolStep {
+                step: i, call_id: "call-$i", tool: "recovery", args_json: "{}",
+                response_json: line.clone(), expected_status: "ok", fault: .Clean
+            }
+            observed.push(core.inject_fault(step, .Clean))
+            steps.push(move step)
+        }
+        assert steps.len() == 5
+        let c = core.record_steps("circulation.recovery.v1", 0, steps)?
+        assert replay(c, observed).verdict == "PASS"
+        let altered = observed.clone()
+        altered[1].response_json = observed[2].response_json.clone()
+        let mismatch = replay(c, altered)
+        assert mismatch.verdict == "FAIL"
+        let first = mismatch.diffs[0]
+        assert first.step == 1 && first.kind == "response_mismatch"
+        let report = thrombin.Report.from<TraceError>(.Diverged).with("kind", first.kind).with("step", "${first.step}")
+        let json = report.render(.Json)
+        assert json.contains("REC-TRACE") && json.contains(first.kind) && json.contains("step")
+        std.sys.Stdio.eprintln(json)
+        altered[1] = observed[2].clone()
+        altered[2] = observed[1].clone()
+        assert replay(c, altered).verdict == "FAIL"
+        let _ = observed.pop()?
+        assert replay(c, observed).diffs[0].kind == "missing_step"
+        observed.push(core.inject_fault(steps[4], .LostAck))
+        let lost = replay(c, observed)
+        assert lost.verdict == "FAULT" && lost.fault_classes == ["lost_ack"]
+    }
+}

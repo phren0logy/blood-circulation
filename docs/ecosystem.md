@@ -1,12 +1,12 @@
-# Blood ecosystem decisions for Circulation
+# Blood ecosystem decisions for blood-circulation
 
 Reviewed 2026-12-28. Start with the [claims ledger](../CLAIMS.md),
 [upgrade checklist](upgrading.md) and [Awesome Blood](https://github.com/hashgraph-online/awesome-blood).
 Catalog entries are leads. Check the source, compiler pin, dependency grants
-and standard library again before adopting a package. Circulation now uses
+and standard library again before adopting a package. blood-circulation now uses
 Blood 0.0.26. External results below are attributed to their projects.
 
-## Circulation roadmap
+## blood-circulation roadmap
 
 The [Awesome Blood follow-ups](#other-projects-worth-revisiting) below
 are candidates for experiments. Check native Blood support first. Keep
@@ -14,15 +14,15 @@ the replication library capability-free and isolate each comparison.
 
 | Priority | Investigation | Decision criterion |
 | --- | --- | --- |
-| 1. Durable outbound work | Compare Hemocyte's transactional enqueue and lease recovery with today's log-derived outbox. Use Blood's SQLite support on disposable stores. | Kill a worker after commit, reclaim the job, delay the original ACK and reject stale completion. Require the same confirmed edits and measure extra writes. |
-| 2. Recovery diagnostics | Study Thrombin's stable errors and blood-cassette's replay fixtures. Compare with typed Blood errors and Coag tapes. | A synthetic failing tape should identify the phase and failure across replay without recording document text. Retain only capabilities missing from Blood. |
-| 3. Reconciliation costs | Measure bytes, CPU and retained memory with interleaved local edits. Evaluate Cicatrix for incremental range summaries and Sera for compact encodings separately. | Compare against a fresh rebuild after every edit and rollback. Require identical operation membership and strict frame limits before considering performance. |
+| 1. Durable outbound work, investigated | [Hemocyte and SQLite results](hemocyte.md) cover transactional enqueue, worker death, lease reclaim, stale completion and write traffic. | Keep the file outbox. Revisit if edits move into SQLite or pending work cannot be derived from the log. |
+| 2. Recovery diagnostics, investigated | [Thrombin and blood-cassette](diagnostics.md) render and compare synthetic outcomes. | Keep typed JSON and Coag replay in the root workflow. Keep the adapter replaceable and fetch libraries on demand. |
+| 3. Reconciliation costs, measured | [Framed audits](reconciliation-costs.md) reach full subdivision with interleaved edits. [Sera](sera.md) saves bytes per request. [Cicatrix](cicatrix.md) slowed short-entry rebuilds. | Compare per-writer summaries with the direct intersection after edits and rollback. Keep JSON and the current frame limit. |
 | 4. Editable documents | Revisit Fibrine's register and text semantics and Hemodiff's conflict display. | Preserve concurrent edits and ancestry through offline merge and restart. Prove resolution refers to the versions actually reviewed. |
 | 5. Operator tools | Compare Aorte with standard Blood CLI support when persistent campaign options grow. | Require reproducible configuration, useful help and a smaller maintenance burden. |
 
-In parallel, rerun Oath when its compiler matches our pin. The next Coag
-experiment should schedule explicit yield points inside ownership and ACK
-handlers, then replay selected histories in process drills. Keep separate
+Rerun Oath when its compiler matches our pin. The [Coag campaign](coag.md)
+now drives worker yields with replayable tapes. Keep real process kills
+in the ownership drill. Keep separate
 knowledge, simulation and agent projects outside the replication roadmap.
 
 ## Bloody Agents
@@ -123,8 +123,8 @@ timeouts before and after file replacement, delayed ACKs and rollback.
 It checks reopened state against an independent model. Verification runs
 a disposable sample and a negative replay control. Longer runs retain a
 corpus and ledger locally. Promote reproducible failures to named tests.
-Use [Coag's scheduler](https://github.com/elcoosp/coag/tree/de60d4c096b4d5224091556265917881773c158a/sched)
-for modeled workers at explicit yield points. It cannot control arbitrary
+The [handler tests](../workflow/handler_schedule_tests.blood) use Coag tape
+choices at explicit barriers in real handler code. They cannot control arbitrary
 OS process scheduling. Use Blood's existing simulation services for storage
 and the actual process drills for termination. Add a coverage threshold
 only after checking repeatability on a fixed target, toolchain and corpus.
@@ -155,10 +155,10 @@ These are design references. We did not qualify them as dependencies.
 | Project | Useful experiment |
 | --- | --- |
 | [Hemocyte](https://github.com/Fred-grais/hemocyte) | Save an edit and enqueue its outbound work in one SQLite transaction. Kill the worker, let another reclaim the job and reject a delayed completion from the first. Compare against deriving pending work from logs and receipts. |
-| [Cicatrix](https://github.com/elcoosp/cicatrix) | Incrementally maintain document indexes or range summaries. Compare every update with a fresh rebuild, including invalidation after rollback. Measure first. |
+| [Cicatrix](https://github.com/elcoosp/cicatrix) | [Measured](cicatrix.md). Revisit for large entries if invalidation and memory retention improve. |
 | [Thrombin](https://github.com/elcoosp/thrombin) | Study typed errors with stable diagnostic codes for contention, stale state, invalid evidence and transient I/O. Keep standard Blood errors where sufficient. |
 | [blood-cassette](https://github.com/lestercrafton/blood-cassette) | Study single-use replay fixtures and fault classification for synthetic pipe transcripts. Its documented toolchain is older. Prefer Blood tapes for generated choices. |
-| [Sera](https://github.com/m-srk/sera) | Compare compact wire formats only after measuring JSON bytes. Require canonical identities, strict decoding and a fixed frame budget. |
+| [Sera](https://github.com/m-srk/sera) | [Measured](sera.md). Keep JSON until a binary codec justifies new framing and strict canonical checks. |
 | [Aorte](https://github.com/elcoosp/aorte) | Evaluate configuration provenance and completions when the workflow CLI outgrows standard Blood CLI support. |
 | [Hemodiff](https://github.com/nateships/hemodiff) | Inspect recovery differences and study a desktop conflict viewer with a matching CLI. |
 

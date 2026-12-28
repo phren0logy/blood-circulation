@@ -1,4 +1,4 @@
-# Upgrading Blood in Circulation
+# Upgrading Blood in blood-circulation
 
 Start with `blood guide upgrading`. Blood is pre-alpha. Keep the previous
 compiler installed, preserve outstanding edits, and use disposable data.
@@ -77,3 +77,10 @@ If migration fails, restore the previous manifest, lock and affected source
 changes together. Keep unrelated edits. Use `blood toolchain default`
 with the previous version if the machine default was switched. Start with
 new disposable stores and rerun verification.
+
+## Check dependency availability
+
+Repeat the [offline dependency checks](diagnostics.md#before-relying-on-a-package)
+before removing the previous toolchain. Review the separate diagnostics
+workspace pin and test its adapter on the candidate compiler. Record a
+decision to upgrade, replace or retire incompatible dependencies.

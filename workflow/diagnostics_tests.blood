@@ -1,0 +1,42 @@
+namespace workflow
+
+// Only synthetic actions and membership masks cross the diagnostic boundary.
+@derive(std.Json)
+priv struct RecoveryRecord {
+    schema: str
+    code: str
+    step: u64
+    action: RecoveryAction
+    expected: RecoveryView
+    observed: RecoveryView
+}
+
+priv fn recovery_record(step: u64, action: RecoveryAction, expected: RecoveryView, observed: RecoveryView) -> str {
+    let code = if expected == observed { "ok" } else { "membership" }
+    std.json.encode(RecoveryRecord { schema: "circulation.recovery.v1", code, step, action, expected, observed })
+}
+
+test "portable trace captures stale ACK rejection and rollback repair" {
+    let actions: Vec<RecoveryAction> = [
+        .Deliver { slot: 0, cut: 0 },
+        .Confirm { slot: 0, stale: true, cut: 0 },
+        .Confirm { slot: 0, stale: false, cut: 0 },
+        .Rollback { keep: 1 },
+        .Audit
+    ]
+    let trace = ""
+    provide { std.sys.MemFs } {
+        seed_recovery()?
+        let state = RecoveryView {}
+        for i in 0..actions.len() {
+            let expected = recovery_expected(state, actions[i])
+            state = run_recovery_step(actions[i])?
+            assert state == expected
+            trace.push(recovery_record(i, actions[i], expected, state))
+            trace.push("\n")
+        }
+    }
+    provide { std.sys.SystemFs } {
+        assert trace == std.sys.Fs.read_text("docs/fixtures/recovery.ndjson")?
+    }
+}

@@ -1,0 +1,95 @@
+namespace lease_lab
+
+@derive(Copy)
+priv struct Invalid {}
+
+@derive(std.Json)
+priv struct Reply { job: i64, attempt: i64, payload: str }
+
+priv fn edit() -> str {
+    let source = circulation.Replica.new(1)
+    source.append("a", "same")
+    source.snapshot()
+}
+
+priv fn enqueue(abort: bool) needs { sql.Db, std.sys.Clock } fails { sql.Error, Invalid } {
+    let body = edit()
+    sql.tx_write { tx =>
+        let _ = tx.exec(sql"INSERT INTO edits VALUES (1, $body)")?
+        let _ = hemocyte.enqueue_in(tx, body)?
+        if abort { fail Invalid {} }
+    }?
+}
+
+// Fence the application receipt before Hemocyte does its separate DELETE.
+priv fn confirm(reply: Reply) -> bool needs { sql.Db } fails { sql.Error } {
+    sql.tx_write { tx =>
+        let id = 1i64
+        let attempt: i64 = tx.scalar(sql"SELECT attempt FROM hemocyte_jobs WHERE id = $id AND dead = 0")?
+        if !current_attempt(id, attempt, reply.job, reply.attempt) || reply.payload != edit() { return false }
+        let body = reply.payload
+        tx.exec(sql"INSERT OR IGNORE INTO receipts VALUES ($id, $body)")? == 1
+    }?
+}
+
+priv fn deliver(job: hemocyte.Job) needs { sql.Db, std.sys.Fs, std.sys.Stdio, MeterReport } fails { Invalid, sql.Error, std.sys.IoError } {
+    let body = job.read<str>() ?? { fail Invalid {} }
+    if body != edit() || job.id != 1 { fail Invalid {} }
+    let target = storage.load_snapshot("receiver") ?? { fail Invalid {} }
+    let source = circulation.Replica.restore(body) ?? { fail Invalid {} }
+    let added = target.receive(source) ?? { fail Invalid {} }
+    if target.writer_id() != 2 || target.entry_count() != 1 { fail Invalid {} }
+    storage.save_snapshot("receiver", target)?
+    let ack = Reply { job: job.id, attempt: job.attempt, payload: move body }
+    if job.attempt == 1 {
+        if added != 1 { fail Invalid {} }
+        std.sys.Stdio.eprintln("first ${MeterReport.report()}")
+        let packet = std.json.encode(ack)
+        std.sys.Stdio.write_out("$packet\n")?
+        let wait = std.bytes.Bytes.new()
+        let _ = std.sys.Stdio.read_in(mut wait)?
+        fail Invalid {}
+    }
+    if job.attempt != 2 || added != 0 { fail Invalid {} }
+    let old = std.sys.Stdio.read_all_bytes(4096)?
+    let delayed = std.json.decode<Reply>(old.to_str() ?? "") ?? { fail Invalid {} }
+    if delayed.job != ack.job || delayed.attempt != 1 || delayed.payload != ack.payload { fail Invalid {} }
+    if confirm(delayed)? || !confirm(ack)? || confirm(ack)? { fail Invalid {} }
+}
+
+priv layer Deliveries: hemocyte.Handler needs { sql.Db, std.sys.Fs, std.sys.Stdio, MeterReport } {
+    fn perform(job: hemocyte.Job) fails { hemocyte.Failed } {
+        deliver(job) ?? { fail hemocyte.Failed { why: "delivery failed" } }
+    }
+}
+
+priv fn phase(role: str) needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Stdio, MeterReport, std.Log } fails { sql.Error, Invalid, std.sys.IoError } {
+    if role == "setup" {
+        hemocyte.setup()?
+        sql.exec_script("CREATE TABLE edits (id INTEGER PRIMARY KEY, payload TEXT NOT NULL); CREATE TABLE receipts (id INTEGER PRIMARY KEY, payload TEXT NOT NULL)")?
+        storage.save_snapshot("receiver", circulation.Replica.new(2))?
+        let aborted = try { enqueue(true)?; false } catch { Invalid { .. } => true, _ => ? }
+        if !aborted || hemocyte.counts()?.live != 0 || sql"SELECT count(*) FROM edits".scalar<i64>()? != 0 { fail Invalid {} }
+        return
+    }
+    if role == "publish" { enqueue(false)?; return }
+    if sql"SELECT payload FROM edits".scalar<str>()? != edit() { fail Invalid {} }
+    if role == "final" {
+        if hemocyte.counts()?.live != 0 || hemocyte.counts()?.dead != 0 ||
+            sql"SELECT payload FROM receipts".scalar<str>()? != edit() { fail Invalid {} }
+        let expected = circulation.Replica.new(2)
+        let _ = expected.receive(circulation.Replica.restore(edit()) ?? { fail Invalid {} }) ?? { fail Invalid {} }
+        let actual = storage.load_snapshot("receiver") ?? { fail Invalid {} }
+        if actual.snapshot() != expected.snapshot() { fail Invalid {} }
+        return
+    }
+    if hemocyte.counts()?.live != 1 || sql"SELECT count(*) FROM receipts".scalar<i64>()? != 0 { fail Invalid {} }
+    provide { Deliveries } {
+        let n = hemocyte.Worker { lease_ms: 1000 }.drain()?
+        if role == "early" {
+            if n != 0 || sql"SELECT attempt FROM hemocyte_jobs".scalar<i64>()? != 1 { fail Invalid {} }
+            let saved = storage.load_snapshot("receiver") ?? { fail Invalid {} }
+            if saved.entry_count() != 1 || saved.lines("a") != ["same"] { fail Invalid {} }
+        } else if role != "retry" || n != 1 || hemocyte.counts()?.live != 0 { fail Invalid {} }
+    }
+}

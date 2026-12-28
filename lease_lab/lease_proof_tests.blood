@@ -1,0 +1,291 @@
+namespace lease_lab
+
+// One Hemocyte job, id 1, with one immutable payload and at most two claims.
+//
+// Safety: an ACK is accepted only for the attempt that holds the job, an
+// accepted ACK implies a durable effect, the receiver keeps one copy, and the
+// row is deleted only after the current attempt has its receipt.
+//
+// Assumptions: each step is atomic, attempts only grow, and an issued ACK or
+// payload stays deliverable forever. That covers delay, loss, replay and
+// reordering. A lease may expire under a live worker, so an old worker may act
+// after a reclaim. Failed handlers, renewal, dead jobs and a third claim are
+// outside the model.
+@derive(Copy, Eq, Hash, Show)
+priv enum LeaseOutcome { Idle, Accepted { attempt: i64 }, Rejected, Deleted, Kept }
+
+// `alive`, `issued` and `receipts` hold one bit per attempt.
+@derive(Copy, Eq, Hash)
+priv struct LeaseState {
+    queued: bool = true
+    attempt: i64 = 0
+    leased: bool = false
+    alive: u64 = 0
+    copies: u64 = 0
+    issued: u64 = 0
+    receipts: u64 = 0
+    outcome: LeaseOutcome = .Idle
+}
+
+@derive(Copy, Show)
+priv enum LeaseStep {
+    Claim,
+    Expire,
+    Die { attempt: i64 }
+    Commit { attempt: i64 }
+    Ack { job: i64, attempt: i64 }
+    Finish { attempt: i64 }
+}
+
+@derive(Copy, Eq)
+priv enum LeaseDefect { None, IgnoresAttempt, IgnoresJob, DeletesStale }
+
+@derive(Copy)
+priv struct LeasePolicy { defect: LeaseDefect = .None }
+
+priv fn attempt_bit(attempt: i64) -> u64 { if attempt == 1 { 1 } else { 2 } }
+
+impl verify.Named<LeaseStep> for LeasePolicy {
+    fn action_name(_m: LeasePolicy, a: LeaseStep) -> str { "$a" }
+}
+
+impl verify.Model<LeaseState, LeaseStep> for LeasePolicy {
+    fn init(_m: LeasePolicy, mut out: Vec<LeaseState>) { out.push(LeaseState {}) }
+
+    fn actions(m: LeasePolicy, s: LeaseState, mut out: Vec<LeaseStep>) {
+        let steps: Vec<LeaseStep> = [.Claim, .Expire]
+        for attempt in 1i64..=2 {
+            steps.push(.Die { attempt })
+            steps.push(.Commit { attempt })
+            for job in 1i64..=2 { steps.push(.Ack { job, attempt }) }
+            steps.push(.Finish { attempt })
+        }
+        for a in steps {
+            if verify.Model.step(m, s, a) is .Some(_) { out.push(a) }
+        }
+    }
+
+    // The expectation never calls `current_attempt`. Attempt 1 is stale once
+    // attempt 2 exists, and attempt 2 is never stale.
+    fn step(m: LeasePolicy, s: LeaseState, a: LeaseStep) -> Option<LeaseState> {
+        let next = s
+        next.outcome = .Idle
+        let reclaimed = s.attempt == 2
+        match a {
+            .Claim => {
+                if !s.queued || s.leased || reclaimed { return .None }
+                next.attempt = s.attempt + 1
+                next.leased = true
+                next.alive = s.alive | attempt_bit(next.attempt)
+            },
+            .Expire => {
+                if !s.leased { return .None }
+                next.leased = false
+            },
+            .Die { attempt } => {
+                if s.alive & attempt_bit(attempt) == 0 { return .None }
+                next.alive = s.alive ^ attempt_bit(attempt)
+            },
+            .Commit { attempt } => {
+                if attempt > s.attempt { return .None }
+                next.copies = 1
+                next.issued = s.issued | attempt_bit(attempt)
+            },
+            .Ack { job, attempt } => {
+                if s.issued & attempt_bit(attempt) == 0 { return .None }
+                let stale = attempt == 1 && reclaimed && m.defect != .IgnoresAttempt
+                if s.queued && job == 1 && !stale {
+                    next.receipts = s.receipts | attempt_bit(attempt)
+                    next.outcome = .Accepted { attempt }
+                } else { next.outcome = .Rejected }
+            },
+            .Finish { attempt } => {
+                let bit = attempt_bit(attempt)
+                if s.alive & s.receipts & bit == 0 { return .None }
+                let stale = attempt == 1 && reclaimed && m.defect != .DeletesStale
+                if s.queued && !stale {
+                    next.queued = false
+                    next.leased = false
+                    next.outcome = .Deleted
+                } else { next.outcome = .Kept }
+            },
+        }
+        .Some(next)
+    }
+
+    fn check(_m: LeasePolicy, s: LeaseState, mut broken: Vec<verify.FailureId>) {
+        if s.outcome is .Accepted { attempt } {
+            if attempt != s.attempt {
+                broken.push(verify.FailureId.invariant("lease", .Custom("stale ack accepted")))
+            }
+        }
+        if s.receipts & s.issued != s.receipts || (s.receipts != 0 && s.copies == 0) {
+            broken.push(verify.FailureId.invariant("lease", .Custom("receipt without effect")))
+        }
+        if s.copies != (if s.issued == 0 { 0 } else { 1 }) {
+            broken.push(verify.FailureId.invariant("lease", .Custom("effect count")))
+        }
+        if !s.queued && (s.attempt == 0 || s.receipts & attempt_bit(s.attempt) == 0) {
+            broken.push(verify.FailureId.invariant("lease", .Custom("deleted without current receipt")))
+        }
+    }
+}
+
+// The row and receipts are plain records. The ACK decision is the production
+// predicate and the receiver is a real replica.
+@derive(Copy)
+priv struct LeaseRow { id: i64 = 1, attempt: i64 = 0, leased: bool = false }
+
+priv struct LeaseLink {
+    defect: LeaseDefect = .None
+    row: Option<LeaseRow> = .Some(LeaseRow {})
+    claimed: i64 = 0
+    target: circulation.Replica = circulation.Replica.new(2)
+    alive: u64 = 0
+    issued: u64 = 0
+    receipts: u64 = 0
+    outcome: LeaseOutcome = .Idle
+}
+
+priv fn LeaseLink.accepts(link: LeaseLink, row: LeaseRow, job: i64, attempt: i64) -> bool {
+    match link.defect {
+        .IgnoresAttempt => row.id == job,
+        .IgnoresJob => row.attempt == attempt,
+        .None | .DeletesStale => current_attempt(row.id, row.attempt, job, attempt),
+    }
+}
+
+impl verify.Sut<LeaseState, LeaseStep> for LeaseLink {
+    fn reset(mut link: LeaseLink) { link = LeaseLink { defect: link.defect } }
+
+    fn apply(mut link: LeaseLink, a: LeaseStep) fails { verify.Refused } {
+        link.outcome = .Idle
+        match a {
+            .Claim => {
+                let .Some(row) = link.row else { fail verify.Refused {} }
+                if row.leased { fail verify.Refused {} }
+                row.attempt += 1
+                row.leased = true
+                link.row = .Some(row)
+                link.claimed = row.attempt
+                link.alive = link.alive | attempt_bit(row.attempt)
+            },
+            .Expire => {
+                let .Some(row) = link.row else { fail verify.Refused {} }
+                row.leased = false
+                link.row = .Some(row)
+            },
+            .Die { attempt } => link.alive = link.alive ^ attempt_bit(attempt),
+            .Commit { attempt } => {
+                // Every attempt sends the same frozen entry.
+                let sent = circulation.Replica.new(1)
+                sent.append("job-1", "payload")
+                let _ = link.target.receive(sent) ?? { fail verify.Refused {} }
+                link.issued = link.issued | attempt_bit(attempt)
+            },
+            .Ack { job, attempt } => {
+                link.outcome = .Rejected
+                if link.row is .Some(row) {
+                    if link.accepts(row, job, attempt) {
+                        link.receipts = link.receipts | attempt_bit(attempt)
+                        link.outcome = .Accepted { attempt }
+                    }
+                }
+            },
+            .Finish { attempt } => {
+                // Hemocyte deletes WHERE id = job.id AND attempt = job.attempt.
+                link.outcome = .Kept
+                if link.row is .Some(row) {
+                    if row.attempt == attempt || link.defect == .DeletesStale {
+                        link.row = .None
+                        link.outcome = .Deleted
+                    }
+                }
+            },
+        }
+    }
+
+    fn observe(link: LeaseLink) -> LeaseState {
+        let lines = link.target.lines("job-1")
+        let intact = link.target.entry_count() == lines.len() && (lines.is_empty() || lines[0] == "payload")
+        LeaseState {
+            queued: link.row.is_some()
+            attempt: link.claimed
+            leased: if link.row is .Some(row) { row.leased } else { false }
+            alive: link.alive
+            copies: if intact { lines.len() } else { 99 }
+            issued: link.issued
+            receipts: link.receipts
+            outcome: link.outcome
+        }
+    }
+}
+
+test "only the current lease attempt can acknowledge and delete its job" {
+    let model = LeasePolicy {}
+    let spec = verify.spec<LeasePolicy, LeaseState, LeaseStep>(model)
+    let result = spec.try_explore(verify.ExploreOptions { max_states: .Some(4096) })
+    result.verdict.assert_proved()
+    let graph = result.space
+    assert graph.is_exhausted()
+    // Ignoring the outcome: 1 unclaimed, 12 + 2 at attempt 1 and 72 + 12 at
+    // attempt 2 (queued + deleted). By outcome: 99 idle, 28 accepted,
+    // 86 rejected, 7 deleted and 20 kept.
+    assert graph.states_len() == 240
+    assert graph.generated_edges() == 1595
+
+    // Check the ACK rules from every state, not only along chosen schedules.
+    let late: u64 = 0
+    let current: u64 = 0
+    for i in 0..graph.states_len() {
+        let .Some(s) = graph.get_cloned(i) else { continue }
+        for attempt in 1i64..=2 {
+            let ack = LeaseStep.Ack { job: 1, attempt }
+            let .Some(once) = verify.Model.step(model, s, ack) else { continue }
+            if s.queued && attempt == s.attempt {
+                current += 1
+                assert once.outcome == .Accepted { attempt }
+            } else {
+                if s.queued { late += 1 }
+                let unchanged = s
+                unchanged.outcome = .Rejected
+                assert once == unchanged
+            }
+            assert verify.Model.step(model, once, ack) == .Some(once)
+        }
+    }
+    // Late ACKs for attempt 1 after a reclaim, then ACKs for the current attempt.
+    assert late == 124
+    assert current == 148
+
+    let link = LeaseLink {}
+    spec.try_conform(graph, mut link, verify.ConformOptions {}).assert_proved()
+}
+
+priv fn lease_safety(defect: LeaseDefect) -> verify.Proof<LeaseStep> {
+    verify.spec<LeasePolicy, LeaseState, LeaseStep>(LeasePolicy { defect })
+        .try_explore(verify.ExploreOptions { max_states: .Some(4096) }).verdict
+}
+
+priv fn lease_conformance(defect: LeaseDefect) -> verify.Proof<LeaseStep> {
+    let spec = verify.spec<LeasePolicy, LeaseState, LeaseStep>(LeasePolicy {})
+    let result = spec.try_explore(verify.ExploreOptions { max_states: .Some(4096) })
+    let link = LeaseLink { defect }
+    spec.try_conform(result.space, mut link, verify.ConformOptions {})
+}
+
+priv fn drift(a: LeaseStep) -> verify.BreakOptions {
+    verify.BreakOptions { op: .Some("$a"), kind: .Some(.ConformDrift) }
+}
+
+test "removing a lease attempt check is caught" {
+    verify.assert_all_break([
+        verify.breaks("model ignores attempt", lease_safety(.IgnoresAttempt),
+            verify.BreakOptions { kind: .Some(.Custom("stale ack accepted")) }),
+        verify.breaks("model deletes stale", lease_safety(.DeletesStale),
+            verify.BreakOptions { kind: .Some(.Custom("deleted without current receipt")) }),
+        verify.breaks("ack ignores attempt", lease_conformance(.IgnoresAttempt), drift(.Ack { job: 1, attempt: 1 })),
+        verify.breaks("ack ignores job", lease_conformance(.IgnoresJob), drift(.Ack { job: 2, attempt: 1 })),
+        verify.breaks("delete ignores attempt", lease_conformance(.DeletesStale), drift(.Finish { attempt: 1 })),
+    ])
+}

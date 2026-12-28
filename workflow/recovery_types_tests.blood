@@ -2,7 +2,7 @@ namespace workflow
 
 // Two overlapping deliveries cover three immutable edits. Cut 1 fails
 // before replacement, cut 2 loses the result of a completed replacement.
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, std.Json)
 priv enum RecoveryAction {
     Deliver { slot: u64, cut: u64 }
     Confirm { slot: u64, stale: bool, cut: u64 }
@@ -11,5 +11,5 @@ priv enum RecoveryAction {
     Audit
 }
 
-@derive(Copy, Eq, Hash, Show)
+@derive(Copy, Eq, Hash, Show, std.Json)
 priv struct RecoveryView { target: u64 = 0, receipt: u64 = 0 }

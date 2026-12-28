@@ -14,7 +14,12 @@ after each compiler release we adopt and look for local implementations
 the new release can replace. The installed Codex and Claude skills may
 follow the machine default. Verify the workspace pin independently.
 
-This Blood workspace contains the Circulation library, demo and verification workflow.
+When adopting or upgrading a third-party package, follow the
+[dependency checklist](docs/diagnostics.md#before-relying-on-a-package).
+Pin the source, isolate its API and document how to replace it without archiving its source.
+Keep durable formats and regression fixtures under blood-circulation’s control.
+
+This blood-circulation workspace contains the `circulation` library, demo and verification workflow.
 Run `blood guide` for syntax/laws, `blood guide std` for typed stdlib signatures, and `blood guide list` for all topics.
 Run `blood check` and `blood test --skip-tag desktop` after edits.
 

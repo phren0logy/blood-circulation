@@ -1,0 +1,134 @@
+namespace adapter
+
+// Extracting the changed positions stays outside the timers, which favors Cicatrix.
+priv const EDITS: u64 = 15
+
+priv struct Samples { flat: Vec<u64> = [], tree: Vec<u64> = [], engine: Vec<u64> = [], runs: Vec<u64> = [] }
+
+priv fn median(xs: Vec<u64>) -> u64 {
+    let sorted = xs.clone()
+    sorted.sort()
+    sorted[sorted.len() / 2]
+}
+
+priv fn micros(ns: u64) -> str {
+    "${ns / 1000}.${(ns % 1000) / 100}"
+}
+
+priv fn build(count: u64, width: u64) -> circulation.Replica {
+    let local = circulation.Replica.new(1)
+    let text = "x".repeat(width)
+    for i in 0..count { local.append("shared", "$i $text") }
+    local
+}
+
+priv fn windows_for(count: u64, audit: bool) -> Vec<(u64, u64)> {
+    if audit { audit_path(count, count / 2) } else { [(0, count)] }
+}
+
+// Times one edit three ways and traps if any digest differs from the rebuild.
+priv fn step(mut rt: cicatrix.engine.Runtime, shape: Shape, local: circulation.Replica, mut old: Vec<Vec<u8>>, audit: bool, mut s: Samples) fails { cicatrix.core.Error, std.json.Bad } {
+    let log = frames(local)?
+    let edits = changes(old, log)
+    let windows = windows_for(log.len(), audit)
+
+    let t0 = std.perf.now_ns()
+    let flat: Vec<str> = []
+    for w in windows {
+        let span = local.span(w.0, w.1) ?? { fail .BadValue { query: entry_id(), why: "window" } }
+        flat.push(span.digest)
+    }
+    let t1 = std.perf.now_ns()
+    let root = fresh_tree(log, 0, log.len())
+    let t2 = std.perf.now_ns()
+    let before = rt.stats().executions
+    let t3 = std.perf.now_ns()
+    apply(mut rt, edits)?
+    let got = digests(rt, shape, windows)?
+    let t4 = std.perf.now_ns()
+
+    match shape {
+        .Flat => { assert got == flat },
+        .Tree => {
+            assert got[0] == root
+            for i in 0..windows.len() { assert got[i] == fresh_tree(log, windows[i].0, windows[i].1) }
+        },
+    }
+    s.flat.push(t1 - t0)
+    s.tree.push(t2 - t1)
+    s.engine.push(t4 - t3)
+    s.runs.push(rt.stats().executions - before)
+    old = move log
+}
+
+priv fn report(name: str, s: Samples) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("$name | ${micros(median(s.flat))} | ${micros(median(s.tree))} | ${micros(median(s.engine))} | ${median(s.runs)}\n")?
+}
+
+priv fn campaign(count: u64, width: u64, shape: Shape, audit: bool) needs { std.sys.Fs, std.sys.Stdio } fails { cicatrix.core.Error, std.json.Bad, std.sys.IoError, NotFound, circulation.Collision, circulation.InvalidSnapshot } {
+    let kind = match shape { .Flat => "flat", .Tree => "tree" }
+    let demand = if audit { "audit" } else { "root" }
+    let label = "$count | $width | $kind | $demand"
+    let local = build(count, width)
+    let peer = circulation.Replica.new(2)
+    for i in 0..count { peer.append("shared", "remote $i") }
+    let rt = open()?
+    defer close(move rt)
+    let old: Vec<Vec<u8>> = []
+    let cold = Samples {}
+    step(mut rt, shape, local, mut old, audit, mut cold)?
+    report("$label | cold", cold)?
+
+    let saved: Vec<str> = []
+    let append = Samples {}
+    for i in 0..EDITS {
+        saved.push(local.snapshot())
+        local.append("shared", "edit $i")
+        step(mut rt, shape, local, mut old, audit, mut append)?
+    }
+    report("$label | append", append)?
+    let insert = Samples {}
+    for i in 0..EDITS {
+        saved.push(local.snapshot())
+        let _ = local.apply(peer.entry_batch(count / 2 + i)?)?
+        step(mut rt, shape, local, mut old, audit, mut insert)?
+    }
+    report("$label | middle insert", insert)?
+    let rollback = Samples {}
+    for _ in 0..2 * EDITS {
+        local = circulation.Replica.restore(saved.pop()?)?
+        // Only the second half undoes appends.
+        let ignored = Samples {}
+        if saved.len() >= EDITS { step(mut rt, shape, local, mut old, audit, mut ignored)? } else { step(mut rt, shape, local, mut old, audit, mut rollback)? }
+    }
+    report("$label | rollback of append", rollback)?
+}
+
+// Replaces the same entry repeatedly and holds nothing else, so growth is
+// what the engine retains. Query the root after each edit.
+priv fn retention(count: u64, shape: Shape) needs { std.sys.Fs, std.sys.Stdio } fails { cicatrix.core.Error, std.json.Bad, std.sys.IoError } {
+    let log = frames(build(count, 32))?
+    let rt = open()?
+    defer close(move rt)
+    apply(mut rt, changes([], log))?
+    let _ = digests(rt, shape, [(0, count)])?
+    let start = std.perf.rss_bytes() ?? 0
+    for i in 1..=200 {
+        apply(mut rt, [Change { index: count / 2, frame: log[i % 2].clone() }])?
+        let _ = digests(rt, shape, [(0, count)])?
+        if i % 100 == 0 {
+            let now = std.perf.rss_bytes() ?? 0
+            std.sys.Stdio.write_out("retained after $i edits KiB ${(now - std.num.min(now, start)) / 1024}, slots ${rt.len()}\n")?
+        }
+    }
+}
+
+pub fn main() fails { cicatrix.core.Error, std.json.Bad, std.sys.IoError, std.Malformed, std.Overflow, NotFound, circulation.Collision, circulation.InvalidSnapshot } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+        let args = std.os.args()
+        // One configuration per process keeps the memory readings independent.
+        let shape = if args[2] == "tree" { Shape.Tree } else { Shape.Flat }
+        if args[3] == "retention" { return retention(std.num.parse_u64(args[0])?, shape)? }
+        campaign(std.num.parse_u64(args[0])?, std.num.parse_u64(args[1])?, shape, args[3] == "audit")?
+    }
+}

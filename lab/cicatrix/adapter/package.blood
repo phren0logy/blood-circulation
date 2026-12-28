@@ -1,0 +1,11 @@
+Package {
+    name: "adapter"
+    caps: [.Env, .Fs, .Stdio]
+    test_caps: [.Fs, .Stdio]
+    deps: [
+        Dep { name: "circulation" }
+        Dep { name: "cicatrix.core" }
+        Dep { name: "cicatrix.engine", caps: [.Fs] }
+        Dep { name: "cicatrix.obs" }
+    ]
+}

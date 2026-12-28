@@ -1,0 +1,158 @@
+namespace workflow
+
+priv const HANDLER_SUITE: str = "circulation-handlers-v1"
+
+priv fn handler_args(role: str, slot: u64) needs { std.sys.Env.TestControl } {
+    for arg in ["--worker", role.clone(), "$slot", "$slot"] { std.sys.Env.Test.push_arg(arg) }
+}
+
+// Release each real pipe barrier separately. Feeding all bytes in advance
+// would make pause() reject the first read as an invalid grant.
+priv layer Grants: std.sys.Stdio needs { std.sys.Stdio, std.sys.Stdio.CaptureControl } {
+    fn write_out(bytes: [u8]) fails { std.sys.IoError } {
+        std.sys.Stdio.write_out(bytes)?
+        let marker = std.text.from_utf8_slice(bytes) ?? ""
+        if marker != "P" { std.sys.Stdio.Capture.feed_text(if marker == "W" { "A" } else { "+" }) }
+    }
+    ..
+}
+
+priv fn granted_worker() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Stdio.CaptureControl } {
+    provide { Grants } { worker() }
+}
+
+priv fn run_slot(role: str, slot: u64) -> u8 needs { std.sys.Fs } {
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+        handler_args(role, slot)
+        granted_worker()
+    }
+}
+
+// P is a test-only yield after the owner has calculated the new state,
+// immediately before publishing it. The other markers come from exchange().
+priv layer BeforeSave: std.sys.Fs needs { std.sys.Fs, std.sys.Stdio } {
+    fn write(path: str, bytes: Vec<u8>) fails { std.sys.IoError } {
+        if path == "receiver" || path == "receipt" { std.sys.Stdio.write_out("P")? }
+        std.sys.Fs.write(path, bytes)?
+    }
+    ..
+}
+
+priv fn held_at(marker: str) -> bool { marker == "P" || marker == "C" || marker == "S" }
+
+// Run slot 2 on the same filesystem while slot 1 is still on the stack.
+// Its own streams bypass this layer, so only the first worker yields.
+priv layer YieldAt(role: str, marker: str, resume: bool): std.sys.Stdio needs { std.sys.Stdio, std.sys.Fs } {
+    fn write_out(bytes: [u8]) fails { std.sys.IoError } {
+        std.sys.Stdio.write_out(bytes)?
+        if (std.text.from_utf8_slice(bytes) ?? "") != marker { return }
+        let status = run_slot(role, 2)
+        if status != (if held_at(marker) { BUSY } else { 0 }) {
+            fail std.sys.IoError { kind: .Invalid, path: "$role contender exited $status at $marker" }
+        }
+        if !resume { fail std.sys.IoError { kind: .TimedOut, path: "cut" } }
+    }
+    ..
+}
+
+priv fn run_first(role: str, marker: str, resume: bool) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Stdio.CaptureControl } fails { Failed, std.sys.IoError } {
+    try {
+        provide { Grants, YieldAt(role, marker, resume) } {
+            provide { BeforeSave } { exchange()? }
+        }
+        true
+    } catch {
+        std.sys.IoError { kind: .TimedOut, path: "cut" } => false,
+        std.sys.IoError { path, kind } => { fail std.sys.IoError { path, kind } },
+        _ => { fail Failed { reason: "$role handler failed" } }
+    }
+}
+
+priv fn schedule_pair(h: History, role: str, marker: str, resume: bool) needs { std.sys.Fs } fails { Failed, std.sys.IoError } {
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+        handler_args(role, 1)
+        let completed = run_first(role, marker, resume)?
+        let trace = std.sys.Stdio.Capture.stdout_text() ?? ""
+        if completed != resume || !trace.contains(marker) {
+            fail Failed { reason: "missed $role yield at $marker, saw $trace" }
+        }
+    }
+    let second = !held_at(marker)
+    if role == "receiver" {
+        let first = resume || marker == "C" || marker == "A"
+        let received: Vec<u64> = if first { [1,0,2] } else { [0] }
+        if second { received.push(3); received.push(4) }
+        offline(h, 5, received, [])?
+        if std.sys.Fs.exists("ack-1")? != (resume || marker == "A") || std.sys.Fs.exists("ack-2")? != second {
+            fail Failed { reason: "wrong ACK publication" }
+        }
+    } else {
+        let saved: Vec<u64> = if resume || marker == "S" { [1,2] } else { [] }
+        if second { saved.push(3); saved.push(4) }
+        offline(h, 5, [1,0,2,3,4], saved)?
+    }
+    if !second && run_slot(role, 2) != 0 { fail Failed { reason: "$role busy retry" } }
+    if !resume && run_slot(role, 1) != 0 { fail Failed { reason: "$role interrupted retry" } }
+    let saved: Vec<u64> = if role == "sender" { [1,2,3,4] } else { [] }
+    offline(h, 5, [1,0,2,3,4], saved)?
+}
+
+priv fn handler_trial(receiver: str, resume_receiver: bool, sender: str, resume_sender: bool) needs { std.sys.Fs } fails { Failed, std.sys.IoError, circulation.InvalidLimit, circulation.Collision } {
+    let base = Worker { dir: "", exe: "" }
+    let h = history(base)?
+    stage(channel(base, 1), 3, 0)?
+    stage(channel(base, 2), 3, 1)?
+    schedule_pair(h, "receiver", receiver, resume_receiver)?
+    schedule_pair(h, "sender", sender, resume_sender)?
+}
+
+@derive(Copy)
+priv struct HandlerSchedule {}
+
+impl coag.campaign.Target for HandlerSchedule {
+    fn name() -> str { HANDLER_SUITE }
+    fn run(mut t: std.Tape, mut _ctx: coag.campaign.Ctx) -> coag.campaign.Coverage {
+        let a = t.pick(8)
+        let b = t.pick(8)
+        let receive = ["C","P","B","A"][a / 2]
+        let send = ["S","P","W","R"][b / 2]
+        let detail = try {
+            provide { std.sys.MemFs } { handler_trial(receive, a % 2 == 1, send, b % 2 == 1)? }
+            ""
+        } catch {
+            Failed { reason } => reason,
+            std.sys.IoError { path, kind } => "$path ${kind.message()}",
+            circulation.InvalidLimit { .. } => "invalid batch limit",
+            circulation.Collision { .. } => "fixture collision"
+        }
+        if !detail.is_empty() {
+            return coag.campaign.Coverage.fail(verify.FailureId.in_suite("circulation", HANDLER_SUITE, .Custom("schedule")), "$receive/$send ($a,$b) $detail")
+        }
+        coag.campaign.Coverage.hit([coag.corpus.EdgeBucket { slot: (a * 8 + b).to_u32(), bucket: 1 }])
+    }
+}
+
+test "Coag schedules ownership and ACK handlers" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemStdio, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let opts = recovery_options(".", 32)
+        opts.name = HANDLER_SUITE
+        let result = coag.campaign.run<HandlerSchedule>(opts)?
+        if !result.failures.is_empty() {
+            let w = result.failures[0]
+            std.sys.Stdio.eprintln("${w.detail} ${w.token}")
+            let replay = coag.campaign.replay<HandlerSchedule>(opts, w.token)
+            assert replay.stats.drifts == 0 && replay.failures[0].id == w.id
+            assert replay.failures[0].detail == w.detail
+        }
+        assert result.proof is .Sampled { accepted: 32, rejected: 0, .. }
+        assert result.stats.drifts == 0
+        // The first tape matches the C/S contention cuts in ownership_drill.
+        for i in 0..64 {
+            let token = std.tape.replay_token(HANDLER_SUITE, 42, [i / 8, i % 8])
+            let replay = coag.campaign.replay<HandlerSchedule>(opts, token)
+            if !replay.failures.is_empty() { std.sys.Stdio.eprintln("$token ${replay.failures[0].detail}") }
+            assert replay.stats.drifts == 0
+            assert replay.proof is .Sampled { accepted: 1, rejected: 0, .. }
+        }
+    }
+}

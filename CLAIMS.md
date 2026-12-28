@@ -2,7 +2,7 @@
 
 Run `blood run workflow.main -- verify` from the workspace root with Blood
 0.0.26. To run just the in-workspace proofs, use
-`blood test merge_laws_tests.blood conformance_tests.blood reconcile/split_proof_tests.blood storage/ownership_proof_tests.blood storage/recovery_proof_tests.blood workflow/ack_proof_tests.blood workflow/recovery_model_tests.blood --engine native`.
+`blood test merge_laws_tests.blood conformance_tests.blood reconcile/split_proof_tests.blood storage/ownership_proof_tests.blood storage/recovery_proof_tests.blood workflow/interleaved_proof_tests.blood workflow/ack_proof_tests.blood workflow/recovery_model_tests.blood lease_lab/lease_proof_tests.blood --engine native`.
 A change to the model, its bounds or its observation function requires
 reviewing the associated claim. A partial exploration fails the proof tests.
 
@@ -16,6 +16,7 @@ reviewing the associated claim. A partial exploration fails the proof tests.
 | The two-writer protocol satisfies its model invariants and the implementation agrees on every reachable transition. | [Conformance](conformance_tests.blood) allows one append per writer, one document and one outbound slot per direction. It requires `Proved`, 22 states and 38 edges, then replays the transitions on real replicas with `Spec.conform`. |
 | An accepted ACK covers exactly the matching delivery and surviving earlier claims. Rejection preserves the receipt. | [ACK conformance](workflow/ack_proof_tests.blood) checks 104 states and 777 transitions against the real handler. Two overlapping deliveries, a fourth unsent entry, indefinitely replayable ACKs, swapped tickets and arbitrary receiver subsets. Fixed sender, one route, valid payloads and atomic steps. Rollback can make an old receipt stale until revalidation. |
 | In a snapshot-first publication the receipt never advances beyond the snapshot. | [Recovery conformance](storage/recovery_proof_tests.blood) checks six durable prefix pairs and 45 transitions, including retries, advancing versions and timeouts on either side of either write. Each edge reopens the real storage formats on MemFs. One writer, prefixes 0–2, atomic file replacements and no independent rollback. |
+| A framed audit selects exactly the sender entries in the receiver mask within five queries. | [Interleaving proof](workflow/interleaved_proof_tests.blood) checks actual framed exchanges for three fixed sender edits and all subsets of those and three peer edits. Each edge toggles one receiver entry between audits. Exhausts 64 states and 384 edges. Assumes frozen honest peers, distinct immutable keys and no hash collision. Excludes concurrent mutation during an audit and host I/O. |
 | Full subdivision visits every entry in order and finishes in 2n − 1 queries. | [Split proof](reconcile/split_proof_tests.blood) exercises the real planner with every answer negative for widths 1–64. It checks floor midpoints, final mask, 65 states and 64 edges. Two additional examples check arithmetic near the maximum width. |
 
 The [combined recovery proof](workflow/recovery_model_tests.blood) checks
@@ -26,6 +27,16 @@ removes unsupported claims. A fixed clean audit and two delivery/ACK pairs
 heal every state. Bounds are three edits, two overlapping slots, one route
 and atomic file replacement. Contention is one refused attempt. This proof
 does not establish progress under arbitrary retry schedules.
+
+The [lease policy](lease_lab/lease_proof_tests.blood) exhausts 240 states
+and 1,595 transitions for one immutable job and up to two claims. A
+reclaimed job rejects the prior attempt's ACK. Repeated delivery preserves
+one edit, and deletion requires the current attempt's receipt. Five
+negative controls challenge job, attempt and deletion checks. Conformance
+uses the actual attempt predicate and replica merge with modeled atomic
+queue and receipt operations. The [Hemocyte drill](docs/hemocyte.md)
+exercises SQLite separately. Renewal, third claims, dead jobs, liveness
+and database crash safety remain outside this proof.
 
 The [Blood Oath experiment](docs/ecosystem.md#blood-oath) separately proved
 strict progress of the split calculation for every valid 64-bit width on
@@ -62,6 +73,12 @@ the four timeout boundaries on MemFs and SimFs with exact file checks
 and two successful retries. The [Coag campaign](docs/coag.md) samples
 longer histories, including blocked retries and stale ACKs. Its negative
 control requires the same failure on serial replay.
+
+The [handler campaign](workflow/handler_schedule_tests.blood) runs 32 sampled
+trials and replays 64 fixed pairs of yield and resume choices. It checks
+contention, ACK publication, state on interruption and retry in MemFs.
+The workers cooperate on two fixed slots and frozen batches with clean retries.
+These controlled schedules do not prove arbitrary concurrent behavior.
 
 [Ownership examples](storage/ownership_tests.blood) check independent paths
 and contention on MemFs and SimFs. The [process drill](workflow/ownership.blood)

@@ -1,0 +1,10 @@
+Package {
+    name: "probe"
+    version: "0.1.0"
+    caps: []
+    deps: [
+        Dep { name: "sera" }
+        Dep { name: "sera_msgpack" }
+        Dep { name: "sera_cbor" }
+    ]
+}

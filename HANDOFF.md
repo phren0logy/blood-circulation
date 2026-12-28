@@ -1,11 +1,18 @@
-# Circulation handoff
+# blood-circulation handoff
 
-The private repository is `phren0logy/circulation`, branch `main`. Use Blood
+The private repository is `phren0logy/blood-circulation`, branch `main`. Use Blood
 0.0.26 from the workspace root. Read [AGENTS.md](AGENTS.md) first. All project
 code and automation use Blood. [package.lock](package.lock) pins Blood’s
 `verify`, Coag and Fibrine as test dependencies. No security exceptions were needed.
-See [the roadmap](docs/ecosystem.md#circulation-roadmap), [Coag campaigns](docs/coag.md)
+See [the roadmap](docs/ecosystem.md#blood-circulation-roadmap), [Coag campaigns](docs/coag.md)
 and [upgrade checklist](docs/upgrading.md). Blood Oath 0.7.3 embeds 0.0.25.
+
+The T3 project and checkout are now `blood-circulation`. The local root is
+`/home/andy/github/blood-circulation`. Keep the Blood package and namespace
+`circulation`, the `circulation-demo` binary and existing replay suite IDs.
+The root lockfile also covers Hemocyte and SQLite for the lease experiment.
+Keep optional library checkouts disposable and replaceable. Do not archive
+upstream sources. The separate labs under `lab/` have their own setup steps.
 
 ## Reproduce the checks
 
@@ -19,7 +26,8 @@ blood run workflow.main -- verify
 
 The workflow bypasses verdict caching. It runs native cases, then the VM
 schedule and range tests over seeds 0 through 63, checks seven mutations, runs the
-restart drill, lints and builds.
+restart and lease drills, lints and builds. The 2026-12-28 baseline is
+95 tests (93 native and two VM), with zero lint findings.
 On this host Blood warns about a Clang 23.1.5 loop-vectorization issue at
 `-O2` and `-O3`. Use a corrected compiler before release benchmarking.
 
@@ -107,22 +115,37 @@ For example, run `blood test workflow/storage_tests.blood --engine native`
 while iterating on filesystem cases. Reserve the full uncached verification
 for a stable checkout after integration. Rerun any superseded checks.
 
-## Next milestone
+## Experiment decisions
 
-Investigate [Hemocyte](https://github.com/Fred-grais/hemocyte) and Blood's
-SQLite support in a disposable experiment. Compare saving an edit and
-enqueueing its delivery in one transaction with today's log-derived outbox.
-Kill the worker after commit, let another worker reclaim the job and deliver
-the original ACK late. Compare confirmed edits and write costs. Keep the
-current backend until the experiment demonstrates a reason to change it.
+The [Hemocyte experiment](docs/hemocyte.md) is complete. Keep the current
+outbox. Run `blood run lease_lab.main` to repeat the SQLite crash drill.
+The full workflow also runs it. The lab pins Hemocyte separately from
+the library and demo. Its application receipt guard reads an upstream
+table directly, so review the schema before changing the dependency.
 
-The next Coag experiment should vary scheduling inside the lock and ACK
-handlers. Replay selected failures in real processes. Follow the
-[roadmap](docs/ecosystem.md#circulation-roadmap) for other experiments.
+[Recovery diagnostics](docs/diagnostics.md) now include a checked five-step
+fixture and structured Coag membership failures. Follow the optional lab
+setup in that guide to try Thrombin and blood-cassette. Keep only the
+adapter and fixtures in this repository.
 
-For later reconciliation work, measure wire bytes and hashing cost as peer-local edits interleave.
-The [planner](reconcile/plan.blood) needs one query for 64 matching entries
-and thirteen for one gap in the fixture. Keep the sender query counter intact.
+The [Coag handler campaign](docs/coag.md) now exercises receiver and sender
+yield points in MemFs. Keep the [process drill](workflow/ownership.blood)
+for owner death and real file locks. Follow the [roadmap](docs/ecosystem.md#blood-circulation-roadmap).
+
+## Next milestone — per-writer reconciliation
+
+The [audit baseline](docs/reconciliation-costs.md) found that 1,024 shared
+entries with one extra peer edit per tick require 2,047 queries and 746,550
+framed bytes. An identical log needs one query and 416 bytes. Keep
+[JSON](docs/sera.md) and [fresh summaries](docs/cicatrix.md) while testing
+whether grouping by writer avoids unnecessary subdivision.
+
+Compare against the direct intersection after mixed-writer edits and
+rollback. Preserve the one-query equal case and 13-query single gap for
+64 entries from one writer. Include many writers with few entries each.
+Extend the [framed audit proof](workflow/interleaved_proof_tests.blood)
+and [claims ledger](CLAIMS.md). The current proof exhausts 64 states and
+384 transitions with a fixed single-writer sender and two receiver writers.
 Keep file access in [storage](storage/files.blood) and process I/O in workflow.
 
 There is no persistent demo store, network transport, access control, document

@@ -1,0 +1,6 @@
+Package {
+    name: "adapter"
+    caps: []
+    test_caps: [.Fs, .Stdio]
+    deps: [Dep { name: "core" }, Dep { name: "thrombin" }]
+}

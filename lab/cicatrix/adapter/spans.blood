@@ -1,0 +1,182 @@
+namespace adapter
+
+// Feeds a log to Cicatrix by position. Removed positions become empty
+// tombstones because Cicatrix 0.1.0 has no way to unset an input.
+
+@derive(Copy)
+pub enum Shape {
+    // Byte-identical to circulation.Replica.span. Depends on every entry inside.
+    Flat
+    // A binary hash tree over the same windows. Not our wire digest.
+    Tree
+}
+
+@derive(std.Json)
+priv struct RawEntry { writer: u64, tick: u64, document: str, text: str }
+
+@derive(std.Json)
+priv struct RawLog { id: u64, clock: u64, entries: Vec<RawEntry> }
+
+priv fn entry_id() -> cicatrix.core.QueryId {
+    cicatrix.core.QueryId { name: "entry", version: 1u32 }
+}
+
+pub fn window_key(start: u64, end: u64) -> cicatrix.core.Key {
+    let b = std.bytes.Bytes.with_capacity(16)
+    b.push_u64_le(start)
+    b.push_u64_le(end)
+    cicatrix.core.Key.new(std.bytes.Bytes.into_vec(move b))
+}
+
+priv fn bounds(key: cicatrix.core.Key) -> (u64, u64) fails { cicatrix.core.Error } {
+    let start = cicatrix.core.decode_u64(key.bytes[0..8]) ?? { fail .BadValue { query: entry_id(), why: "start" } }
+    let end = cicatrix.core.decode_u64(key.bytes[8..16]) ?? { fail .BadValue { query: entry_id(), why: "end" } }
+    (start, end)
+}
+
+priv fn present(db: cicatrix.engine.Db, index: u64) -> cicatrix.core.Value fails { cicatrix.core.Error } {
+    let v = db.get_by(entry_id(), cicatrix.core.Key.from_u64(index))?
+    if v.bytes.is_empty() { fail .BadValue { query: entry_id(), why: "removed" } }
+    v
+}
+
+@derive(Copy)
+pub struct FlatSpan {}
+
+impl cicatrix.engine.Query for FlatSpan {
+    fn spec() -> cicatrix.core.Spec {
+        cicatrix.core.Spec { name: "flat", version: 1u32, kind: .Derived, durability: .Low }
+    }
+
+    fn compute(db: cicatrix.engine.Db, key: cicatrix.core.Key) -> cicatrix.core.Value fails { cicatrix.core.Error } {
+        let (start, end) = bounds(key)?
+        let hash = std.hash.Blake3.new()
+        for i in start..end {
+            let v = present(db, i)?
+            hash.update(v.bytes.view_of())
+        }
+        cicatrix.core.Value.from_str(std.enc.hex_32(hash.finish()))
+    }
+}
+
+@derive(Copy)
+pub struct TreeSpan {}
+
+impl cicatrix.engine.Query for TreeSpan {
+    fn spec() -> cicatrix.core.Spec {
+        cicatrix.core.Spec { name: "tree", version: 1u32, kind: .Derived, durability: .Low }
+    }
+
+    fn compute(db: cicatrix.engine.Db, key: cicatrix.core.Key) -> cicatrix.core.Value fails { cicatrix.core.Error } {
+        let (start, end) = bounds(key)?
+        if end - start == 1 {
+            let v = present(db, start)?
+            return cicatrix.core.Value.from_str(leaf(v.bytes))
+        }
+        let mid = middle(start, end)
+        let a = db.get<TreeSpan>(window_key(start, mid))?
+        let b = db.get<TreeSpan>(window_key(mid, end))?
+        cicatrix.core.Value.from_str(join(a.as_str() ?? "", b.as_str() ?? ""))
+    }
+}
+
+// Same split as reconcile.Plan.
+pub fn middle(start: u64, end: u64) -> u64 {
+    end - (1 + (end - start - 1) / 2)
+}
+
+priv fn leaf(frame: [u8]) -> str {
+    let hash = std.hash.Blake3.new()
+    hash.update("L")
+    hash.update(frame)
+    std.enc.hex_32(hash.finish())
+}
+
+priv fn join(a: str, b: str) -> str {
+    let hash = std.hash.Blake3.new()
+    hash.update("N")
+    hash.update(a)
+    hash.update(b)
+    std.enc.hex_32(hash.finish())
+}
+
+pub fn fresh_tree(log: Vec<Vec<u8>>, start: u64, end: u64) -> str {
+    if end - start == 1 { return leaf(log[start]) }
+    let mid = middle(start, end)
+    join(fresh_tree(log, start, mid), fresh_tree(log, mid, end))
+}
+
+// The frame layout of digest_entries in ranges.blood.
+pub fn frames(local: circulation.Replica) -> Vec<Vec<u8>> fails { std.json.Bad } {
+    let raw = std.json.decode<RawLog>(local.snapshot())?
+    let out: Vec<Vec<u8>> = []
+    for e in raw.entries {
+        let b = std.bytes.Bytes.new()
+        b.push_u64_le(e.tick)
+        b.push_u64_le(e.writer)
+        b.push_u64_le(e.document.len())
+        b.push_str(e.document)
+        b.push_u64_le(e.text.len())
+        b.push_str(e.text)
+        out.push(std.bytes.Bytes.into_vec(move b))
+    }
+    out
+}
+
+pub struct Change { pub index: u64, pub frame: Vec<u8> }
+
+pub fn changes(old: Vec<Vec<u8>>, new: Vec<Vec<u8>>) -> Vec<Change> {
+    let out: Vec<Change> = []
+    for i in 0..new.len() {
+        if i >= old.len() || old[i] != new[i] { out.push(Change { index: i, frame: new[i].clone() }) }
+    }
+    for i in new.len()..std.num.max(new.len(), old.len()) { out.push(Change { index: i, frame: [] }) }
+    out
+}
+
+pub fn open() -> cicatrix.engine.Runtime needs { std.sys.Fs } fails { cicatrix.core.Error } {
+    let rt = cicatrix.engine.Runtime.new(cicatrix.engine.Options { event_capacity: 0 })?
+    errdefer close(move rt)
+    let _ = rt.input(cicatrix.core.Spec { name: "entry", version: 1u32, kind: .Input, durability: .Low })?
+    let _ = rt.declare<FlatSpan>()?
+    let _ = rt.declare<TreeSpan>()?
+    rt
+}
+
+pub fn close(move rt: cicatrix.engine.Runtime) needs { std.sys.Fs } {
+    let _ = try cicatrix.engine.Runtime.close(move rt)
+}
+
+pub fn apply(mut rt: cicatrix.engine.Runtime, edits: Vec<Change>) fails { cicatrix.core.Error } {
+    for e in edits {
+        let _ = rt.set(entry_id(), cicatrix.core.Key.from_u64(e.index), cicatrix.core.Value.new(e.frame.clone()))?
+    }
+}
+
+pub fn digests(rt: cicatrix.engine.Runtime, shape: Shape, windows: Vec<(u64, u64)>) -> Vec<str> fails { cicatrix.core.Error } {
+    let snap = rt.snapshot()?
+    defer cicatrix.engine.Snapshot.close(move snap)
+    let out: Vec<str> = []
+    for w in windows {
+        let v = match shape {
+            .Flat => snap.get<FlatSpan>(window_key(w.0, w.1))?,
+            .Tree => snap.get<TreeSpan>(window_key(w.0, w.1))?,
+        }
+        out.push(v.as_str() ?? "")
+    }
+    out
+}
+
+// Every window the planner asks about when only `target` is missing.
+pub fn audit_path(count: u64, target: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = [(0, count)]
+    let start: u64 = 0
+    let end = count
+    while end - start > 1 {
+        let mid = middle(start, end)
+        out.push((start, mid))
+        out.push((mid, end))
+        if target < mid { end = mid } else { start = mid }
+    }
+    out
+}

@@ -1,0 +1,5 @@
+namespace lease_lab
+
+priv fn current_attempt(job: i64, attempt: i64, ack_job: i64, ack_attempt: i64) -> bool {
+    job == ack_job && attempt == ack_attempt
+}

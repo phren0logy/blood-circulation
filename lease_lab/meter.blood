@@ -1,0 +1,95 @@
+namespace lease_lab
+
+// Counts successful calls through Fs. Atomic replacements include hidden
+// filesystem work, so explicit sync calls are only a lower bound on flushes.
+@derive(Copy)
+priv struct Traffic {
+    positioned: u64 = 0
+    positioned_bytes: u64 = 0
+    streamed: u64 = 0
+    streamed_bytes: u64 = 0
+    atomic: u64 = 0
+    atomic_bytes: u64 = 0
+    syncs: u64 = 0
+    dir_syncs: u64 = 0
+}
+
+priv shareable service MeterReport {
+    fn report() -> str
+    fn record(n: u64, op: Operation)
+}
+
+@derive(Copy)
+priv enum Operation { Positioned, Streamed, Atomic, Sync, DirSync }
+
+priv layer Counters: MeterReport {
+    let counts: std.sync.Mutex<Traffic> = std.sync.Mutex.new(Traffic {})
+
+    fn record(n: u64, op: Operation) {
+        counts.with { mut c =>
+            match op {
+                .Positioned => { c.positioned += 1; c.positioned_bytes += n },
+                .Streamed => { c.streamed += 1; c.streamed_bytes += n },
+                .Atomic => { c.atomic += 1; c.atomic_bytes += n },
+                .Sync => c.syncs += 1,
+                .DirSync => c.dir_syncs += 1,
+            }
+        }
+    }
+
+    fn report() -> str {
+        let c = counts.with { mut traffic => traffic }
+        "write_at=${c.positioned}/${c.positioned_bytes}B write_all=${c.streamed}/${c.streamed_bytes}B atomic=${c.atomic}/${c.atomic_bytes}B sync=${c.syncs} dir_sync=${c.dir_syncs}"
+    }
+}
+
+priv layer Meter: std.sys.Fs needs { std.sys.Fs, MeterReport } {
+    // Route the SQLite pager through Fs.write_at instead of its native fast path.
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeFileFd> { .None }
+
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        let n = std.sys.Fs.write_at(fd, at, bytes)?
+        MeterReport.record(n, .Positioned)
+        n
+    }
+
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        std.sys.Fs.write_all(fd, bytes)?
+        MeterReport.record(bytes.len(), .Streamed)
+    }
+
+    fn write(path: str, bytes: Vec<u8>) fails { std.sys.IoError } {
+        std.sys.Fs.write(path, bytes)?
+        MeterReport.record(bytes.len(), .Atomic)
+    }
+
+    fn write_os(path: std.path.OsPath, bytes: Vec<u8>) fails { std.sys.IoError } {
+        std.sys.Fs.write_os(path, bytes)?
+        MeterReport.record(bytes.len(), .Atomic)
+    }
+
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        std.sys.Fs.sync(fd, how)?
+        MeterReport.record(0, .Sync)
+    }
+
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } {
+        std.sys.Fs.sync_dir_os(dir)?
+        MeterReport.record(0, .DirSync)
+    }
+
+    ..
+}
+
+test "meter separates file replacements, stream writes and positional writes" {
+    provide { std.sys.MemFs, Counters, Meter } {
+        std.sys.Fs.write("probe", [1, 2])?
+        let fd = std.sys.Fs.open("probe", .ReadWrite)?
+        defer std.sys.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, [3, 4, 5])?
+        assert std.sys.Fs.write_at(fd, 1, [6])? == 1
+        std.sys.Fs.sync(fd, .Stable)?
+        assert std.sys.Fs.read("probe")? == [3, 6, 5]
+        assert MeterReport.report() == "write_at=1/1B write_all=1/3B atomic=1/2B sync=1 dir_sync=0"
+    }
+}

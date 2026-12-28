@@ -1,0 +1,22 @@
+namespace workflow
+
+test "audit cost fixtures retain exactly the direct intersection" {
+    provide { std.sys.SystemStdio } {
+        for (width, extras, gap, queries) in [
+            (64u64, 0u64, false, 1u64), (64, 0, true, 13), (64, 64, false, 127), (64, 64, true, 127),
+            (1024, 0, false, 1), (1024, 0, true, 21), (1024, 1024, false, 2047), (1024, 1024, true, 2047)
+        ] {
+            let (prior, peer) = cost_pair(width, extras, gap)?
+            let before = std.perf.heap_bytes()
+            let cost = measure_audit(prior, peer)?
+            let allocated = std.perf.heap_bytes() - before
+            let actual = circulation.Replica.new(1)
+            let expected = circulation.Replica.new(1)
+            let _ = actual.apply(cost.selected)?
+            let _ = expected.apply(prior.shared_entries(peer)?)?
+            assert actual.snapshot() == expected.snapshot()
+            assert cost.queries == queries
+            std.sys.Stdio.eprintln("width=$width extras=$extras gap=$gap queries=${cost.queries} hashed=${cost.sender_hashed_entries} sent=${cost.sent} received=${cost.received} allocated=$allocated")
+        }
+    }
+}

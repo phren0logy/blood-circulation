@@ -1,0 +1,5 @@
+{"schema":"circulation.recovery.v1","code":"ok","step":0,"action":{"Deliver":{"slot":0,"cut":0}},"expected":{"target":3,"receipt":0},"observed":{"target":3,"receipt":0}}
+{"schema":"circulation.recovery.v1","code":"ok","step":1,"action":{"Confirm":{"slot":0,"stale":true,"cut":0}},"expected":{"target":3,"receipt":0},"observed":{"target":3,"receipt":0}}
+{"schema":"circulation.recovery.v1","code":"ok","step":2,"action":{"Confirm":{"slot":0,"stale":false,"cut":0}},"expected":{"target":3,"receipt":3},"observed":{"target":3,"receipt":3}}
+{"schema":"circulation.recovery.v1","code":"ok","step":3,"action":{"Rollback":{"keep":1}},"expected":{"target":1,"receipt":3},"observed":{"target":1,"receipt":3}}
+{"schema":"circulation.recovery.v1","code":"ok","step":4,"action":"Audit","expected":{"target":1,"receipt":1},"observed":{"target":1,"receipt":1}}

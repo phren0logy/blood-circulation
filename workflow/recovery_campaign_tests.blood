@@ -55,7 +55,7 @@ priv fn recovery_trial(mut t: std.Tape, mutant: bool) -> coag.campaign.Coverage 
             Failed { reason } => { return recovery_fault("storage", "step $i $action $reason") }
         }
         if observed != expected {
-            return recovery_fault("membership", "step $i $action expected $expected observed $observed")
+            return recovery_fault("membership", recovery_record(i, action, expected, observed))
         }
         let index = actions.index_of(action) ?? { return recovery_fault("action", "unknown $action") }
         let edge = (state.target * 8 + state.receipt) * actions.len() + index
@@ -136,6 +136,10 @@ test "Coag replays a stale acknowledgement defect with the same identity" {
         assert result.proof is .Violated { .. }
         let first = result.failures[0]
         assert first.id.kind == verify.FailureKind.Custom("membership")
+        let record = std.json.decode<RecoveryRecord>(first.detail)?
+        assert record.schema == "circulation.recovery.v1" && record.code == "membership"
+        assert record.step == 2 && record.action is .Confirm { stale: true, .. }
+        assert record.expected.receipt == 0 && record.observed.receipt == record.expected.target
         let replay = coag.campaign.replay<StaleControl>(opts, first.token)
         assert replay.stats.drifts == 0 && replay.failures[0].id == first.id
         assert replay.failures[0].detail == first.detail

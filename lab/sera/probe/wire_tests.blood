@@ -1,0 +1,103 @@
+namespace probe
+
+@derive(Eq, std.Json, sera.Model)
+@sera.Model(deny_unknown_fields)
+pub struct Span {
+    pub first_tick: u64
+    pub first_writer: u64
+    pub last_tick: u64
+    pub last_writer: u64
+    pub count: u64
+    pub digest: str
+}
+
+@derive(Eq, std.Json, sera.Model)
+@sera.Model(deny_unknown_fields)
+pub struct Summary {
+    pub op: str
+    pub sender: u64
+    pub peer: u64
+    pub id: u64
+    pub span: Span
+}
+
+@derive(Eq, std.Json, sera.Model)
+@sera.Model(deny_unknown_fields)
+pub struct Probe {
+    pub op: str
+    pub from: u64
+    pub to: u64
+    pub id: u64
+    pub body: str
+}
+
+priv fn leaf(n: u64) -> Probe {
+    let body = r#"{"id":1,"clock":1,"entries":[{"writer":1,"tick":1,"document":"d","text":""#
+    for _ in 0..n { body.push("x") }
+    body.push(r#""}]}"#)
+    Probe { op: "ask", from: 1, to: 2, id: 1, body: move body }
+}
+
+test "range and exact request sizes" {
+    let ids: Vec<u64> = [1, std.u64.MAX]
+    for id in ids {
+        let query = Summary {
+            op: "range", sender: 1, peer: 2, id,
+            span: Span {
+                first_tick: 1, first_writer: 1, last_tick: 64, last_writer: 1, count: 64,
+                digest: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+            }
+        }
+        let json = std.json.encode(query)
+        let cbor = sera_cbor.encode(query)
+        let packed = sera_msgpack.encode(query)?
+        assert std.json.decode<Summary>(json)? == query
+        assert sera_cbor.decode<Summary>(cbor)? == query
+        assert sera_msgpack.decode<Summary>(packed)? == query
+        let extra: u64 = if id == 1 { 0 } else { 8 }
+        assert json.len() == (if id == 1 { 200 } else { 219 })
+        assert cbor.len() == 166 + extra
+        assert packed.len() == 164 + extra
+    }
+    let sizes: Vec<u64> = [1, 4096, 65396, 65397, 65429, 65430]
+    for n in sizes {
+        let query = leaf(n)
+        let json = std.json.encode(query)
+        let cbor = sera_cbor.encode(query)
+        let packed = sera_msgpack.encode(query)?
+        assert std.json.decode<Probe>(json)? == query
+        assert sera_cbor.decode<Probe>(cbor)? == query
+        assert sera_msgpack.decode<Probe>(packed)? == query
+        assert json.len() == n + 140
+        assert cbor.len() == n + (if n == 1 { 106 } else { 107 })
+        assert packed.len() == cbor.len()
+        assert (json.len() <= 65536) == (n <= 65396)
+        assert (packed.len() <= 65536) == (n <= 65429)
+    }
+}
+
+test "binary decoders reject truncation and trailing bytes" {
+    let query = leaf(1)
+    let cbor = sera_cbor.encode(query)
+    let packed = sera_msgpack.encode(query)?
+    let decoded: Option<Probe> = try sera_cbor.decode<Probe>(cbor[0..cbor.len() - 1])
+    assert decoded.is_none()
+    let decoded: Option<Probe> = try sera_msgpack.decode<Probe>(packed[0..packed.len() - 1])
+    assert decoded.is_none()
+    cbor.push(0)
+    packed.push(0)
+    let decoded: Option<Probe> = try sera_cbor.decode<Probe>(cbor)
+    assert decoded.is_none()
+    let decoded: Option<Probe> = try sera_msgpack.decode<Probe>(packed)
+    assert decoded.is_none()
+}
+
+test "numeric equality alone admits alternate bytes" {
+    let wide_cbor: Vec<u8> = [24, 1]
+    let wide_packed: Vec<u8> = [204, 1]
+    let a = sera_cbor.decode<u64>(wide_cbor)?
+    let b = sera_msgpack.decode<u64>(wide_packed)?
+    assert a == 1 && b == 1
+    assert sera_cbor.encode(a) != wide_cbor
+    assert sera_msgpack.encode(b)? != wide_packed
+}
