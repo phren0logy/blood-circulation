@@ -1,0 +1,5 @@
+Package {
+    name: "workflow"
+    entry: "workflow.main"
+    caps: [.Process, .Env, .Stdio]
+}

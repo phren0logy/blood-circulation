@@ -1,0 +1,6 @@
+Package {
+    name: "demo"
+    entry: "demo.main"
+    deps: [Dep { name: "circulation" }]
+    caps: [.Stdio]
+}

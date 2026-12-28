@@ -1,0 +1,47 @@
+namespace circulation
+
+test "delivery order and replay do not change the list" {
+    let a = Replica.new(1)
+    let b = Replica.new(2)
+    let c = Replica.new(3)
+    a.append("list", "Milk")
+    b.append("list", "Bread")
+    c.append("list", "Eggs")
+    assert b.receive(c)? == 1
+    assert b.receive(a)? == 1
+    assert a.receive(b)? == 2
+    assert c.receive(b)? == 2
+    assert a.receive(b)? == 0
+    assert b.receive(c)? == 0
+    assert std.text.join(a.lines("list"), ",") == "Milk,Bread,Eggs"
+    assert a.lines("list") == b.lines("list")
+    assert b.lines("list") == c.lines("list")
+}
+
+test "an append follows observed entries even for a smaller writer ID" {
+    let a = Replica.new(1)
+    let b = Replica.new(2)
+    b.append("list", "tea")
+    b.append("list", "coffee")
+    assert a.receive(b)? == 2
+    a.append("list", "tea")
+    a.append("elsewhere", "🍵")
+    assert b.receive(a)? == 2
+    assert std.text.join(b.lines("list"), ",") == "tea,coffee,tea"
+    assert b.lines("elsewhere")[0] == "🍵"
+    assert b.lines("missing").is_empty()
+}
+
+test "a collision rolls back even earlier valid entries" {
+    let seed = Replica.new(1)
+    let left = Replica.new(2)
+    let right = Replica.new(2)
+    seed.append("list", "start")
+    assert left.receive(seed)? == 1
+    right.append("list", "unseen")
+    left.append("list", "one")
+    right.append("list", "two")
+    let result = try left.receive(right)
+    assert result.is_err()
+    assert std.text.join(left.lines("list"), ",") == "start,one"
+}

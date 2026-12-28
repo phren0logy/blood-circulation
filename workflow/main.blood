@@ -1,0 +1,43 @@
+namespace workflow
+
+priv struct Failed { reason: str }
+
+priv fn run(move args: Vec<str>) needs { std.sys.Process, std.sys.Stdio, std.sys.Env } fails { Failed, std.sys.IoError } {
+    std.sys.Stdio.eprintln("blood ${std.text.join(args," ")}")
+    let cmd = std.sys.command("blood")
+    cmd.args = move args
+    cmd.stdout = .Inherit
+    cmd.stderr = .Inherit
+    let env: Vec<str> = ["BLOOD_NO_VERDICT_CACHE=1"]
+    for entry in std.sys.Env.vars_bytes() {
+        let name = entry.key.to_str() ?? { continue }
+        if name == "BLOOD_NO_VERDICT_CACHE" { continue }
+        let value = entry.value.to_str() ?? { continue }
+        env.push("$name=$value")
+    }
+    cmd.env = .Some(move env)
+    let _ = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { .. } => { fail Failed { reason: "blood failed" } },
+        _ => ?
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() > 1 || (!args.is_empty() && args[0] != "verify") {
+            std.sys.Stdio.eprintln("usage: blood run workflow.main -- [verify]")
+            return 2
+        }
+        try {
+            run(["check"])?
+            run(["test"])?
+            run(["lint"])?
+            run(["build","demo.main","-o","circulation-demo"])?
+            0
+        } catch {
+            Failed { reason } => { std.sys.Stdio.eprintln(reason); 1 },
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("$path: ${kind.message()}"); 1 }
+        }
+    }
+}

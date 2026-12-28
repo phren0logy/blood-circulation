@@ -1,0 +1,24 @@
+namespace demo
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError, circulation.Collision } {
+    let desktop = circulation.Replica.new(1)
+    let laptop = circulation.Replica.new(2)
+    let phone = circulation.Replica.new(3)
+    desktop.append("shopping", "Milk")
+    laptop.append("shopping", "Bread")
+    phone.append("shopping", "Eggs")
+
+    // Only the laptop meets both other replicas.
+    let _ = laptop.receive(desktop)?
+    let _ = laptop.receive(phone)?
+    let _ = phone.receive(laptop)?
+    let _ = desktop.receive(laptop)?
+    show("Desktop", desktop)?
+    show("Laptop", laptop)?
+    show("Phone", phone)?
+}
+
+priv fn show(name: str, device: circulation.Replica) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let items = std.text.join(device.lines("shopping"), ", ")
+    std.sys.Stdio.write_out("$name  $items\n")?
+}

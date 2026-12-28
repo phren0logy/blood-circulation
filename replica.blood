@@ -1,0 +1,76 @@
+namespace circulation
+
+// A replica ID belongs to one writer for the lifetime of the library.
+pub struct Replica {
+    priv id: u64
+    priv clock: u64 = 0
+    priv entries: Vec<Entry> = []
+}
+
+priv struct Entry {
+    writer: u64
+    tick: u64
+    document: str
+    text: str
+}
+
+@derive(Copy)
+pub struct Collision {
+    pub writer: u64
+    pub tick: u64
+}
+
+pub fn Replica.new(id: u64) -> Replica {
+    Replica { id }
+}
+
+pub fn Replica.append(mut local: Replica, document: str, text: str) {
+    local.clock += 1
+    local.entries.push(Entry {
+        writer: local.id
+        tick: local.clock
+        document: document.clone()
+        text: text.clone()
+    })
+}
+
+priv fn before(a: Entry, b: Entry) -> bool {
+    a.tick < b.tick || (a.tick == b.tick && a.writer < b.writer)
+}
+
+// Merge sorted logs into a temporary buffer so a collision leaves no partial import.
+pub fn Replica.receive(mut local: Replica, peer: Replica) -> u64 fails { Collision } {
+    let merged: Vec<Entry> = []
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < local.entries.len() || j < peer.entries.len() {
+        if j == peer.entries.len() || (i < local.entries.len() && before(local.entries[i], peer.entries[j])) {
+            merged.push(local.entries[i].clone())
+            i += 1
+        } else if i == local.entries.len() || before(peer.entries[j], local.entries[i]) {
+            merged.push(peer.entries[j].clone())
+            j += 1
+        } else {
+            let a = local.entries[i]
+            let b = peer.entries[j]
+            if a.document != b.document || a.text != b.text {
+                fail Collision { writer: a.writer, tick: a.tick }
+            }
+            merged.push(a.clone())
+            i += 1
+            j += 1
+        }
+    }
+    let added = merged.len() - local.entries.len()
+    local.clock = std.num.max(local.clock, peer.clock)
+    local.entries = move merged
+    added
+}
+
+pub fn Replica.lines(local: Replica, document: str) -> Vec<str> {
+    let result: Vec<str> = []
+    for entry in local.entries {
+        if entry.document == document { result.push(entry.text.clone()) }
+    }
+    result
+}
