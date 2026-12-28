@@ -30,12 +30,15 @@ review can use it directly. Do not write a second Circulation approval.
    Stop if the decision is unavailable, expired or revoked. The fixture
    assumes trusted local storage and a still-valid decision. A digest cannot
    authenticate a grant.
-2. Reopen the histories. Resolve every approved key against the sender
+2. Reopen the sender journal. Resolve every approved key against the sender
    and verify its contents **before** consulting peer state. Missing or
    replaced history, invalid order and wrong endpoints require fresh review.
-3. Compare only approved records with the current peer. A divergent
-   approved key raises `Collision`. A private conflict outside the selection
-   cannot widen the transfer. Rebuild a batch of exactly the missing records.
+3. By default, rebuild and replay the approved subset using only the sender
+   journal and the intended destination ID. Duplicate entries add zero.
+   When fresh peer evidence is already available, optionally filter out
+   records the peer holds. A divergent approved key raises `Collision`
+   at the receiver on replay or during filtering. A private conflict
+   outside the selection cannot widen the transfer.
 4. Deliver under the receiver lock. If a reply is lost, reopen and repeat.
    An empty plan describes current membership only. It cannot confirm an
    earlier directory flush or rule out subsequent rollback. The
@@ -49,8 +52,11 @@ shifts the original positions. The retry sends either both approved entries
 or just the first. A subsequent rebuild is empty. The [refusal cases](../sender_refusal_tests.blood)
 check malformed approvals, endpoint substitution and conflicting histories.
 
-Both histories are locally available in the exercise. A real transport
+The filtered exercise has both histories locally. For that optimization, a transport
 must obtain scoped membership evidence without exchanging private logs.
+The [rollback regression](../sender_retry_tests.blood) shows how a peer can
+lose an edit between filtering and delivery. Replay the full approved subset
+or recheck membership after a rollback. This requires no new durable state.
 The existing [pipe outbox](../workflow/outbox.blood) retains ticket identity
 for a different contract that accepts delayed acknowledgements without
 direct access to the receiver. This example does not remove that need.

@@ -94,8 +94,9 @@ Selection excludes records. Gaps in ticks or references in selected payloads
 can still reveal that other edits exist.
 
 For [sender restart](docs/sender-retry.md), the application can retain the
-reviewed identities and content checks, then rebuild the missing subset
-from current histories. Logs alone cannot reconstruct a sharing decision.
+reviewed identities and content checks, then replay the approved subset
+without reading the peer’s history. Fresh peer evidence allows a smaller
+retry. Logs alone cannot reconstruct a sharing decision.
 
 ## Receiver rollback
 

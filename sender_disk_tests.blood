@@ -82,6 +82,10 @@ test "sender reopens a durable approval and retries only missing entries after p
             assert std.sys.Fs.read_text(approval)? == scope
             let duplicate = rebuild_selected(source, saved, scope)? ?? { assert false; return }
             assert duplicate.len() == 0
+            let .Some(full) = restore_review(source, 3, scope) else { assert false; return }
+            assert full.len() == 2
+            assert deliver_selected(receiver, full)? == 0
+            assert std.sys.Fs.read_text(receiver)? == saved.snapshot()
         }
     }
 }
