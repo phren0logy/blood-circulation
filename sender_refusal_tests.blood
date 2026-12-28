@@ -1,0 +1,148 @@
+namespace circulation
+
+// Writer 1 approves ticks 1 and 3 for writer 2. Tick 2 stays private.
+priv fn sender_source() -> Replica {
+    let source = Replica.new(1)
+    for text in ["first", "private", "last"] { source.append("note", text) }
+    source
+}
+
+priv fn sender_approval(source: Replica) -> str fails { NotFound } {
+    reviewed_scope(source, 2, source.selected([true, false, true])?)
+}
+
+// The receiver either lacks the approved entries or already holds them.
+priv fn sender_peers(source: Replica) -> Vec<Replica> fails { Collision, NotFound } {
+    let seen = Replica.new(2)
+    let _ = seen.apply(source.selected([true, false, true])?)?
+    [Replica.new(2), move seen]
+}
+
+test "sender approval refuses another sender or peer with identical history" {
+    let source = sender_source()
+    let approval = sender_approval(source)?
+    let impostor = Replica { id: 3, clock: source.clock, entries: source.entries.clone() }
+    for peer in sender_peers(source)? {
+        assert rebuild_selected(source, peer, approval)?.is_some()
+        assert rebuild_selected(impostor, peer, approval)?.is_none()
+        let other = Replica { id: 4, clock: peer.clock, entries: peer.entries.clone() }
+        assert rebuild_selected(source, other, approval)?.is_none()
+    }
+}
+
+test "sender approval refuses malformed and truncated records" {
+    let source = sender_source()
+    let approval = sender_approval(source)?
+    let damaged: Vec<str> = ["{", "{}", "[]", "null", "not an approval", "${approval}x", "$approval ", " $approval", "$approval$approval"]
+    for end in 0..approval.len() { damaged.push(approval[0..end].clone()) }
+    for peer in sender_peers(source)? {
+        assert rebuild_selected(source, peer, approval)?.is_some()
+        for record in damaged {
+            assert rebuild_selected(source, peer, record)?.is_none()
+        }
+    }
+}
+
+test "sender approval refuses missing selected history even when the peer has it" {
+    let source = sender_source()
+    let approval = sender_approval(source)?
+    for peer in sender_peers(source)? {
+        assert rebuild_selected(source, peer, approval)?.is_some()
+        for kept in [[false, true, true], [true, true, false], [false, true, false]] {
+            let partial = Replica.new(1)
+            assert partial.apply(source.selected(kept)?)? > 0
+            assert rebuild_selected(partial, peer, approval)?.is_none()
+        }
+        assert rebuild_selected(Replica.new(1), peer, approval)?.is_none()
+    }
+}
+
+test "sender approval refuses replaced selected history whatever the peer has" {
+    let source = sender_source()
+    let approval = sender_approval(source)?
+    for index in [0u64, 2] {
+        for (document, text) in [("other", source.entries[index].text.clone()), ("note", "changed")] {
+            let entries = source.entries.clone()
+            entries[index].document = document.clone()
+            entries[index].text = text.clone()
+            let replaced = Replica { id: 1, clock: 3, entries: move entries }
+            let peers = sender_peers(source)?
+            // This receiver agrees with the replacement, not the approval.
+            let agrees = Replica.new(2)
+            assert agrees.apply(replaced.selected([true, false, true])?)? == 2
+            peers.push(move agrees)
+            for peer in peers {
+                assert rebuild_selected(replaced, peer, approval)?.is_none()
+            }
+        }
+    }
+}
+
+test "sender approval reports a divergent approved key at the peer" {
+    let source = sender_source()
+    let approval = sender_approval(source)?
+    for index in [0u64, 2] {
+        for (document, text) in [("other", source.entries[index].text.clone()), ("note", "changed")] {
+            let fork = Replica.new(1)
+            for _ in 0..3 { fork.append(document, text) }
+            let peer = Replica.new(2)
+            assert peer.apply(fork.entry_batch(index)?)? == 1
+            let refused = try {
+                let _ = rebuild_selected(source, peer, approval)?
+                false
+            } catch { Collision { writer, tick } => writer == 1 && tick == index + 1 }
+            assert refused
+        }
+    }
+}
+
+test "private conflict does not block the approved subset or widen it" {
+    let source = sender_source()
+    let approval = sender_approval(source)?
+    source.append("note", "written after approval")
+    let fork = Replica.new(1)
+    for _ in 0..2 { fork.append("note", "peer version") }
+    let peer = Replica.new(2)
+    assert peer.apply(fork.entry_batch(1)?)? == 1
+
+    // An unrestricted exchange must hit the conflict for this case to count.
+    let conflicts = try {
+        let _ = source.batches_for(peer, 1)?
+        false
+    } catch {
+        Collision { writer, tick } => writer == 1 && tick == 2,
+        InvalidLimit {} => false
+    }
+    assert conflicts
+
+    let .Some(packet) = rebuild_selected(source, peer, approval)? else { assert false; return }
+    assert peer.apply(packet)? == 2
+    assert peer.lines("note") == ["first", "peer version", "last"]
+}
+
+test "sender approval refuses reordered or repeated keys" {
+    let source = sender_source()
+    let first = source.entries[0]
+    let last = source.entries[2]
+    for peer in sender_peers(source)? {
+        assert rebuild_selected(source, peer, sender_approval(source)?)?.is_some()
+        for second in [first.clone(), last.clone()] {
+            // Both pairs end on the first key, so neither advances the log.
+            let packet = Batch { entries: [second.clone(), first.clone()] }
+            let approval = reviewed_scope(source, 2, packet)
+            assert rebuild_selected(source, peer, approval)?.is_none()
+        }
+    }
+}
+
+test "missing reviewed history stops reconstruction before checking a peer conflict" {
+    let source = sender_source()
+    let approval = sender_approval(source)?
+    let partial = Replica.new(1)
+    assert partial.apply(source.entry_batch(0)?)? == 1
+    let fork = Replica.new(1)
+    fork.append("note", "conflict")
+    let peer = Replica.new(2)
+    assert peer.receive(fork)? == 1
+    assert rebuild_selected(partial, peer, approval)?.is_none()
+}

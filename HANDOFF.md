@@ -29,7 +29,7 @@ blood run workflow.main -- verify
 The workflow bypasses verdict caching. It runs native cases, then the VM
 schedule and range tests over seeds 0 through 63, checks nine mutations, runs the
 restart and lease drills, lints and builds. The 2026-12-28 baseline is
-139 tests (136 native and three VM), with zero lint findings.
+152 tests (149 native and three VM), with zero lint findings.
 On this host Blood warns about a Clang 23.1.5 loop-vectorization issue at
 `-O2` and `-O3`. Use a corrected compiler before release benchmarking.
 
@@ -196,6 +196,14 @@ The [shared disk fixture](disk_fixture_tests.blood) supplies durable writes,
 lock checks and fault cuts for review, installation and selected delivery.
 On duplicate delivery the example flushes the directory again before
 reporting success. No second rename is required. The sender retains its
-original batch across receiver reopen. Losing that batch or changing grants
+original batch across receiver reopen. Without retained approval, losing the batch or changing grants
 requires application review. Fibril owns tag and binding policy. Existing
 selection and apply operations suffice without a new wire or storage format.
+
+## Sender restart
+
+The [selected restart exercise](docs/sender-retry.md) keeps the approval
+and derives pending entries from reopened histories. Shared version keys
+cover both review and retry. No separate payload queue or ACK state is
+needed with current peer evidence. Keep the pipe ticket for asynchronous
+acknowledgements. Fibril owns its approval and local binding policy.

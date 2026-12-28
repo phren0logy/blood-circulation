@@ -6,6 +6,8 @@ already lets us reconstruct missing work after an interrupted append.
 A queue adds value when the application must schedule work that cannot be
 reconstructed from the log or already stores its edits in a database.
 Neither condition holds for the current demo.
+For [selected retry](sender-retry.md), the application must also retain
+its sharing decision. The approved payloads still come from the log.
 
 ## Reproduce
 

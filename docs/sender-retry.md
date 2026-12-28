@@ -1,0 +1,63 @@
+# Restarting a selected transfer
+
+**Keep the application’s decision and rebuild the work.** The same two
+logs can represent approval of tick 1 or tick 3, even when both entries
+have identical text. The [counterexample](../sender_retry_tests.blood)
+shows why comparing the logs alone cannot choose between those outcomes.
+Unrestricted reconciliation also sends the private edit at tick 2.
+
+## What to retain
+
+For this test-only example the application durably saves one trusted
+approval before sending anything. Each field answers a separate question.
+
+| Field | Why it remains |
+| --- | --- |
+| Approving sender | A relay can approve entries authored entirely by another writer. |
+| Destination | Two devices can have identical histories and different permissions. |
+| Ordered writer and tick pairs | Positions shift on late imports. Equal text cannot distinguish independent edits. |
+| Digest of each reviewed entry | A restored fork can reuse a key with changed content. Reuse the [review key](../version_key_tests.blood) to check the document and text as well. |
+
+The record contains no copied payloads, positional mask, progress cursor,
+pending list, retry count or acknowledgement flag. Digests can cost more
+than short payloads. The design avoids a second source of truth and makes
+no storage savings claim. An application already retaining an equivalent
+review can use it directly. Do not write a second Circulation approval.
+
+## How to resume
+
+1. Resolve current authorization and endpoint identities in the application.
+   Stop if the decision is unavailable, expired or revoked. The fixture
+   assumes trusted local storage and a still-valid decision. A digest cannot
+   authenticate a grant.
+2. Reopen the histories. Resolve every approved key against the sender
+   and verify its contents **before** consulting peer state. Missing or
+   replaced history, invalid order and wrong endpoints require fresh review.
+3. Compare only approved records with the current peer. A divergent
+   approved key raises `Collision`. A private conflict outside the selection
+   cannot widen the transfer. Rebuild a batch of exactly the missing records.
+4. Deliver under the receiver lock. If a reply is lost, reopen and repeat.
+   An empty plan describes current membership only. It cannot confirm an
+   earlier directory flush or rule out subsequent rollback. The
+   [duplicate delivery example](../selected_exchange_tests.blood) retries
+   directory confirmation before reporting success.
+
+The [disk test](../sender_disk_tests.blood) sends the last selected record
+first, cuts publication before rename or during directory flush, drops the
+batch, then reopens both stores and changes both histories. A lower writer
+shifts the original positions. The retry sends either both approved entries
+or just the first. A subsequent rebuild is empty. The [refusal cases](../sender_refusal_tests.blood)
+check malformed approvals, endpoint substitution and conflicting histories.
+
+Both histories are locally available in the exercise. A real transport
+must obtain scoped membership evidence without exchanging private logs.
+The existing [pipe outbox](../workflow/outbox.blood) retains ticket identity
+for a different contract that accepts delayed acknowledgements without
+direct access to the receiver. This example does not remove that need.
+It introduces no production format, network protocol or durable grant service.
+
+Run the bounded proof and examples with Blood 0.0.26.
+
+```sh
+blood test sender_retry_tests.blood sender_disk_tests.blood sender_refusal_tests.blood --engine native
+```

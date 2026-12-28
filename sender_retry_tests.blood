@@ -1,0 +1,147 @@
+namespace circulation
+
+// Trusted application record, retained before first send. This is neither
+// a grant nor a peer receipt. The payload stays in the immutable journal.
+@derive(std.Json)
+priv struct ReviewedScope {
+    sender: u64
+    destination: u64
+    keys: Vec<VersionKey>
+}
+
+priv fn reviewed_scope(source: Replica, destination: u64, packet: Batch) -> str {
+    let keys: Vec<VersionKey> = []
+    for entry in packet.entries { keys.push(version_key(entry)) }
+    std.json.encode(ReviewedScope { sender: source.writer_id(), destination, keys: move keys })
+}
+
+// Revalidate the entire scope, even entries the receiver already has.
+// Only consult peer state for reviewed entries. Missing evidence requires
+// review again. An empty successful result means nothing is pending now.
+priv fn rebuild_selected(source: Replica, peer: Replica, approval: str) -> Option<Batch> fails { Collision } {
+    let scope = std.json.decode<ReviewedScope>(approval) ?? { return .None }
+    if std.json.encode(scope) != approval || scope.sender != source.writer_id() ||
+        scope.destination != peer.writer_id() || scope.sender == scope.destination { return .None }
+    let indices: Vec<u64> = []
+    let next: u64 = 0
+    for key in scope.keys {
+        let index = find_key(source, key.tick, key.writer) ?? { return .None }
+        let entry = source.entries[index]
+        if index < next || version_key(entry) != key { return .None }
+        next = index + 1
+        indices.push(index)
+    }
+    let entries: Vec<Entry> = []
+    let cursor: u64 = 0
+    for index in indices {
+        let entry = source.entries[index]
+        if !contains_entry(peer, entry, mut cursor)? { entries.push(entry.clone()) }
+    }
+    .Some(Batch { entries: move entries })
+}
+
+// Under trusted endpoint identities, retained approval, immutable keys,
+// stable encoding and collision-free digests, retry yields precisely the
+// approved records absent from the reopened peer. Source loss must stop
+// delivery if any reviewed record is missing, even after a lost ACK.
+// Two equal payloads surround one private record. Vary approval, prior
+// peer holdings, surviving source records and first delivery outcome.
+@derive(Copy)
+priv struct SenderRestart {}
+
+priv fn restart_case(bits: u64) -> bool fails { Collision, InvalidSnapshot, NotFound } {
+    let original = exchange_source(2)
+    let approved = bits & 3
+    let prior = (bits >> 2) & 3
+    let retained = (bits >> 4) & 3
+    let committed = bits & 64 != 0
+    let approval = reviewed_scope(original, 3, freeze_exchange(original, approved)?)
+    let peer = Replica.new(3)
+    peer.append("local", "before")
+    let _ = peer.apply(freeze_exchange(original, prior)?)?
+    if committed { let _ = peer.apply(freeze_exchange(original, approved)?)? }
+
+    // A newly observed lower writer shifts every old mask position.
+    let source = Replica.new(2)
+    let _ = source.apply(original.selected([retained & 1 != 0, true, retained & 2 != 0])?)?
+    let early = Replica.new(1)
+    early.append("private", "earlier")
+    let _ = source.receive(early)?
+    if retained == 3 { source.append("private", "later") }
+    peer.append("local", "after")
+    let sender = Replica.restore(source.snapshot())?
+    let receiver = Replica.restore(peer.snapshot())?
+    let pending = rebuild_selected(sender, receiver, approval)?
+    if approved & retained != approved { return pending.is_none() }
+    let .Some(packet) = pending else { return false }
+    let held = if committed { prior | approved } else { prior }
+    let missing = approved & (3 ^ held)
+    if !exact_packet(packet, 2, missing)? { return false }
+    if receiver.apply(packet)? != packet.len() { return false }
+    let reopened = Replica.restore(receiver.snapshot())?
+    let .Some(done) = rebuild_selected(sender, reopened, approval)? else { return false }
+    if done.len() != 0 || reopened.lines("local") != ["before", "after"] { return false }
+    let union = approved | prior
+    let count: u64 = if union == 3 { 2 } else if union == 0 { 0 } else { 1 }
+    reopened.entry_count() == 2 + count && reopened.lines("shared").len() == count
+}
+
+impl verify.Model<u64, u64> for SenderRestart {
+    fn init(_m: SenderRestart, mut out: Vec<u64>) { out.push(0) }
+    fn actions(_m: SenderRestart, _s: u64, mut out: Vec<u64>) {
+        for bit in 0..7 { out.push(bit) }
+    }
+    fn step(_m: SenderRestart, s: u64, bit: u64) -> Option<u64> { .Some(s ^ (1 << bit)) }
+    fn check(_m: SenderRestart, s: u64, mut broken: Vec<verify.FailureId>) {
+        let ok = restart_case(s) ?? false
+        if !ok { broken.push(verify.FailureId.invariant("sender restart", .Custom("scope drift"))) }
+    }
+}
+
+test "sender restart rebuilds only missing reviewed records or refuses incomplete history" {
+    let proof = verify.spec<SenderRestart, u64, u64>(SenderRestart {}).try_explore(verify.ExploreOptions {})
+    proof.verdict.assert_proved()
+    assert proof.space.is_exhausted()
+    assert proof.space.states_len() == 128
+    assert proof.space.generated_edges() == 896
+}
+
+test "identical durable logs and peer state cannot identify the approved selection" {
+    let source = exchange_source(2)
+    let peer = Replica.new(3)
+    for picks in [1u64, 2] {
+        let approval = reviewed_scope(source, 3, freeze_exchange(source, picks)?)
+        let .Some(packet) = rebuild_selected(source, peer, approval)? else { assert false; return }
+        assert exact_packet(packet, 2, picks)?
+    }
+    assert source.batches_for(peer, 3)?[0].len() == 3
+}
+
+test "selected sender rebuild follows rollback after an earlier empty plan" {
+    let source = exchange_source(2)
+    let selected = freeze_exchange(source, 3)?
+    let approval = reviewed_scope(source, 3, selected)
+    let peer = Replica.new(3)
+    peer.append("local", "keep")
+    assert peer.apply(source.entry_batch(2)?)? == 1
+    let checkpoint = peer.snapshot()
+    assert peer.apply(selected)? == 1
+    let .Some(empty) = rebuild_selected(source, peer, approval)? else { assert false; return }
+    assert empty.len() == 0
+    let restored = Replica.restore(checkpoint)?
+    let .Some(repair) = rebuild_selected(source, restored, approval)? else { assert false; return }
+    assert exact_packet(repair, 2, 1)?
+    assert restored.apply(repair)? == 1
+    assert restored.snapshot() == peer.snapshot()
+}
+
+test "a relay cannot infer the approving sender from the authors of selected entries" {
+    let author = exchange_source(2)
+    let relay = Replica.new(4)
+    assert relay.receive(author)? == 3
+    let peer = Replica.new(3)
+    let approval = reviewed_scope(relay, 3, freeze_exchange(relay, 1)?)
+    assert rebuild_selected(author, peer, approval)?.is_none()
+    let .Some(packet) = rebuild_selected(relay, peer, approval)? else { assert false; return }
+    assert exact_packet(packet, 2, 1)?
+}

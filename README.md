@@ -93,6 +93,10 @@ retention of reviewed batches. The example keeps both batches in memory.
 Selection excludes records. Gaps in ticks or references in selected payloads
 can still reveal that other edits exist.
 
+For [sender restart](docs/sender-retry.md), the application can retain the
+reviewed identities and content checks, then rebuild the missing subset
+from current histories. Logs alone cannot reconstruct a sharing decision.
+
 ## Receiver rollback
 
 In the pipe drill, a sender checks what the receiver still holds before

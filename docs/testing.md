@@ -14,6 +14,9 @@ rejects a wrong length but cannot recognize a stale mask of the same length.
 Selection copies the whole document and text. Fibril decides what enters
 its dedicated export log and must keep grants, locators and search data local.
 
+The [sender restart exercise](sender-retry.md) drops the in-memory batch
+and rebuilds only the outstanding part of a trusted approval.
+
 ### Direct predecessor and related application designs
 
 - **Continuum** is the direct design predecessor for scoped transfer.

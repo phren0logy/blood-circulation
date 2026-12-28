@@ -2,14 +2,6 @@ namespace circulation
 
 // Test-only projection for one invented document. Entry identities are
 // available here because this test is inside the library. No new wire API.
-@derive(Eq, std.Json)
-priv struct VersionKey { writer: u64, tick: u64, digest: str }
-
-priv fn version_key(e: Entry) -> VersionKey {
-    let bytes = std.bytes.of_str(std.json.encode(e))
-    VersionKey { writer: e.writer, tick: e.tick, digest: std.enc.hex_32(std.hash.blake3(bytes.view_of())) }
-}
-
 @derive(std.Json)
 priv enum RevisionBody { Replace(str), Delete }
 

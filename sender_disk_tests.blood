@@ -1,0 +1,87 @@
+namespace circulation
+
+// Only the later approved entry goes out first. Its presence cannot settle the earlier one.
+priv fn prepare_sender(sender: str, receiver: str, approval: str) -> Batch
+    needs { std.sys.Fs } fails { std.sys.IoError, NotFound } {
+    let source = Replica.new(2)
+    source.append("journal", "first approved")
+    source.append("journal", "sender private")
+    source.append("journal", "last approved")
+    let peer = Replica.new(3)
+    peer.append("journal", "receiver private")
+    publish_disk_replica(sender, source)?
+    publish_disk_replica(receiver, peer)?
+    let packet = source.selected([true, false, true])?
+    let bytes = std.bytes.of_str(reviewed_scope(source, peer.writer_id(), packet))
+    std.sys.Fs.write_durable(approval, bytes.view_of(), .Stable)?
+
+    source.entry_batch(2)?
+}
+
+test "sender reopens a durable approval and retries only missing entries after positions shift" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("sender")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        for after in [false, true] {
+            let sender = tmp.join("sender-$after")?
+            let receiver = tmp.join("receiver-$after")?
+            let approval = tmp.join("approval-$after")?
+            let cut = try {
+                let outgoing = prepare_sender(sender, receiver, approval)?
+                provide { CutPublication(receiver, after) } {
+                    let _ = deliver_selected(receiver, outgoing)?
+                }
+                false
+            } catch { std.sys.IoError { kind: .TimedOut, .. } => true, _ => ? }
+            assert cut
+
+            let first = Record { writer: 2, tick: 1, document: "journal", text: "first approved" }
+            let last = Record { writer: 2, tick: 3, document: "journal", text: "last approved" }
+            let visible: Vec<Record> = [Record { writer: 3, tick: 1, document: "journal", text: "receiver private" }]
+            if after { visible.push(last.clone()) }
+            for path in [sender.clone(), receiver.clone()] {
+                let owner = std.sys.Fs.lock_path(path)?
+                defer owner.release()
+                let local = read_disk_replica(path)?
+                if path == sender {
+                    local.append("journal", "sender later")
+                    let earlier = Replica.new(1)
+                    earlier.append("journal", "late import")
+                    assert local.receive(earlier)? == 1
+                } else {
+                    assert inspect(local.entries) == visible
+                    local.append("journal", "receiver later")
+                }
+                publish_disk_replica(path, local)?
+            }
+
+            let source = read_disk_replica(sender)?
+            let peer = read_disk_replica(receiver)?
+            let scope = std.sys.Fs.read_text(approval)?
+            for entry in source.entries {
+                assert !scope.contains(entry.document) && !scope.contains(entry.text)
+            }
+            assert inspect(source.entries) == [
+                Record { writer: 1, tick: 1, document: "journal", text: "late import" },
+                first.clone(),
+                Record { writer: 2, tick: 2, document: "journal", text: "sender private" },
+                last.clone(),
+                Record { writer: 2, tick: 4, document: "journal", text: "sender later" }
+            ]
+            let pending = rebuild_selected(source, peer, scope)? ?? { assert false; return }
+            let missing: Vec<Record> = [first.clone()]
+            if !after { missing.push(last.clone()) }
+            assert inspect(pending.entries) == missing
+            assert deliver_selected(receiver, pending)? == missing.len()
+
+            let saved = read_disk_replica(receiver)?
+            let later = Record { writer: 3, tick: if after { 4 } else { 2 }, document: "journal", text: "receiver later" }
+            assert inspect(saved.entries) == ordered([first, visible[0].clone(), last, later])
+            assert saved.clock == (if after { 4 } else { 3 })
+            assert std.sys.Fs.read_text(sender)? == source.snapshot()
+            assert std.sys.Fs.read_text(approval)? == scope
+            let duplicate = rebuild_selected(source, saved, scope)? ?? { assert false; return }
+            assert duplicate.len() == 0
+        }
+    }
+}
