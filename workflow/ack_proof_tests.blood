@@ -128,14 +128,37 @@ priv fn read_mask(log: circulation.Replica) -> u64 {
     if count == log.entry_count() { mask } else { 99 }
 }
 
+// Each modeled delivery first contends with another owner. Busy must
+// leave the snapshot intact and produce no ACK. The retry runs the real
+// message handler before an ACK can become available in the model.
+priv fn commit_edge(target: circulation.Replica, ticket: Ticket) -> circulation.Replica needs { std.sys.Fs } fails { verify.Refused } {
+    storage.save_snapshot("receiver", target) ?? { fail verify.Refused {} }
+    let data = encode_message("delivery", ticket)
+    let owner = storage.acquire("state") ?? { fail verify.Refused {} }
+    let blocked = try {
+        let _ = commit_message(data)?
+        false
+    } catch {
+        std.sys.IoError { kind: .WouldBlock, path: "state" } => true,
+        std.sys.IoError { .. } => false,
+        Failed { .. } => false,
+        circulation.Collision { .. } => false
+    }
+    owner.release()
+    let prior = reopen("receiver") ?? { fail verify.Refused {} }
+    if !blocked || prior.snapshot() != target.snapshot() { fail verify.Refused {} }
+    let reply = commit_message(data) ?? { fail verify.Refused {} }
+    if reply != encode_message("ack", ticket) { fail verify.Refused {} }
+    reopen("receiver") ?? { fail verify.Refused {} }
+}
+
 impl verify.Sut<AckState, AckStep> for AckLink {
     fn reset(mut link: AckLink) { link = AckLink {} }
 
     fn apply(mut link: AckLink, a: AckStep) fails { verify.Refused } {
         match a {
             .Deliver { delivery } => {
-                let sent = pick_entries(1, delivery_mask(delivery))?
-                let _ = link.target.receive(sent) ?? { fail verify.Refused {} }
+                provide { std.sys.MemFs } { link.target = commit_edge(link.target, ack_ticket(delivery)?)? }
                 link.issued = link.issued | (delivery + 1)
                 link.outcome = .Idle
             },
@@ -159,7 +182,7 @@ impl verify.Sut<AckState, AckStep> for AckLink {
 
     fn observe(link: AckLink) -> AckState {
         AckState {
-            target: read_mask(link.target)
+            target: if link.target.writer_id() == 2 { read_mask(link.target) } else { 99 }
             receipt: if link.receipt.writer_id() == 1 { read_mask(link.receipt) } else { 99 }
             issued: link.issued
             outcome: link.outcome

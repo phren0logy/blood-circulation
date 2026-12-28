@@ -52,7 +52,9 @@ on an agent runtime.
 The [ownership drill and proofs](testing.md#concurrent-storage-ownership)
 now cover exclusive read/modify/write sections, stale ticket rejection,
 postcommit process death and fair progress in separate finite models.
-The remaining work includes coordinated recovery across sessions and
+Delivery receivers now [share a directory across sessions](testing.md#concurrent-storage-ownership)
+without holding ownership during pipe I/O. Remaining work includes
+coordinating sender sessions across stalled acknowledgements and
 measuring whether a revision-based API would help external callers.
 
 ### Design considerations

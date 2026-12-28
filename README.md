@@ -117,6 +117,12 @@ slot gives code 7 and requires fresh work. Independent peer directories
 can proceed concurrently. The [ownership drill](workflow/ownership.blood)
 kills owners after a receiver commit and after a receipt save.
 
+A pipe receiver reads the full request before taking ownership and
+releases the lock before sending its acknowledgement. A stalled delivery
+can no longer block another receiver while waiting for input. On exit 6,
+retry the entire frame. Sender sessions and audit witnesses still hold
+their locks across the exchange.
+
 The [liveness proofs](CLAIMS.md#finite-proofs) check when two writers
 finish and when two replicas eventually drain their queues. They assume
 fair scheduling and bounded work. A peer that drops every retry can

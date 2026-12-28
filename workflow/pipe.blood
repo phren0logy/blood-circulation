@@ -6,12 +6,6 @@ priv const DISCONNECTED: u8 = 3
 priv const WRONG_ACK: u8 = 4
 
 priv fn pipe_session(role: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Failed, std.sys.IoError, circulation.Collision, circulation.InvalidLimit } {
-    // Sender sessions own the outbox, receipt and query counter together.
-    // Witnesses exclude receiver commits while answering a single audit.
-    let owner = storage.acquire("state")?
-    defer std.sys.Fs.Lock.release(move owner)
-    if role == "audit" { return audit_sender()? }
-    if role == "witness" { witness()?; return 0 }
     if role == "receiver" {
         let data = read_frame() catch {
             Failed { .. } => { return DISCONNECTED },
@@ -21,6 +15,13 @@ priv fn pipe_session(role: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails 
         std.sys.Stdio.write_out(frame(ack)?)?
         return 0
     }
+
+    // Sender sessions own the outbox, receipt and query counter together.
+    // Witnesses exclude receiver commits while answering a single audit.
+    let owner = storage.acquire("state")?
+    defer std.sys.Fs.Lock.release(move owner)
+    if role == "audit" { return audit_sender()? }
+    if role == "witness" { witness()?; return 0 }
     let .Some(ticket) = outgoing()? else { return 0 }
     std.sys.Stdio.write_out(frame(encode_message("delivery", ticket))?)?
     let data = read_frame() catch {
@@ -147,7 +148,7 @@ priv fn pipe_drill(exe: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, s
     // Another sender or audit must not start from its unconfirmed state.
     let pending = pipe_child(root, "sender")?
     defer std.sys.IoChild.abort(move pending)
-    let _ = packet(mut pending, "delivery", first)?
+    let wire = packet(mut pending, "delivery", first)?
     for role in ["audit", "sender"] {
         let contender = pipe_child(root, role)?
         defer std.sys.IoChild.abort(move contender)
@@ -158,6 +159,19 @@ priv fn pipe_drill(exe: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, s
     exited(mut pending, DISCONNECTED)?
     p.check(first, 2, 0, 0)?
 
+    // While another owner holds the receiver, only a complete request
+    // reaches the storage gate. Neither child may emit an acknowledgement.
+    for complete in [false, true] {
+        let owner = storage.acquire(tmp.join("receiver/state")?)?
+        defer owner.release()
+        let child = pipe_child(root, "receiver")?
+        defer std.sys.IoChild.abort(move child)
+        if complete { child.write_all(wire)? }
+        child.close_stdin()
+        exited(mut child, if complete { BUSY } else { DISCONNECTED })?
+        p.check(first, 2, 0, 0)?
+    }
+
     std.sys.Stdio.eprintln("pipe: disconnect in header and body, append while pending")
     let _ = relay(root, first, .Header, [])?
     p.check(first, 2, 0, 0)?
@@ -167,6 +181,11 @@ priv fn pipe_drill(exe: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, s
     let _ = relay(root, first, .Body, [])?
     p.check(first, 3, 0, 0)?
 
+    // Hold back the last byte of an earlier attempt. Other sessions
+    // must finish both tickets before the slow request is allowed to commit.
+    let slow = pipe_child(root, "receiver")?
+    defer std.sys.IoChild.abort(move slow)
+    slow.write_all(wire.view_of()[0..wire.len() - 1])?
     std.sys.Stdio.eprintln("pipe: drop and truncate ACK after durable commit")
     let delayed = relay(root, first, .LostAck, [])?
     p.check(first, 3, 2, 0)?
@@ -179,6 +198,11 @@ priv fn pipe_drill(exe: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, s
     let _ = relay(root, next, .StaleAck, delayed)?
     p.check(next, 3, 3, 2)?
     let _ = relay(root, next, .Complete, [])?
+    p.check(next, 3, 3, 3)?
+    slow.write_all(wire.view_of()[wire.len() - 1..wire.len()])?
+    slow.close_stdin()
+    let _ = packet(mut slow, "ack", first)?
+    exited(mut slow, 0)?
     p.check(next, 3, 3, 3)?
     quiet(root)?
     p.check(next, 3, 3, 3)?

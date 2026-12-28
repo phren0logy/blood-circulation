@@ -92,7 +92,7 @@ test "protocol messages round trip and reject invalid kinds routes and payloads"
     }
 }
 
-test "protocol receiver commits and replays with only its own file" {
+test "protocol receiver commits and replays with only its snapshot and lock" {
     provide { std.sys.MemFs } {
         let records = protocol_records()
         let first = protocol_ticket(1, 0, 2)
@@ -104,7 +104,9 @@ test "protocol receiver commits and replays with only its own file" {
             assert commit_message(encode_message("delivery", first))? == encode_message("ack", first)
             assert std.sys.Fs.read_text("receiver")? == ledger(2, 3, records)
         }
-        assert [entry.name.clone() for entry in std.sys.Fs.list(".")?] == ["receiver"]
+        let names = [entry.name.clone() for entry in std.sys.Fs.list(".")?]
+        names.sort()
+        assert names == [".state.lock", "receiver"]
     }
 }
 

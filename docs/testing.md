@@ -226,9 +226,12 @@ protocol. Low-level snapshot and receipt writers do not lock by themselves.
 File workers take ownership after their input barriers, recheck the frozen
 slots and read the latest durable state while holding the lock. The receiver
 holds ownership through ACK publication. The sender holds it through receipt
-publication. Pipe workers hold one directory's lock throughout their session,
-including waits for input. This serializes outbox, receipt and query counter
-updates at the sender and keeps a witness snapshot stable at the receiver.
+publication. Pipe senders hold the lock while waiting for replies to keep
+outbox, receipt and query counter updates serialized. A witness keeps the
+receiver snapshot stable throughout its audit. A delivery receiver first
+reads and validates a complete frame, then takes ownership to reopen, merge
+and replace the snapshot. It releases ownership before writing the ACK.
+The ACK attests to that commit. A later restore can invalidate the evidence.
 The two directories have separate locks. A full audit and subsequent
 delivery are separate sessions. A caller must still coordinate restores
 and fixture edits outside live sessions.
@@ -298,6 +301,13 @@ sender persists up to two entries in its [outbox](../workflow/outbox.blood)
 before transmitting. It splits pairs that exceed the encoded limit and
 refuses a single oversized entry. It retains the last ticket as a serial
 checkpoint after acknowledgement.
+
+The [receiver boundary test](../workflow/receiver_session_tests.blood) probes
+the lock during input, snapshot read, replacement and output. The process
+drill checks that an empty disconnect exits 3 even under contention. A valid
+request under contention exits 6 without an ACK. The caller must resend
+the complete frame. Another request pauses one byte short while both
+tickets finish. Its late duplicate must preserve the newer entries.
 
 Cut the header, append offline, then cut the body. Neither partial delivery
 may change the receiver. Drop a complete ACK and truncate another. The

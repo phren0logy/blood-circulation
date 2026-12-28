@@ -42,6 +42,10 @@ priv fn decode_message(data: str, kind: str) -> Decoded fails { Failed } {
 // A replay repeats the write and the acknowledgement.
 priv fn commit_message(data: str) -> str needs { std.sys.Fs } fails { Failed, std.sys.IoError, circulation.Collision } {
     let Decoded { ticket, delivery } = decode_message(data, "delivery")?
+    // Read the latest snapshot only after taking ownership. The caller
+    // receives the frame and writes the reply outside this critical section.
+    let owner = storage.acquire("state")?
+    defer owner.release()
     let target = reopen("receiver")?
     if target.writer_id() != ticket.peer { fail Failed { reason: "wrong receiver identity" } }
     let _ = target.receive(delivery)?

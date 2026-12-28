@@ -29,7 +29,7 @@ blood run workflow.main -- verify
 The workflow bypasses verdict caching. It runs native cases, then the VM
 schedule and range tests over seeds 0 through 63, checks nine mutations, runs the
 restart and lease drills, lints and builds. The 2026-12-28 baseline is
-153 tests (150 native and three VM), with zero lint findings.
+155 tests (152 native and three VM), with zero lint findings.
 On this host Blood warns about a Clang 23.1.5 loop-vectorization issue at
 `-O2` and `-O3`. Use a corrected compiler before release benchmarking.
 
@@ -211,3 +211,13 @@ Prefer replay of the complete approved subset when fresh membership
 is unavailable. A receiver rollback can invalidate a filtered packet
 between planning and delivery. The same proof checks both paths against
 an unchanged receiver and a separate regression demonstrates this race.
+
+## Receiver sessions
+
+The [message handler](workflow/protocol.blood) now owns receiver storage
+from reopen through replacement. A slow pipe no longer monopolizes the
+directory. A busy worker consumes the request and emits no ACK. Retry the
+whole frame. The sender and audit witness keep session ownership to protect
+the pending ticket and stable audit respectively. The existing ACK proof
+now runs the actual receiver commit on MemFs instead of a direct merge.
+No new ticket, persistent field, public API or selection layer was needed.

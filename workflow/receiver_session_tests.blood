@@ -1,0 +1,68 @@
+namespace workflow
+
+// Try a second writer on the same MemFs at each I/O boundary. Capture the
+// observations separately from the wire so a bypassed probe fails the test.
+priv fn probe_receiver_lock(at: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let .Some(owner) = std.sys.Fs.try_lock_path("state")? else {
+        std.sys.Stdio.eprintln("$at held")
+        return
+    }
+    std.sys.Fs.Lock.release(move owner)
+    std.sys.Stdio.eprintln("$at free")
+}
+
+priv layer ReceiverStreams: std.sys.Stdio needs { std.sys.Fs, std.sys.Stdio } {
+    fn read_in_max(mut into: std.bytes.Bytes, limit: u64) -> u64 fails { std.sys.IoError } {
+        probe_receiver_lock("input")?
+        std.sys.Stdio.read_in_max(mut into, limit)?
+    }
+    fn write_out(bytes: [u8]) fails { std.sys.IoError } {
+        probe_receiver_lock("output")?
+        std.sys.Stdio.write_out(bytes)?
+    }
+    ..
+}
+
+priv layer ReceiverFiles: std.sys.Fs needs { std.sys.Fs, std.sys.Stdio } {
+    fn read_text(path: str) -> str fails { std.sys.IoError, std.Malformed } {
+        if path == "receiver" { probe_receiver_lock("read")? }
+        std.sys.Fs.read_text(path)?
+    }
+    fn write(path: str, bytes: Vec<u8>) fails { std.sys.IoError } {
+        if path == "receiver" { probe_receiver_lock("replace")? }
+        std.sys.Fs.write(path, bytes)?
+    }
+    ..
+}
+
+test "pipe receiver owns state during snapshot read and replacement only" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let ticket = protocol_ticket(1, 0, 2)
+        std.sys.write_text("receiver", ledger(2, 0, []))?
+        std.sys.Stdio.Capture.feed(frame(encode_message("delivery", ticket))?)
+        provide { ReceiverStreams } {
+            provide { ReceiverFiles } { assert pipe_session("receiver")? == 0 }
+        }
+        // A short frame fits in one read, followed by the EOF probe.
+        assert std.sys.Stdio.Capture.stderr_text()? == "input free\ninput free\nread held\nreplace held\noutput free\n"
+        assert std.sys.Stdio.Capture.stdout_bytes() == frame(encode_message("ack", ticket))?
+        assert std.sys.Fs.read_text("receiver")? == ledger(2, 2, protocol_records().slice(0, 2))
+    }
+}
+
+test "busy pipe receiver consumes a complete delivery without changing state or acknowledging" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+        let empty = ledger(2, 0, [])
+        std.sys.write_text("receiver", empty)?
+        let owner = storage.acquire("state")?
+        defer std.sys.Fs.Lock.release(move owner)
+        std.sys.Env.Test.push_arg("--pipe")
+        std.sys.Env.Test.push_arg("receiver")
+        let ticket = protocol_ticket(1, 0, 2)
+        std.sys.Stdio.Capture.feed(frame(encode_message("delivery", ticket))?)
+        assert worker() == BUSY
+        assert std.sys.Stdio.Capture.stdin_left() == 0
+        assert std.sys.Stdio.Capture.stdout_bytes().is_empty()
+        assert std.sys.Fs.read_text("receiver")? == empty
+    }
+}
