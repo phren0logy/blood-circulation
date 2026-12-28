@@ -135,7 +135,7 @@ See the [roadmap](docs/ecosystem.md#blood-circulation-roadmap) and
 [testing design](docs/testing.md) for priorities and acceptance criteria.
 
 1. Reduce singleton probes in [skewed histories](docs/reconciliation-costs.md#skewed-histories) while keeping the query budget.
-2. Add document revisions and preserve concurrent replacements for review.
+2. Exercise [offline revision review](docs/revisions.md) under competing durable writers. The current experiment is test-only.
 3. Test two local processes before adding Tailscale discovery and a Keeper.
 
 ## License

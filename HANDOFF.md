@@ -27,7 +27,7 @@ blood run workflow.main -- verify
 The workflow bypasses verdict caching. It runs native cases, then the VM
 schedule and range tests over seeds 0 through 63, checks nine mutations, runs the
 restart and lease drills, lints and builds. The 2026-12-28 baseline is
-113 tests (110 native and three VM), with zero lint findings.
+117 tests (114 native and three VM), with zero lint findings.
 On this host Blood warns about a Clang 23.1.5 loop-vectorization issue at
 `-O2` and `-O3`. Use a corrected compiler before release benchmarking.
 
@@ -143,12 +143,12 @@ Build the index from the frozen replica for each audit and discard it afterward.
 The [framed proof](workflow/interleaved_proof_tests.blood) exhausts 4,096
 states and 49,152 transitions. The process drill additionally repairs gaps
 from two writers. See [claims](CLAIMS.md) for scope. The [skew measurements](docs/reconciliation-costs.md#skewed-histories) show
-130 queries for 256 entries with extra peer edits. Next investigate editable documents. Preserve the
+130 queries for 256 entries with extra peer edits. The [offline revision experiment](docs/revisions.md) covers edit versus deletion and competing reviews. Preserve the
 query high-water mark, [fresh digests](docs/cicatrix.md) and [JSON](docs/sera.md).
 
 Keep file access in [storage](storage/files.blood) and process I/O in workflow.
 
-There is no persistent demo store, network transport, access control, document
+There is no persistent demo store, network transport, access control, production document
 replacement or deletion yet. Use invented data only. Do not connect to a
 live library. Process interruption tests cannot establish power-loss safety.
 

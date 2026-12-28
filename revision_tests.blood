@@ -1,0 +1,185 @@
+namespace circulation
+
+// Test-only projection for one invented document. Entry identities are
+// available here because this test is inside the library. No new wire API.
+@derive(Eq, std.Json)
+priv struct VersionKey { writer: u64, tick: u64, digest: str }
+
+priv fn version_key(e: Entry) -> VersionKey {
+    let bytes = std.bytes.of_str(std.json.encode(e))
+    VersionKey { writer: e.writer, tick: e.tick, digest: std.enc.hex_32(std.hash.blake3(bytes.view_of())) }
+}
+
+@derive(std.Json)
+priv enum RevisionBody { Replace(str), Delete }
+
+@derive(std.Json)
+priv struct Revision {
+    parents: Vec<VersionKey>
+    body: RevisionBody
+}
+
+priv fn record_revision(mut log: Replica, parents: Vec<VersionKey>, body: RevisionBody) {
+    log.append("note", std.json.encode(Revision { parents: parents.clone(), body: body.clone() }))
+}
+
+// Missing ancestry makes the view incomplete, even if another branch
+// could be shown. Two siblings may both refer to a non-head parent.
+priv fn revision_heads(log: Replica) -> Option<Vec<VersionKey>> {
+    let seen: Vec<VersionKey> = []
+    let heads: Vec<VersionKey> = []
+    for e in log.entries {
+        if e.document != "note" { continue }
+        let revision = std.json.decode<Revision>(e.text) ?? { return .None }
+        for p in revision.parents {
+            if p.tick >= e.tick || !seen.contains(p) { return .None }
+        }
+        heads.retain() { key => !revision.parents.contains(key) }
+        let key = version_key(e)
+        seen.push(key.clone())
+        heads.push(move key)
+    }
+    .Some(move heads)
+}
+
+priv fn resolve_review(mut log: Replica, reviewed: Vec<VersionKey>, text: str) -> bool {
+    let heads = revision_heads(log) ?? { return false }
+    if heads.is_empty() || heads != reviewed { return false }
+    record_revision(mut log, heads, .Replace(text.clone()))
+    true
+}
+
+priv fn offline_branch(writer: u64, body: RevisionBody) -> Replica fails { Collision } {
+    let base = Replica.new(1)
+    record_revision(mut base, [], .Replace("draft"))
+    let branch = Replica.new(writer)
+    let _ = branch.receive(base)?
+    record_revision(mut branch, [version_key(base.entries[0])], body)
+    move branch
+}
+
+test "offline delete and edit stay visible until reviewed and a late sibling reopens review" {
+    let left = offline_branch(2, .Replace("edited"))?
+    let right = offline_branch(3, .Delete)?
+    let late = offline_branch(4, .Replace("edited"))?
+    let a = version_key(left.entries[1])
+    let b = version_key(right.entries[1])
+    let c = version_key(late.entries[1])
+    let reviewed: Vec<VersionKey> = [a, b]
+    assert left.receive(right)? == 1
+    assert right.receive(left)? == 1
+    assert left.lines("note") == right.lines("note")
+    assert revision_heads(left) == .Some(reviewed.clone())
+    let reopened = Replica.restore(left.snapshot())?
+    assert resolve_review(mut reopened, reviewed, "chosen")
+    let resolution = version_key(reopened.entries[3])
+    assert reopened.receive(late)? == 1
+    assert late.receive(reopened)? == 3
+    assert reopened.lines("note") == late.lines("note")
+    assert revision_heads(late) == .Some([c.clone(), resolution.clone()])
+    let frozen = late.snapshot()
+    assert !resolve_review(mut late, reviewed, "stale")
+    assert late.snapshot() == frozen
+    assert resolve_review(mut late, [c.clone(), resolution.clone()], "final")
+    assert reopened.receive(late)? == 1
+    assert reopened.receive(right)? == 0
+    assert reopened.entry_count() == 6
+    assert revision_heads(reopened) == .Some([version_key(late.entries[5])])
+}
+
+// An append must name exactly the reviewed heads of a complete, nonempty
+// frozen view. Reject stale or incomplete reviews without changing the log.
+// One base and three offline children exercise deletion, equal text under
+// distinct identities, lost ancestry and two-sided review mismatches.
+@derive(Copy)
+priv struct ReviewModel {}
+
+priv fn review_case(bits: u64) -> bool fails { Collision, NotFound, InvalidSnapshot, std.json.Bad } {
+    let all = offline_branch(2, .Replace("edited"))?
+    let _ = all.receive(offline_branch(3, .Delete)?)?
+    let _ = all.receive(offline_branch(4, .Replace("edited"))?)?
+    let view = Replica.new(5)
+    let reviewed: Vec<VersionKey> = []
+    let present = bits & 15
+    let review = bits >> 4
+    for i in 0..4 {
+        if present & (1 << i) != 0 { let _ = view.apply(all.entry_batch(i)?)? }
+        if review & (1 << i) != 0 {
+            reviewed.push(version_key(all.entries[i]))
+        }
+    }
+    // Direct oracle for this star graph, independent of the parent traversal.
+    let wanted = if present == 1 { 1u64 } else { present & 14 }
+    let accept = present & 1 != 0 && review == wanted
+    let before = view.snapshot()
+    let restarted = Replica.restore(before)?
+    if resolve_review(mut restarted, reviewed, "decision") != accept { return false }
+    if !accept { return restarted.snapshot() == before }
+    let count = view.entry_count()
+    if restarted.entry_count() != count + 1 { return false }
+    let entry = restarted.entries.get(count)?
+    let saved = std.json.decode<Revision>(entry.text)?
+    let tick: u64 = if present == 1 { 2 } else { 3 }
+    saved.parents == reviewed && saved.body is .Replace("decision") &&
+        entry.writer == 5 && entry.tick == tick && revision_heads(restarted) == .Some([version_key(entry)])
+}
+
+impl verify.Model<u64, u64> for ReviewModel {
+    fn init(_m: ReviewModel, mut out: Vec<u64>) { out.push(0) }
+    fn actions(_m: ReviewModel, _s: u64, mut out: Vec<u64>) {
+        for i in 0..8 { out.push(i) }
+    }
+    fn step(_m: ReviewModel, s: u64, i: u64) -> Option<u64> { .Some(s ^ (1 << i)) }
+    fn check(_m: ReviewModel, s: u64, mut broken: Vec<verify.FailureId>) {
+        let ok = review_case(s) ?? false
+        if !ok { broken.push(verify.FailureId.invariant("review", .Custom("exact current parents"))) }
+    }
+}
+
+test "resolution requires the complete current set of reviewed revisions after restore" {
+    let result = verify.spec<ReviewModel, u64, u64>(ReviewModel {}).try_explore(verify.ExploreOptions {})
+    result.verdict.assert_proved()
+    assert result.space.is_exhausted()
+    assert result.space.states_len() == 256
+    assert result.space.generated_edges() == 2048
+}
+
+test "a selectively delivered child cannot silently attach to a different parent at the same key" {
+    let original = offline_branch(2, .Replace("child"))?
+    let child = original.selected([false, true])?
+    let receiver = Replica.new(7)
+    assert receiver.apply(child)? == 1
+    assert revision_heads(receiver).is_none()
+    let fork = Replica.new(1)
+    record_revision(mut fork, [], .Replace("other base"))
+    assert receiver.receive(fork)? == 1
+    let frozen = receiver.snapshot()
+    assert revision_heads(receiver).is_none()
+    assert !resolve_review(mut receiver, [version_key(original.entries[1])], "wrong")
+    assert receiver.snapshot() == frozen
+    let clean = Replica.new(8)
+    assert clean.apply(child)? == 1
+    assert clean.apply(original.entry_batch(0)?)? == 1
+    assert revision_heads(clean) == .Some([version_key(original.entries[1])])
+}
+
+test "independent resolutions of the same conflict remain siblings after exchange" {
+    let a = offline_branch(2, .Replace("edit"))?
+    let b = offline_branch(3, .Delete)?
+    let parents: Vec<VersionKey> = [version_key(a.entries[1]), version_key(b.entries[1])]
+    assert a.receive(b)? == 1
+    assert b.receive(a)? == 1
+    assert resolve_review(mut a, parents, "keep")
+    assert resolve_review(mut b, parents, "rewrite")
+    let choices: Vec<VersionKey> = [version_key(a.entries[3]), version_key(b.entries[3])]
+    assert a.receive(b)? == 1
+    assert b.receive(a)? == 1
+    assert a.lines("note") == b.lines("note")
+    assert revision_heads(a) == .Some(choices.clone())
+    let reopened = Replica.restore(b.snapshot())?
+    assert revision_heads(reopened) == .Some(choices.clone())
+    assert !resolve_review(mut reopened, parents, "obsolete")
+    assert resolve_review(mut reopened, choices, "combined")
+    assert a.receive(reopened)? == 1
+    assert a.entry_count() == 6 && a.lines("note") == reopened.lines("note")
+}
