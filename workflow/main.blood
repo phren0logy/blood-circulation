@@ -1,5 +1,13 @@
 namespace workflow
 
+priv const RECOVERY_SUITE: str = "circulation-recovery-v2"
+priv const USAGE: str = "usage: blood run workflow.main -- [verify|drill|recovery [bt1_TOKEN]]"
+
+priv fn recovery_token(token: str) -> bool {
+    let replay = std.tape.decode_token(token) ?? { return false }
+    replay.suite == RECOVERY_SUITE
+}
+
 priv struct Failed { reason: str }
 
 priv fn uncached(move args: Vec<str>, recovery: str = "") -> std.sys.Command needs { std.sys.Env } {
@@ -39,9 +47,18 @@ pub fn main() -> u8 {
             return worker()
         }
         let campaign = !args.is_empty() && args[0] == "recovery"
-        if (campaign && (args.len() > 2 || (args.len() == 2 && !args[1].starts_with("bt1_")))) ||
+        if args == ["--help"] || args == ["recovery", "--help"] {
+            let help = "$USAGE\n  verify    Run all checks and build the demo (default).\n  drill     Exercise interrupted delivery and restart.\n  recovery  Persist a Coag campaign in .coag/$RECOVERY_SUITE/.\n            Supply a $RECOVERY_SUITE token to replay once in a temporary directory.\n"
+            std.sys.Stdio.write_out(std.bytes.of_str(help).view_of()) ?? { return 1 }
+            return 0
+        }
+        if campaign && args.len() == 2 && !recovery_token(args[1]) {
+            std.sys.Stdio.eprintln("Expected a valid $RECOVERY_SUITE replay token. See recovery --help.")
+            return 2
+        }
+        if (campaign && args.len() > 2) ||
             (!campaign && (args.len() > 1 || (!args.is_empty() && args[0] != "verify" && args[0] != "drill"))) {
-            std.sys.Stdio.eprintln("usage: blood run workflow.main -- [verify|drill|recovery [bt1_TOKEN]]")
+            std.sys.Stdio.eprintln(USAGE)
             return 2
         }
         try {

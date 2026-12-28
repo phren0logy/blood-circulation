@@ -18,7 +18,7 @@ the replication library capability-free and isolate each comparison.
 | 2. Recovery diagnostics, investigated | [Thrombin and blood-cassette](diagnostics.md) render and compare synthetic outcomes. | Keep typed JSON and Coag replay in the root workflow. Keep the adapter replaceable and fetch libraries on demand. |
 | 3. Per-writer reconciliation, implemented | [Framed audits](reconciliation-costs.md) isolate unrelated writers. [Sera](sera.md) saves bytes per request. [Cicatrix](cicatrix.md) slowed short-entry rebuilds. | Keep JSON and fresh digests. [Skew measurements](reconciliation-costs.md#skewed-histories) expose the cost of singleton probes. |
 | 4. Editable documents, test-only | [Offline review](revisions.md) keeps concurrent edits, deletion markers and competing decisions visible. | [Competing disk reviews](revisions.md#competing-reviews-on-disk) exercise stale retries and incomplete ancestry. Keep policy with the app. |
-| 5. Operator tools | Compare Aorte with standard Blood CLI support when persistent campaign options grow. | Require reproducible configuration, useful help and a smaller maintenance burden. |
+| 5. Operator tools, standard library retained | [Workflow help and replay](coag.md) use `std.os.args` and `std.tape.decode_token`. Three commands and one optional replay token need no configuration layer. | Revisit [Aorte](https://github.com/elcoosp/aorte) for completions or configuration provenance if persistent options grow. No performance comparison made. |
 
 Rerun Oath when its compiler matches our pin. The [Coag campaign](coag.md)
 now drives worker yields with replayable tapes. Keep real process kills

@@ -1,7 +1,5 @@
 namespace workflow
 
-priv const RECOVERY_SUITE: str = "circulation-recovery-v2"
-
 priv fn recovery_fault(kind: str, detail: str) -> coag.campaign.Coverage {
     coag.campaign.Coverage.fail(verify.FailureId.in_suite("circulation", "recovery", .Custom(kind.clone())), detail.clone())
 }
@@ -106,7 +104,7 @@ test "Coag recovery campaign" {
         let trials: u64 = if mode == "persist" { 512 } else { 32 }
         let opts = recovery_options(dir, trials)
         if mode != "" && mode != "persist" {
-            assert std.tape.decode_token(mode)?.suite == RECOVERY_SUITE
+            assert recovery_token(mode)
             let replay = coag.campaign.replay<RecoveryTarget>(opts, mode)
             assert replay.stats.drifts == 0
             std.sys.Stdio.eprintln("Coag replay ${replay.ledger.verdict}")
@@ -144,4 +142,12 @@ test "Coag replays a stale acknowledgement defect with the same identity" {
         assert replay.stats.drifts == 0 && replay.failures[0].id == first.id
         assert replay.failures[0].detail == first.detail
     }
+}
+
+test "workflow accepts only decodable replay tokens for the current campaign" {
+    assert recovery_token("bt1_23_circulation-recovery-v2_42_z28")
+    assert !recovery_token("bt1_23_circulation-handlers-v1_42_z2")
+    assert !recovery_token("bt1_23_circulation-recovery-v2_42_z1")
+    assert !recovery_token("bt1_23_circulation-recovery-v2_42_z1048577")
+    assert !recovery_token("persist")
 }

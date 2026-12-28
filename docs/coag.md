@@ -1,5 +1,10 @@
 # Coag recovery campaigns
 
+Run `blood run workflow.main -- recovery --help` for the campaign directory
+and replay syntax. The CLI uses `std.tape.decode_token` to reject malformed,
+overflowing or wrong-suite tokens with exit status 2 before starting a
+worker. A valid token still needs a successful replay to rule out drift.
+
 Run from the workspace root with Blood 0.0.26. The first command adds a
 512-trial run. The second replays one known passing tape with all zero draws.
 
