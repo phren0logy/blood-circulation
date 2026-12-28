@@ -27,7 +27,7 @@ blood run workflow.main -- verify
 The workflow bypasses verdict caching. It runs native cases, then the VM
 schedule and range tests over seeds 0 through 63, checks nine mutations, runs the
 restart and lease drills, lints and builds. The 2026-12-28 baseline is
-128 tests (125 native and three VM), with zero lint findings.
+135 tests (132 native and three VM), with zero lint findings.
 On this host Blood warns about a Clang 23.1.5 loop-vectorization issue at
 `-O2` and `-O3`. Use a corrected compiler before release benchmarking.
 
@@ -179,3 +179,10 @@ bindings and operation prefixes. Marrow owns submission retry identity.
 Neither can derive exclusive authorship from a valid snapshot. Global ID
 allocation and recovery of already divergent branches remain outside the
 library. Use disposable profiles only.
+
+The [interrupted installation example](recovery_install_tests.blood)
+shares the disk review fixture's lock probe and publication helpers.
+Application provisioning supplies exclusive, durable reservation state.
+Keep this test-only until a caller supplies that lifecycle. Fibril uses
+selected delivery for private bindings. Marrow provisions its own profile
+token. Neither needs a full-profile copy or a new Circulation API.

@@ -1,0 +1,72 @@
+namespace circulation
+
+test "recovery refuses the backup writer even without entries" {
+    provide { std.sys.MemFs } {
+        let saved = Replica.new(7).snapshot()
+        std.sys.write_text("backup", saved)?
+        assert install_history("backup", "active", 7, .Reserved)? == .Reused
+        assert !std.sys.Fs.exists("active")?
+        assert std.sys.Fs.read_text("backup")? == saved
+    }
+}
+
+test "recovery refuses a writer visible only in imported history" {
+    provide { std.sys.MemFs } {
+        let source = Replica.new(7)
+        source.append("trail", "oak")
+        let peer = Replica.new(9)
+        peer.append("trail", "pine")
+        assert source.receive(peer)? == 1
+        source.append("trail", "elm")
+        let saved = source.snapshot()
+        std.sys.write_text("backup", saved)?
+        assert install_history("backup", "active", 9, .Reserved)? == .Reused
+        assert !std.sys.Fs.exists("active")?
+        assert std.sys.Fs.read_text("backup")? == saved
+    }
+}
+
+test "recovery leaves malformed destination bytes intact" {
+    provide { std.sys.MemFs } {
+        let saved = sample_profile_snapshot()
+        std.sys.write_text("backup", saved)?
+        for damaged in [std.bytes.of_str("{"), [255u8]] {
+            std.sys.Fs.write("active", damaged)?
+            assert install_history("backup", "active", 8, .Reserved)? == .Occupied
+            assert std.sys.Fs.read("active")? == damaged
+            assert std.sys.Fs.read_text("backup")? == saved
+        }
+    }
+}
+
+test "recovery refuses unrelated history even under the requested writer" {
+    provide { std.sys.MemFs } {
+        let saved = sample_profile_snapshot()
+        std.sys.write_text("backup", saved)?
+        for writer in [9u64, 8] {
+            let unrelated = Replica.new(writer)
+            unrelated.append("trail", "birch")
+            let before = unrelated.snapshot()
+            std.sys.write_text("active", before)?
+            assert install_history("backup", "active", 8, .Reserved)? == .Occupied
+            assert std.sys.Fs.read_text("active")? == before
+            assert std.sys.Fs.read_text("backup")? == saved
+        }
+    }
+}
+
+test "recovery cannot publish while another owner holds the destination lock" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("recovery")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let backup = tmp.join("backup")?
+        let active = tmp.join("active")?
+        let saved = sample_profile_snapshot()
+        std.sys.write_text(backup, saved)?
+        let owner = std.sys.Fs.lock_path(active)?
+        defer owner.release()
+        assert install_history(backup, active, 8, .Reserved)? == .Busy
+        assert !std.sys.Fs.exists(active)?
+        assert std.sys.Fs.read_text(backup)? == saved
+    }
+}

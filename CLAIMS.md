@@ -2,7 +2,7 @@
 
 Run `blood run workflow.main -- verify` from the workspace root with Blood
 0.0.26. To run just the in-workspace proofs, use
-`blood test writer_recovery_tests.blood durable_review_tests.blood revision_tests.blood selection_replay_tests.blood merge_laws_tests.blood conformance_tests.blood reconcile/split_proof_tests.blood storage/ownership_proof_tests.blood storage/recovery_proof_tests.blood workflow/interleaved_proof_tests.blood workflow/ack_proof_tests.blood workflow/recovery_model_tests.blood lease_lab/lease_proof_tests.blood --engine native`.
+`blood test recovery_install_tests.blood writer_recovery_tests.blood durable_review_tests.blood revision_tests.blood selection_replay_tests.blood merge_laws_tests.blood conformance_tests.blood reconcile/split_proof_tests.blood storage/ownership_proof_tests.blood storage/recovery_proof_tests.blood workflow/interleaved_proof_tests.blood workflow/ack_proof_tests.blood workflow/recovery_model_tests.blood lease_lab/lease_proof_tests.blood --engine native`.
 A change to the model, its bounds or its observation function requires
 reviewing the associated claim. A partial exploration fails the proof tests.
 
@@ -10,6 +10,7 @@ reviewing the associated claim. A partial exploration fails the proof tests.
 
 | Claim | Domain and executable evidence |
 | --- | --- |
+| An interrupted import can resume from absent or exact bytes. A stale retry preserves later edits and an activated reservation cannot recreate a missing target. | [Installation proof](recovery_install_tests.blood) exercises the helper on MemFs in 8 states and 24 fixture toggles. Two atomic rename outcomes × exact retry, later edit with stale or activated reservation, or lost activated target. Assumes a frozen backup, serialized provisioning, truthful activation after loss and no path aliases. Disk tests inject both cuts. [Refusal examples](recovery_refusal_tests.blood) cover contention, visible reuse and occupied files. No proof of reservation storage, host crash or power loss. |
 | A fresh writer preserves imported keys and converges with an intact peer after both append identical text offline. | [Recovery proof](writer_recovery_tests.blood) exhausts 32 fixtures and 160 bit flips. Eight subsets of three entries from two writers × fresh ID 1 or 5 × two delivery orders. Checks import, reopen, exact union, retry and next append. Assumes unused ID, compatible history and clock space. Edges vary fixtures, not crash schedules. |
 | At most one owner writes. No pending read becomes stale. Both writers eventually finish, leaving two increments and a free lock. | [Ownership proof](storage/ownership_proof_tests.blood) exhausts 64 states and 104 edges with MemFs conformance. Two writers increment once each, with at most one precommit crash per writer. Assume atomic replacement, release on crash and weak fairness for each writer's progress. The model excludes death between commit and release. Negative controls remove exclusion, rereading, progress or fairness. |
 | Both edits eventually arrive and both queues remain empty. | [Delivery liveness](conformance_tests.blood) uses the same 22 states and 38 edges as protocol conformance. Each direction requires weak fairness for writes and sends and strong fairness for delivery. Weak delivery fairness admits an infinite send/drop cycle, which the test requires the verifier to find. |

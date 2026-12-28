@@ -1,0 +1,126 @@
+namespace circulation
+
+@derive(Copy, Eq)
+priv enum Install { Ready, Busy, Reused, Occupied }
+@derive(Copy, Eq)
+priv enum Reservation { Reserved, Activated }
+
+// One immutable backup, a dedicated path and a reservation held across
+// retries. The application must retire the reservation before authoring.
+// Every actor uses the same target lock, including activation and removal.
+priv fn install_history(backup: str, target: str, fresh: u64, reservation: Reservation) -> Install needs { std.sys.Fs } fails { std.sys.IoError, InvalidSnapshot, Collision } {
+    let .Some(owner) = std.sys.Fs.try_lock_path(target)? else { return .Busy }
+    defer owner.release()
+    if reservation is .Activated { return .Reused }
+    let source = read_disk_replica(backup)?
+    if source.writer_id() == fresh { return .Reused }
+    for e in source.entries {
+        if e.writer == fresh { return .Reused }
+    }
+    let wanted = Replica.new(fresh)
+    let _ = wanted.receive(source)?
+    if std.sys.Fs.exists(target)? {
+        let data = std.sys.Fs.read_text(target) catch { std.Malformed { .. } => { return .Occupied }, _ => ? }
+        if data != wanted.snapshot() { return .Occupied }
+        // A previous rename may have succeeded without a directory flush.
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(std.path.parent(target) ?? "."))?
+    } else {
+        publish_disk_replica(target, wanted)?
+    }
+    if read_disk_replica(target)?.snapshot() != wanted.snapshot() { return .Occupied }
+    .Ready
+}
+
+test "retry after publication never replaces a later edit" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("install")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let backup = tmp.join("backup")?
+        let source = Replica.new(7)
+        source.append("trail", "oak")
+        publish_disk_replica(backup, source)?
+        for i in 0..2 {
+            let target = tmp.join("target-$i")?
+            provide { CutPublication(target, i == 1) } {
+                let cut = try {
+                    let _ = install_history(backup, target, 8, .Reserved)?
+                    false
+                } catch { std.sys.IoError { kind: .TimedOut, .. } => true, _ => ? }
+                assert cut
+            }
+            assert std.sys.Fs.exists(target)? == (i == 1)
+            assert install_history(backup, target, 8, .Reserved)? == .Ready
+            let next = read_disk_replica(target)?
+            assert next.writer_id() == 8 && next.lines("trail") == ["oak"]
+            next.append("trail", "pine")
+            publish_disk_replica(target, next)?
+            assert install_history(backup, target, 8, .Reserved)? == .Occupied
+            assert std.sys.Fs.read_text(target)? == next.snapshot()
+            assert std.sys.Fs.read_text(backup)? == source.snapshot()
+            std.sys.Fs.remove(target)?
+            assert install_history(backup, target, 8, .Activated)? == .Reused
+            assert !std.sys.Fs.exists(target)?
+        }
+    }
+}
+
+// An interrupted installation leaves an absent or exact target. Under
+// exclusive ownership an unused reservation may retry, but an activated
+// writer must never be recreated, even if its file disappears. A stale
+// reservation must also fail closed when a later edit remains visible.
+@derive(Copy)
+priv struct InstallRetry {}
+
+priv fn install_case(bits: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError, InvalidSnapshot, Collision, std.Malformed } {
+    let saved = sample_profile_snapshot()
+    std.sys.write_text("backup", saved)?
+    let published = bits & 1 != 0
+    // Model the two outcomes of atomic rename. The disk test injects both cuts.
+    if published {
+        let pending = Replica.new(8)
+        let _ = pending.receive(Replica.restore(saved)?)?
+        publish_disk_replica("active", pending)?
+    }
+    if std.sys.Fs.exists("active")? != published { return false }
+    if install_history("backup", "active", 8, .Reserved)? != .Ready { return false }
+    let log = read_disk_replica("active")?
+    if log.writer_id() != 8 || log.entry_count() != 1 || log.clock != 1 { return false }
+    let first = log.entries[0]
+    if first.writer != 7 || first.tick != 1 || first.document != "trail" || first.text != "oak" { return false }
+    let scenario = bits >> 1
+    if scenario == 1 || scenario == 2 {
+        log.append("trail", "pine")
+        publish_disk_replica("active", log)?
+    }
+    if scenario == 3 { std.sys.Fs.remove("active")? }
+    let state: Reservation = if scenario >= 2 { .Activated } else { .Reserved }
+    let answer = install_history("backup", "active", 8, state)?
+    if std.sys.Fs.read_text("backup")? != saved { return false }
+    if scenario == 3 { return answer == .Reused && !std.sys.Fs.exists("active")? }
+    if std.sys.Fs.read_text("active")? != log.snapshot() { return false }
+    if scenario == 0 { return answer == .Ready }
+    if scenario == 1 { return answer == .Occupied }
+    answer == .Reused
+}
+
+impl verify.Model<u64, u64> for InstallRetry {
+    fn init(_m: InstallRetry, mut out: Vec<u64>) { out.push(0) }
+    fn actions(_m: InstallRetry, _s: u64, mut out: Vec<u64>) {
+        for bit in 0..3 { out.push(bit) }
+    }
+    fn step(_m: InstallRetry, s: u64, bit: u64) -> Option<u64> { .Some(s ^ (1 << bit)) }
+    fn check(_m: InstallRetry, s: u64, mut broken: Vec<verify.FailureId>) {
+        provide { std.sys.MemFs } {
+            let ok = install_case(s) ?? false
+            if !ok { broken.push(verify.FailureId.invariant("installation", .Custom("unsafe retry"))) }
+        }
+    }
+}
+
+test "interrupted imports preserve later writes and refuse activated identities" {
+    let result = verify.spec<InstallRetry, u64, u64>(InstallRetry {}).try_explore(verify.ExploreOptions {})
+    result.verdict.assert_proved()
+    assert result.space.is_exhausted()
+    assert result.space.states_len() == 8
+    assert result.space.generated_edges() == 24
+}

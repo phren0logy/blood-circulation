@@ -54,3 +54,32 @@ Allocating that token remains an application responsibility.
 [Clone regressions](../writer_reuse_tests.blood) and the
 [bounded proof and disposable disk test](../writer_recovery_tests.blood)
 use invented histories. See [proof limits](../CLAIMS.md).
+
+## Interrupted installation
+
+Run the [installation example](../recovery_install_tests.blood) with
+`blood test recovery_install_tests.blood recovery_refusal_tests.blood --engine native`.
+It uses a full replica backup in a disposable, trusted directory. Fibril
+must use its selected journal delivery for a distinct peer so that local
+bindings stay private.
+
+The application provisions one unused writer and binds the reservation to
+one immutable backup and one dedicated destination. Serialize provisioning
+through activation. All writers must cooperate on the destination lock.
+The example receives reservation state as an input. Its caller must keep
+that state authoritative across restarts and exclude concurrent activation.
+
+- With a pending reservation, lock the destination and reject writer IDs
+  already visible in the backup. If absent, install by durable replacement.
+  A timeout can leave the new file visible before its directory is flushed.
+- Retry with the same reservation. For an exact match, flush the directory
+  again and reopen. Refuse any other bytes, including a valid later edit.
+  Blind replacement would delete that edit and allow its key to be reused.
+- Ready means the snapshot was checked. Record activation durably before
+  authoring. If activation is uncertain, stop and resolve it first. Once
+  activated, never run installation with that reservation again, even if
+  the file disappeared. A missing file alone cannot prove nonuse.
+
+The [proof](../CLAIMS.md) models atomic replacement. The disk example
+injects errors before rename and at directory flush. Neither simulates
+power loss or supplies a durable identity registry.
