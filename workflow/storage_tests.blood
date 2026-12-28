@@ -1,0 +1,156 @@
+namespace workflow
+
+test "snapshot write and read errors preserve the prior commit" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let target = circulation.Replica.new(2)
+        target.append("a", "old")
+        let before = target.snapshot()
+        storage.save_snapshot("receiver", target)?
+        target.append("b", "new")
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 2, space: 0, read_eio_at: 1 })
+        let write = try storage.save_snapshot("receiver", target)
+        assert write.err() == .Some(std.sys.io_of(std.os.EIO, "receiver"))
+        let failed_read = try {
+            let _ = reopen("receiver")?
+            false
+        } catch {
+            std.sys.IoError { kind, path } => path == "receiver" && kind == std.sys.io_of(std.os.EIO, path).kind,
+            _ => ?
+        }
+        assert failed_read
+        assert reopen("receiver")?.snapshot() == before
+        storage.save_snapshot("receiver", target)?
+        assert reopen("receiver")?.snapshot() == target.snapshot()
+    }
+}
+
+test "snapshot and ticket readers reject truncation and malformed UTF-8 without repair" {
+    provide { std.sys.MemFs } {
+        let source = circulation.Replica.new(1)
+        source.append("a", "λ")
+        let snapshot = std.bytes.of_str(source.snapshot())
+        let ticket = Ticket { sender: 1, peer: 2, serial: 1, payload: source.snapshot() }
+        let packet = std.bytes.of_str(std.json.encode(ticket))
+        let invalid: Vec<u8> = [255]
+        for bytes in [snapshot.slice(0, snapshot.len() - 1), invalid.clone()] {
+            std.sys.Fs.write("sender", bytes)?
+            let rejected = try {
+                let _ = reopen("sender")?
+                false
+            } catch {
+                Failed { .. } => true,
+                _ => ?
+            }
+            assert rejected
+            assert std.sys.Fs.read("sender")? == bytes
+        }
+        for bytes in [packet.slice(0, packet.len() - 1), move invalid] {
+            std.sys.Fs.write("delivery", bytes)?
+            let rejected = try {
+                let _ = read_ticket("delivery")?
+                false
+            } catch {
+                Failed { .. } => true,
+                _ => ?
+            }
+            assert rejected
+            assert std.sys.Fs.read("delivery")? == bytes
+        }
+    }
+}
+
+test "receipt space exhaustion preserves progress and a read error cannot reset it" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let prior = circulation.Replica.new(1)
+        prior.append("a", "old")
+        save_receipt("receipt", 2, prior)?
+        let updated = prior.clone()
+        updated.append("a", "new")
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 1, read_eio_at: 1 })
+        let write = try save_receipt("receipt", 2, updated)
+        assert write.err() == .Some(std.sys.io_of(std.os.ENOSPC, "receipt"))
+        let failed_read = try {
+            let _ = progress("receipt", 2)?
+            false
+        } catch {
+            std.sys.IoError { kind, path } => path == "receipt" && kind == std.sys.io_of(std.os.EIO, path).kind,
+            _ => ?
+        }
+        assert failed_read
+        assert progress("receipt", 2)?.snapshot() == prior.snapshot()
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+        save_receipt("receipt", 2, updated)?
+        assert progress("receipt", 2)?.snapshot() == updated.snapshot()
+    }
+}
+
+test "only an absent receipt starts empty" {
+    provide { std.sys.MemFs } {
+        let empty = circulation.Replica.new(1)
+        assert progress("receipt", 2)?.snapshot() == empty.snapshot()
+        assert !std.sys.Fs.exists("receipt")?
+        let wrong_sender = circulation.Replica.new(3)
+        let invalid: Vec<u8> = [255]
+        for bytes in [
+            move invalid,
+            std.bytes.of_str("{"),
+            std.bytes.of_str(std.json.encode(storage.Receipt { peer: 2, snapshot: "{}" })),
+            std.bytes.of_str(std.json.encode(storage.Receipt { peer: 2, snapshot: wrong_sender.snapshot() })),
+            std.bytes.of_str(std.json.encode(storage.Receipt { peer: 3, snapshot: empty.snapshot() }))
+        ] {
+            std.sys.Fs.write("receipt", bytes)?
+            let rejected = try {
+                let _ = progress("receipt", 2)?
+                false
+            } catch {
+                Failed { .. } => true,
+                _ => ?
+            }
+            assert rejected
+            assert std.sys.Fs.read("receipt")? == bytes
+        }
+    }
+}
+
+// This models receiver-first replacement, one SimFs edge per file.
+// The overlap process drill checks the worker's actual commit and ACK order.
+priv layer ReceiptCuts: std.sim.CutSweepTarget needs { std.sys.Fs } {
+    fn setup() fails { std.sys.IoError } {
+        storage.save_snapshot("receiver", circulation.Replica.new(2))?
+        save_receipt("receipt", 2, circulation.Replica.new(1))?
+    }
+
+    fn run() fails { std.sys.IoError } {
+        let source = circulation.Replica.new(1)
+        source.append("a", "new")
+        let record = Record { writer: 1, tick: 1, document: "a", text: "new" }
+        std.sys.write_text("receiver", ledger(2, 1, [move record]))?
+        save_receipt("receipt", 2, source)?
+    }
+
+    fn verify() -> bool fails { std.sys.IoError } {
+        if !std.sys.Fs.exists("receipt")? { return false }
+        let receiver = reopen("receiver") ?? { return false }
+        let saved = progress("receipt", 2) ?? { return false }
+        let old = circulation.Replica.new(1)
+        let new = old.clone()
+        new.append("a", "new")
+        let record = Record { writer: 1, tick: 1, document: "a", text: "new" }
+        if receiver.snapshot() == circulation.Replica.new(2).snapshot() {
+            return saved.snapshot() == old.snapshot()
+        }
+        receiver.snapshot() == ledger(2, 1, [move record]) &&
+            (saved.snapshot() == old.snapshot() || saved.snapshot() == new.snapshot())
+    }
+}
+
+test "simulated cuts in a receiver-first write sequence preserve receipt safety" {
+    provide { std.sim.SimDisk, std.sys.SimFs, ReceiptCuts } {
+        let sweep = std.sim.sim_fs_cut_sweep()?
+        assert sweep.baseline_ok
+        assert sweep.edges == 2
+        // Blood 0.0.26 runs 16 seeds at completion and on each side of both writes.
+        assert sweep.checks == 80
+        assert sweep.passed
+    }
+}

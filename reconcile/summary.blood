@@ -1,0 +1,41 @@
+namespace reconcile
+
+// The packet and reply bind the range to the route and a fresh query id.
+// A mismatch is only a request for subdivision.
+@derive(std.Json)
+pub struct Summary {
+    priv op: str
+    priv sender: u64
+    priv peer: u64
+    priv id: u64
+    priv span: circulation.Span
+}
+
+pub fn Summary.new(source: circulation.Replica, peer: u64, id: u64, window: Window) -> Summary fails { NotFound } {
+    let span = source.span(window.start, window.end) ?? { fail NotFound {} }
+    if id == 0 || span.count < 2 { fail NotFound {} }
+    Summary { op: "range", sender: source.writer_id(), peer, id, span: move span }
+}
+
+pub fn Summary.request(s: Summary) -> str {
+    std.json.encode(s)
+}
+
+priv fn reply(s: Summary, equal: bool) -> str {
+    let answer = s.clone()
+    answer.op = if equal { "equal" } else { "split" }
+    std.json.encode(answer)
+}
+
+pub fn Summary.result(s: Summary, data: str) -> Option<bool> {
+    if data == reply(s, true) { return .Some(true) }
+    if data == reply(s, false) { return .Some(false) }
+    .None
+}
+
+pub fn respond(data: str, sender: u64, target: circulation.Replica) -> Option<str> {
+    let s = std.json.decode<Summary>(data) ?? { return .None }
+    if s.op != "range" || s.id == 0 || s.sender != sender || s.peer != target.writer_id() ||
+        s.span.count < 2 || s.request() != data { return .None }
+    .Some(reply(s, target.matches_span(s.span)))
+}

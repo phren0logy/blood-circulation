@@ -1,0 +1,244 @@
+namespace workflow
+
+priv fn protocol_records() -> Vec<Record> {
+    [
+        Record { writer: 1, tick: 1, document: "a", text: "first" },
+        Record { writer: 1, tick: 2, document: "b", text: "λ \"second\"" },
+        Record { writer: 1, tick: 3, document: "a", text: "last" }
+    ]
+}
+
+// Entries from (exclusive) to (inclusive) by tick, as a frozen delivery.
+priv fn protocol_ticket(serial: u64, from: u64, to: u64) -> Ticket {
+    Ticket { sender: 1, peer: 2, serial, payload: ledger(1, to, protocol_records().slice(from, to)) }
+}
+
+priv fn decode_refused(data: str, kind: str) -> bool {
+    try {
+        let _ = decode_message(data, kind)?
+        false
+    } catch {
+        Failed { .. } => true
+    }
+}
+
+priv fn commit_refused(data: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError, circulation.Collision } {
+    try {
+        let _ = commit_message(data)?
+        false
+    } catch {
+        Failed { .. } => true,
+        _ => ?
+    }
+}
+
+priv fn ack_refused(ticket: Ticket, data: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError, circulation.InvalidLimit, circulation.Collision } {
+    try {
+        record_ack(ticket, data)?
+        false
+    } catch {
+        Failed { .. } => true,
+        WrongAck { .. } => true,
+        _ => ?
+    }
+}
+
+priv fn invalid_messages(kind: str) -> Vec<str> {
+    let valid = protocol_ticket(1, 0, 2)
+    let sender = valid.clone()
+    sender.sender = 3
+    let peer = valid.clone()
+    peer.peer = 3
+    let serial = valid.clone()
+    serial.serial = 0
+    let messages: Vec<str> = [
+        "",
+        "{",
+        "{}",
+        std.json.encode(valid),
+        encode_message(if kind == "ack" { "delivery" } else { "ack" }, valid),
+        encode_message("other", valid),
+        encode_message(kind, sender),
+        encode_message(kind, peer),
+        encode_message(kind, serial),
+        "${encode_message(kind, valid)}x"
+    ]
+    let records = protocol_records()
+    for payload in [
+        "",
+        "{}",
+        ledger(1, 0, []),
+        ledger(1, 3, records),
+        ledger(2, 2, records.slice(0, 2)),
+        ledger(1, 3, records.slice(0, 2)),
+        " ${valid.payload}"
+    ] {
+        messages.push(encode_message(kind, Ticket { sender: 1, peer: 2, serial: 1, payload: payload.clone() }))
+    }
+    messages
+}
+
+test "protocol messages round trip and reject invalid kinds routes and payloads" {
+    for ticket in [protocol_ticket(1, 0, 1), protocol_ticket(std.u64.MAX, 1, 3)] {
+        for kind in ["delivery", "ack"] {
+            let data = encode_message(kind, ticket)
+            assert std.json.decode<Message>(data)? == (Message { kind: kind.clone(), ticket: ticket.clone() })
+            assert decode_message(data, kind)?.ticket == ticket
+        }
+        assert decode_refused(encode_message("other", ticket), "other")
+    }
+    for kind in ["delivery", "ack"] {
+        for data in invalid_messages(kind) { assert decode_refused(data, kind) }
+    }
+}
+
+test "protocol receiver commits and replays with only its own file" {
+    provide { std.sys.MemFs } {
+        let records = protocol_records()
+        let first = protocol_ticket(1, 0, 2)
+        let tail = protocol_ticket(2, 2, 3)
+        std.sys.write_text("receiver", ledger(2, 0, []))?
+        assert commit_message(encode_message("delivery", tail))? == encode_message("ack", tail)
+        assert std.sys.Fs.read_text("receiver")? == ledger(2, 3, records.slice(2, 3))
+        for _ in 0..2 {
+            assert commit_message(encode_message("delivery", first))? == encode_message("ack", first)
+            assert std.sys.Fs.read_text("receiver")? == ledger(2, 3, records)
+        }
+        assert [entry.name.clone() for entry in std.sys.Fs.list(".")?] == ["receiver"]
+    }
+}
+
+test "protocol sender records reordered and replayed acknowledgements with only its own files" {
+    provide { std.sys.MemFs } {
+        let records = protocol_records()
+        let first = protocol_ticket(1, 0, 2)
+        let tail = protocol_ticket(2, 2, 3)
+        let source = ledger(1, 3, records)
+        std.sys.write_text("sender", source)?
+        record_ack(tail, encode_message("ack", tail))?
+        assert progress("receipt", 2)?.snapshot() == ledger(1, 3, records.slice(2, 3))
+        for ticket in [first.clone(), first.clone(), tail.clone()] {
+            record_ack(ticket, encode_message("ack", ticket))?
+            assert progress("receipt", 2)?.snapshot() == source
+        }
+        assert std.sys.Fs.read_text("sender")? == source
+        let names = [entry.name.clone() for entry in std.sys.Fs.list(".")?]
+        names.sort()
+        assert names == ["receipt", "sender"]
+    }
+}
+
+test "protocol receiver refuses invalid deliveries and identities without writing" {
+    provide { std.sys.MemFs } {
+        // Message validation comes first, so no receiver file is needed or created.
+        for data in invalid_messages("delivery") { assert commit_refused(data)? }
+        assert std.sys.Fs.list(".")?.is_empty()
+        let delivery = encode_message("delivery", protocol_ticket(1, 0, 2))
+        for state in ["{}", ledger(1, 0, []), ledger(3, 0, [])] {
+            std.sys.write_text("receiver", state)?
+            assert commit_refused(delivery)?
+            assert std.sys.Fs.read_text("receiver")? == state
+        }
+        let conflict = ledger(2, 1, [Record { writer: 1, tick: 1, document: "a", text: "different" }])
+        std.sys.write_text("receiver", conflict)?
+        let collided = try {
+            let _ = commit_message(delivery)?
+            false
+        } catch {
+            circulation.Collision { writer, tick } => writer == 1 && tick == 1,
+            _ => ?
+        }
+        assert collided
+        assert std.sys.Fs.read_text("receiver")? == conflict
+    }
+}
+
+test "protocol sender refuses invalid and mismatched acknowledgements without writing" {
+    provide { std.sys.MemFs } {
+        let records = protocol_records()
+        let ticket = protocol_ticket(1, 0, 2)
+        for data in invalid_messages("ack") { assert ack_refused(ticket, data)? }
+        assert std.sys.Fs.list(".")?.is_empty()
+        std.sys.write_text("sender", ledger(1, 3, records))?
+        let mismatched = [protocol_ticket(2, 0, 2), protocol_ticket(1, 0, 1), protocol_ticket(1, 1, 3)]
+        for ack in mismatched { assert ack_refused(ticket, encode_message("ack", ack))? }
+        assert !std.sys.Fs.exists("receipt")?
+
+        record_ack(ticket, encode_message("ack", ticket))?
+        let saved = std.sys.Fs.read("receipt")?
+        for ack in mismatched { assert ack_refused(ticket, encode_message("ack", ack))? }
+        assert std.sys.Fs.read("receipt")? == saved
+    }
+}
+
+test "protocol sender checks current membership and receipt before writing" {
+    provide { std.sys.MemFs } {
+        let records = protocol_records()
+        let ticket = protocol_ticket(1, 0, 2)
+        let ack = encode_message("ack", ticket)
+        // Neither missing entries, a foreign sender nor invalid bytes may start a receipt.
+        for source in [ledger(1, 1, records.slice(0, 1)), ledger(2, 3, records), "{}"] {
+            std.sys.write_text("sender", source)?
+            assert ack_refused(ticket, ack)?
+            assert !std.sys.Fs.exists("receipt")?
+        }
+        let changed = ledger(1, 1, [Record { writer: 1, tick: 1, document: "a", text: "different" }])
+        std.sys.write_text("sender", changed)?
+        let collided = try {
+            record_ack(ticket, ack)?
+            false
+        } catch {
+            circulation.Collision { writer, tick } => writer == 1 && tick == 1,
+            _ => ?
+        }
+        assert collided
+        assert !std.sys.Fs.exists("receipt")?
+
+        // The last receipt is well formed but claims an entry the sender lacks.
+        std.sys.write_text("sender", ledger(1, 2, records.slice(0, 2)))?
+        for receipt in [
+            "{",
+            std.json.encode(storage.Receipt { peer: 3, snapshot: ledger(1, 0, []) }),
+            std.json.encode(storage.Receipt { peer: 2, snapshot: ledger(1, 3, records) })
+        ] {
+            std.sys.write_text("receipt", receipt)?
+            assert ack_refused(ticket, ack)?
+            assert std.sys.Fs.read_text("receipt")? == receipt
+        }
+    }
+}
+
+test "protocol write failures preserve state and return no acknowledgement" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let records = protocol_records()
+        let ticket = protocol_ticket(1, 0, 2)
+        let delivery = encode_message("delivery", ticket)
+        let ack = encode_message("ack", ticket)
+        let empty = ledger(2, 0, [])
+        std.sys.write_text("receiver", empty)?
+        std.sys.write_text("sender", ledger(1, 3, records))?
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 1 })
+        let committed = try {
+            let _ = commit_message(delivery)?
+            true
+        } catch {
+            std.sys.IoError { path, .. } => path != "receiver",
+            _ => ?
+        }
+        assert !committed
+        let recorded = try {
+            record_ack(ticket, ack)?
+            true
+        } catch {
+            std.sys.IoError { path, .. } => path != "receipt",
+            _ => ?
+        }
+        assert !recorded
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+        assert std.sys.Fs.read_text("receiver")? == empty
+        assert !std.sys.Fs.exists("receipt")?
+        assert commit_message(delivery)? == ack
+        record_ack(ticket, ack)?
+        assert progress("receipt", 2)?.snapshot() == ticket.payload
+    }
+}

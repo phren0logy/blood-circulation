@@ -1,0 +1,11 @@
+namespace storage
+
+// All cooperating writers in a directory use the same logical state path.
+// The sibling sentinel survives replacement of every data file. Never unlink
+// it. Keep the linear handle until the whole read/modify/write has finished.
+pub fn acquire(path: str) -> std.sys.Fs.Lock needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(owner) = std.sys.Fs.try_lock_path(path)? else {
+        fail std.sys.IoError { kind: .WouldBlock, path: path.clone() }
+    }
+    move owner
+}

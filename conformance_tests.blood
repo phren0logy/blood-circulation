@@ -15,10 +15,10 @@ priv struct Pair {
     right: Side = Side {}
 }
 
-@derive(Copy, Show)
+@derive(Copy, Eq, Show)
 priv enum Step { Write, Send, Drop, Deliver }
 
-@derive(Copy, Show)
+@derive(Copy, Eq, Show)
 priv struct Action { left: bool, step: Step }
 
 @derive(Copy)
@@ -83,6 +83,40 @@ impl verify.Model<Pair, Action> for Protocol {
     }
 }
 
+// Each side eventually authors its edit and sends whenever continuously
+// enabled. A drop interrupts delivery eligibility. A repeatedly offered
+// delivery must eventually succeed, even if never continuously enabled.
+@derive(Copy)
+priv enum Progress { Settled }
+
+impl verify.Temporal<Pair, Action, Progress, Action> for Protocol {
+    fn holds(_m: Protocol, _pred: Progress, p: Pair) -> bool {
+        p.left.own > 0 && p.right.own > 0 &&
+            p.left.own == p.right.seen && p.right.own == p.left.seen &&
+            p.left.pending == 0 && p.right.pending == 0
+    }
+    fn law(_m: Protocol, a: Action) -> Option<Action> {
+        if a.step == .Drop { return .None }
+        .Some(a)
+    }
+    fn law_bit(_m: Protocol, a: Action) -> u8 {
+        let offset: u8 = if a.left { 0 } else { 4 }
+        offset + match a.step { .Write => 0, .Send => 1, .Deliver => 2, .Drop => 3 }
+    }
+}
+
+priv fn delivery_fairness(strong: bool) -> Vec<verify.Fairness<Action>> {
+    let fair: Vec<verify.Fairness<Action>> = []
+    for left in [true, false] {
+        fair.push(.Weak { law: Action { left, step: .Write } })
+        fair.push(.Weak { law: Action { left, step: .Send } })
+        let law = Action { left, step: .Deliver }
+        if strong { fair.push(.Strong { law }) }
+        else { fair.push(.Weak { law }) }
+    }
+    fair
+}
+
 priv struct Endpoint {
     node: Replica
     outbound: Vec<Batch> = []
@@ -132,10 +166,22 @@ impl verify.Sut<Pair, Action> for Link {
 
 test "two writers conform on every reachable transition" {
     let spec = verify.spec<Protocol, Pair, Action>(Protocol {})
-    let graph = spec.explore(verify.ExploreOptions { max_states: .Some(128) })
+    let result = spec.try_explore(verify.ExploreOptions { max_states: .Some(128) })
+    result.verdict.assert_proved()
+    let graph = result.space
     assert graph.is_exhausted()
     assert graph.states_len() == 22
     assert graph.generated_edges() == 38
     let link = Link {}
-    spec.conform(graph, mut link, verify.ConformOptions {})
+    spec.try_conform(graph, mut link, verify.ConformOptions {}).assert_proved()
+    let props: Vec<verify.Property<Progress>> = [.EventuallyAlways { pred: .Settled }]
+    spec.try_liveness_of(graph, props, delivery_fairness(true), verify.LivenessOptions {}).assert_proved()
+
+    // With only weak delivery fairness, a send/drop cycle can starve a peer.
+    let weak = spec.try_liveness_of(graph, props, delivery_fairness(false), verify.LivenessOptions {})
+    let .Violated { id, witness, .. } = weak else { assert false; return }
+    assert id.kind == verify.FailureKind.Liveness
+    let .Lasso { cycle, .. } = witness else { assert false; return }
+    assert !cycle.is_empty()
+    for a in cycle { assert a.step == .Send || a.step == .Drop }
 }

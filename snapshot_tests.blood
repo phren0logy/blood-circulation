@@ -1,0 +1,14 @@
+namespace circulation
+
+test "snapshot requires identity and a clock matching the ordered log" {
+    assert (try Replica.restore(r"{}")).is_err()
+    assert (try Replica.restore("{\"clock\":0,\"entries\":[]}")).is_err()
+    let original = Replica.new(7)
+    original.append("a", "line\nλ")
+    original.append("b", "line\nλ")
+    let data = original.snapshot()
+    let restored = Replica.restore(data)?
+    assert restored.snapshot() == data
+    assert (try Replica.restore(data.replace("\"clock\":2", "\"clock\":1"))).is_err()
+    assert (try Replica.restore(data.replace("\"tick\":2", "\"tick\":1"))).is_err()
+}

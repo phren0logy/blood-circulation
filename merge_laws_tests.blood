@@ -1,0 +1,127 @@
+namespace circulation
+
+// Every subset of a fixed, canonical history. Mask 4 omits writer 1's
+// earlier tick. Equal text at distinct keys must survive the union.
+priv fn subset(id: u64, mask: u64) -> Replica {
+    let r = Replica.new(id)
+    if mask % 2 == 1 {
+        r.entries.push(Entry { writer: 1, tick: 1, document: "a", text: "repeat" })
+        r.clock = 1
+    }
+    if mask / 2 % 2 == 1 {
+        r.entries.push(Entry { writer: 2, tick: 1, document: "b", text: "other" })
+        r.clock = 1
+    }
+    if mask >= 4 {
+        r.entries.push(Entry { writer: 1, tick: 2, document: "a", text: "repeat" })
+        r.clock = 2
+    }
+    r
+}
+
+priv fn same_log(a: Replica, b: Replica) -> bool {
+    a.clock == b.clock && inspect(a.entries) == inspect(b.entries)
+}
+
+priv fn extends_log(a: Replica, b: Replica) -> bool {
+    if a.clock < b.clock { return false }
+    let records = inspect(a.entries)
+    for record in inspect(b.entries) {
+        if !records.contains(record) { return false }
+    }
+    true
+}
+
+@derive(Copy)
+priv struct MergeLaws { mutant: bool = false, repeat_outer: bool = false }
+
+// Cancelling unequal singletons preserves commutativity and idempotence.
+// Any commutative operation also passes (a*b)*a == a*(b*a).
+priv fn join_logs(m: MergeLaws, a: Replica, b: Replica) -> Replica fails { Collision } {
+    if m.mutant && a.entry_count() == 1 && b.entry_count() == 1 && !same_log(a, b) {
+        return Replica.new(a.id)
+    }
+    let result = a.clone()
+    let _ = result.receive(b)?
+    result
+}
+
+priv fn check_logs(m: MergeLaws, code: u64, mut broken: Vec<verify.FailureId>) fails { Collision } {
+    let x = code % 8
+    let y = code / 8 % 8
+    let z = if m.repeat_outer { x } else { code / 64 }
+    let a = subset(10, x)
+    let b = subset(11, y)
+    let c = subset(12, z)
+    let ab = join_logs(m, a, b)?
+    if !same_log(ab, join_logs(m, b, a)?) {
+        broken.push(verify.FailureId.invariant("merge", .Custom("commutativity")))
+    }
+    if !same_log(a, join_logs(m, a, a)?) {
+        broken.push(verify.FailureId.invariant("merge", .Custom("idempotence")))
+    }
+    if !same_log(join_logs(m, ab, c)?, join_logs(m, a, join_logs(m, b, c)?)?) {
+        broken.push(verify.FailureId.invariant("merge", .Custom("associativity")))
+    }
+    // Isolate the algebraic control from the stronger union oracle.
+    if !m.mutant {
+        if !same_log(ab, subset(10, x | y)) {
+            broken.push(verify.FailureId.invariant("merge", .Custom("exact union")))
+        }
+        if !extends_log(ab, a) || !extends_log(ab, b) {
+            broken.push(verify.FailureId.invariant("merge", .Custom("monotonicity")))
+        }
+    }
+}
+
+// One root, then one action per base-eight tuple. The action is also
+// the counterexample code, including when all three operands are empty.
+impl verify.Model<u64, u64> for MergeLaws {
+    fn init(_m: MergeLaws, mut out: Vec<u64>) { out.push(0) }
+    fn actions(m: MergeLaws, s: u64, mut out: Vec<u64>) {
+        if s != 0 { return }
+        let count: u64 = if m.repeat_outer { 64 } else { 512 }
+        for code in 0..count { out.push(code) }
+    }
+    fn step(m: MergeLaws, s: u64, code: u64) -> Option<u64> {
+        if s != 0 || code >= 512 || (m.repeat_outer && code >= 64) { return .None }
+        .Some(code + 1)
+    }
+    fn check(m: MergeLaws, s: u64, mut broken: Vec<verify.FailureId>) {
+        if s == 0 { return }
+        check_logs(m, s - 1, mut broken) catch {
+            Collision { .. } => broken.push(verify.FailureId.invariant("merge", .Custom("unexpected collision")))
+        }
+    }
+}
+
+test "merge laws exhaust all independent triples" {
+    let result = verify.spec<MergeLaws, u64, u64>(MergeLaws {}).try_explore(verify.ExploreOptions {})
+    result.verdict.assert_proved()
+    assert result.space.is_exhausted()
+    assert result.space.states_len() == 513
+    assert result.space.generated_edges() == 512
+}
+
+test "merge laws need an independent third operand" {
+    let weak = verify.spec<MergeLaws, u64, u64>(MergeLaws { mutant: true, repeat_outer: true })
+    let graph = weak.explore(verify.ExploreOptions {})
+    assert graph.is_exhausted()
+    assert graph.states_len() == 65
+    assert graph.generated_edges() == 64
+    let strong = verify.spec<MergeLaws, u64, u64>(MergeLaws { mutant: true })
+    let result = strong.try_explore(verify.ExploreOptions {})
+    let .Violated { id, witness, .. } = result.verdict else {
+        assert false
+        return
+    }
+    assert id.op == "merge"
+    assert id.kind == verify.FailureKind.Custom("associativity")
+    let .Trace { steps, .. } = witness else {
+        assert false
+        return
+    }
+    assert steps.len() == 1
+    assert steps[0] < 512
+    assert steps[0] % 8 != steps[0] / 64
+}

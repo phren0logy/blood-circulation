@@ -1,12 +1,45 @@
+At the start of every task in this repository, load the Blood skill before
+planning, reviewing or editing. This applies to subagents too. Read the
+`toolchain` version from `workspace.blood` and open
+`~/.blood/toolchains/v<version>/share/skill/SKILL.md`. A skill listing alone
+does not load its instructions. Also consult `~/.codex/skills/blood/SKILL.md`
+for upstream changes when available. Prefer the pinned compiler's skill and
+`blood guide` if they differ.
+
+Before implementing a feature or helper, check the pinned standard library
+with `blood guide std`, `blood map --sig` and `blood show --docs`. Check
+`blood guide packages` for existing Blood packages too. Prefer provided
+tools wherever possible. Follow [the upgrade checklist](docs/upgrading.md)
+after each compiler release we adopt and look for local implementations
+the new release can replace. The installed Codex and Claude skills may
+follow the machine default. Verify the workspace pin independently.
+
 This Blood workspace contains the Circulation library, demo and verification workflow.
 Run `blood guide` for syntax/laws, `blood guide std` for typed stdlib signatures, and `blood guide list` for all topics.
 Run `blood check` and `blood test --skip-tag desktop` after edits.
 
-Read the Blood skill for the pinned compiler before editing Blood code.
-Use ~/.blood/toolchains/v<version>/share/skill/SKILL.md with the version from workspace.blood.
-Also consult ~/.codex/skills/blood/SKILL.md for upstream changes. Prefer the installed compiler’s guide if they differ.
 The upstream skill at https://github.com/anomalyco/blood/tree/HEAD/skills/blood may change between releases.
 Run `blood run workflow.main -- verify` before finishing. It includes lint, uncached tests and the CLI build. Use disposable data. Start fresh after model changes. Do not add schema migration or compatibility code.
+
+## Proof requirements
+
+- For every new or changed replication, delivery, reconciliation or
+  persistence guarantee, add or extend an executable proof using Blood’s
+  pinned `verify` test package. State the invariant and its assumptions
+  before choosing the model bounds.
+- Exercise the actual implementation in the proof or check it against an
+  independent model with `Spec.conform`. For host I/O, prove the modeled
+  transitions and keep fault-injection and restart drills for real effects.
+- Require a `Proved` verdict with `assert_proved()` and check exhaustion
+  for finite explorations. Assert expected state and edge counts when
+  known. Review changes to these counts. A cutoff, inconclusive verdict
+  or sampled run cannot satisfy a proof requirement.
+- Update [CLAIMS.md](CLAIMS.md) with the invariant, bounds, assumptions,
+  test link and remaining gaps. Keep proofs in the uncached
+  `blood run workflow.main -- verify` workflow. Report any missing or
+  failed proof as an open requirement.
+
+## Implementation
 
 Use Blood exclusively for implementation, dependencies, tests, test data
 generators, process drills, tooling and automation in this repository. Always

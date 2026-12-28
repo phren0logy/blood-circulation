@@ -1,0 +1,26 @@
+namespace workflow
+
+priv fn storage_failure(path: str, error: storage.Error) -> Failed {
+    let reason = match error {
+        .InvalidUtf8 => "invalid UTF-8 in $path",
+        .InvalidSnapshot => "invalid snapshot in $path",
+        .InvalidReceipt => "invalid receipt in $path",
+        .InvalidReceiptSnapshot => "invalid receipt snapshot in $path",
+        .WrongEndpoints => "wrong receipt endpoints in $path"
+    }
+    Failed { reason }
+}
+
+priv fn save_receipt(path: str, peer: u64, receipt: circulation.Replica) needs { std.sys.Fs } fails { std.sys.IoError } {
+    storage.save_receipt(path, peer, receipt)?
+}
+
+// All process fixtures have one sender, writer 1. Only an absent receipt
+// starts empty. A malformed or misplaced file must remain observable.
+priv fn progress(path: str, peer: u64) -> circulation.Replica needs { std.sys.Fs } fails { Failed, std.sys.IoError } {
+    storage.load_receipt(path, 1, peer) catch {
+        std.sys.IoError { kind: .NotFound, .. } => { return circulation.Replica.new(1) },
+        std.sys.IoError { kind, path: file } => { fail std.sys.IoError { kind, path: file } },
+        e => { fail storage_failure(path, e) }
+    }
+}

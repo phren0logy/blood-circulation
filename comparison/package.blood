@@ -1,0 +1,15 @@
+Package {
+    name: "comparison"
+    caps: []
+    test_deps: [
+        Dep { name: "circulation" }
+        Dep {
+            name: "fibrine.core"
+            source: .Git {
+                url: "https://github.com/elcoosp/fibrine.git"
+                rev: "66e3eeabaa8fa407a6ba36e83f3ea1d67df6c53f"
+                path: "fibrine.core"
+            }
+        }
+    ]
+}

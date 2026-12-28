@@ -1,0 +1,280 @@
+namespace storage
+
+// Two writers each add one to a durable counter. A writer takes the exclusive
+// lock, rereads the counter, commits seen + 1, then releases. Each may crash
+// once while holding the lock before its commit, then it retries.
+//
+// Safety: at most one writer holds the lock, a pending read is never stale and
+// the counter equals the number of commits.
+// Liveness: under weak fairness for each writer, both finish and the lock ends
+// free. Crashes and failed attempts carry no fairness.
+//
+// Assumptions: a crash frees the lock, a commit is one atomic replacement and
+// no writer crashes between its commit and its release.
+@derive(Copy, Eq, Hash, Show)
+priv enum Phase { Waiting, Locked, Ready, Committed, Done }
+
+@derive(Copy, Eq, Hash)
+priv struct Writer { phase: Phase = .Waiting, seen: u64 = 0, crashed: bool = false }
+
+@derive(Copy, Eq, Hash)
+priv struct Contest {
+    first: Writer = Writer {}
+    second: Writer = Writer {}
+    owner: u64 = 0
+    counter: u64 = 0
+}
+
+@derive(Copy, Eq, Show)
+priv enum Move { Acquire, Contend, Read, Commit, Release, Crash }
+
+@derive(Copy, Show)
+priv struct Turn { writer: u64, move_: Move }
+
+@derive(Copy, Eq)
+priv enum Defect { None, StuckOwner, IgnoresLock, SkipsReread }
+
+@derive(Copy)
+priv struct Ownership { defect: Defect = .None }
+
+@derive(Copy)
+priv enum Goal { Settled }
+
+@derive(Copy, Eq)
+priv enum Progress { First, Second }
+
+priv fn Contest.writer(s: Contest, id: u64) -> Writer { if id == 1 { s.first } else { s.second } }
+
+priv fn Contest.with_writer(s: Contest, id: u64, w: Writer) -> Contest {
+    let next = s
+    if id == 1 { next.first = w } else { next.second = w }
+    next
+}
+
+priv fn Writer.holds_lock(w: Writer) -> bool {
+    match w.phase { .Locked | .Ready | .Committed => true, .Waiting | .Done => false }
+}
+
+priv fn Writer.has_committed(w: Writer) -> bool { w.phase == .Committed || w.phase == .Done }
+
+impl verify.Named<Turn> for Ownership {
+    fn action_name(_m: Ownership, a: Turn) -> str { "$a" }
+}
+
+impl verify.Model<Contest, Turn> for Ownership {
+    fn init(_m: Ownership, mut out: Vec<Contest>) { out.push(Contest {}) }
+
+    fn actions(m: Ownership, s: Contest, mut out: Vec<Turn>) {
+        for writer in 1..=2 {
+            for move_ in [Move.Acquire, Move.Contend, Move.Read, Move.Commit, Move.Release, Move.Crash] {
+                let turn = Turn { writer, move_ }
+                if verify.Model.step(m, s, turn) is .Some(_) { out.push(turn) }
+            }
+        }
+    }
+
+    fn step(m: Ownership, s: Contest, a: Turn) -> Option<Contest> {
+        let w = s.writer(a.writer)
+        let next = s
+        if m.defect == .StuckOwner && a.writer == 1 && w.holds_lock() { return .None }
+        match a.move_ {
+            .Acquire => {
+                if w.phase != .Waiting || (s.owner != 0 && m.defect != .IgnoresLock) { return .None }
+                // The defect trusts the counter value it knew before locking.
+                w.phase = if m.defect == .SkipsReread { .Ready } else { .Locked }
+                next.owner = a.writer
+            },
+            .Contend => {
+                if w.phase != .Waiting || s.owner == 0 { return .None }
+            },
+            .Read => {
+                if w.phase != .Locked { return .None }
+                w.phase = .Ready
+                w.seen = s.counter
+            },
+            .Commit => {
+                if w.phase != .Ready { return .None }
+                next.counter = w.seen + 1
+                w.phase = .Committed
+                w.seen = 0
+            },
+            .Release => {
+                if w.phase != .Committed { return .None }
+                w.phase = .Done
+                next.owner = 0
+            },
+            .Crash => {
+                if w.crashed || (w.phase != .Locked && w.phase != .Ready) { return .None }
+                w = Writer { crashed: true }
+                next.owner = 0
+            },
+        }
+        .Some(next.with_writer(a.writer, w))
+    }
+
+    fn check(_m: Ownership, s: Contest, mut broken: Vec<verify.FailureId>) {
+        if s.first.holds_lock() && s.second.holds_lock() {
+            broken.push(verify.FailureId.invariant("ownership", .Custom("two owners")))
+        }
+        let holder: u64 = if s.first.holds_lock() { 1 } else if s.second.holds_lock() { 2 } else { 0 }
+        if s.owner != holder {
+            broken.push(verify.FailureId.invariant("ownership", .Custom("owner mismatch")))
+        }
+        let commits: u64 = 0
+        for w in [s.first, s.second] {
+            if w.has_committed() { commits += 1 }
+            if w.phase == .Ready && w.seen != s.counter {
+                broken.push(verify.FailureId.invariant("ownership", .Custom("stale read")))
+            }
+        }
+        if s.counter != commits {
+            broken.push(verify.FailureId.invariant("ownership", .Custom("lost update")))
+        }
+    }
+}
+
+impl verify.Temporal<Contest, Turn, Goal, Progress> for Ownership {
+    fn holds(_m: Ownership, _p: Goal, s: Contest) -> bool {
+        s.first.phase == .Done && s.second.phase == .Done && s.owner == 0 && s.counter == 2
+    }
+    fn law(_m: Ownership, a: Turn) -> Option<Progress> {
+        match a.move_ {
+            .Contend | .Crash => .None,
+            .Acquire | .Read | .Commit | .Release => .Some(if a.writer == 1 { .First } else { .Second }),
+        }
+    }
+    fn law_bit(_m: Ownership, law: Progress) -> u8 { match law { .First => 0, .Second => 1 } }
+    fn properties(_m: Ownership, mut props: Vec<verify.Property<Goal>>, mut fair: Vec<verify.Fairness<Progress>>) {
+        props.push(.EventuallyAlways { pred: .Settled })
+        fair.push(.Weak { law: .First })
+        fair.push(.Weak { law: .Second })
+    }
+}
+
+// Each edge rebuilds the state on a fresh filesystem. The lock is retaken with
+// `acquire`, the counter is a real file, and ownership is read back by probing.
+@derive(Copy)
+priv struct Contenders { state: Contest = Contest {} }
+
+priv fn read_counter() -> u64 needs { std.sys.Fs } fails { verify.Refused } {
+    let text = std.sys.Fs.read_text("counter") ?? { fail verify.Refused {} }
+    std.num.parse_u64(text) ?? { fail verify.Refused {} }
+}
+
+priv fn write_counter(value: u64) needs { std.sys.Fs } fails { verify.Refused } {
+    std.sys.write_text("counter", "$value") ?? { fail verify.Refused {} }
+}
+
+// Only `.WouldBlock` counts as contention. Any other failure is refused.
+priv fn is_locked() -> bool needs { std.sys.Fs } fails { verify.Refused } {
+    match try acquire("counter") {
+        .Ok(lock) => {
+            lock.release()
+            false
+        },
+        .Err(e) => {
+            if e.kind is .WouldBlock { true } else { fail verify.Refused {} }
+        },
+    }
+}
+
+priv fn take_turn(s: Contest, a: Turn) -> Contest needs { std.sys.Fs } fails { verify.Refused } {
+    let next = s
+    let w = s.writer(a.writer)
+    write_counter(s.counter)?
+    if a.move_ == .Acquire || a.move_ == .Contend {
+        if w.phase != .Waiting { fail verify.Refused {} }
+        if s.owner != 0 {
+            let held = acquire("counter") ?? { fail verify.Refused {} }
+            defer held.release()
+            if !is_locked()? || a.move_ != .Contend { fail verify.Refused {} }
+        } else {
+            if a.move_ != .Acquire { fail verify.Refused {} }
+            let mine = acquire("counter") ?? { fail verify.Refused {} }
+            defer mine.release()
+            w.phase = .Locked
+            next.owner = if is_locked()? { a.writer } else { 0 }
+        }
+        next.counter = read_counter()?
+        return next.with_writer(a.writer, w)
+    }
+    if s.owner != a.writer { fail verify.Refused {} }
+    let mine = acquire("counter") ?? { fail verify.Refused {} }
+    if a.move_ == .Release || a.move_ == .Crash {
+        // Closing the descriptor stands in for the kernel closing it at exit.
+        mine.release()
+        w = if a.move_ == .Crash { Writer { crashed: true } } else { Writer { phase: .Done, crashed: w.crashed } }
+        next.owner = if is_locked()? { a.writer } else { 0 }
+    } else {
+        defer mine.release()
+        if a.move_ == .Read {
+            w.seen = read_counter()?
+            w.phase = .Ready
+        } else {
+            write_counter(w.seen + 1)?
+            w.seen = 0
+            w.phase = .Committed
+        }
+        // Replacing the counter file must not free the lock.
+        next.owner = if is_locked()? { a.writer } else { 0 }
+    }
+    next.counter = read_counter()?
+    next.with_writer(a.writer, w)
+}
+
+impl verify.Sut<Contest, Turn> for Contenders {
+    fn reset(mut c: Contenders) { c.state = Contest {} }
+    fn apply(mut c: Contenders, a: Turn) fails { verify.Refused } {
+        provide { std.sys.MemFs } { c.state = take_turn(c.state, a)? }
+    }
+    fn observe(c: Contenders) -> Contest { c.state }
+}
+
+test "two competing writers never lose an update and both finish" {
+    let spec = verify.spec<Ownership, Contest, Turn>(Ownership {})
+    let result = spec.try_explore(verify.ExploreOptions { max_states: .Some(256) })
+    result.verdict.assert_proved()
+    assert result.space.is_exhausted()
+    // Per writer: 4 lock-free forms and 6 holding forms (phase by crash flag).
+    // 4 * 4 + 2 * 6 * 4 states.
+    assert result.space.states_len() == 64
+    // 16 acquire, 48 owner progress, 16 crash and 24 contended attempts.
+    assert result.space.generated_edges() == 104
+    spec.try_liveness(result.space, verify.LivenessOptions { name: "ownership" }).assert_proved()
+    let contenders = Contenders {}
+    spec.try_conform(result.space, mut contenders, verify.ConformOptions {}).assert_proved()
+}
+
+test "an owner that never releases starves the other writer" {
+    let spec = verify.spec<Ownership, Contest, Turn>(Ownership { defect: .StuckOwner })
+    let result = spec.try_explore(verify.ExploreOptions { max_states: .Some(256) })
+    // Safety still holds, so only the liveness check can catch this owner.
+    result.verdict.assert_proved()
+    assert result.space.is_exhausted()
+    let proof = spec.try_liveness(result.space, verify.LivenessOptions { name: "ownership" })
+    verify.breaks("stuck owner", proof, verify.BreakOptions { kind: .Some(.Liveness) }).assert_caught()
+}
+
+test "liveness needs fairness" {
+    let spec = verify.spec<Ownership, Contest, Turn>(Ownership {})
+    let result = spec.try_explore(verify.ExploreOptions { max_states: .Some(256) })
+    result.verdict.assert_proved()
+    assert result.space.is_exhausted()
+    let proof = spec.try_liveness_of(result.space, [verify.Property<Goal>.EventuallyAlways { pred: .Settled }], [],
+        verify.LivenessOptions { name: "ownership" })
+    verify.breaks("no fairness", proof, verify.BreakOptions { kind: .Some(.Liveness) }).assert_caught()
+}
+
+priv fn safety_proof(defect: Defect) -> verify.Proof<Turn> {
+    verify.spec<Ownership, Contest, Turn>(Ownership { defect })
+        .try_explore(verify.ExploreOptions { max_states: .Some(1024) }).verdict
+}
+
+test "ignoring the lock or skipping the reread breaks safety" {
+    verify.assert_all_break([
+        verify.breaks("ignores lock", safety_proof(.IgnoresLock),
+            verify.BreakOptions { kind: .Some(.Custom("two owners")) }),
+        verify.breaks("skips reread", safety_proof(.SkipsReread),
+            verify.BreakOptions { kind: .Some(.Custom("stale read")) }),
+    ])
+}

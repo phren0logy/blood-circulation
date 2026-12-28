@@ -1,0 +1,76 @@
+# Correctness claims
+
+Run `blood run workflow.main -- verify` from the workspace root with Blood
+0.0.26. To run just the in-workspace proofs, use
+`blood test merge_laws_tests.blood conformance_tests.blood reconcile/split_proof_tests.blood storage/ownership_proof_tests.blood storage/recovery_proof_tests.blood workflow/ack_proof_tests.blood workflow/recovery_model_tests.blood --engine native`.
+A change to the model, its bounds or its observation function requires
+reviewing the associated claim. A partial exploration fails the proof tests.
+
+## Finite proofs
+
+| Claim | Domain and executable evidence |
+| --- | --- |
+| At most one owner writes. No pending read becomes stale. Both writers eventually finish, leaving two increments and a free lock. | [Ownership proof](storage/ownership_proof_tests.blood) exhausts 64 states and 104 edges with MemFs conformance. Two writers increment once each, with at most one precommit crash per writer. Assume atomic replacement, release on crash and weak fairness for each writer's progress. The model excludes death between commit and release. Negative controls remove exclusion, rereading, progress or fairness. |
+| Both edits eventually arrive and both queues remain empty. | [Delivery liveness](conformance_tests.blood) uses the same 22 states and 38 edges as protocol conformance. Each direction requires weak fairness for writes and sends and strong fairness for delivery. Weak delivery fairness admits an infinite send/drop cycle, which the test requires the verifier to find. |
+| Merge preserves both inputs, equals their union and is commutative, associative and idempotent. | [Merge laws](merge_laws_tests.blood) runs real `Replica.receive` on all 512 ordered triples of subsets of three fixed entries. It compares ordered entries and clock, ignoring the receiving device's ID. The fixture includes two writers at one tick, repeated text and a gap. Blood must report `Proved` and exhaust 513 states including the root. |
+| The two-writer protocol satisfies its model invariants and the implementation agrees on every reachable transition. | [Conformance](conformance_tests.blood) allows one append per writer, one document and one outbound slot per direction. It requires `Proved`, 22 states and 38 edges, then replays the transitions on real replicas with `Spec.conform`. |
+| An accepted ACK covers exactly the matching delivery and surviving earlier claims. Rejection preserves the receipt. | [ACK conformance](workflow/ack_proof_tests.blood) checks 104 states and 777 transitions against the real handler. Two overlapping deliveries, a fourth unsent entry, indefinitely replayable ACKs, swapped tickets and arbitrary receiver subsets. Fixed sender, one route, valid payloads and atomic steps. Rollback can make an old receipt stale until revalidation. |
+| In a snapshot-first publication the receipt never advances beyond the snapshot. | [Recovery conformance](storage/recovery_proof_tests.blood) checks six durable prefix pairs and 45 transitions, including retries, advancing versions and timeouts on either side of either write. Each edge reopens the real storage formats on MemFs. One writer, prefixes 0–2, atomic file replacements and no independent rollback. |
+| Full subdivision visits every entry in order and finishes in 2n − 1 queries. | [Split proof](reconcile/split_proof_tests.blood) exercises the real planner with every answer negative for widths 1–64. It checks floor midpoints, final mask, 65 states and 64 edges. Two additional examples check arithmetic near the maximum width. |
+
+The [combined recovery proof](workflow/recovery_model_tests.blood) checks
+all 64 receiver/receipt pairs and 1,792 transitions against the
+[MemFs adapter](workflow/recovery_sut_tests.blood). Only rollback may
+remove a receiver entry or introduce an unsupported receipt claim. Audit
+removes unsupported claims. A fixed clean audit and two delivery/ACK pairs
+heal every state. Bounds are three edits, two overlapping slots, one route
+and atomic file replacement. Contention is one refused attempt. This proof
+does not establish progress under arbitrary retry schedules.
+
+The [Blood Oath experiment](docs/ecosystem.md#blood-oath) separately proved
+strict progress of the split calculation for every valid 64-bit width on
+Oath's embedded Blood 0.0.25. That certificate does not cover 0.0.26.
+
+For compatible logs, the intended merge is union of maps keyed by
+`(tick, writer)`. At each key the value is absent or uniquely determined,
+so membership after merging is Boolean OR. Grouping, order and replay
+therefore leave the result unchanged. Sorting by that same key and taking
+the maximum tick (zero for an empty log) give a canonical observation.
+This argument describes the specification. The executable proofs cover the
+finite domains above. Conflicting values require rejection and fall outside
+the union argument.
+
+The [negative control](merge_laws_tests.blood) makes two different singleton
+logs cancel. It passes all 64 checks with the third operand fixed to the
+first. With three independent operands the verifier must return an
+associativity violation and a trace showing distinct outer operands.
+
+## Other executable evidence
+
+| Claim under test | Evidence and limits |
+| --- | --- |
+| Identical payloads under different keys survive replay and merge. | [Differential test](comparison/differential_tests.blood) compares complete event tuples in Circulation, Fibrine's add-only OR-Set and an independent Blood set for all 256 ordered pairs of four-event subsets. Ordering, deletion and Fibrine's sync protocol are outside this comparison. |
+| Conflicting keys reject a batch atomically. Gaps survive replanning. | [Replica examples](replica_tests.blood) and [generated schedules](schedule_tests.blood) check snapshots against independent histories. The workflow samples 64 seeds and heals the links explicitly. |
+| A completed audit retains exactly the confirmed entries still present. | [Range tests](ranges_tests.blood) compare spans against a linear scan. [Planner tests](reconcile/plan_tests.blood) check all 256 pairs of four-entry subsets, incomplete plans, response binding and query counts. Matching summaries assume trusted workers and no digest collision. |
+| Reordering and replay cannot confirm an unrelated delivery in the tested histories. | [ACK cases](workflow/ack_tests.blood) and [all 90 legal orders](workflow/interleaving_tests.blood) cover three deliveries with each ACK following its commit. [Process overlap](workflow/overlap.blood) exercises one controlled concurrent schedule. |
+| A failed audit leaves progress intact. A complete audit enables repair after receiver rollback. | [Rollback](workflow/rollback.blood) and [reset](workflow/reset.blood) reopen files offline, check exact state and require eventual silence after retries. [Peer isolation](workflow/peers.blood) checks two destinations independently. |
+| Storage distinguishes missing files from invalid state and preserves prior progress in the tested failure cases. | [Receipt tests](storage/files_tests.blood), [simulated faults](workflow/storage_tests.blood) and [restart drills](docs/testing.md#restart-evidence) cover specified cuts and file errors. Process termination cannot establish power-loss safety. |
+| The suite detects seven specific implementation faults. | [Mutation checks](workflow/mutations.blood) require a named assertion failure for each disposable source change, including omission of ticks from range digests. Compilation errors and timeouts fail the workflow. |
+
+The [shared storage contract](storage/conformance_tests.blood) also runs
+the four timeout boundaries on MemFs and SimFs with exact file checks
+and two successful retries. The [Coag campaign](docs/coag.md) samples
+longer histories, including blocked retries and stale ACKs. Its negative
+control requires the same failure on serial replay.
+
+[Ownership examples](storage/ownership_tests.blood) check independent paths
+and contention on MemFs and SimFs. The [process drill](workflow/ownership.blood)
+checks postcommit owner death, replay, competing ACKs and slot reassignment.
+The [pipe drill](workflow/pipe.blood) excludes a second sender and an audit
+while a sender awaits a reply. These are controlled schedules.
+
+These claims assume unique writer IDs, clocks with room to advance,
+cooperating workers sharing a stable sentinel, a stable snapshot per audit
+and an intact sender query counter. The models do not establish end-to-end
+liveness across arbitrary crashes, starvation freedom under unlimited
+contention, authentication or protection from writers bypassing the lock.

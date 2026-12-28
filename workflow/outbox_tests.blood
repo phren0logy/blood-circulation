@@ -1,0 +1,279 @@
+namespace workflow
+
+test "outbox retries the saved ticket across appends and keeps its serial through silence" {
+    provide { std.sys.MemFs } {
+        let sender = circulation.Replica.new(1)
+        std.sys.write_text("sender", sender.snapshot())?
+        assert outgoing()?.is_none()
+        assert !std.sys.Fs.exists("outbox")?
+        sender.append("a", "same")
+        std.sys.write_text("sender", sender.snapshot())?
+        let first = Ticket { sender: 1, peer: 2, serial: 1, payload: sender.snapshot() }
+        assert outgoing()? == .Some(first.clone())
+        assert outbox_ticket("outbox")? == first
+
+        let confirmed = sender.clone()
+        sender.append("a", "same")
+        sender.append("b", "later")
+        sender.append("a", "last")
+        std.sys.write_text("sender", sender.snapshot())?
+        assert outgoing()? == .Some(first.clone())
+        assert outbox_ticket("outbox")? == first
+        save_receipt("receipt", 2, confirmed)?
+        let second = next_outbox_ticket()?
+        assert second.serial == 2
+        let entries = circulation.Replica.restore(second.payload)?
+        assert confirmed.receive(entries)? == 2
+        assert confirmed.lines("a") == ["same", "same"]
+        assert confirmed.lines("b") == ["later"]
+        save_receipt("receipt", 2, confirmed)?
+        let third = next_outbox_ticket()?
+        assert third.serial == 3
+        assert confirmed.receive(circulation.Replica.restore(third.payload)?)? == 1
+        assert confirmed.snapshot() == sender.snapshot()
+        save_receipt("receipt", 2, confirmed)?
+        assert outgoing()?.is_none()
+        assert outbox_ticket("outbox")? == third
+        sender.append("b", "after restart")
+        std.sys.write_text("sender", sender.snapshot())?
+        assert next_outbox_ticket()?.serial == 4
+        assert !std.sys.Fs.exists("receiver")?
+    }
+}
+
+priv fn next_outbox_ticket() -> Ticket needs { std.sys.Fs } fails { Failed, std.sys.IoError, circulation.Collision, circulation.InvalidLimit } {
+    outgoing()? ?? { fail Failed { reason: "expected a pending delivery" } }
+}
+
+test "outbox rejects misplaced stale or invalid state without replacement" {
+    provide { std.sys.MemFs } {
+        let empty = circulation.Replica.new(1)
+        let sender = empty.clone()
+        sender.append("a", "first")
+        let first = sender.clone()
+        sender.append("a", "second")
+        sender.append("a", "third")
+        std.sys.write_text("sender", sender.snapshot())?
+        let old = Ticket { sender: 1, peer: 2, serial: 1, payload: first.snapshot() }
+        let foreign = old.clone()
+        foreign.peer = 3
+        let oversized = old.clone()
+        oversized.payload = sender.snapshot()
+        let zero = old.clone()
+        zero.serial = 0
+        let blank = old.clone()
+        blank.payload = empty.snapshot()
+        for data in ["{", std.json.encode(Outbox { ticket: foreign, confirmed: false }), std.json.encode(Outbox { ticket: oversized, confirmed: false }), std.json.encode(Outbox { ticket: zero, confirmed: false }), std.json.encode(Outbox { ticket: blank, confirmed: false })] {
+            std.sys.write_text("outbox", data)?
+            assert outbox_refused()?
+            assert std.sys.Fs.read_text("outbox")? == data
+        }
+        save_outbox(old, false)?
+        std.sys.write_text("sender", empty.snapshot())?
+        assert outbox_refused()?
+        assert outbox_ticket("outbox")? == old
+        std.sys.write_text("sender", sender.snapshot())?
+        let exhausted = old.clone()
+        exhausted.serial = std.u64.MAX
+        save_outbox(exhausted, false)?
+        save_receipt("receipt", 2, first)?
+        assert outbox_refused()?
+        assert outbox_ticket("outbox")? == exhausted
+        std.sys.Fs.remove("outbox")?
+        assert outbox_refused()?
+        assert !std.sys.Fs.exists("outbox")?
+    }
+}
+
+priv fn outbox_refused() -> bool needs { std.sys.Fs } fails { std.sys.IoError, circulation.Collision, circulation.InvalidLimit } {
+    let _ = outgoing() catch {
+        Failed { .. } => { return true },
+        _ => ?
+    }
+    false
+}
+
+test "outbox write failure leaves the last serial available for retry" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let sender = circulation.Replica.new(1)
+        sender.append("a", "first")
+        std.sys.write_text("sender", sender.snapshot())?
+        let first = next_outbox_ticket()?
+        save_receipt("receipt", 2, sender)?
+        sender.append("a", "next")
+        std.sys.write_text("sender", sender.snapshot())?
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 1 })
+        let failed = try {
+            let _ = outgoing()?
+            false
+        } catch {
+            std.sys.IoError { path, kind } => path == "outbox" && kind == std.sys.io_of(std.os.ENOSPC, path).kind,
+            _ => ?
+        }
+        assert failed
+        assert outbox_ticket("outbox")? == first
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+        let second = next_outbox_ticket()?
+        assert second.serial == 2
+        assert outbox_ticket("outbox")? == second
+    }
+}
+
+test "outbox splits a large pair and refuses an oversized entry without advancing" {
+    provide { std.sys.MemFs } {
+        let source = circulation.Replica.new(1)
+        let large = std.text.repeat("λ", 16500)
+        source.append("a", large)
+        let first = source.clone()
+        source.append("b", large)
+        std.sys.write_text("sender", source.snapshot())?
+        let ticket = next_outbox_ticket()?
+        assert ticket.payload == first.snapshot()
+        save_receipt("receipt", 2, first)?
+        let second = next_outbox_ticket()?
+        assert second.serial == 2
+        let tail = circulation.Replica.restore(second.payload)?
+        assert tail.entry_count() == 1
+        assert tail.lines("b") == [large]
+        save_receipt("receipt", 2, source)?
+        source.append("c", std.text.repeat("x", FRAME_LIMIT))
+        std.sys.write_text("sender", source.snapshot())?
+        assert outbox_refused()?
+        assert outbox_ticket("outbox")? == second
+    }
+}
+
+test "outbox repairs only the gap below a surviving confirmed entry with a fresh serial" {
+    provide { std.sys.MemFs } {
+        let source = circulation.Replica.new(1)
+        source.append("a", "lost")
+        let lost = source.clone()
+        source.append("a", "survives")
+        std.sys.write_text("sender", source.snapshot())?
+        assert next_outbox_ticket()?.payload == source.snapshot()
+        save_receipt("receipt", 2, source)?
+        let kept = circulation.Replica.new(1)
+        let _ = kept.apply(source.batches_for(lost, 1)?[0])?
+        reconcile_receipt(source, kept)?
+        assert progress("receipt", 2)?.snapshot() == kept.snapshot()
+        let repair = next_outbox_ticket()?
+        assert repair.serial == 2
+        assert repair.payload == lost.snapshot()
+        assert next_outbox_ticket()? == repair
+    }
+}
+
+test "outbox preserves an unacknowledged delivery when an earlier receipt rolls back" {
+    provide { std.sys.MemFs } {
+        let source = circulation.Replica.new(1)
+        source.append("a", "old")
+        std.sys.write_text("sender", source.snapshot())?
+        let _ = next_outbox_ticket()?
+        let prior = source.clone()
+        save_receipt("receipt", 2, prior)?
+        source.append("a", "pending")
+        std.sys.write_text("sender", source.snapshot())?
+        let pending = next_outbox_ticket()?
+        reconcile_receipt(prior, circulation.Replica.new(1))?
+        assert next_outbox_ticket()? == pending
+        assert progress("receipt", 2)?.entry_count() == 0
+    }
+}
+
+test "outbox checkpoint survives a failed receipt prune and repeated audit" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let source = circulation.Replica.new(1)
+        source.append("a", "one")
+        std.sys.write_text("sender", source.snapshot())?
+        let first = next_outbox_ticket()?
+        save_receipt("receipt", 2, source)?
+        let empty = circulation.Replica.new(1)
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 5, space: 0 })
+        let failed = try {
+            reconcile_receipt(source, empty)?
+            false
+        } catch {
+            std.sys.IoError { path, .. } => path == "receipt",
+            _ => ?
+        }
+        assert failed
+        assert read_outbox("outbox")?.confirmed
+        assert outbox_ticket("outbox")? == first
+        assert progress("receipt", 2)?.snapshot() == source.snapshot()
+        assert outgoing()?.is_none()
+        reconcile_receipt(source, empty)?
+        assert next_outbox_ticket()?.serial == 2
+    }
+}
+
+test "outbox refuses exhausted serial after full rollback" {
+    provide { std.sys.MemFs } {
+        let source = circulation.Replica.new(1)
+        source.append("a", "one")
+        std.sys.write_text("sender", source.snapshot())?
+        let last = Ticket { sender: 1, peer: 2, serial: std.u64.MAX, payload: source.snapshot() }
+        save_outbox(last, false)?
+        save_receipt("receipt", 2, source)?
+        reconcile_receipt(source, circulation.Replica.new(1))?
+        assert outbox_refused()?
+        assert outbox_ticket("outbox")? == last
+    }
+}
+
+test "outbox rejects stale audits and claims outside prior progress without checkpointing" {
+    provide { std.sys.MemFs } {
+        let empty = circulation.Replica.new(1)
+        let source = empty.clone()
+        source.append("a", "confirmed")
+        let prior = source.clone()
+        std.sys.write_text("sender", source.snapshot())?
+        let _ = next_outbox_ticket()?
+        save_receipt("receipt", 2, prior)?
+        source.append("a", "unconfirmed")
+        std.sys.write_text("sender", source.snapshot())?
+        for kept in [source, circulation.Replica.new(2)] {
+            assert audit_refused(prior, kept)?
+        }
+        assert audit_refused(empty, empty)?
+        std.sys.write_text("sender", empty.snapshot())?
+        assert audit_refused(prior, empty)?
+        assert !read_outbox("outbox")?.confirmed
+        assert progress("receipt", 2)?.snapshot() == prior.snapshot()
+    }
+}
+
+priv fn audit_refused(prior: circulation.Replica, kept: circulation.Replica) -> bool needs { std.sys.Fs } fails { std.sys.IoError, circulation.Collision, circulation.InvalidLimit } {
+    reconcile_receipt(prior, kept) catch {
+        Failed { .. } => { return true },
+        _ => ?
+    }
+    false
+}
+
+test "outbox reserves enough frame space to repair under the longest serial" {
+    provide { std.sys.MemFs } {
+        let sample = circulation.Replica.new(1)
+        sample.append("a", "")
+        let ticket = Ticket { sender: 1, peer: 2, serial: std.u64.MAX, payload: sample.snapshot() }
+        let room = FRAME_LIMIT - encode_message("delivery", ticket).len()
+        let too_big = circulation.Replica.new(1)
+        too_big.append("a", std.text.repeat("x", room + 1))
+        std.sys.write_text("sender", too_big.snapshot())?
+        assert outbox_refused()?
+        assert !std.sys.Fs.exists("outbox")?
+
+        let source = circulation.Replica.new(1)
+        source.append("a", std.text.repeat("x", room))
+        std.sys.write_text("sender", source.snapshot())?
+        let original = next_outbox_ticket()?
+        assert original.serial == 1
+        original.serial = std.u64.MAX - 1
+        save_outbox(original, false)?
+        save_receipt("receipt", 2, source)?
+        reconcile_receipt(source, circulation.Replica.new(1))?
+        let repair = next_outbox_ticket()?
+        assert repair.serial == std.u64.MAX
+        assert repair.payload == original.payload
+        assert encode_message("delivery", repair).len() == FRAME_LIMIT
+    }
+}

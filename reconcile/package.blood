@@ -1,0 +1,6 @@
+Package {
+    name: "reconcile"
+    test_deps: [Dep { name: "verify", source: .Blood }]
+    deps: [Dep { name: "circulation" }]
+    caps: []
+}

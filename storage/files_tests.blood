@@ -1,0 +1,63 @@
+namespace storage
+
+test "receipts bind both caller-selected endpoints" {
+    provide { std.sys.MemFs } {
+        let source = circulation.Replica.new(17)
+        source.append("article", "λ")
+        save_receipt("receipt", 23, source)?
+        for sender in [17u64, 23] {
+            for peer in [17u64, 23] {
+                let accepted = try {
+                    let prior = load_receipt("receipt", sender, peer)?
+                    assert prior.snapshot() == source.snapshot()
+                    true
+                } catch {
+                    Error.WrongEndpoints => false,
+                    _ => ?
+                }
+                assert accepted == (sender == 17 && peer == 23)
+            }
+        }
+    }
+}
+
+test "receipt loading distinguishes missing files, encoding, envelope and snapshot errors" {
+    provide { std.sys.MemFs } {
+        let missing = try {
+            let _ = load_receipt("receipt", 17, 23)?
+            false
+        } catch {
+            std.sys.IoError { kind: .NotFound, path } => path == "receipt",
+            _ => ?
+        }
+        assert missing
+        let invalid: Vec<u8> = [255]
+        std.sys.Fs.write("receipt", invalid)?
+        let bad_encoding = try {
+            let _ = load_receipt("receipt", 17, 23)?
+            false
+        } catch {
+            Error.InvalidUtf8 => true,
+            _ => ?
+        }
+        assert bad_encoding
+        std.sys.write_text("receipt", "{")?
+        let bad_envelope = try {
+            let _ = load_receipt("receipt", 17, 23)?
+            false
+        } catch {
+            Error.InvalidReceipt => true,
+            _ => ?
+        }
+        assert bad_envelope
+        std.sys.write_text("receipt", std.json.encode(Receipt { peer: 23, snapshot: "{}" }))?
+        let bad_snapshot = try {
+            let _ = load_receipt("receipt", 17, 23)?
+            false
+        } catch {
+            Error.InvalidReceiptSnapshot => true,
+            _ => ?
+        }
+        assert bad_snapshot
+    }
+}

@@ -1,0 +1,78 @@
+namespace workflow
+
+priv fn ownership_drill(exe: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Failed, std.sys.IoError } {
+    let tmp = std.r#test.TempDir.with_prefix("circulation-ownership")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let base = Worker { exe: exe.clone(), dir: tmp.path().clone() }
+    let h = history(base)?
+    let first = channel(base, 1)
+    let second = channel(base, 2)
+    try {
+        stage(first, 3, 0)?
+        stage(second, 3, 1)?
+    } catch {
+        circulation.InvalidLimit { .. } => { fail Failed { reason: "invalid ownership batch limit" } },
+        circulation.Collision { .. } => { fail Failed { reason: "ownership staging collision" } },
+        _ => ?
+    }
+
+    // Park even the retry before the first save so a pre-lock read loses edits.
+    let owner = launch(first, "receiver", 1)?
+    defer std.sys.IoChild.abort(move owner)
+    let contender = launch(second, "receiver", 2)?
+    defer std.sys.IoChild.abort(move contender)
+    let retry = launch(second, "receiver", 2)?
+    defer std.sys.IoChild.abort(move retry)
+    expect(mut owner, "B")?
+    expect(mut contender, "B")?
+    expect(mut retry, "B")?
+    owner.write_all("+")?
+    expect(mut owner, "C")?
+    contender.write_all("+")?
+    exited(mut contender, BUSY)?
+    terminate(mut owner, "receiver", "C")?
+    offline(h, 5, [1,0,2], [])?
+    if std.sys.Fs.exists(tmp.join("ack-1")?)? || std.sys.Fs.exists(tmp.join("ack-2")?)? {
+        fail Failed { reason: "ownership contention produced an ACK" }
+    }
+
+    std.sys.Stdio.eprintln("ownership: retry blocked delivery after owner death")
+    commit_delivery(mut retry, second)?
+    offline(h, 5, [1,0,2,3,4], [])?
+    // Replay the committed delivery whose owner died before publishing its ACK.
+    interrupt(first, "receiver", "A")?
+    offline(h, 5, [1,0,2,3,4], [])?
+    let saving = launch(first, "sender", 1)?
+    defer std.sys.IoChild.abort(move saving)
+    let competing = launch(second, "sender", 2)?
+    defer std.sys.IoChild.abort(move competing)
+    expect(mut saving, "W")?
+    expect(mut competing, "W")?
+    saving.write_all("A")?
+    competing.write_all("A")?
+    expect(mut saving, "R")?
+    expect(mut competing, "R")?
+    saving.write_all("+")?
+    expect(mut saving, "S")?
+    competing.write_all("+")?
+    exited(mut competing, BUSY)?
+    terminate(mut saving, "sender", "S")?
+    offline(h, 5, [1,0,2,3,4], [1,2])?
+    std.sys.Stdio.eprintln("ownership: reopen receipt after competing ACK and owner death")
+    interrupt(second, "sender", "S")?
+    offline(h, 5, [1,0,2,3,4], [1,2,3,4])?
+
+    // A slot can be reassigned while a worker is parked. It must not publish
+    // the old ticket over the new slot, even after the lock becomes free.
+    let stale = launch(first, "receiver", 1)?
+    defer std.sys.IoChild.abort(move stale)
+    expect(mut stale, "B")?
+    let ack = std.sys.Fs.read(tmp.join("ack-1")?)?
+    std.sys.Fs.write(tmp.join("delivery-1")?, std.sys.Fs.read(tmp.join("delivery-2")?)?)?
+    stale.write_all("+")?
+    exited(mut stale, STALE_SLOT)?
+    if std.sys.Fs.read(tmp.join("ack-1")?)? != ack {
+        fail Failed { reason: "stale worker replaced the ACK" }
+    }
+    offline(h, 5, [1,0,2,3,4], [1,2,3,4])?
+}

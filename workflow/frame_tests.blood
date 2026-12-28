@@ -1,0 +1,62 @@
+namespace workflow
+
+test "frame counts UTF-8 bytes and waits for every fragment" {
+    let text = "\"é🌊\""
+    let bytes = frame(text)?
+    let expected: Vec<u8> = [0, 0, 0, 8, 34, 195, 169, 240, 159, 140, 138, 34]
+    assert bytes == expected
+    for end in 0..bytes.len() {
+        assert unframe(bytes.view_of()[0..end])?.is_none()
+    }
+    assert unframe(bytes)? == .Some(text)
+}
+
+test "frame rejects invalid lengths, malformed UTF-8 and trailing bytes" {
+    assert (try frame("")).is_err()
+    let empty: Vec<u8> = [0, 0, 0, 0]
+    let oversized: Vec<u8> = [0, 1, 0, 1]
+    let malformed: Vec<u8> = [0, 0, 0, 1, 255]
+    assert (try unframe(empty)).is_err()
+    assert (try unframe(oversized)).is_err()
+    assert (try unframe(malformed)).is_err()
+    let bytes = frame("0")?
+    assert unframe(bytes)? == .Some("0")
+    bytes.push(10)
+    assert (try unframe(bytes)).is_err()
+}
+
+test "frame stdin requires a complete body at EOF" {
+    provide { std.sys.Stdio.Capture } {
+        let bytes = frame("{}")?
+        std.sys.Stdio.Capture.feed(bytes.view_of()[0..5])
+        assert frame_rejected()?
+        std.sys.Stdio.Capture.feed(bytes)
+        std.sys.Stdio.Capture.feed(bytes)
+        assert frame_rejected()?
+    }
+}
+
+test "frame stdin accepts 65536 body bytes and probes only one byte past the cap" {
+    provide { std.sys.Stdio.Capture } {
+        let text = std.text.repeat("1", 65536)
+        let bytes = frame(text)?
+        assert bytes.len() == 65540
+        assert bytes[1] == 1
+        std.sys.Stdio.Capture.feed(bytes)
+        assert read_frame()? == text
+        text.push("1")
+        assert (try frame(text)).is_err()
+        std.sys.Stdio.Capture.feed(bytes)
+        std.sys.Stdio.Capture.feed_text("xx")
+        assert frame_rejected()?
+        assert std.sys.Stdio.Capture.stdin_left() == 1
+    }
+}
+
+priv fn frame_rejected() -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let _ = read_frame() catch {
+        Failed { .. } => { return true },
+        _ => ?
+    }
+    false
+}

@@ -1,0 +1,61 @@
+namespace storage
+
+@derive(Copy, Eq)
+pub enum Error {
+    InvalidUtf8
+    InvalidSnapshot
+    InvalidReceipt
+    InvalidReceiptSnapshot
+    WrongEndpoints
+}
+
+@derive(std.Json)
+pub struct Receipt {
+    pub peer: u64
+    pub snapshot: str
+}
+
+// Preparing the bytes separately lets the process drill pause immediately
+// before the same atomic replacement that normal callers use.
+pub struct Prepared {
+    priv bytes: Vec<u8>
+}
+
+pub fn prepare(replica: circulation.Replica) -> Prepared {
+    Prepared { bytes: std.bytes.of_str(replica.snapshot()) }
+}
+
+pub fn Prepared.save(snapshot: Prepared, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, snapshot.bytes)?
+}
+
+pub fn save_snapshot(path: str, replica: circulation.Replica) needs { std.sys.Fs } fails { std.sys.IoError } {
+    prepare(replica).save(path)?
+}
+
+priv fn read(path: str) -> str needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    std.sys.Fs.read_text(path) catch {
+        std.Malformed { .. } => { fail .InvalidUtf8 },
+        _ => ?
+    }
+}
+
+pub fn load_snapshot(path: str) -> circulation.Replica needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let data = read(path)?
+    circulation.Replica.restore(data) ?? { fail .InvalidSnapshot }
+}
+
+// The sender ID is part of the snapshot. Persist the receiving peer in
+// the same replacement so identical histories cannot cross peer routes.
+pub fn save_receipt(path: str, peer: u64, confirmed: circulation.Replica) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let receipt = Receipt { peer, snapshot: confirmed.snapshot() }
+    std.sys.write_text(path, std.json.encode(receipt))?
+}
+
+pub fn load_receipt(path: str, sender: u64, peer: u64) -> circulation.Replica needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let data = read(path)?
+    let saved = std.json.decode<Receipt>(data) ?? { fail .InvalidReceipt }
+    let prior = circulation.Replica.restore(saved.snapshot) ?? { fail .InvalidReceiptSnapshot }
+    if saved.peer != peer || prior.writer_id() != sender { fail .WrongEndpoints }
+    move prior
+}

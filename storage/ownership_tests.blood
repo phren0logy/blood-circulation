@@ -1,0 +1,33 @@
+namespace storage
+
+priv fn contention() needs { std.sys.Fs, std.r#test.Asserts } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("left")?
+    std.sys.Fs.make_dir_all("right")?
+    let first = acquire("left/state")?
+    defer std.sys.Fs.Lock.release(move first)
+    let independent = acquire("right/state")?
+    defer std.sys.Fs.Lock.release(move independent)
+    let busy = try {
+        let contender = acquire("left/state")?
+        std.sys.Fs.Lock.release(move contender)
+        false
+    } catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => true,
+        _ => ?
+    }
+    assert busy
+}
+
+priv fn reacquire() needs { std.sys.Fs, std.r#test.Asserts } fails { std.sys.IoError } {
+    contention()?
+    let next = acquire("left/state")?
+    std.sys.Fs.Lock.release(move next)
+}
+
+test "distinct routes progress while a second writer is refused on MemFs" {
+    provide { std.sys.MemFs } { reacquire()? }
+}
+
+test "distinct routes progress while a second writer is refused on SimFs" {
+    provide { std.sim.SimDisk, std.sys.SimFs } { reacquire()? }
+}

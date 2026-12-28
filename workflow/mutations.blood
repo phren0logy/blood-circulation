@@ -3,13 +3,14 @@ namespace workflow
 // Mutate only an isolated copy. A compile error, refusal, timeout or the
 // wrong test failing must never count as detecting a replication bug.
 priv struct Fault { needle: str, replacement: str, name: str }
+priv struct MutationTarget { file: str, namespace_name: str, original: str }
 
-priv fn challenge(dir: str, original: str, fault: Fault) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { Failed, std.sys.IoError } {
+priv fn challenge(dir: str, target: MutationTarget, fault: Fault) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { Failed, std.sys.IoError } {
     let Fault { needle, replacement, name } = fault
-    if original.split(needle).len() != 2 {
+    if target.original.split(needle).len() != 2 {
         fail Failed { reason: "expected exactly one mutation site for $name" }
     }
-    std.sys.write_text(std.path.join(dir, "replica.blood"), original.replace(needle, replacement))?
+    std.sys.write_text(std.path.join(dir, target.file), target.original.replace(needle, replacement))?
     let cmd = uncached(["test", "--engine", "vm", "-k", name.clone()])
     cmd.cwd = dir.clone()
     cmd.timeout_ns = 30000000000
@@ -19,7 +20,7 @@ priv fn challenge(dir: str, original: str, fault: Fault) needs { std.sys.Fs, std
     }
     let report = result.stdout.clone()
     report.push(result.stderr)
-    if result.status != (.Code { code: 1 }) || !report.contains("circulation.$name") ||
+    if result.status != (.Code { code: 1 }) || !report.contains("${target.namespace_name}.$name") ||
         !report.contains("assertion_failed") || !report.contains("picked=1 executed=1 passed=0 failed=1") {
         fail Failed { reason: "expected a failing assertion for $name\n$report" }
     }
@@ -31,17 +32,42 @@ priv fn mutations() needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.St
     let dir = tmp.path()
     let outcome: Option<str> = try {
         std.sys.write_text(tmp.join("package.blood"), "Package { name: \"circulation\", caps: [] }")?
-        std.sys.write_text(tmp.join("schedule_tests.blood"), std.sys.Fs.read_text("schedule_tests.blood")?)?
-        let original = std.sys.Fs.read_text("replica.blood")?
-        challenge(dir, original, Fault { needle: "pending.push(entry.clone())",
+        let _ = std.sys.Fs.copy_file("schedule_tests.blood", tmp.join("schedule_tests.blood"))?
+        let replica = MutationTarget { file: "replica.blood", namespace_name: "circulation", original: std.sys.Fs.read_text("replica.blood")? }
+        challenge(dir, replica, Fault { needle: "pending.push(entry.clone())",
             replacement: "if entry.tick > target.clock { pending.push(entry.clone()) }",
             name: "a later edit cannot hide a cross-document gap" })?
-        challenge(dir, original, Fault { needle: "merged.push(incoming[j].clone())",
+        challenge(dir, replica, Fault { needle: "merged.push(incoming[j].clone())",
             replacement: "if merged.is_empty() || merged[merged.len() - 1].text != incoming[j].text { merged.push(incoming[j].clone()) }",
             name: "equal text from two writers survives relay and direct replay" })?
-        challenge(dir, original, Fault { needle: "let merged: Vec<Entry> = []",
+        challenge(dir, replica, Fault { needle: "let merged: Vec<Entry> = []",
             replacement: "if !incoming.is_empty() { local.clock = incoming[incoming.len() - 1].tick }\n    let merged: Vec<Entry> = []",
             name: "rejected prefix and higher suffix leave the clock unchanged" })?
+
+        // Restore the core before testing the ACK model against its public API.
+        std.sys.write_text(tmp.join(replica.file), replica.original)?
+        let _ = std.sys.Fs.copy_file("ranges_tests.blood", tmp.join("ranges_tests.blood"))?
+        let ranges = MutationTarget { file: "ranges.blood", namespace_name: "circulation", original: std.sys.Fs.read_text("ranges.blood")? }
+        challenge(dir, ranges, Fault { needle: "frame.push_u64_le(entry.tick)",
+            replacement: "frame.push_u64_le(0)",
+            name: "repeated payloads under shifted IDs stay distinct" })?
+        std.sys.write_text(tmp.join(ranges.file), ranges.original)?
+        std.sys.write_text(tmp.join("workspace.blood"), "Workspace { members: [\".\", \"workflow\"] }")?
+        std.sys.Fs.make_dir_all(tmp.join("workflow"))?
+        std.sys.write_text(tmp.join("workflow/package.blood"), "Package { name: \"workflow\", caps: [], deps: [Dep { name: \"circulation\" }] }")?
+        for file in ["snapshot.blood", "workflow/ack_tests.blood"] {
+            let _ = std.sys.Fs.copy_file(file, tmp.join(file))?
+        }
+        let ack = MutationTarget { file: "workflow/ack.blood", namespace_name: "workflow", original: std.sys.Fs.read_text("workflow/ack.blood")? }
+        challenge(dir, ack, Fault { needle: "ticket != ack",
+            replacement: "ticket.serial != ack.serial",
+            name: "acknowledgements require matching endpoints serial and immutable payload" })?
+        challenge(dir, ack, Fault { needle: " || !delivery.batches_for(target, 1)?.is_empty()",
+            replacement: "",
+            name: "acknowledgements reject invalid deliveries and incomplete sender or receiver state" })?
+        challenge(dir, ack, Fault { needle: "receipt.apply(prior.shared_entries(target)?)?",
+            replacement: "receipt.receive(prior)?",
+            name: "acknowledgements can reverse order and repeat without confirming a later append" })?
         .None
     } catch {
         Failed { reason } => .Some(reason),

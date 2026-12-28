@@ -1,0 +1,108 @@
+namespace workflow
+
+priv fn read_data(path: str) -> str needs { std.sys.Fs } fails { Failed, std.sys.IoError } {
+    std.sys.Fs.read_text(path) catch {
+        std.Malformed { .. } => { fail Failed { reason: "invalid UTF-8 in $path" } },
+        _ => ?
+    }
+}
+
+priv fn reopen(path: str) -> circulation.Replica needs { std.sys.Fs } fails { Failed, std.sys.IoError } {
+    storage.load_snapshot(path) catch {
+        std.sys.IoError { kind, path: file } => { fail std.sys.IoError { kind, path: file } },
+        e => { fail storage_failure(path, e) }
+    }
+}
+
+// One byte in each direction. EOF never authorizes the next operation.
+priv fn pause(marker: str, release: str) needs { std.sys.Stdio } fails { Failed, std.sys.IoError } {
+    std.sys.Stdio.write_out(marker)?
+    let input = std.bytes.Bytes.new()
+    let count = std.sys.Stdio.read_in(mut input)?
+    if count != 1 || (input.to_str() ?? "") != release {
+        fail Failed { reason: "expected $release after $marker" }
+    }
+}
+
+// The receipt and delivery files use the snapshot codec as entry containers.
+// Neither file is ever used to allocate a writer tick.
+priv fn confirmed(path: str, target: circulation.Replica) -> circulation.Replica needs { std.sys.Fs } fails { Failed, std.sys.IoError, circulation.Collision } {
+    let valid = circulation.Replica.new(1)
+    let _ = valid.apply(progress(path, target.writer_id())?.shared_entries(target)?)?
+    valid
+}
+
+priv fn read_ticket(path: str) -> Ticket needs { std.sys.Fs } fails { Failed, std.sys.IoError } {
+    let data = read_data(path)?
+    std.json.decode<Ticket>(data) ?? { fail Failed { reason: "invalid ticket in $path" } }
+}
+
+priv const BUSY: u8 = 6
+priv const STALE_SLOT: u8 = 7
+@derive(Copy)
+priv struct Reassigned {}
+
+// The driver launches this entry only in a fresh directory with invented data.
+priv fn exchange() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { Failed, Reassigned, std.sys.IoError, circulation.Collision, circulation.InvalidLimit } {
+    let slot = std.num.parse_u64(std.sys.Env.arg(2) ?? "") ?? { fail Failed { reason: "invalid delivery slot" } }
+    let ack_slot = std.num.parse_u64(std.sys.Env.arg(3) ?? "") ?? { fail Failed { reason: "invalid ACK slot" } }
+    let ticket = read_ticket("delivery-$slot")?
+    if (std.sys.Env.arg(1) ?? "") == "sender" {
+        pause("W", "A")?
+        let ack = read_ticket("ack-$ack_slot")?
+        pause("R", "+")?
+        let owner = storage.acquire("state")?
+        defer std.sys.Fs.Lock.release(move owner)
+        if read_ticket("delivery-$slot")? != ticket || read_ticket("ack-$ack_slot")? != ack {
+            fail Reassigned {}
+        }
+        let source = reopen("sender")?
+        let target = reopen("receiver")?
+        let .Some(receipt) = accept_ack(ticket, ack, source, target, progress("receipt", target.writer_id())?)? else {
+            pause("X", "+")?
+            return
+        }
+        save_receipt("receipt", target.writer_id(), receipt)?
+        pause("S", "+")?
+        return
+    }
+    let delivery = circulation.Replica.restore(ticket.payload) ?? { fail Failed { reason: "invalid delivery" } }
+    // Any number of receivers can pass B. Only the owner may reopen and merge.
+    pause("B", "+")?
+    commit_owned(slot, ticket, delivery)?
+    pause("A", "+")?
+}
+
+priv fn commit_owned(slot: u64, ticket: Ticket, delivery: circulation.Replica) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { Failed, Reassigned, std.sys.IoError, circulation.Collision } {
+    let owner = storage.acquire("state")?
+    defer std.sys.Fs.Lock.release(move owner)
+    if read_ticket("delivery-$slot")? != ticket { fail Reassigned {} }
+    let target = reopen("receiver")?
+    if ticket.sender != delivery.writer_id() || ticket.peer != target.writer_id() {
+        std.sys.Stdio.write_out("X")?
+        fail Failed { reason: "misrouted delivery" }
+    }
+    let _ = target.receive(delivery)?
+    let prepared = storage.prepare(target)
+    // In the race, signal immediately before the same write and withhold its outcome.
+    let race = (std.sys.Env.arg(1) ?? "") == "race"
+    if race { std.sys.Stdio.write_out("I")? }
+    prepared.save("receiver")?
+    pause(if race { "" } else { "C" }, "+")?
+    std.sys.write_text("ack-$slot", std.json.encode(ticket))?
+}
+
+priv fn worker() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    try {
+        if (std.sys.Env.arg(0) ?? "") == "--pipe" { return pipe_session(std.sys.Env.arg(1) ?? "")? }
+        exchange()?
+    } catch {
+        Failed { reason } => { std.sys.Stdio.eprintln(reason); return 1 },
+        Reassigned { .. } => { return STALE_SLOT },
+        std.sys.IoError { kind: .WouldBlock, path: "state" } => { return BUSY },
+        std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("$path: ${kind.message()}"); return 1 },
+        circulation.Collision { .. } => { std.sys.Stdio.eprintln("unexpected collision"); return 1 },
+        circulation.InvalidLimit { .. } => { std.sys.Stdio.eprintln("invalid batch limit"); return 1 }
+    }
+    0
+}

@@ -1,0 +1,102 @@
+namespace reconcile
+
+priv fn history(count: u64) -> circulation.Replica {
+    let source = circulation.Replica.new(1)
+    for _ in 0..count { source.append("doc", "repeat") }
+    source
+}
+
+priv struct Audit {
+    kept: Vec<bool>
+    queries: u64
+}
+
+priv fn audit(source: circulation.Replica, target: circulation.Replica) -> Audit fails { NotFound, circulation.Collision } {
+    let plan = Plan.new(source.entry_count())
+    let queries: u64 = 0
+    while plan.current() is .Some(w) {
+        queries += 1
+        if w.end == w.start + 1 {
+            let leaf = circulation.Replica.new(3)
+            let _ = leaf.apply(source.entry_batch(w.start)?)?
+            plan.answer(leaf.shared_entries(target)?.len() == 1)?
+        } else {
+            let query = Summary.new(source, target.writer_id(), queries, w)?
+            let data = respond(query.request(), source.writer_id(), target) ?? { fail NotFound {} }
+            let equal = query.result(data) ?? { fail NotFound {} }
+            plan.answer(equal)?
+        }
+    }
+    let kept = Plan.finish(move plan) ?? { fail NotFound {} }
+    Audit { kept: move kept, queries }
+}
+
+test "all sparse histories recover membership even with the same payload at every key" {
+    let full = history(4)
+    for left in 0..16 {
+        for right in 0..16 {
+            let source = circulation.Replica.new(2)
+            let target = circulation.Replica.new(3)
+            let expected: Vec<bool> = []
+            let bit: u64 = 1
+            for i in 0..4 {
+                let present = right / bit % 2 == 1
+                if left / bit % 2 == 1 {
+                    let _ = source.apply(full.entry_batch(i)?)?
+                    expected.push(present)
+                }
+                if present { let _ = target.apply(full.entry_batch(i)?)? }
+                bit *= 2
+            }
+            assert audit(source, target)?.kept == expected
+        }
+    }
+}
+
+test "64 equal entries take one query and a single gap takes thirteen" {
+    let source = history(64)
+    let target = circulation.Replica.new(2)
+    let expected = Vec.filled(64, true)
+    expected[37] = false
+    let _ = target.apply(source.selected(expected)?)?
+    let gap = audit(source, target)?
+    assert gap.queries == 13
+    assert gap.kept == expected
+    let _ = target.apply(source.entry_batch(37)?)?
+    expected[37] = true
+    let equal = audit(source, target)?
+    assert equal.queries == 1
+    assert equal.kept == expected
+}
+
+test "pending siblings prevent publication of a partial mask" {
+    let plan = Plan.new(5)
+    plan.answer(false)?
+    let .Some(left) = plan.current() else { assert false; return }
+    assert left.start == 0 && left.end == 2
+    plan.answer(true)?
+    let .Some(right) = plan.current() else { assert false; return }
+    assert right.start == 2 && right.end == 5
+    assert Plan.finish(move plan) is .None
+}
+
+test "summary replies are specific to the route, query id and interval" {
+    let source = history(3)
+    let target = circulation.Replica.new(2)
+    let _ = target.receive(source)?
+    let first = Window { start: 0, end: 2 }
+    let query = Summary.new(source, 2, 1, first)?
+    let request = query.request()
+    let .Some(data) = respond(request, 1, target) else { assert false; return }
+    assert query.result(data) == .Some(true)
+    assert respond(request, 3, target) is .None
+    assert respond(request, 1, source) is .None
+    assert respond(data, 1, target) is .None
+    assert respond(" $request", 1, target) is .None
+    assert query.result(request) is .None
+    assert query.result("$data ") is .None
+    assert Summary.new(source, 3, 1, first)?.result(data) is .None
+    assert Summary.new(source, 2, 2, first)?.result(data) is .None
+    let shifted = Window { start: 1, end: 3 }
+    assert Summary.new(source, 2, 1, shifted)?.result(data) is .None
+}

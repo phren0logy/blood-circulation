@@ -1,0 +1,40 @@
+namespace reconcile
+
+@derive(Copy)
+pub struct Window {
+    pub start: u64
+    pub end: u64
+}
+
+// Only an exact leaf can establish absence. A failed summary opens both children.
+pub struct Plan {
+    priv pending: Vec<Window>
+    priv kept: Vec<bool>
+}
+
+pub fn Plan.new(count: u64) -> Plan {
+    let pending: Vec<Window> = []
+    if count > 0 { pending.push(Window { start: 0, end: count }) }
+    Plan { pending: move pending, kept: Vec.filled(count, false) }
+}
+
+pub fn Plan.current(p: Plan) -> Option<Window> {
+    if p.pending.is_empty() { return .None }
+    .Some(p.pending[p.pending.len() - 1])
+}
+
+pub fn Plan.answer(mut p: Plan, found: bool) fails { NotFound } {
+    let w = p.pending.pop()?
+    if found {
+        for i in w.start..w.end { p.kept[i] = true }
+    } else if w.end - w.start > 1 {
+        let mid = w.end - right_width(w.end - w.start)
+        p.pending.push(Window { start: mid, end: w.end })
+        p.pending.push(Window { start: w.start, end: mid })
+    }
+}
+
+pub fn Plan.finish(move p: Plan) -> Option<Vec<bool>> {
+    if !p.pending.is_empty() { return .None }
+    .Some(move p.kept)
+}

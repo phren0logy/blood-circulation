@@ -1,4 +1,5 @@
 .blood/
+/.coag/
 *.exe
 *.dll
 *.pdb

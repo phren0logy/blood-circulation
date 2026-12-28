@@ -115,3 +115,25 @@ test "invalid limits and conflicting IDs are rejected even after planning" {
     assert stale.is_err()
     assert target.lines("doc")[0] == "b"
 }
+
+test "a stale receipt retains only matching entries across gaps" {
+    let receipt = Replica.new(1)
+    receipt.append("a", "same")
+    receipt.append("b", "middle")
+    receipt.append("a", "same")
+    let peer = Replica.new(2)
+    peer.append("a", "same")
+    let packets = receipt.batches_for(peer, 1)?
+    assert peer.apply(packets[2])? == 1
+    assert peer.apply(packets[0])? == 1
+    let confirmed = Replica.new(3)
+    assert confirmed.apply(receipt.shared_entries(peer)?)? == 2
+    assert confirmed.lines("b").is_empty()
+    let repair = receipt.batches_for(confirmed, 2)?
+    assert repair.len() == 1
+    assert peer.apply(repair[0])? == 1
+    assert peer.lines("b") == ["middle"]
+    let conflict = Replica.new(1)
+    conflict.append("b", "same")
+    assert (try receipt.shared_entries(conflict)).is_err()
+}

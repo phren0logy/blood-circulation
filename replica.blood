@@ -7,6 +7,7 @@ pub struct Replica {
     priv entries: Vec<Entry> = []
 }
 
+@derive(std.Json)
 priv struct Entry {
     writer: u64
     tick: u64
@@ -22,6 +23,14 @@ pub struct Collision {
 
 pub fn Replica.new(id: u64) -> Replica {
     Replica { id }
+}
+
+pub fn Replica.writer_id(local: Replica) -> u64 {
+    local.id
+}
+
+pub fn Replica.entry_count(local: Replica) -> u64 {
+    local.entries.len()
 }
 
 pub fn Replica.append(mut local: Replica, document: str, text: str) {
@@ -58,13 +67,7 @@ pub fn Replica.batches_for(source: Replica, target: Replica, limit: u64) -> Vec<
     let pending: Vec<Entry> = []
     let i: u64 = 0
     for entry in source.entries {
-        while i < target.entries.len() && before(target.entries[i], entry) {
-            i += 1
-        }
-        if i < target.entries.len() && !before(entry, target.entries[i]) {
-            check_duplicate(entry, target.entries[i])?
-            continue
-        }
+        if contains_entry(target, entry, mut i)? { continue }
         pending.push(entry.clone())
         if pending.len() == limit {
             batches.push(Batch { entries: std.mem.take(mut pending) })
@@ -72,6 +75,28 @@ pub fn Replica.batches_for(source: Replica, target: Replica, limit: u64) -> Vec<
     }
     if !pending.is_empty() { batches.push(Batch { entries: move pending }) }
     batches
+}
+
+// A receipt may outlive the peer snapshot it describes. Only retain
+// entries whose key and contents still match. A partial log is a batch,
+// never a writer from which to allocate the next tick.
+pub fn Replica.shared_entries(source: Replica, peer: Replica) -> Batch fails { Collision } {
+    let entries: Vec<Entry> = []
+    let i: u64 = 0
+    for entry in source.entries {
+        if contains_entry(peer, entry, mut i)? { entries.push(entry.clone()) }
+    }
+    Batch { entries: move entries }
+}
+
+// Callers visit entries in increasing key order.
+priv fn contains_entry(peer: Replica, entry: Entry, mut i: u64) -> bool fails { Collision } {
+    while i < peer.entries.len() && before(peer.entries[i], entry) {
+        i += 1
+    }
+    if i == peer.entries.len() || before(entry, peer.entries[i]) { return false }
+    check_duplicate(entry, peer.entries[i])?
+    true
 }
 
 priv fn check_duplicate(a: Entry, b: Entry) fails { Collision } {

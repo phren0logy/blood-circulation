@@ -1,0 +1,81 @@
+namespace workflow
+
+// Index 0 is the receiver-local edit. All other indices are sender ticks.
+// The expected wire order comes from the fixture, never the peer's plan.
+priv fn rollback_state(h: History, ticket: Ticket, received: Vec<u64>, saved: Vec<u64>) needs { std.sys.Fs } fails { Failed, std.sys.IoError } {
+    let base = h.worker.dir
+    let source = reopen(std.path.join(base, "sender/sender"))?
+    let target = reopen(std.path.join(base, "receiver/receiver"))?
+    let receipt = progress(std.path.join(base, "sender/receipt"), 2)?
+    let outbox = outbox_ticket(std.path.join(base, "sender/outbox"))?
+    if source.snapshot() != expected(h, 1, [1,2,3,4]) ||
+        target.snapshot() != expected(h, 2, received) ||
+        receipt.snapshot() != expected(h, 1, saved) || outbox != ticket {
+        fail Failed { reason: "unexpected offline state for ticket ${ticket.serial}: ${source.snapshot()} / ${target.snapshot()} / ${receipt.snapshot()} / ${std.json.encode(outbox)}" }
+    }
+}
+
+priv fn rollback_history(root: Worker) -> History needs { std.sys.Fs } fails { std.sys.IoError } {
+    let h = History { worker: root.clone(), records: [
+        Record { writer: 2, tick: 1, document: "a", text: "same" },
+        Record { writer: 1, tick: 1, document: "a", text: "same" },
+        Record { writer: 1, tick: 2, document: "b", text: "kept" },
+        Record { writer: 1, tick: 3, document: "c", text: "lost" },
+        Record { writer: 1, tick: 4, document: "a", text: "latest" }
+    ] }
+    std.sys.Fs.make_dir_all(std.path.join(root.dir, "sender"))?
+    std.sys.Fs.make_dir_all(std.path.join(root.dir, "receiver"))?
+    std.sys.write_text(std.path.join(root.dir, "sender/sender"), expected(h, 1, [1,2,3,4]))?
+    std.sys.write_text(std.path.join(root.dir, "receiver/receiver"), expected(h, 2, [0]))?
+    move h
+}
+
+priv fn rollback_drill(exe: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Failed, std.sys.IoError } {
+    let tmp = std.r#test.TempDir.with_prefix("circulation-rollback")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let root = Worker { exe: exe.clone(), dir: tmp.path().clone() }
+    let h = rollback_history(root)?
+    let receiver = tmp.join("receiver/receiver")?
+    let first = Ticket { sender: 1, peer: 2, serial: 1, payload: expected(h, 1, [1,2]) }
+    let tail = Ticket { sender: 1, peer: 2, serial: 2, payload: expected(h, 1, [3,4]) }
+    std.sys.Stdio.eprintln("rollback: confirm both batches and capture live evidence")
+    let _ = relay(root, first, .Complete, [])?
+    rollback_state(h, first, [1,0,2], [1,2])?
+    let checkpoint = std.sys.Fs.read(receiver)?
+    let old_ack = relay(root, tail, .Complete, [])?
+    rollback_state(h, tail, [1,0,2,3,4], [1,2,3,4])?
+    let positive = audit(root, .Complete, [])?
+    rollback_state(h, tail, [1,0,2,3,4], [1,2,3,4])?
+
+    // Same highest tick, but two holes across the original batch boundary.
+    // A negative first answer is insufficient until the entire audit succeeds.
+    std.sys.Stdio.eprintln("rollback: interrupt a negative audit and replay stale positive evidence")
+    std.sys.write_text(receiver, expected(h, 2, [0,2,4]))?
+    rollback_state(h, tail, [0,2,4], [1,2,3,4])?
+    let _ = audit(root, .Partial, [])?
+    rollback_state(h, tail, [0,2,4], [1,2,3,4])?
+    let _ = audit(root, .Stale, positive)?
+    rollback_state(h, tail, [0,2,4], [1,2,3,4])?
+
+    std.sys.Stdio.eprintln("rollback: repair just ticks 1 and 3, lose the ACK and retry")
+    let repair = Ticket { sender: 1, peer: 2, serial: 3, payload: expected(h, 1, [1,3]) }
+    let _ = relay(root, repair, .LostAck, [])?
+    rollback_state(h, repair, [1,0,2,3,4], [2,4])?
+    let _ = relay(root, repair, .Complete, [])?
+    rollback_state(h, repair, [1,0,2,3,4], [1,2,3,4])?
+    quiet(root)?
+    rollback_state(h, repair, [1,0,2,3,4], [1,2,3,4])?
+
+    // A real older checkpoint needs the original tail under a fresh serial.
+    // The previous ACK has identical contents apart from its serial.
+    std.sys.Stdio.eprintln("rollback: restore checkpoint and reject the old tail ACK")
+    std.sys.Fs.write(receiver, checkpoint)?
+    rollback_state(h, repair, [1,0,2], [1,2,3,4])?
+    let retry = Ticket { sender: 1, peer: 2, serial: 4, payload: tail.payload.clone() }
+    let _ = relay(root, retry, .StaleAck, old_ack)?
+    rollback_state(h, retry, [1,0,2,3,4], [1,2])?
+    let _ = relay(root, retry, .Complete, [])?
+    rollback_state(h, retry, [1,0,2,3,4], [1,2,3,4])?
+    quiet(root)?
+    rollback_state(h, retry, [1,0,2,3,4], [1,2,3,4])?
+}

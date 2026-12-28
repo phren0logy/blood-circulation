@@ -1,0 +1,15 @@
+namespace workflow
+
+// Two overlapping deliveries cover three immutable edits. Cut 1 fails
+// before replacement, cut 2 loses the result of a completed replacement.
+@derive(Copy, Eq, Show)
+priv enum RecoveryAction {
+    Deliver { slot: u64, cut: u64 }
+    Confirm { slot: u64, stale: bool, cut: u64 }
+    Rollback { keep: u64 }
+    Contend
+    Audit
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv struct RecoveryView { target: u64 = 0, receipt: u64 = 0 }

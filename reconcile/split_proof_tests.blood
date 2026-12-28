@@ -1,0 +1,52 @@
+namespace reconcile
+
+// Compare the actual depth-first planner to direct floor division at every
+// internal node, including odd windows that start at a nonzero index.
+priv fn full_split(n: u64) -> bool {
+    let plan = Plan.new(n)
+    let queries: u64 = 0
+    let next: u64 = 0
+    while plan.current() is .Some(w) {
+        queries += 1
+        if queries > 2 * n - 1 || w.start != next || w.end > n || w.end <= w.start { return false }
+        plan.answer(false) ?? { return false }
+        if w.end == w.start + 1 {
+            next += 1
+        } else {
+            let .Some(child) = plan.current() else { return false }
+            if child.start != w.start || child.end != w.start + (w.end - w.start) / 2 { return false }
+        }
+    }
+    let .Some(mask) = Plan.finish(move plan) else { return false }
+    next == n && queries == 2 * n - 1 && mask == Vec.filled(n, false)
+}
+
+@derive(Copy)
+priv struct Splits {}
+
+impl verify.Model<u64, u64> for Splits {
+    fn init(_m: Splits, mut out: Vec<u64>) { out.push(0) }
+    fn actions(_m: Splits, n: u64, mut out: Vec<u64>) {
+        if n == 0 { for width in 1..=64 { out.push(width) } }
+    }
+    fn step(_m: Splits, n: u64, width: u64) -> Option<u64> {
+        if n == 0 && width > 0 && width <= 64 { return .Some(width) }
+        .None
+    }
+    fn check(_m: Splits, n: u64, mut broken: Vec<verify.FailureId>) {
+        if n > 0 && !full_split(n) {
+            broken.push(verify.FailureId.invariant("split", .Custom("incorrect partition or traversal")))
+        }
+    }
+}
+
+test "full subdivision visits each entry once in order within the query budget" {
+    let result = verify.spec<Splits, u64, u64>(Splits {}).try_explore(verify.ExploreOptions {})
+    result.verdict.assert_proved()
+    assert result.space.is_exhausted()
+    assert result.space.states_len() == 65
+    assert result.space.generated_edges() == 64
+    for width in [std.u64.MAX - 1, std.u64.MAX] {
+        assert width - right_width(width) == width / 2
+    }
+}

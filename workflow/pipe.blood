@@ -1,0 +1,193 @@
+namespace workflow
+
+// One delivery and reply per pair of processes. The parent closes each
+// input after forwarding (or cutting) one frame.
+priv const DISCONNECTED: u8 = 3
+priv const WRONG_ACK: u8 = 4
+
+priv fn pipe_session(role: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Failed, std.sys.IoError, circulation.Collision, circulation.InvalidLimit } {
+    // Sender sessions own the outbox, receipt and query counter together.
+    // Witnesses exclude receiver commits while answering a single audit.
+    let owner = storage.acquire("state")?
+    defer std.sys.Fs.Lock.release(move owner)
+    if role == "audit" { return audit_sender()? }
+    if role == "witness" { witness()?; return 0 }
+    if role == "receiver" {
+        let data = read_frame() catch {
+            Failed { .. } => { return DISCONNECTED },
+            _ => ?
+        }
+        let ack = commit_message(data)?
+        std.sys.Stdio.write_out(frame(ack)?)?
+        return 0
+    }
+    let .Some(ticket) = outgoing()? else { return 0 }
+    std.sys.Stdio.write_out(frame(encode_message("delivery", ticket))?)?
+    let data = read_frame() catch {
+        Failed { .. } => { return DISCONNECTED },
+        _ => ?
+    }
+    record_ack(ticket, data) catch {
+        WrongAck { .. } => { return WRONG_ACK },
+        _ => ?
+    }
+    0
+}
+
+priv fn pipe_child(worker: Worker, role: str) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(worker.exe)
+    cmd.args = ["--pipe", role.clone()]
+    let dir = if role == "audit" || role == "sender" { "sender" } else { "receiver" }
+    cmd.cwd = std.path.join(worker.dir, dir)
+    cmd.timeout_ns = 10000000000
+    let opts = std.sys.SpawnOptions.piped()
+    opts.stderr = .Inherit
+    std.sys.spawn_io(cmd, opts)?
+}
+
+// Do not wait for sender EOF here. It waits for our reply.
+priv fn next_packet(mut child: std.sys.IoChild) -> Option<Vec<u8>> fails { Failed, std.sys.IoError } {
+    let bytes = std.bytes.Bytes.new()
+    while child.read_stdout_within(mut bytes, 3000000000)? != 0 {
+        if unframe(bytes.view_of())?.is_some() {
+            return .Some(std.bytes.Bytes.into_vec(move bytes))
+        }
+    }
+    if bytes.len() != 0 { fail Failed { reason: "unexpected EOF inside frame" } }
+    .None
+}
+
+priv fn packet(mut child: std.sys.IoChild, kind: str, expected: Ticket) -> Vec<u8> fails { Failed, std.sys.IoError } {
+    let bytes = next_packet(mut child)? ?? { fail Failed { reason: "unexpected EOF awaiting $kind" } }
+    let text = unframe(bytes)? ?? { fail Failed { reason: "incomplete $kind" } }
+    if decode_message(text, kind)?.ticket != expected { fail Failed { reason: "unexpected $kind ticket" } }
+    move bytes
+}
+
+priv fn exited(mut child: std.sys.IoChild, code: u8) fails { Failed, std.sys.IoError } {
+    let extra = std.bytes.Bytes.new()
+    if child.read_stdout_within(mut extra, 3000000000)? != 0 ||
+        child.wait_within(3000000000)? != .Some(.Code { code }) {
+        fail Failed { reason: "expected EOF and exit $code" }
+    }
+}
+
+@derive(Copy, Eq)
+priv enum Cut { Header, Body, LostAck, PartialAck, StaleAck, Complete }
+
+// Relay actual child bytes. The parent never repairs a message.
+priv fn relay(worker: Worker, expected: Ticket, cut: Cut, delayed: Vec<u8>) -> Vec<u8> needs { std.sys.Process } fails { Failed, std.sys.IoError } {
+    let _ = audit(worker, .Complete, [])?
+    let sender = pipe_child(worker, "sender")?
+    defer std.sys.IoChild.abort(move sender)
+    let receiver = pipe_child(worker, "receiver")?
+    defer std.sys.IoChild.abort(move receiver)
+    let wire = packet(mut sender, "delivery", expected)?
+    let end = if cut == .Header { 2 } else if cut == .Body { wire.len() - 1 } else { wire.len() }
+    receiver.write_all(wire.view_of()[0..1])?
+    receiver.write_all(wire.view_of()[1..end])?
+    receiver.close_stdin()
+    if end < wire.len() {
+        exited(mut receiver, DISCONNECTED)?
+        sender.close_stdin()
+        exited(mut sender, DISCONNECTED)?
+        return []
+    }
+    let reply = packet(mut receiver, "ack", expected)?
+    exited(mut receiver, 0)?
+    if cut == .StaleAck {
+        sender.write_all(delayed)?
+    } else if cut == .PartialAck {
+        sender.write_all(reply.view_of()[0..reply.len() - 1])?
+    } else if cut == .Complete {
+        sender.write_all(reply)?
+    }
+    sender.close_stdin()
+    let code: u8 = if cut == .Complete { 0 } else if cut == .StaleAck { WRONG_ACK } else { DISCONNECTED }
+    exited(mut sender, code)?
+    move reply
+}
+
+priv struct PipeLedger {
+    root: Worker
+    records: Vec<Record>
+}
+
+// Check both directories after the processes have exited, before any retry.
+priv fn PipeLedger.check(p: PipeLedger, ticket: Ticket, sent: u64, received: u64, saved: u64) needs { std.sys.Fs } fails { Failed, std.sys.IoError } {
+    let dir = p.root.dir
+    let receipt = std.path.join(dir, "sender/receipt")
+    if reopen(std.path.join(dir, "sender/sender"))?.snapshot() != ledger(1, sent, p.records.slice(0, sent)) ||
+        reopen(std.path.join(dir, "receiver/receiver"))?.snapshot() != ledger(2, received, p.records.slice(0, received)) ||
+        outbox_ticket(std.path.join(dir, "sender/outbox"))? != ticket ||
+        std.sys.Fs.exists(receipt)? != (saved != 0) ||
+        progress(receipt, 2)?.snapshot() != ledger(1, saved, p.records.slice(0, saved)) {
+        fail Failed { reason: "pipe restart expected $sent sent, $received received and $saved confirmed" }
+    }
+}
+
+priv fn pipe_drill(exe: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Failed, std.sys.IoError } {
+    let tmp = std.r#test.TempDir.with_prefix("circulation-pipe")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let root = Worker { exe: exe.clone(), dir: tmp.path().clone() }
+    let p = PipeLedger { root: root.clone(), records: [
+        Record { writer: 1, tick: 1, document: "a", text: "first\nλ" },
+        Record { writer: 1, tick: 2, document: "b", text: "second" },
+        Record { writer: 1, tick: 3, document: "a", text: "offline" }
+    ] }
+    std.sys.Fs.make_dir_all(tmp.join("sender")?)?
+    std.sys.Fs.make_dir_all(tmp.join("receiver")?)?
+    let path = tmp.join("sender/sender")?
+    let first = Ticket { sender: 1, peer: 2, serial: 1, payload: ledger(1, 2, p.records.slice(0, 2)) }
+    let next = Ticket { sender: 1, peer: 2, serial: 2, payload: ledger(1, 3, p.records.slice(2, 3)) }
+    std.sys.write_text(path, first.payload)?
+    std.sys.write_text(tmp.join("receiver/receiver")?, ledger(2, 0, []))?
+
+    // A live sender holds the outbox and receipt while waiting for the ACK.
+    // Another sender or audit must not start from its unconfirmed state.
+    let pending = pipe_child(root, "sender")?
+    defer std.sys.IoChild.abort(move pending)
+    let _ = packet(mut pending, "delivery", first)?
+    for role in ["audit", "sender"] {
+        let contender = pipe_child(root, role)?
+        defer std.sys.IoChild.abort(move contender)
+        contender.close_stdin()
+        exited(mut contender, BUSY)?
+    }
+    pending.close_stdin()
+    exited(mut pending, DISCONNECTED)?
+    p.check(first, 2, 0, 0)?
+
+    std.sys.Stdio.eprintln("pipe: disconnect in header and body, append while pending")
+    let _ = relay(root, first, .Header, [])?
+    p.check(first, 2, 0, 0)?
+    let source = reopen(path)?
+    source.append("a", "offline")
+    std.sys.write_text(path, source.snapshot())?
+    let _ = relay(root, first, .Body, [])?
+    p.check(first, 3, 0, 0)?
+
+    std.sys.Stdio.eprintln("pipe: drop and truncate ACK after durable commit")
+    let delayed = relay(root, first, .LostAck, [])?
+    p.check(first, 3, 2, 0)?
+    let _ = relay(root, first, .PartialAck, [])?
+    p.check(first, 3, 2, 0)?
+    let _ = relay(root, first, .Complete, [])?
+    p.check(first, 3, 2, 2)?
+
+    std.sys.Stdio.eprintln("pipe: reject old ACK, retry tail and require silence")
+    let _ = relay(root, next, .StaleAck, delayed)?
+    p.check(next, 3, 3, 2)?
+    let _ = relay(root, next, .Complete, [])?
+    p.check(next, 3, 3, 3)?
+    quiet(root)?
+    p.check(next, 3, 3, 3)?
+}
+
+priv fn quiet(root: Worker) needs { std.sys.Process } fails { Failed, std.sys.IoError } {
+    let _ = audit(root, .Complete, [])?
+    let sender = pipe_child(root, "sender")?
+    defer std.sys.IoChild.abort(move sender)
+    sender.close_stdin()
+    exited(mut sender, 0)?
+}

@@ -1,0 +1,134 @@
+namespace workflow
+
+// Three entries, one bit each. Slots reuse the ACK proof's overlapping
+// deliveries {0, 1} and {1, 2}.
+//
+// The expectation uses set arithmetic only, never Replica or storage code.
+// Cut 1 stops before the write. Cut 2 commits and then loses the result.
+priv fn recovery_expected(s: RecoveryView, a: RecoveryAction) -> RecoveryView {
+    match a {
+        .Deliver { slot, cut } => {
+            if cut == 1 { return s }
+            RecoveryView { target: s.target | (3 << slot), receipt: s.receipt }
+        },
+        .Confirm { slot, stale, cut } => {
+            let mask = 3 << slot
+            if stale || cut == 1 || s.target & mask != mask { return s }
+            RecoveryView { target: s.target, receipt: mask | (s.receipt & s.target) }
+        },
+        .Rollback { keep } => RecoveryView { target: s.target & keep, receipt: s.receipt },
+        .Contend => s,
+        .Audit => RecoveryView { target: s.target, receipt: s.receipt & s.target },
+    }
+}
+
+priv fn recovery_actions() -> Vec<RecoveryAction> {
+    let out: Vec<RecoveryAction> = [.Contend, .Audit]
+    for slot in 0..2 {
+        for cut in 0..3 {
+            out.push(.Deliver { slot, cut })
+            for stale in [false, true] { out.push(.Confirm { slot, stale, cut }) }
+        }
+    }
+    for keep in 0..8 { out.push(.Rollback { keep }) }
+    out
+}
+
+// Every action is enabled in every state, including the ones with no effect.
+@derive(Copy)
+priv struct RecoveryModel {}
+
+impl verify.Named<RecoveryAction> for RecoveryModel {
+    fn action_name(_m: RecoveryModel, a: RecoveryAction) -> str { "$a" }
+}
+
+impl verify.Model<RecoveryView, RecoveryAction> for RecoveryModel {
+    fn init(_m: RecoveryModel, mut out: Vec<RecoveryView>) { out.push(RecoveryView {}) }
+
+    fn actions(_m: RecoveryModel, _s: RecoveryView, mut out: Vec<RecoveryAction>) {
+        for a in recovery_actions() { out.push(a) }
+    }
+
+    fn step(_m: RecoveryModel, s: RecoveryView, a: RecoveryAction) -> Option<RecoveryView> {
+        .Some(recovery_expected(s, a))
+    }
+
+    // Rollback may leave a receipt ahead of the receiver, so the safety
+    // properties concern single transitions out of each reachable state.
+    fn check(_m: RecoveryModel, s: RecoveryView, mut broken: Vec<verify.FailureId>) {
+        let audited = recovery_expected(s, .Audit)
+        if audited.target != s.target || audited.receipt & s.target != audited.receipt ||
+            audited.receipt & s.receipt != audited.receipt {
+            broken.push(verify.FailureId.invariant("recovery", .Custom("audit leaves an unsupported claim")))
+        }
+        for a in recovery_actions() {
+            if a is .Rollback { .. } { continue }
+            let next = recovery_expected(s, a)
+            if next.target & s.target != s.target {
+                broken.push(verify.FailureId.invariant("recovery", .Custom("receiver lost an entry")))
+            }
+            // Only a rollback may introduce a claim the receiver cannot back.
+            if next.receipt & (7 ^ next.target) & (7 ^ s.receipt) != 0 {
+                broken.push(verify.FailureId.invariant("recovery", .Custom("new claim exceeds receiver")))
+            }
+        }
+        let healed = s
+        for a in recovery_healing() { healed = recovery_expected(healed, a) }
+        if healed != (RecoveryView { target: 7, receipt: 7 }) {
+            broken.push(verify.FailureId.invariant("recovery", .Custom("healing is incomplete")))
+        }
+    }
+}
+
+priv fn recovery_healing() -> Vec<RecoveryAction> {
+    [
+        .Audit,
+        .Deliver { slot: 0, cut: 0 },
+        .Confirm { slot: 0, stale: false, cut: 0 },
+        .Deliver { slot: 1, cut: 0 },
+        .Confirm { slot: 1, stale: false, cut: 0 }
+    ]
+}
+
+// Each step rebuilds its source state in a fresh filesystem by replaying
+// the actions since reset, then runs the new action through the same files.
+priv struct RecoveryFiles {
+    steps: Vec<RecoveryAction> = []
+    view: RecoveryView = RecoveryView {}
+}
+
+impl verify.Sut<RecoveryView, RecoveryAction> for RecoveryFiles {
+    fn reset(mut f: RecoveryFiles) { f = RecoveryFiles {} }
+
+    fn apply(mut f: RecoveryFiles, a: RecoveryAction) fails { verify.Refused } {
+        f.steps.push(a)
+        provide { std.sys.MemFs } {
+            seed_recovery() ?? { fail verify.Refused {} }
+            for step in f.steps {
+                f.view = run_recovery_step(step) ?? { fail verify.Refused {} }
+            }
+        }
+    }
+
+    fn observe(f: RecoveryFiles) -> RecoveryView { f.view }
+}
+
+test "recovery model proves audit safety and healing from every state" {
+    let spec = verify.spec<RecoveryModel, RecoveryView, RecoveryAction>(RecoveryModel {})
+    let result = spec.try_explore(verify.ExploreOptions { max_states: .Some(128) })
+    result.verdict.assert_proved()
+    assert result.space.is_exhausted()
+    // All 8 receiver sets by all 8 receipt sets, with 28 actions in each.
+    assert recovery_actions().len() == 28
+    assert result.space.states_len() == 64
+    assert result.space.generated_edges() == 1792
+}
+
+test "durable recovery steps conform on every model transition" {
+    let spec = verify.spec<RecoveryModel, RecoveryView, RecoveryAction>(RecoveryModel {})
+    let result = spec.try_explore(verify.ExploreOptions { max_states: .Some(128) })
+    result.verdict.assert_proved()
+    assert result.space.is_exhausted()
+    let files = RecoveryFiles {}
+    spec.try_conform(result.space, mut files, verify.ConformOptions {}).assert_proved()
+}

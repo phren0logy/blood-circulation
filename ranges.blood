@@ -1,0 +1,63 @@
+namespace circulation
+
+// Summarizes a run of entries between two inclusive keys. A matching span
+// assumes collision-free BLAKE3 for this run. A mismatch calls for subdivision.
+@derive(Eq, std.Json)
+pub struct Span {
+    pub first_tick: u64
+    pub first_writer: u64
+    pub last_tick: u64
+    pub last_writer: u64
+    pub count: u64
+    pub digest: str
+}
+
+// The entries at indices start..end, or None when that range is empty,
+// reversed or past the end of the log.
+pub fn Replica.span(local: Replica, start: u64, end: u64) -> Option<Span> {
+    if start >= end || end > local.entries.len() { return .None }
+    let first = local.entries[start]
+    let last = local.entries[end - 1]
+    .Some(Span {
+        first_tick: first.tick
+        first_writer: first.writer
+        last_tick: last.tick
+        last_writer: last.writer
+        count: end - start
+        digest: digest_entries(local, start, end)
+    })
+}
+
+// Extra local entries inside the bounds also cause a mismatch. The span may
+// come from a peer, so no field is trusted to be consistent with the others.
+pub fn Replica.matches_span(local: Replica, span: Span) -> bool {
+    let first = find_key(local, span.first_tick, span.first_writer) ?? { return false }
+    let last = find_key(local, span.last_tick, span.last_writer) ?? { return false }
+    if first > last || last - first + 1 != span.count { return false }
+    digest_entries(local, first, last + 1) == span.digest
+}
+
+priv fn find_key(local: Replica, tick: u64, writer: u64) -> u64 fails { NotFound } {
+    local.entries.view_of().binary_search_by() { entry =>
+        entry.tick.cmp(tick).then(entry.writer.cmp(writer))
+    }?
+}
+
+// Fixed-width integers and byte lengths before each string make every entry
+// self-delimiting, so different entry lists never encode to the same bytes.
+priv fn digest_entries(local: Replica, start: u64, end: u64) -> str {
+    let hash = std.hash.Blake3.new()
+    let frame = std.bytes.Bytes.new()
+    for i in start..end {
+        let entry = local.entries[i]
+        frame.clear()
+        frame.push_u64_le(entry.tick)
+        frame.push_u64_le(entry.writer)
+        frame.push_u64_le(entry.document.len())
+        frame.push_str(entry.document)
+        frame.push_u64_le(entry.text.len())
+        frame.push_str(entry.text)
+        hash.update(frame.view_of())
+    }
+    std.enc.hex_32(hash.finish())
+}

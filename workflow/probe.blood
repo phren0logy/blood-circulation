@@ -1,0 +1,55 @@
+namespace workflow
+
+// Short names keep a probe with the longest serial no larger than the
+// delivery it asks about. Replies are never longer than their query.
+@derive(std.Json)
+priv struct Probe {
+    op: str
+    from: u64
+    to: u64
+    id: u64
+    body: str
+}
+
+priv fn encode_probe(op: str, ticket: Ticket) -> str {
+    std.json.encode(Probe {
+        op: op.clone()
+        from: ticket.sender
+        to: ticket.peer
+        id: ticket.serial
+        body: ticket.payload.clone()
+    })
+}
+
+priv fn probed_entry(ticket: Ticket) -> circulation.Replica fails { Failed } {
+    let entry = checked_payload(ticket)?
+    if entry.entry_count() != 1 { fail Failed { reason: "probe needs exactly one entry" } }
+    move entry
+}
+
+// The caller supplies a serial that no earlier probe on this route has used.
+priv fn probe(ticket: Ticket) -> str fails { Failed } {
+    let _ = probed_entry(ticket)?
+    encode_probe("ask", ticket)
+}
+
+// Compare the exact entry, not the clock: a later tick proves nothing about
+// an earlier one. Different contents under the same key are a collision.
+priv fn answer_probe(data: str, target: circulation.Replica) -> str fails { Failed, circulation.Collision } {
+    let query = std.json.decode<Probe>(data) ?? { fail Failed { reason: "invalid probe" } }
+    let ticket = Ticket { sender: query.from, peer: query.to, serial: query.id, payload: move query.body }
+    let entry = probed_entry(ticket)?
+    if encode_probe("ask", ticket) != data { fail Failed { reason: "invalid probe" } }
+    if target.writer_id() != ticket.peer { fail Failed { reason: "wrong probe target" } }
+    let found = entry.shared_entries(target)?.len() == 1
+    encode_probe(if found { "yes" } else { "no" }, ticket)
+}
+
+// Only the exact reply to this ticket counts. Anything else is a failure,
+// never evidence that the entry is absent.
+priv fn present(ticket: Ticket, response: str) -> bool fails { Failed } {
+    let _ = probed_entry(ticket)?
+    if response == encode_probe("yes", ticket) { return true }
+    if response == encode_probe("no", ticket) { return false }
+    fail Failed { reason: "response does not match probe" }
+}

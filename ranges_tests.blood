@@ -1,0 +1,166 @@
+namespace circulation
+
+priv fn log_of(entries: Vec<Entry>) -> Replica {
+    let clock = if entries.is_empty() { 0 } else { entries[entries.len() - 1].tick }
+    Replica { id: 99, clock, entries: entries.clone() }
+}
+
+priv fn item(tick: u64, writer: u64, document: str, text: str) -> Entry {
+    Entry { writer, tick, document: document.clone(), text: text.clone() }
+}
+
+// Reference: a linear scan and direct field comparison, with no hashing,
+// binary search or shared ordering helper.
+priv fn reference_match(source: Vec<Entry>, start: u64, end: u64, target: Vec<Entry>) -> bool {
+    let first = source[start]
+    let last = source[end - 1]
+    let next = start
+    for entry in target {
+        if entry.tick < first.tick || entry.tick > last.tick { continue }
+        if entry.tick == first.tick && entry.writer < first.writer { continue }
+        if entry.tick == last.tick && entry.writer > last.writer { continue }
+        if next == end { return false }
+        let want = source[next]
+        if entry.tick != want.tick || entry.writer != want.writer { return false }
+        if entry.document != want.document || entry.text != want.text { return false }
+        next += 1
+    }
+    next == end
+}
+
+priv fn random_entry(mut t: std.Tape, tick: u64, writer: u64) -> Entry {
+    let words = ["", "a", "aa", "λ"]
+    item(tick, writer, words[t.pick(4)], words[t.pick(4)])
+}
+
+// Writers are even so a variant can insert odd writers between them. Tick gaps
+// vary and the final key can reach the largest u64.
+priv fn random_log(mut t: std.Tape) -> Vec<Entry> {
+    let entries: Vec<Entry> = []
+    let tick: u64 = 0
+    for _ in 0..5 {
+        tick += 1 + t.pick(3) * 1000
+        for n in 0..3 {
+            if t.pick(2) == 0 { entries.push(random_entry(mut t, tick, n * 2)) }
+        }
+    }
+    if t.pick(2) == 0 { entries.push(random_entry(mut t, std.u64.MAX, std.u64.MAX)) }
+    entries
+}
+
+// Drop, change or insert after a few entries while keeping key order.
+priv fn random_variant(mut t: std.Tape, source: Vec<Entry>) -> Vec<Entry> {
+    let entries: Vec<Entry> = []
+    for entry in source {
+        let choice = t.pick(16)
+        if choice == 0 { continue }
+        if choice == 1 {
+            entries.push(random_entry(mut t, entry.tick, entry.writer))
+            continue
+        }
+        entries.push(entry.clone())
+        if choice == 2 && entry.writer != std.u64.MAX {
+            entries.push(item(entry.tick, entry.writer + 1, entry.document, entry.text))
+        }
+    }
+    entries
+}
+
+@tag("schedule")
+test "every slice agrees with a direct entry comparison" (seed: u64, mut t: std.Tape) {
+    let source = random_log(mut t)
+    let target = random_variant(mut t, source)
+    let left = log_of(source)
+    let right = log_of(target)
+    for start in 0..source.len() {
+        for end in start + 1..source.len() + 1 {
+            let .Some(span) = left.span(start, end) else { assert false; return }
+            assert span.count == end - start
+            assert left.matches_span(span)
+            assert !Replica.new(1).matches_span(span)
+            assert right.matches_span(span) == reference_match(source, start, end, target)
+        }
+    }
+}
+
+test "invalid and empty ranges have no span" {
+    let empty = Replica.new(1)
+    assert empty.span(0, 0).is_none()
+    assert empty.span(0, 1).is_none()
+    let local = log_of([item(1, 1, "a", "x"), item(2, 1, "a", "x")])
+    for i in 0..3 { assert local.span(i, i).is_none() }
+    assert local.span(1, 0).is_none()
+    assert local.span(0, 3).is_none()
+    assert local.span(2, 3).is_none()
+    assert local.span(0, std.u64.MAX).is_none()
+    assert local.span(std.u64.MAX, 0).is_none()
+    assert local.span(std.u64.MAX, std.u64.MAX).is_none()
+    let .Some(whole) = local.span(0, 2) else { assert false; return }
+    assert !empty.matches_span(whole)
+}
+
+test "the digest covers the documented bytes" {
+    let local = log_of([item(258, 7, "λ", "x"), item(std.u64.MAX, 1, "", "yz")])
+    let .Some(span) = local.span(0, 2) else { assert false; return }
+    let bytes: Vec<u8> = [
+        2, 1, 0, 0, 0, 0, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0,
+        2, 0, 0, 0, 0, 0, 0, 0, 206, 187, 1, 0, 0, 0, 0, 0, 0, 0, 120,
+        255, 255, 255, 255, 255, 255, 255, 255, 1, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 121, 122,
+    ]
+    assert span.digest == std.enc.hex_32(std.hash.blake3(bytes))
+    assert std.json.decode<Span>(std.json.encode(span))? == span
+}
+
+test "repeated payloads under shifted IDs stay distinct" {
+    let base = log_of([item(1, 1, "a", "x"), item(2, 1, "a", "x"), item(3, 1, "a", "x")])
+    let later = log_of([item(2, 1, "a", "x"), item(3, 1, "a", "x"), item(4, 1, "a", "x")])
+    let other = log_of([item(1, 2, "a", "x"), item(2, 2, "a", "x"), item(3, 2, "a", "x")])
+    // The same endpoints and count, but the middle key moved.
+    let left = log_of([item(1, 1, "a", "x"), item(5, 1, "a", "x"), item(9, 1, "a", "x")])
+    let right = log_of([item(1, 1, "a", "x"), item(6, 1, "a", "x"), item(9, 1, "a", "x")])
+    let .Some(whole) = base.span(0, 3) else { assert false; return }
+    assert !later.matches_span(whole)
+    assert !other.matches_span(whole)
+    let .Some(tail) = base.span(1, 3) else { assert false; return }
+    assert later.matches_span(tail)
+    let .Some(sparse) = left.span(0, 3) else { assert false; return }
+    assert !right.matches_span(sparse)
+}
+
+test "a changed field at any position is a mismatch" {
+    let entries: Vec<Entry> = [item(1, 1, "ab", "c"), item(1, 2, "ab", "c"), item(4, 1, "ab", "c")]
+    let .Some(span) = log_of(entries).span(0, 3) else { assert false; return }
+    for i in 0..3 {
+        // Moving a byte across the document boundary must also change the digest.
+        for changed in [item(0, 0, "ab", "d"), item(0, 0, "a", "bc"), item(0, 0, "abc", "")] {
+            let copy = entries.clone()
+            copy[i] = item(entries[i].tick, entries[i].writer, changed.document, changed.text)
+            assert !log_of(copy).matches_span(span)
+        }
+    }
+}
+
+test "extra entries matter only inside the bounds" {
+    let source = log_of([item(2, 2, "a", "x"), item(4, 2, "a", "x")])
+    let .Some(span) = source.span(0, 2) else { assert false; return }
+    let around = log_of([item(2, 1, "a", "y"), item(2, 2, "a", "x"), item(4, 2, "a", "x"), item(4, 3, "a", "y")])
+    assert around.matches_span(span)
+    let inside = log_of([item(2, 2, "a", "x"), item(2, 3, "a", "y"), item(4, 2, "a", "x")])
+    assert !inside.matches_span(span)
+    // Bisecting to single entries recovers the exact matches.
+    for i in 0..2 {
+        let .Some(leaf) = source.span(i, i + 1) else { assert false; return }
+        assert inside.matches_span(leaf)
+    }
+}
+
+test "inconsistent spans are mismatches rather than traps" {
+    let local = log_of([item(1, 1, "a", "x"), item(2, 1, "a", "x")])
+    let .Some(span) = local.span(0, 2) else { assert false; return }
+    for count in [0u64, 1, 3, std.u64.MAX] { assert !local.matches_span(Span { count, ..span.clone() }) }
+    assert !local.matches_span(Span { first_tick: 2, last_tick: 1, ..span.clone() })
+    assert !local.matches_span(Span { first_tick: 2, last_tick: 1, count: 0, ..span.clone() })
+    assert !local.matches_span(Span { last_writer: std.u64.MAX, ..span })
+    assert !local.matches_span(Span { digest: "", ..span })
+}

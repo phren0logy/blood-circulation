@@ -1,0 +1,84 @@
+namespace workflow
+
+test "acknowledgements can reverse order and repeat without confirming a later append" {
+    let source = circulation.Replica.new(1)
+    let target = circulation.Replica.new(2)
+    source.append("a", "same")
+    source.append("b", "same")
+    let batches = source.batches_for(target, 1)?
+    let head = circulation.Replica.new(1)
+    let tail = circulation.Replica.new(1)
+    assert head.apply(batches[0])? == 1
+    assert tail.apply(batches[1])? == 1
+    let first = Ticket { sender: 1, peer: 2, serial: 11, payload: head.snapshot() }
+    let second = Ticket { sender: 1, peer: 2, serial: 12, payload: tail.snapshot() }
+    let expected = source.snapshot()
+    source.append("a", "unconfirmed")
+    assert target.receive(source)? == 3
+
+    let empty = circulation.Replica.new(1)
+    let late = accept_ack(second, second, source, target, empty)? ?? circulation.Replica.new(0)
+    assert late.snapshot() == tail.snapshot()
+    let both = accept_ack(first, first, source, target, late)? ?? circulation.Replica.new(0)
+    assert both.snapshot() == expected
+    let replay = accept_ack(second, second, source, target, both)? ?? circulation.Replica.new(0)
+    assert replay.snapshot() == expected
+
+    // A rollback drops the tail. A delayed ACK for that tail cannot
+    // resurrect it, and a fresh ACK for the head prunes the stale claim.
+    let restored = circulation.Replica.new(2)
+    assert restored.receive(head)? == 1
+    assert accept_ack(second, second, source, restored, both)?.is_none()
+    assert both.snapshot() == expected
+    let pruned = accept_ack(first, first, source, restored, both)? ?? circulation.Replica.new(0)
+    assert pruned.snapshot() == head.snapshot()
+}
+
+test "acknowledgements require matching endpoints serial and immutable payload" {
+    let source = circulation.Replica.new(1)
+    source.append("a", "first")
+    let ticket = Ticket { sender: 1, peer: 2, serial: 7, payload: source.snapshot() }
+    let prior = source.clone()
+    source.append("b", "later")
+    let target = circulation.Replica.new(2)
+    let other = circulation.Replica.new(3)
+    assert target.receive(source)? == 2
+    assert other.receive(source)? == 2
+
+    // Both peers contain all entries and reuse serial 7.
+    let wrong_peer = ticket.clone()
+    wrong_peer.peer = 3
+    let wrong_sender = ticket.clone()
+    wrong_sender.sender = 3
+    let wrong_serial = ticket.clone()
+    wrong_serial.serial = 8
+    let reused = ticket.clone()
+    reused.payload = source.snapshot()
+    for ack in [move wrong_peer, move wrong_sender, move wrong_serial, move reused] {
+        assert accept_ack(ticket, ack, source, target, prior)?.is_none()
+    }
+    assert accept_ack(ticket, ticket, source, other, prior)?.is_none()
+    assert accept_ack(ticket, ticket, other, target, prior)?.is_none()
+    assert accept_ack(ticket, ticket, source, target, other)?.is_none()
+    assert prior.snapshot() == ticket.payload
+}
+
+test "acknowledgements reject invalid deliveries and incomplete sender or receiver state" {
+    let source = circulation.Replica.new(1)
+    source.append("a", "first")
+    let before = source.clone()
+    source.append("b", "second")
+    let target = circulation.Replica.new(2)
+    assert target.receive(source)? == 2
+    let prior = circulation.Replica.new(1)
+    let ticket = Ticket { sender: 1, peer: 2, serial: 8, payload: source.snapshot() }
+    assert accept_ack(ticket, ticket, before, target, prior)?.is_none()
+    let partial = circulation.Replica.new(2)
+    assert partial.receive(before)? == 1
+    assert accept_ack(ticket, ticket, source, partial, prior)?.is_none()
+    for payload in ["{}", prior.snapshot(), target.snapshot(), " ${source.snapshot()}"] {
+        let invalid = Ticket { sender: 1, peer: 2, serial: 8, payload: payload.clone() }
+        assert accept_ack(invalid, invalid, source, target, prior)?.is_none()
+    }
+    assert prior.snapshot() == circulation.Replica.new(1).snapshot()
+}

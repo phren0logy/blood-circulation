@@ -5,10 +5,13 @@ replicates append-only lists between in-memory replicas without a server.
 
 ## Run
 
-Use Blood 0.0.25 from the repository root.
+Use Blood 0.0.26 from the repository root.
+See the [upgrade checklist](docs/upgrading.md) for future releases.
 
 ```sh
 blood run demo.main
+blood run workflow.main -- drill
+blood run workflow.main -- recovery
 blood run workflow.main -- verify
 ```
 
@@ -34,8 +37,9 @@ the whole incoming batch.
 
 The caller must assign a distinct ID to each writer. A replica contains one
 library and shares **all** its documents with each peer. Only use invented
-data. This implementation compares full logs in memory and has no storage,
-networking, access control, text replacement or deletion. Exiting loses the data.
+data. The demo compares full logs in memory and loses its data on exit.
+Only the restart drill writes snapshots. There is no networking, access
+control, text replacement or deletion.
 
 ## Interrupted delivery
 
@@ -50,16 +54,69 @@ tick seen and includes any changes made since the previous snapshot.
 Planning still reads both logs and materializes all missing entries in memory.
 The limit bounds entry count per batch, not total memory or byte size.
 
-## Testing
+## Receiver rollback
+
+In the pipe drill, a sender checks what the receiver still holds before
+trusting a saved receipt. It compares a range of entries at once, splits
+mismatches in half and checks individual entries at the leaves. Only a
+complete audit can remove entries from a receipt. A matching digest assumes
+trusted peers and no hash collision. See [the protocol and cost](docs/testing.md#receiver-rollback-over-pipes).
+
+## Concurrent storage ownership
+
+Local workers sharing a state directory compete for an exclusive advisory
+lock. The owner rereads current state before writing. A busy worker exits
+with code 6 so the caller can retry. A reassigned delivery or acknowledgement
+slot gives code 7 and requires fresh work. Independent peer directories
+can proceed concurrently. The [ownership drill](workflow/ownership.blood)
+kills owners after a receiver commit and after a receipt save.
+
+The [liveness proofs](CLAIMS.md#finite-proofs) check when two writers
+finish and when two replicas eventually drain their queues. They assume
+fair scheduling and bounded work. A peer that drops every retry can
+prevent convergence. See [the test assumptions](docs/testing.md#concurrent-storage-ownership).
+
+## Proof requirements
+
+Changes to replication, delivery, reconciliation or persistence guarantees
+require an executable proof using Blood’s `verify` test package. Add or
+extend a proof for each affected invariant and run it as part of
+`blood run workflow.main -- verify`. Exercise the implementation directly
+or check that it conforms to the model.
+
+Record the claim, assumptions, bounds and executable evidence in the
+[claims ledger](CLAIMS.md). A finite proof must return `Proved` and exhaust
+its declared domain. Report sampled tests and process drills separately.
+For example, a proof about recovery transitions still needs a restart drill
+to check what actually reaches disk.
+
+## Verification coverage
 
 The verification workflow runs native examples, exhaustive two-writer
-conformance, 64 VM schedules and three deliberate faults in disposable
-copies. See [the handoff](HANDOFF.md) for replay and the next milestone.
+conformance, 64 VM schedules, all 90 legal commit and acknowledgement
+orders for three deliveries, seven deliberate faults in disposable copies,
+simulated storage failures and [restart drills](docs/testing.md#restart-evidence)
+with independent receipts for two peers.
+Blood's `verify` checks the real merge on all 512 ordered triples of logs
+formed from three fixed entries. The [claims ledger](CLAIMS.md) links each
+claim to its evidence and explains the limits of these finite proofs.
+See [the handoff](HANDOFF.md) for replay and the [ecosystem notes](docs/ecosystem.md)
+for the Blood Oath experiment, storage tests and [Coag campaign](docs/coag.md).
+
+## Credit
+
+[Fibrine by elcoosp](https://github.com/elcoosp/fibrine/tree/66e3eeabaa8fa407a6ba36e83f3ea1d67df6c53f)
+inspired the claims ledger, merge-law checks, differential and mutation
+tests, range reconciliation and package boundaries. The [comparison
+package](comparison/differential_tests.blood) uses its pinned OR-Set as a
+test-only peer for add-only membership. The demo and library have no
+Fibrine dependency.
 
 ## Next experiments
 
-See the [testing design](docs/testing.md) for the evidence required at each step.
+See the [roadmap](docs/ecosystem.md#circulation-roadmap) and
+[testing design](docs/testing.md) for priorities and acceptance criteria.
 
-1. Persist the writer identity, clock and entries together and test restart.
+1. Measure bytes and CPU cost for larger logs and interleaved receiver edits.
 2. Add document revisions and preserve concurrent replacements for review.
 3. Test two local processes before adding Tailscale discovery and a Keeper.

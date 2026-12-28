@@ -1,0 +1,61 @@
+namespace workflow
+
+// Each ticket advances independently from pending to committed to acknowledged.
+priv struct Prefix {
+    phase: [u64; 3] = [0, 0, 0]
+    target: circulation.Replica = circulation.Replica.new(2)
+    receipt: circulation.Replica = circulation.Replica.new(1)
+}
+
+priv fn subset(p: Prefix, id: u64, minimum: u64) -> str {
+    let entries: Vec<Record> = []
+    let clock: u64 = 0
+    for i in 0..3 {
+        if p.phase[i] < minimum { continue }
+        clock = i + 1
+        entries.push(Record { writer: 1, tick: clock, document: "list", text: "item $i" })
+    }
+    ledger(id, clock, entries)
+}
+
+test "three deliveries and acknowledgements cover all 90 legal orders" {
+    let source = circulation.Replica.new(1)
+    for i in 0..3 { source.append("list", "item $i") }
+    let batches = source.batches_for(circulation.Replica.new(2), 1)?
+    assert batches.len() == 3
+    let tickets: Vec<Ticket> = []
+    for i in 0..3 {
+        let frozen = circulation.Replica.new(1)
+        assert frozen.apply(batches[i])? == 1
+        tickets.push(Ticket { sender: 1, peer: 2, serial: i + 1, payload: frozen.snapshot() })
+    }
+
+    // Keep distinct paths even when two orders reach the same state.
+    let stack: Vec<Prefix> = [Prefix {}]
+    let orders: u64 = 0
+    while !stack.is_empty() {
+        let p = stack.pop()?
+        assert p.target.snapshot() == subset(p, 2, 1)
+        assert p.receipt.snapshot() == subset(p, 1, 2)
+        if p.phase == [2, 2, 2] {
+            assert source.batches_for(p.target, 1)?.is_empty()
+            assert source.batches_for(p.receipt, 1)?.is_empty()
+            orders += 1
+            continue
+        }
+        for i in 0..3 {
+            if p.phase[i] == 2 { continue }
+            let next = p.clone()
+            if p.phase[i] == 0 {
+                assert next.target.apply(batches[i])? == 1
+            } else {
+                let ack = accept_ack(tickets[i], tickets[i], source, p.target, p.receipt)?
+                assert ack.is_some()
+                next.receipt = ack ?? { continue }
+            }
+            next.phase[i] += 1
+            stack.push(move next)
+        }
+    }
+    assert orders == 90
+}

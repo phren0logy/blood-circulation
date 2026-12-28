@@ -1,0 +1,38 @@
+namespace workflow
+
+priv const FRAME_LIMIT: u64 = 65536
+
+priv fn check_frame_size(size: u64) fails { Failed } {
+    if size == 0 || size > FRAME_LIMIT {
+        fail Failed { reason: "invalid frame size $size" }
+    }
+}
+
+priv fn frame(text: str) -> Vec<u8> fails { Failed } {
+    check_frame_size(text.len())?
+    let bytes = std.bytes.Bytes.with_capacity(4 + text.len())
+    bytes.push_u32_be(text.len().to_u32())
+    bytes.push_str(text)
+    std.bytes.Bytes.into_vec(move bytes)
+}
+
+priv fn unframe(bytes: [u8]) -> Option<str> fails { Failed } {
+    if bytes.len() < 4 { return .None }
+    let size = std.bytes.load_u32_be(bytes, 0).to_u64()
+    check_frame_size(size)?
+    if bytes.len() < 4 + size { return .None }
+    if bytes.len() > 4 + size { fail Failed { reason: "trailing bytes after frame" } }
+    let text = std.text.from_utf8_slice(bytes[4..bytes.len()]) catch {
+        std.Malformed { .. } => { fail Failed { reason: "invalid UTF-8 in frame" } }
+    }
+    .Some(move text)
+}
+
+priv fn read_frame() -> str needs { std.sys.Stdio } fails { Failed, std.sys.IoError } {
+    let bytes = std.sys.Stdio.read_all_bytes(4 + FRAME_LIMIT) catch {
+        std.sys.IoError { kind: .Invalid, .. } => { fail Failed { reason: "frame input exceeds limit" } },
+        _ => ?
+    }
+    let .Some(text) = unframe(bytes)? else { fail Failed { reason: "truncated frame" } }
+    move text
+}

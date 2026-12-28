@@ -1,0 +1,30 @@
+namespace workflow
+
+// A serial only identifies a delivery within its sender/peer pair. Keep the
+// exact frozen bytes so a reused serial cannot confirm a different batch.
+@derive(Eq, std.Json)
+priv struct Ticket {
+    sender: u64
+    peer: u64
+    serial: u64
+    payload: str
+}
+
+priv fn accept_ack(ticket: Ticket, ack: Ticket, source: circulation.Replica, target: circulation.Replica, prior: circulation.Replica) -> Option<circulation.Replica> fails { circulation.Collision, circulation.InvalidLimit } {
+    if ticket != ack || ticket.sender != source.writer_id() || ticket.peer != target.writer_id() ||
+        prior.writer_id() != ticket.sender {
+        return .None
+    }
+    let delivery = circulation.Replica.restore(ticket.payload) ?? { return .None }
+    if delivery.writer_id() != ticket.sender || delivery.snapshot() != ticket.payload ||
+        !delivery.batches_for(source, 1)?.is_empty() || !delivery.batches_for(target, 1)?.is_empty() {
+        return .None
+    }
+
+    // Reopenings may have lost older deliveries. Keep surviving claims and
+    // extend them with exactly this acknowledgement, in any arrival order.
+    let receipt = circulation.Replica.new(ticket.sender)
+    if receipt.receive(delivery)? == 0 { return .None }
+    let _ = receipt.apply(prior.shared_entries(target)?)?
+    .Some(move receipt)
+}

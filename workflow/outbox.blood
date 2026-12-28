@@ -1,0 +1,82 @@
+namespace workflow
+
+@derive(std.Json)
+priv struct Outbox {
+    ticket: Ticket
+    confirmed: bool
+}
+
+priv fn read_outbox(path: str) -> Outbox needs { std.sys.Fs } fails { Failed, std.sys.IoError } {
+    std.json.decode<Outbox>(read_data(path)?) ?? { fail Failed { reason: "invalid outbox in $path" } }
+}
+
+priv fn outbox_ticket(path: str) -> Ticket needs { std.sys.Fs } fails { Failed, std.sys.IoError } {
+    read_outbox(path)?.ticket
+}
+
+priv fn save_outbox(ticket: Ticket, confirmed: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text("outbox", std.json.encode(Outbox { ticket: ticket.clone(), confirmed }))?
+}
+
+priv fn checked_outbox(source: circulation.Replica, receipt: circulation.Replica) -> Option<Outbox> needs { std.sys.Fs } fails { Failed, std.sys.IoError, circulation.Collision, circulation.InvalidLimit } {
+    if source.writer_id() != 1 || !receipt.batches_for(source, 2)?.is_empty() {
+        fail Failed { reason: "receipt or sender does not match local history" }
+    }
+    let saved = read_outbox("outbox") catch {
+        std.sys.IoError { kind: .NotFound, .. } => {
+            if receipt.entry_count() != 0 { fail Failed { reason: "receipt without outbox serial" } }
+            return .None
+        },
+        _ => ?
+    }
+    let payload = checked_payload(saved.ticket)?
+    if !payload.batches_for(source, 2)?.is_empty() {
+        fail Failed { reason: "invalid outbox ticket for local sender" }
+    }
+    saved.confirmed = saved.confirmed || payload.batches_for(receipt, 2)?.is_empty()
+    .Some(move saved)
+}
+
+priv fn reconcile_receipt(prior: circulation.Replica, kept: circulation.Replica) needs { std.sys.Fs } fails { Failed, std.sys.IoError, circulation.Collision, circulation.InvalidLimit } {
+    if prior.snapshot() != progress("receipt", 2)?.snapshot() || kept.writer_id() != 1 ||
+        !kept.batches_for(prior, 2)?.is_empty() {
+        fail Failed { reason: "stale or invalid receipt audit" }
+    }
+    let saved = checked_outbox(reopen("sender")?, prior)?
+    if kept.entry_count() == prior.entry_count() { return }
+    // Preserve proof of confirmation before removing any of its evidence.
+    // If the receipt write fails, the old receipt still agrees with this flag.
+    if saved is .Some(record) {
+        if record.confirmed { save_outbox(record.ticket, true)? }
+    }
+    save_receipt("receipt", 2, kept)?
+}
+
+priv fn outgoing() -> Option<Ticket> needs { std.sys.Fs } fails { Failed, std.sys.IoError, circulation.Collision, circulation.InvalidLimit } {
+    let source = reopen("sender")?
+    let receipt = progress("receipt", 2)?
+    let serial: u64 = 0
+    if checked_outbox(source, receipt)? is .Some(saved) {
+        if !saved.confirmed { return .Some(saved.ticket) }
+        serial = saved.ticket.serial
+    }
+
+    let missing = source.batches_for(receipt, 2)?
+    if missing.is_empty() { return .None }
+    if serial == std.u64.MAX { fail Failed { reason: "outbox serial exhausted" } }
+    let batch = circulation.Replica.new(1)
+    let _ = batch.apply(missing[0])?
+    let ticket = Ticket { sender: 1, peer: 2, serial: std.u64.MAX, payload: batch.snapshot() }
+    // Reserve the longest possible repair serial. A change from serial 9
+    // to 10 must never strand an entry at the frame limit.
+    if batch.entry_count() == 2 && encode_message("delivery", ticket).len() > FRAME_LIMIT {
+        let singles = batch.batches_for(receipt, 1)?
+        let first = circulation.Replica.new(1)
+        let _ = first.apply(singles[0])?
+        ticket.payload = first.snapshot()
+    }
+    check_frame_size(encode_message("delivery", ticket).len())?
+    ticket.serial = serial + 1
+    save_outbox(ticket, false)?
+    .Some(move ticket)
+}

@@ -1,0 +1,104 @@
+namespace storage
+
+// Versions 0, 1 and 2 are nested prefixes from one writer. Each attempt
+// retries the current prefix or advances it. A timeout may follow a commit.
+@derive(Copy, Eq, Hash)
+priv struct Saved { snapshot: u64 = 0, receipt: u64 = 0 }
+
+@derive(Copy, Show)
+priv enum Stop { BeforeSnapshot, AfterSnapshot, BeforeReceipt, AfterReceipt, Complete }
+
+@derive(Copy, Show)
+priv struct Attempt { version: u64, stop: Stop }
+
+@derive(Copy)
+priv struct Recovery {}
+
+impl verify.Named<Attempt> for Recovery {
+    fn action_name(_m: Recovery, a: Attempt) -> str { "$a" }
+}
+
+impl verify.Model<Saved, Attempt> for Recovery {
+    fn init(_m: Recovery, mut out: Vec<Saved>) { out.push(Saved {}) }
+    fn actions(_m: Recovery, s: Saved, mut out: Vec<Attempt>) {
+        for version in 1..=2 {
+            if version < s.snapshot { continue }
+            for stop in [Stop.BeforeSnapshot, Stop.AfterSnapshot, Stop.BeforeReceipt, Stop.AfterReceipt, Stop.Complete] {
+                out.push(Attempt { version, stop })
+            }
+        }
+    }
+    fn step(_m: Recovery, s: Saved, a: Attempt) -> Option<Saved> {
+        if a.version < s.snapshot || a.version == 0 || a.version > 2 { return .None }
+        .Some(match a.stop {
+            .BeforeSnapshot => s,
+            .AfterSnapshot | .BeforeReceipt => Saved { snapshot: a.version, receipt: s.receipt },
+            .AfterReceipt | .Complete => Saved { snapshot: a.version, receipt: a.version },
+        })
+    }
+    fn check(_m: Recovery, s: Saved, mut broken: Vec<verify.FailureId>) {
+        if s.receipt > s.snapshot {
+            broken.push(verify.FailureId.invariant("recovery", .Custom("receipt ahead of snapshot")))
+        }
+    }
+}
+
+priv fn prefix(version: u64) -> circulation.Replica {
+    let source = circulation.Replica.new(17)
+    for i in 0..version { source.append("article", "edit $i") }
+    source
+}
+
+priv fn observed_version(log: circulation.Replica) -> u64 fails { verify.Refused } {
+    let n = log.entry_count()
+    if n > 2 || log.snapshot() != prefix(n).snapshot() { fail verify.Refused {} }
+    n
+}
+
+priv fn attempt_write(a: Attempt) needs { std.sys.Fs } fails { std.sys.IoError, verify.Refused } {
+    let source = prefix(a.version)
+    let (target, after) = match a.stop {
+        .BeforeSnapshot => ("snapshot", false),
+        .AfterSnapshot => ("snapshot", true),
+        .BeforeReceipt => ("receipt", false),
+        .AfterReceipt => ("receipt", true),
+        .Complete => { publish(source)?; return },
+    }
+    provide { InterruptWrite(target, after) } {
+        publish(source) catch {
+            std.sys.IoError { kind: .TimedOut, path } if path == target => { return },
+            _ => ?
+        }
+    }
+    fail verify.Refused {}
+}
+
+@derive(Copy)
+priv struct Reopened { files: Saved = Saved {} }
+
+impl verify.Sut<Saved, Attempt> for Reopened {
+    fn reset(mut r: Reopened) { r.files = Saved {} }
+    fn apply(mut r: Reopened, a: Attempt) fails { verify.Refused } {
+        // Restore only the two durable files into a fresh filesystem per edge.
+        provide { std.sys.MemFs } {
+            save_snapshot("snapshot", prefix(r.files.snapshot)) ?? { fail verify.Refused {} }
+            save_receipt("receipt", 23, prefix(r.files.receipt)) ?? { fail verify.Refused {} }
+            attempt_write(a) ?? { fail verify.Refused {} }
+            let log = load_snapshot("snapshot") ?? { fail verify.Refused {} }
+            let receipt = load_receipt("receipt", 17, 23) ?? { fail verify.Refused {} }
+            r.files = Saved { snapshot: observed_version(log)?, receipt: observed_version(receipt)? }
+        }
+    }
+    fn observe(r: Reopened) -> Saved { r.files }
+}
+
+test "receipt never outruns a snapshot across interrupted publications and retries" {
+    let spec = verify.spec<Recovery, Saved, Attempt>(Recovery {})
+    let result = spec.try_explore(verify.ExploreOptions { max_states: .Some(16) })
+    result.verdict.assert_proved()
+    assert result.space.is_exhausted()
+    assert result.space.states_len() == 6
+    assert result.space.generated_edges() == 45
+    let reopened = Reopened {}
+    spec.try_conform(result.space, mut reopened, verify.ConformOptions {}).assert_proved()
+}

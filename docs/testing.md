@@ -1,6 +1,6 @@
 # How Circulation tests replication
 
-Blood 0.0.25. The [original tests](../replica_tests.blood), [schedule harness](../schedule_tests.blood), [finite conformance test](../conformance_tests.blood) and [mutation checks](../workflow/mutations.blood) cover in-memory append-only logs. Process recovery, networking and library isolation remain future gates.
+Blood 0.0.26. The [original tests](../replica_tests.blood), [schedule harness](../schedule_tests.blood), [finite conformance test](../conformance_tests.blood) and [mutation checks](../workflow/mutations.blood) cover append-only replication. The restart drills exercise disposable local files. Networking and library isolation remain future gates.
 
 **Two replicas can agree because both lost the same edit.** We need independent evidence of what each replica should contain, when delivery must finish and what survives a restart. Start with the in-memory model before adding storage.
 
@@ -65,11 +65,220 @@ Copy the complete quoted token from the compiler’s rerun command, including sp
 
 ### Finite model checking
 
-The finite test uses [Blood’s verify package](https://github.com/anomalyco/blood/blob/v0.0.25/pkg/verify/README.md) as a test dependency. The explored case has two writers, one append each, one document and one queued batch per direction. Keep the queue contents in the state. Define `Model.check` explicitly and explore the exact state space with `Spec.explore`. Then use `Spec.conform` to replay the edges against real replicas from fresh state. Exploring the model alone cannot validate the implementation.
+The [protocol test](../conformance_tests.blood) uses [Blood’s verify package](https://github.com/anomalyco/blood/blob/v0.0.26/pkg/verify/README.md) as a test dependency. The explored case has two writers, one append each, one document and one queued batch per direction. The model tracks queue contents and checks the origin of observed and pending ticks. The test requires a proved verdict from `Spec.try_explore`, then uses `Spec.conform` to replay the edges against real replicas from fresh state.
 
 The test requires an exhausted search with 22 states and 38 generated edges, under a 128-state ceiling. The model projects each side to its own, observed and queued ticks. The schedule tests check full payloads and ordering. Report a state or depth cutoff as bounded, a random campaign as sampled and an unknown result as inconclusive. Never count a non-asserting `try_*` call as a pass without checking its verdict. Record the scope and state count alongside results.
 
+### Concurrent recovery campaigns
+
+Run `blood run workflow.main -- recovery` to extend the local Coag corpus.
+The [campaign guide](coag.md) explains coverage and strict token replay.
+The [proof](../workflow/recovery_model_tests.blood) checks every modeled
+transition. The campaign reaches the same states through longer histories
+and compares both files after each operation. Keep real process death in
+the restart drills. See the [design roadmap](ecosystem.md#circulation-roadmap)
+for follow-up experiments.
+
 ## Restart evidence
+
+Run `blood run workflow.main -- drill` for the disposable restart drills.
+The parent seeds two snapshots from its own typed ledger. The receiver
+imports two entries across documents, including text identical to a local
+entry. Blood's `std.sys.Fs.write` replaces the complete snapshot in one call.
+The core only encodes and validates data. The workflow owns all host I/O.
+
+The parent waits for one-byte pipe markers and verifies death by SIGKILL.
+The receiver stops before writing (`B`), after committing (`C`) or after
+writing the acknowledgement file (`A`). The parent controls when the
+sender may read it. It interrupts the sender while waiting (`W`), after
+reading the ACK (`R`) or after saving its receipt (`S`). Rejection has a
+separate marker (`X`) so an unexpected worker failure cannot count as success.
+The driver freezes the chosen batch before starting the receiver. The
+sender adds only those entries to its receipt after acknowledgement.
+The timeout case deliberately withholds release at `B`. The race case
+signals immediately before the write (`I`) and hides the outcome. Scheduling
+determines whether the kill lands before, during or after replacement.
+
+The parent compares both reopened logs before retry, checks duplicate
+delivery, and makes independent offline edits to test each next tick.
+The saved-receipt case also deletes progress, reopens both files, checks
+resync and separately removes the sender ID to require refusal. Each case
+uses a fresh temporary directory. These checks cover process interruption
+on the host filesystem. They cannot establish power-loss safety.
+
+### Multiple batches and stale receipts
+
+The [multi-batch drill](../workflow/gaps.blood) keeps the same disposable
+files across interruptions. After each kill the parent checks the exact
+sender, receiver and receipt against an independent ledger before retrying.
+
+1. Acknowledge ticks 3–4 first. Kill the receiver before it commits 1–2.
+2. Deliver tick 5 and append tick 6 on the sender before forwarding the
+   acknowledgement. Interrupt receipt saving and replay the frozen delivery.
+   Tick 6 must remain unconfirmed.
+3. Commit 1–2 without acknowledgement. Replan and replay the gap.
+4. Restore an older receiver missing 1–2 while keeping the newer receipt.
+   Send tick 6 first. The saved receipt must now contain exactly 3–6.
+   Repair 1–2 through the next planned batch.
+5. Restore an older receipt covering only 3–4. Replay the two remaining
+   batches in reverse order. Require unchanged receiver contents, a complete
+   receipt and an empty outbound plan.
+
+Planning intersects the receipt with the receiver's current log by writer,
+tick and contents. Conflicting payloads fail the comparison. This requires
+access to the peer snapshot.
+
+### Overlapping deliveries
+
+The [process drill](../workflow/overlap.blood) parks three receivers at
+`B` and three sender handlers at `W` before appending a sixth entry. Each
+delivery has a separate file. The ACK echoes the sender, receiving peer,
+serial and exact frozen payload. The pipe bytes only control timing.
+The parent controls the scheduled order in this scenario. Workers take
+ownership and reopen current state before writing.
+
+Deliveries commit in order 2, 3, 1. ACK 3 is saved before delivery 1
+commits. The drill interrupts ACK 1, swaps in ACK 2, then rolls back the
+receiver after a valid ACK 1 has been read. Both invalid attempts must
+reach `X` without changing progress. After repair, ACK 1 succeeds, a
+duplicate ACK 3 changes nothing and delayed ACK 2 completes the original
+set. Only tick 6 remains to send. The parent verifies the reopened ledgers
+and requires an empty plan after that final delivery.
+
+The [in-memory test](../workflow/interleaving_tests.blood) checks all 90
+orders where each of three one-entry commits precedes its own ACK. It
+checks both logs at every prefix. The process drill samples one schedule
+with failures. It assumes trusted local files and a single coordinator.
+
+### Concurrent storage ownership
+
+[Storage acquisition](../storage/ownership.blood) uses the pinned standard
+library's `Fs.try_lock_path("state")`. The stable sibling `.state.lock`
+survives atomic replacement of data files. Never delete or replace it during
+use. Every participant must refer to the same directory and follow the
+protocol. Low-level snapshot and receipt writers do not lock by themselves.
+
+File workers take ownership after their input barriers, recheck the frozen
+slots and read the latest durable state while holding the lock. The receiver
+holds ownership through ACK publication. The sender holds it through receipt
+publication. Pipe workers hold one directory's lock throughout their session,
+including waits for input. This serializes outbox, receipt and query counter
+updates at the sender and keeps a witness snapshot stable at the receiver.
+The two directories have separate locks. A full audit and subsequent
+delivery are separate sessions. A caller must still coordinate restores
+and fixture edits outside live sessions.
+
+Busy workers exit 6 without waiting. Callers must retry. A reassigned slot
+exits 7 and requires a fresh ticket lookup. Other I/O failures propagate.
+The [real process drill](../workflow/ownership.blood) parks three receivers,
+commits one, checks refusal of a competitor, kills the owner before its ACK
+and lets the third worker retry. It repeats contention at the receipt save
+and verifies that a parked worker refuses a replaced delivery slot.
+The [pipe test](../workflow/pipe.blood) starts a competing audit and sender
+while an earlier sender is waiting for its ACK.
+
+The [ownership proof](../storage/ownership_proof_tests.blood) models the
+critical section with a counter and checks real locks on MemFs. Weak fairness
+means a continuously enabled writer eventually advances. Failed attempts
+do not count as progress. A crash is modeled as release before commit.
+The actual process drill separately checks OS release after commit using
+idempotent deliveries. A generic counter increment is unsafe to blindly retry
+after an ambiguous commit.
+
+The [delivery proof](../conformance_tests.blood) requires a stronger condition
+for delivery. When a direction offers delivery infinitely often, a delivery
+must eventually succeed. Each drop makes delivery temporarily unavailable,
+so weak fairness alone would permit infinite retries. Neither model gives a
+wall-clock deadline or guarantees recovery from a live, permanently stuck owner.
+
+### Independent peers
+
+The [two-peer drill](../workflow/peers.blood) hard-links one immutable
+sender file into two fresh directories. The receivers have distinct IDs
+and separate delivery, ACK and receipt files. Both initial deliveries use
+the same serial and payload. Planning rejects a swapped receiver even
+before progress exists. Peer 3 must explicitly reject peer 2's delivery,
+exit with status 1 and leave its log unchanged without writing an ACK.
+An ACK or receipt from the other peer must also be rejected.
+Restoring peer 3 to an older snapshot should schedule just
+its missing tail while peer 2 stays silent. Both plans must end empty.
+This checks separate peer progress within one library.
+
+### Storage failures
+
+Run `blood test workflow/storage_tests.blood --engine native` to exercise
+the [storage cases](../workflow/storage_tests.blood). Blood's memory
+filesystem exercises malformed files. The simulated disk injects read
+and write failures and space exhaustion. The cut sweep treats receiver
+replacement and receipt replacement as two operations in that fixed order.
+The overlap drill checks the actual worker's ordering. The sweep checks 16 seeds
+after completion and before and after each operation, for 80 recoveries.
+The receipt may lag the recovered receiver. It must never confirm an
+absent entry. These results depend on the simulator's atomic write model
+and do not establish physical power-loss safety.
+
+### Framed local messages
+
+The [pipe drill](../workflow/pipe.blood) launches a sender and receiver in
+separate working directories. The parent forwards bytes between their
+standard streams and closes each input at the end of one frame. Only the
+parent inspects both directories after exit. Separate directories exercise
+the file access convention without enforcing an OS sandbox.
+
+A [frame](../workflow/frame.blood) has a four-byte big-endian length and
+1–65,536 bytes of UTF-8 JSON. Reject malformed, incomplete or trailing
+bytes. A [message](../workflow/protocol.blood) identifies a delivery or ACK
+and carries the exact ticket. This fixture uses writer 1 and peer 2. The
+sender persists up to two entries in its [outbox](../workflow/outbox.blood)
+before transmitting. It splits pairs that exceed the encoded limit and
+refuses a single oversized entry. It retains the last ticket as a serial
+checkpoint after acknowledgement.
+
+Cut the header, append offline, then cut the body. Neither partial delivery
+may change the receiver. Drop a complete ACK and truncate another. The
+receiver must retain both entries exactly once while the sender keeps the
+same pending ticket. Forward the valid reply, then substitute the earlier
+ACK during the next delivery. Check that progress stays put. Retry until
+a fresh sender has no delivery to send.
+
+### Receiver rollback over pipes
+
+Before each delivery attempt or silence check, a separate [audit](../workflow/audit.blood)
+checks every acknowledged entry against one immutable receiver snapshot.
+The sender reserves fresh query IDs before sending. Each framed reply must
+match its query, including route, ID and range summary or exact entry. A missing
+or mismatched response aborts the audit without pruning progress. Silence
+means no pending delivery. An empty receipt needs no queries.
+
+The [range summary](../ranges.blood) binds both endpoint keys and the count
+to a BLAKE3 digest of ordered entries. Each entry includes little-endian
+64-bit tick and writer, then document and text with 64-bit byte lengths.
+Equality assumes honest local workers and collision-free digests for this run.
+The [planner](../reconcile/plan.blood) splits a mismatch until ranges agree
+or an exact single-entry probe resolves membership. Extra receiver entries
+inside a range can force more splits. A conflicting payload under an existing
+key fails the exact probe.
+
+For 64 matching entries the [fixture](../reconcile/plan_tests.blood) uses one
+exchange, or thirteen with one missing entry. For n positive entries the
+worst case is 2n − 1 exchanges. Each range is hashed afresh, so these counts
+measure neither bytes nor CPU savings. The [claims ledger](../CLAIMS.md)
+separates the bounded proofs from examples and process evidence.
+
+After a complete audit the sender checkpoints any confirmed outbox ticket
+before removing lost entries from the receipt. Repairs get fresh delivery
+serials. A genuinely pending ticket retains its serial and payload. Frame
+sizing reserves space for the longest future serial.
+
+The [rollback drill](../workflow/rollback.blood) loses ticks 1 and 3 while
+retaining 2 and 4, drops a repair acknowledgement and separately restores
+an earlier checkpoint. The [reset drill](../workflow/reset.blood) removes
+all sender entries while a delivery is pending. Both preserve the
+receiver's own edit and require exact offline state after each attempt.
+These checks assume a single coordinator, a stable receiver during the
+exchange and an intact sender query counter. They cover writer 1 to peer 2.
+
+### Restart requirements
 
 Keep an independent ledger in the parent Blood process. Use a fresh `std.r#test.TempDir` for each drill. First verify the driver can block a child at a named boundary, terminate it abruptly, observe its exit and clean up on timeout. Run separate sender and receiver interruptions. For each, freeze the other side and reopen the affected store **offline before any retry**. A successful reconnect could hide lost data.
 

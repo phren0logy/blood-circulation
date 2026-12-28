@@ -1,12 +1,73 @@
 Lock {
   deps: [
     LockedDep {
+      name: "coag.campaign"
+      url: "https://github.com/elcoosp/coag.git"
+      version: "0.1.0"
+      commit: "de60d4c096b4d5224091556265917881773c158a"
+      hash: "blake3:786635adb7aba32867e9f6c200ef648dd4b4b4e75eba7bd6b8c776934d43096f"
+      path: "campaign"
+      deps: ["coag.corpus", "coag.cov", "coag.fit", "coag.report", "verify"]
+      test_only: true
+      caps: [.Clock, .Env, .Fs, .Scheduler]
+    }
+    LockedDep {
+      name: "coag.corpus"
+      url: "https://github.com/elcoosp/coag.git"
+      version: "0.1.0"
+      commit: "de60d4c096b4d5224091556265917881773c158a"
+      hash: "blake3:b3f72dece25d2de3075bd07361e830d0e0ffb29d0ffd7f0f82ca970b1783e8df"
+      path: "corpus"
+      test_only: true
+      caps: [.Fs]
+    }
+    LockedDep {
+      name: "coag.cov"
+      url: "https://github.com/elcoosp/coag.git"
+      version: "0.1.0"
+      commit: "de60d4c096b4d5224091556265917881773c158a"
+      hash: "blake3:657a08b45a469c955c5810259aad4889e632393c2356b59083738eb8d050f2cd"
+      path: "cov"
+      deps: ["verify"]
+      test_only: true
+    }
+    LockedDep {
+      name: "coag.fit"
+      url: "https://github.com/elcoosp/coag.git"
+      version: "0.1.0"
+      commit: "de60d4c096b4d5224091556265917881773c158a"
+      hash: "blake3:7b1e67ac69e6b251b0b12413630cf6e6ad80b1ecbb26a00b8517d386494c4761"
+      path: "fit"
+      deps: ["coag.corpus", "coag.cov"]
+      test_only: true
+      caps: [.Fs]
+    }
+    LockedDep {
+      name: "coag.report"
+      url: "https://github.com/elcoosp/coag.git"
+      version: "0.1.0"
+      commit: "de60d4c096b4d5224091556265917881773c158a"
+      hash: "blake3:4d0d300c775bcbb00e5aec0ba98bfa7ae32d0e53964a0df9d18db7a9c6c633e8"
+      path: "report"
+      test_only: true
+      caps: [.Fs]
+    }
+    LockedDep {
+      name: "fibrine.core"
+      url: "https://github.com/elcoosp/fibrine.git"
+      version: "0.1.0"
+      commit: "66e3eeabaa8fa407a6ba36e83f3ea1d67df6c53f"
+      hash: "blake3:6d26f341c74c63785a6a281874a91fd60558a1240605bb7b1ce72872413eec9d"
+      path: "fibrine.core"
+      test_only: true
+    }
+    LockedDep {
       name: "verify"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      ref: "refs/tags/v0.0.25"
-      commit: "427981f4d5a53da52eaa1f70b75170bd23c2de46"
-      hash: "blake3:aba798d9b2015ce8b0b00bd7c4b261c4eb4dce4e5ebe5681493b44d6226e4b0a"
+      ref: "refs/tags/v0.0.26"
+      commit: "5e39bf1df33b6f948a10ad29dc8060682bf0233d"
+      hash: "blake3:d25cf4bb535f147a3b9029e4cf117ea87a2aa94edfaf9d0b1d82c877823243f1"
       path: "pkg/verify"
       test_only: true
     }

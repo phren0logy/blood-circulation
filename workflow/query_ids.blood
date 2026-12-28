@@ -1,0 +1,26 @@
+namespace workflow
+
+@derive(Copy, std.Json)
+priv struct QueryWatermark { last: u64 }
+
+priv fn last_query() -> u64 needs { std.sys.Fs } fails { Failed, std.sys.IoError } {
+    let data = read_data("queries") catch {
+        std.sys.IoError { kind: .NotFound, .. } => { return 0 },
+        _ => ?
+    }
+    let saved = std.json.decode<QueryWatermark>(data) ?? { fail Failed { reason: "invalid query watermark" } }
+    if saved.last == 0 || std.json.encode(saved) != data {
+        fail Failed { reason: "invalid query watermark" }
+    }
+    saved.last
+}
+
+// One coordinator owns the sender directory. Reserve before sending so an
+// interrupted audit burns its unused serials instead of reusing them.
+priv fn reserve_queries(count: u64) -> u64 needs { std.sys.Fs } fails { Failed, std.sys.IoError } {
+    if count == 0 { fail Failed { reason: "empty query reservation" } }
+    let previous = last_query()?
+    let last = std.u64.checked_add(previous, count) ?? { fail Failed { reason: "query serials exhausted" } }
+    std.sys.write_text("queries", std.json.encode(QueryWatermark { last }))?
+    previous + 1
+}

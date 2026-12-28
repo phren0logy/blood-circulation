@@ -1,0 +1,128 @@
+namespace workflow
+
+priv fn channel(worker: Worker, slot: u64) -> Worker {
+    Worker { exe: worker.exe.clone(), dir: worker.dir.clone(), slot, peer: worker.peer }
+}
+
+// Only release one receiver at a time. Its ACK is a durable copy of the
+// frozen ticket, and must not exist until after the commit barrier.
+priv fn commit_delivery(mut child: std.sys.IoChild, worker: Worker) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Failed, std.sys.IoError } {
+    let slot = worker.slot
+    std.sys.Stdio.eprintln("  commit delivery $slot")
+    let path = std.path.join(worker.dir, "ack-$slot")
+    child.write_all("+")?
+    expect(mut child, "C")?
+    if std.sys.Fs.exists(path)? { fail Failed { reason: "premature ACK for $slot" } }
+    child.write_all("+")?
+    expect(mut child, "A")?
+    terminate(mut child, "receiver", "A")?
+    if read_ticket(path)? != read_ticket(std.path.join(worker.dir, "delivery-$slot"))? {
+        fail Failed { reason: "wrong ACK for $slot" }
+    }
+}
+
+priv fn finish_ack(mut child: std.sys.IoChild, stop: str) needs { std.sys.Process } fails { Failed, std.sys.IoError } {
+    child.write_all("A")?
+    expect(mut child, "R")?
+    if stop != "R" {
+        child.write_all("+")?
+        expect(mut child, stop)?
+    }
+    terminate(mut child, "sender", stop)?
+}
+
+priv fn reject_ack(worker: Worker, ack_slot: u64) needs { std.sys.Process } fails { Failed, std.sys.IoError } {
+    let child = launch(worker, "sender", ack_slot)?
+    defer std.sys.IoChild.abort(move child)
+    expect(mut child, "W")?
+    finish_ack(mut child, "X")?
+}
+
+// A valid ACK can become stale while the sender waits to save progress.
+priv fn rollback_after_ack(worker: Worker, checkpoint: Vec<u8>) needs { std.sys.Fs, std.sys.Process } fails { Failed, std.sys.IoError } {
+    let child = launch(worker, "sender", worker.slot)?
+    defer std.sys.IoChild.abort(move child)
+    expect(mut child, "W")?
+    child.write_all("A")?
+    expect(mut child, "R")?
+    std.sys.Fs.write(std.path.join(worker.dir, "receiver"), checkpoint)?
+    child.write_all("+")?
+    expect(mut child, "X")?
+    terminate(mut child, "sender", "X")?
+}
+
+priv fn overlap(exe: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Failed, std.sys.IoError, circulation.InvalidLimit, circulation.Collision } {
+    let tmp = std.r#test.TempDir.with_prefix("circulation-overlap")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let base = Worker { exe: exe.clone(), dir: tmp.path().clone() }
+    let h = history(base)?
+    let batches = planned(base)?
+    if batches.len() != 3 { fail Failed { reason: "expected three simultaneous deliveries" } }
+    let first = channel(base, 1)
+    let second = channel(base, 2)
+    let third = channel(base, 3)
+    freeze(first, batches[0])?
+    freeze(second, batches[1])?
+    freeze(third, batches[2])?
+
+    // Keep six independent pipes open. Every child must be parked with its
+    // own ticket before any write grant or subsequent sender edit.
+    let receive_first = launch(first, "receiver", 1)?
+    defer std.sys.IoChild.abort(move receive_first)
+    let receive_second = launch(second, "receiver", 2)?
+    defer std.sys.IoChild.abort(move receive_second)
+    let receive_third = launch(third, "receiver", 3)?
+    defer std.sys.IoChild.abort(move receive_third)
+    let ack_first = launch(first, "sender", 1)?
+    defer std.sys.IoChild.abort(move ack_first)
+    let ack_second = launch(second, "sender", 2)?
+    defer std.sys.IoChild.abort(move ack_second)
+    let ack_third = launch(third, "sender", 3)?
+    defer std.sys.IoChild.abort(move ack_third)
+    expect(mut receive_first, "B")?
+    expect(mut receive_second, "B")?
+    expect(mut receive_third, "B")?
+    expect(mut ack_first, "W")?
+    expect(mut ack_second, "W")?
+    expect(mut ack_third, "W")?
+    std.sys.Stdio.eprintln("overlap: three deliveries and three ACK handlers parked")
+    offline(h, 5, [0], [])?
+    let sender = tmp.join("sender")?
+    let receiver = tmp.join("receiver")?
+    let source = reopen(sender)?
+    source.append("a", "in flight")
+    std.sys.write_text(sender, source.snapshot())?
+
+    commit_delivery(mut receive_second, second)?
+    offline(h, 6, [0,3,4], [])?
+    commit_delivery(mut receive_third, third)?
+    offline(h, 6, [0,3,4,5], [])?
+    let checkpoint = std.sys.Fs.read(receiver)?
+    std.sys.Stdio.eprintln("  save ACK 3 while delivery 1 is still pending")
+    finish_ack(mut ack_third, "S")?
+    offline(h, 6, [0,3,4,5], [5])?
+    commit_delivery(mut receive_first, first)?
+    offline(h, 6, [1,0,2,3,4,5], [5])?
+
+    std.sys.Stdio.eprintln("  interrupt ACK 1, reject swapped and stale ACKs")
+    finish_ack(mut ack_first, "R")?
+    offline(h, 6, [1,0,2,3,4,5], [5])?
+    reject_ack(first, 2)?
+    offline(h, 6, [1,0,2,3,4,5], [5])?
+    rollback_after_ack(first, checkpoint)?
+    offline(h, 6, [0,3,4,5], [5])?
+    interrupt(first, "receiver", "A")?
+    offline(h, 6, [1,0,2,3,4,5], [5])?
+    interrupt(first, "sender", "S")?
+    offline(h, 6, [1,0,2,3,4,5], [1,2,5])?
+
+    std.sys.Stdio.eprintln("  duplicate ACK 3, release delayed ACK 2")
+    interrupt(third, "sender", "S")?
+    offline(h, 6, [1,0,2,3,4,5], [1,2,5])?
+    finish_ack(mut ack_second, "S")?
+    offline(h, 6, [1,0,2,3,4,5], [1,2,3,4,5])?
+    // The edit made after the three tickets were frozen still needs delivery.
+    stage(base, 1, 0)?
+    deliver(h, 6, [1,0,2,3,4,5,6], [1,2,3,4,5], [1,2,3,4,5,6])?
+    if !planned(base)?.is_empty() { fail Failed { reason: "overlap left pending deliveries" } }
+}

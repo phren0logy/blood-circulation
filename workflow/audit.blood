@@ -1,0 +1,128 @@
+namespace workflow
+
+// Requests alternate with answers. Neither side can send another frame
+// before its counterpart has consumed the previous one.
+priv fn read_turn() -> Option<str> needs { std.sys.Stdio } fails { Failed, std.sys.IoError } {
+    let bytes = std.bytes.Bytes.new()
+    while std.sys.Stdio.read_in(mut bytes)? != 0 {
+        if unframe(bytes.view_of())? is .Some(text) { return .Some(move text) }
+    }
+    if bytes.len() != 0 { fail Failed { reason: "partial audit frame" } }
+    .None
+}
+
+priv fn witness() needs { std.sys.Fs, std.sys.Stdio } fails { Failed, std.sys.IoError, circulation.Collision } {
+    // One immutable view for the entire exchange, including peers with gaps.
+    let target = reopen("receiver")?
+    if target.writer_id() != 2 { fail Failed { reason: "wrong audit peer" } }
+    while read_turn()? is .Some(query) {
+        let reply = reconcile.respond(query, 1, target) ?? { answer_probe(query, target)? }
+        std.sys.Stdio.write_out(frame(reply)?)?
+    }
+}
+
+priv const INVALID_EVIDENCE: u8 = 5
+
+priv enum Question {
+    Range { summary: reconcile.Summary }
+    Exact { ticket: Ticket }
+}
+
+priv fn question(prior: circulation.Replica, w: reconcile.Window, id: u64) -> Question fails { Failed, circulation.Collision } {
+    if w.end - w.start > 1 {
+        let summary = reconcile.Summary.new(prior, 2, id, w) ?? { fail Failed { reason: "invalid receipt interval" } }
+        return .Range { summary: move summary }
+    }
+    let one = circulation.Replica.new(1)
+    let entry = prior.entry_batch(w.start) ?? { fail Failed { reason: "invalid receipt index" } }
+    let _ = one.apply(entry)?
+    .Exact { ticket: Ticket { sender: 1, peer: 2, serial: id, payload: one.snapshot() } }
+}
+
+priv fn audit_sender() -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Failed, std.sys.IoError, circulation.Collision, circulation.InvalidLimit } {
+    let prior = progress("receipt", 2)?
+    if prior.entry_count() == 0 { return 0 }
+    let _ = checked_outbox(reopen("sender")?, prior)?
+    // The full binary tree has n leaves and at most n - 1 interior nodes.
+    let n = prior.entry_count()
+    let budget = std.u64.checked_add(n, n - 1) ?? { fail Failed { reason: "audit too large" } }
+    let first = reserve_queries(budget)?
+    let plan = reconcile.Plan.new(n)
+    let i: u64 = 0
+    while plan.current() is .Some(w) {
+        if i >= budget { fail Failed { reason: "audit exceeded query budget" } }
+        let q = question(prior, w, first + i)?
+        i += 1
+        let request = match q {
+            .Range { summary } => summary.request(),
+            .Exact { ticket } => probe(ticket)?,
+        }
+        std.sys.Stdio.write_out(frame(request)?)?
+        let response = read_turn() catch {
+            Failed { .. } => { return DISCONNECTED },
+            _ => ?
+        }
+        let .Some(text) = response else { return DISCONNECTED }
+        let found = match q {
+            .Range { summary } => summary.result(text) ?? { return INVALID_EVIDENCE },
+            .Exact { ticket } => present(ticket, text) ?? { return INVALID_EVIDENCE },
+        }
+        plan.answer(found) ?? { fail Failed { reason: "unexpected audit response" } }
+    }
+    // Only a complete set of fresh answers can replace previous progress.
+    let mask = reconcile.Plan.finish(move plan) ?? { fail Failed { reason: "incomplete receipt audit" } }
+    let entries = prior.selected(mask) ?? { fail Failed { reason: "receipt length changed" } }
+    let kept = circulation.Replica.new(1)
+    let _ = kept.apply(entries)?
+    reconcile_receipt(prior, kept)?
+    0
+}
+
+@derive(Copy, Eq)
+priv enum AuditCut { Complete, Partial, Stale }
+
+// Capture a real reply so the drill can replay it after a later rollback.
+priv fn audit(root: Worker, cut: AuditCut, delayed: Vec<u8>) -> Vec<u8> needs { std.sys.Process } fails { Failed, std.sys.IoError } {
+    let sender = pipe_child(root, "audit")?
+    defer std.sys.IoChild.abort(move sender)
+    let receiver = pipe_child(root, "witness")?
+    defer std.sys.IoChild.abort(move receiver)
+    let first: Vec<u8> = []
+    let saw_absence = false
+    let code: u8 = 0
+    while next_packet(mut sender)? is .Some(query) {
+        receiver.write_all(query)?
+        let .Some(answer) = next_packet(mut receiver)? else { fail Failed { reason: "missing membership answer" } }
+        if cut == .Partial && saw_absence {
+            sender.write_all(answer.view_of()[0..answer.len() - 1])?
+            code = DISCONNECTED
+            break
+        }
+        // A split might just mean an extra receiver-local edit. Inject faults
+        // only at an exact negative answer for the previously confirmed key.
+        let .Some(text) = unframe(answer)? else { fail Failed { reason: "incomplete audit answer" } }
+        let exact: Option<Probe> = try { .Some(std.json.decode<Probe>(text)?) } catch { std.json.Bad { .. } => .None }
+        if exact is .Some(reply) {
+            if reply.op == "yes" && first.is_empty() { first = answer.clone() }
+            if reply.op == "no" { saw_absence = true }
+        }
+        if cut == .Stale && saw_absence {
+            let .Some(old) = unframe(delayed)? else { fail Failed { reason: "missing stale evidence" } }
+            let yes = std.json.decode<Probe>(old) ?? { fail Failed { reason: "expected exact evidence" } }
+            let no = std.json.decode<Probe>(text) ?? { fail Failed { reason: "expected exact absence" } }
+            if yes.op != "yes" || yes.body != no.body || yes.id == no.id {
+                fail Failed { reason: "expected an older confirmation of the same entry" }
+            }
+            sender.write_all(delayed)?
+            code = INVALID_EVIDENCE
+            break
+        }
+        sender.write_all(answer)?
+    }
+    sender.close_stdin()
+    receiver.close_stdin()
+    if cut != .Complete && code == 0 { fail Failed { reason: "audit ended before fault injection" } }
+    exited(mut sender, code)?
+    exited(mut receiver, 0)?
+    move first
+}

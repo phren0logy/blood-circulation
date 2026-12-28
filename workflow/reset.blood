@@ -1,0 +1,35 @@
+namespace workflow
+
+priv fn reset_drill(exe: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Failed, std.sys.IoError } {
+    let tmp = std.r#test.TempDir.with_prefix("circulation-reset")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let root = Worker { exe: exe.clone(), dir: tmp.path().clone() }
+    let h = rollback_history(root)?
+    let receiver = tmp.join("receiver/receiver")?
+    let initial = std.sys.Fs.read(receiver)?
+    let first = Ticket { sender: 1, peer: 2, serial: 1, payload: expected(h, 1, [1,2]) }
+    let pending = Ticket { sender: 1, peer: 2, serial: 2, payload: expected(h, 1, [3,4]) }
+
+    std.sys.Stdio.eprintln("rollback: restore receiver-local state with a pending tail")
+    let _ = relay(root, first, .Complete, [])?
+    rollback_state(h, first, [1,0,2], [1,2])?
+    let _ = relay(root, pending, .LostAck, [])?
+    rollback_state(h, pending, [1,0,2,3,4], [1,2])?
+    std.sys.Fs.write(receiver, initial)?
+    rollback_state(h, pending, [0], [1,2])?
+    let _ = audit(root, .Complete, [])?
+    if !std.sys.Fs.exists(tmp.join("sender/receipt")?)? {
+        fail Failed { reason: "full rollback lost the receipt instead of saving empty progress" }
+    }
+    rollback_state(h, pending, [0], [])?
+
+    // The pending tail keeps its serial despite the newly discovered gap.
+    // Only the previously acknowledged head needs a fresh ticket.
+    let _ = relay(root, pending, .Complete, [])?
+    rollback_state(h, pending, [0,3,4], [3,4])?
+    let repair = Ticket { sender: 1, peer: 2, serial: 3, payload: first.payload.clone() }
+    let _ = relay(root, repair, .Complete, [])?
+    rollback_state(h, repair, [1,0,2,3,4], [1,2,3,4])?
+    quiet(root)?
+    rollback_state(h, repair, [1,0,2,3,4], [1,2,3,4])?
+}

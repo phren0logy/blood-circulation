@@ -1,0 +1,66 @@
+namespace workflow
+
+// The kind keeps an echoed delivery from passing as its acknowledgement.
+@derive(Eq, std.Json)
+priv struct Message {
+    kind: str
+    ticket: Ticket
+}
+
+priv fn encode_message(kind: str, ticket: Ticket) -> str {
+    std.json.encode(Message { kind: kind.clone(), ticket: ticket.clone() })
+}
+
+priv struct Decoded { ticket: Ticket, delivery: circulation.Replica }
+
+@derive(Copy)
+priv struct WrongAck {}
+
+// Both the durable outbox and the wire use this one bounded route.
+priv fn checked_payload(ticket: Ticket) -> circulation.Replica fails { Failed } {
+    if ticket.sender != 1 || ticket.peer != 2 || ticket.serial == 0 {
+        fail Failed { reason: "wrong ticket route or serial" }
+    }
+    let delivery = circulation.Replica.restore(ticket.payload) ?? { fail Failed { reason: "invalid ticket payload" } }
+    let count = delivery.entry_count()
+    if delivery.writer_id() != 1 || delivery.snapshot() != ticket.payload || count == 0 || count > 2 {
+        fail Failed { reason: "invalid ticket payload" }
+    }
+    move delivery
+}
+
+priv fn decode_message(data: str, kind: str) -> Decoded fails { Failed } {
+    let message = std.json.decode<Message>(data) ?? { fail Failed { reason: "invalid $kind message" } }
+    if (kind != "delivery" && kind != "ack") || message.kind != kind {
+        fail Failed { reason: "expected $kind message" }
+    }
+    let delivery = checked_payload(message.ticket)?
+    Decoded { ticket: move message.ticket, delivery: move delivery }
+}
+
+// The receiver acknowledges only after its merged snapshot is in place.
+// A replay repeats the write and the acknowledgement.
+priv fn commit_message(data: str) -> str needs { std.sys.Fs } fails { Failed, std.sys.IoError, circulation.Collision } {
+    let Decoded { ticket, delivery } = decode_message(data, "delivery")?
+    let target = reopen("receiver")?
+    if target.writer_id() != ticket.peer { fail Failed { reason: "wrong receiver identity" } }
+    let _ = target.receive(delivery)?
+    storage.save_snapshot("receiver", target)?
+    encode_message("ack", ticket)
+}
+
+// The sender trusts a matching acknowledgement without seeing the peer.
+// Detecting a peer rollback needs live peer state and is out of scope here.
+priv fn record_ack(ticket: Ticket, data: str) needs { std.sys.Fs } fails { Failed, WrongAck, std.sys.IoError, circulation.Collision, circulation.InvalidLimit } {
+    let ack = decode_message(data, "ack")?
+    if ack.ticket != ticket { fail WrongAck {} }
+    let source = reopen("sender")?
+    if source.writer_id() != ticket.sender { fail Failed { reason: "wrong sender identity" } }
+    let receipt = progress("receipt", ticket.peer)?
+    let _ = receipt.receive(ack.delivery)?
+    // Check prior claims too. A receipt must never get ahead of its source.
+    if !receipt.batches_for(source, 1)?.is_empty() {
+        fail Failed { reason: "acknowledged entries missing from sender" }
+    }
+    save_receipt("receipt", ticket.peer, receipt)?
+}

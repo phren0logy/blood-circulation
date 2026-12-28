@@ -1,0 +1,110 @@
+namespace workflow
+
+// Index zero denotes the receiver's own edit. Other indices are sender
+// ticks. Each checkpoint lists the exact expected wire order independently
+// of planning, receipt reconciliation and merge.
+priv struct History {
+    worker: Worker
+    records: Vec<Record>
+}
+
+priv fn expected(h: History, id: u64, order: Vec<u64>) -> str {
+    let entries: Vec<Record> = [h.records[i].clone() for i in order]
+    let clock = if entries.is_empty() { 0 } else { entries[entries.len() - 1].tick }
+    ledger(id, clock, entries)
+}
+
+priv fn offline(h: History, sent: u64, received: Vec<u64>, saved: Vec<u64>) needs { std.sys.Fs } fails { Failed, std.sys.IoError } {
+    let dir = h.worker.dir
+    let source = reopen(std.path.join(dir, "sender"))?
+    let target = reopen(std.path.join(dir, "receiver"))?
+    let path = std.path.join(dir, "receipt")
+    let receipt = progress(path, target.writer_id())?
+    if source.snapshot() != ledger(1, sent, h.records.slice(1, sent + 1)) ||
+        target.snapshot() != expected(h, 2, received) ||
+        receipt.snapshot() != expected(h, 1, saved) ||
+        std.sys.Fs.exists(path)? != !saved.is_empty() {
+        fail Failed { reason: "unexpected offline logs: ${source.snapshot()} / ${target.snapshot()} / ${receipt.snapshot()}" }
+    }
+}
+
+// Kill and inspect the receiver before the parent forwards the ACK.
+priv fn deliver(h: History, sent: u64, received: Vec<u64>, saved: Vec<u64>, after: Vec<u64>) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Failed, std.sys.IoError } {
+    interrupt(h.worker, "receiver", "A")?
+    offline(h, sent, received, saved)?
+    interrupt(h.worker, "sender", "S")?
+    offline(h, sent, received, after)?
+}
+
+priv fn history(worker: Worker) -> History needs { std.sys.Fs } fails { std.sys.IoError } {
+    let h = History { worker: worker.clone(), records: [
+        Record { writer: 2, tick: 1, document: "a", text: "same" },
+        Record { writer: 1, tick: 1, document: "a", text: "same" },
+        Record { writer: 1, tick: 2, document: "b", text: "gap" },
+        Record { writer: 1, tick: 3, document: "a", text: "same" },
+        Record { writer: 1, tick: 4, document: "c", text: "middle" },
+        Record { writer: 1, tick: 5, document: "b", text: "tail" },
+        Record { writer: 1, tick: 6, document: "a", text: "in flight" }
+    ] }
+    std.sys.write_text(std.path.join(worker.dir, "sender"), expected(h, 1, [1,2,3,4,5]))?
+    std.sys.write_text(std.path.join(worker.dir, "receiver"), expected(h, 2, [0]))?
+    move h
+}
+
+priv fn gaps(exe: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Failed, std.sys.IoError, circulation.InvalidLimit, circulation.Collision } {
+    let tmp = std.r#test.TempDir.with_prefix("circulation-gaps")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let worker = Worker { exe: exe.clone(), dir: tmp.path().clone() }
+    let h = history(worker)?
+    let sender = tmp.join("sender")?
+    let receiver = tmp.join("receiver")?
+    let receipt = tmp.join("receipt")?
+
+    std.sys.Stdio.eprintln("restart: acknowledge middle batch, interrupt earlier batch")
+    stage(worker, 3, 1)?
+    deliver(h, 5, [0,3,4], [], [3,4])?
+    let old_receipt = std.sys.Fs.read(receipt)?
+    stage(worker, 2, 0)?
+    interrupt(worker, "receiver", "B")?
+    offline(h, 5, [0,3,4], [3,4])?
+
+    std.sys.Stdio.eprintln("restart: lose tail acknowledgement and replay frozen delivery")
+    stage(worker, 2, 1)?
+    interrupt(worker, "receiver", "A")?
+    offline(h, 5, [0,3,4,5], [3,4])?
+    let source = reopen(sender)?
+    source.append("a", "in flight")
+    std.sys.write_text(sender, source.snapshot())?
+    interrupt(worker, "sender", "R")?
+    offline(h, 6, [0,3,4,5], [3,4])?
+    deliver(h, 6, [0,3,4,5], [3,4], [3,4,5])?
+    let before_repair = std.sys.Fs.read(receiver)?
+
+    std.sys.Stdio.eprintln("restart: commit gap without acknowledgement, then retry")
+    stage(worker, 2, 0)?
+    interrupt(worker, "receiver", "C")?
+    offline(h, 6, [1,0,2,3,4,5], [3,4,5])?
+    stage(worker, 2, 0)?
+    deliver(h, 6, [1,0,2,3,4,5], [3,4,5], [1,2,3,4,5])?
+
+    // Restore an older receiver without touching sender progress. Deliver
+    // tick 6 first so saving its receipt must also drop stale claims 1–2.
+    std.sys.Stdio.eprintln("restart: receipt ahead of restored receiver")
+    std.sys.Fs.write(receiver, before_repair)?
+    offline(h, 6, [0,3,4,5], [1,2,3,4,5])?
+    stage(worker, 2, 1)?
+    deliver(h, 6, [0,3,4,5,6], [1,2,3,4,5], [3,4,5,6])?
+    stage(worker, 1, 0)?
+    deliver(h, 6, [1,0,2,3,4,5,6], [3,4,5,6], [1,2,3,4,5,6])?
+
+    std.sys.Stdio.eprintln("restart: receipt behind receiver, replay in reverse order")
+    std.sys.Fs.write(receipt, old_receipt)?
+    offline(h, 6, [1,0,2,3,4,5,6], [3,4])?
+    stage(worker, 2, 1)?
+    deliver(h, 6, [1,0,2,3,4,5,6], [3,4], [3,4,5,6])?
+    stage(worker, 1, 0)?
+    deliver(h, 6, [1,0,2,3,4,5,6], [3,4,5,6], [1,2,3,4,5,6])?
+    if !planned(worker)?.is_empty() {
+        fail Failed { reason: "outbound plan still active after receipt recovery" }
+    }
+}

@@ -1,0 +1,181 @@
+namespace workflow
+
+// Three confirmable entries, one bit each. Frozen deliveries {0, 1} and
+// {1, 2} overlap on entry 1. The source also holds entry 3, never sent.
+// An issued ACK stays available forever, which covers delay, loss, replay
+// and reordering. A rollback may leave any strict subset at the receiver.
+@derive(Copy, Eq, Hash, Show)
+priv enum AckOutcome { Idle, Accepted, Rejected }
+
+@derive(Copy, Eq, Hash)
+priv struct AckState {
+    target: u64 = 0
+    receipt: u64 = 0
+    issued: u64 = 0
+    outcome: AckOutcome = .Idle
+}
+
+@derive(Copy, Show)
+priv enum AckStep {
+    Deliver { delivery: u64 }
+    Ack { ticket: u64, ack: u64 }
+    Rollback { keep: u64 }
+}
+
+@derive(Copy)
+priv struct AckProtocol {}
+
+priv fn delivery_mask(delivery: u64) -> u64 {
+    if delivery == 0 { 3 } else { 6 }
+}
+
+impl verify.Named<AckStep> for AckProtocol {
+    fn action_name(_m: AckProtocol, a: AckStep) -> str { "$a" }
+}
+
+impl verify.Model<AckState, AckStep> for AckProtocol {
+    fn init(_m: AckProtocol, mut out: Vec<AckState>) { out.push(AckState {}) }
+
+    fn actions(_m: AckProtocol, s: AckState, mut out: Vec<AckStep>) {
+        for delivery in 0..2 {
+            out.push(.Deliver { delivery })
+            if s.issued & (delivery + 1) == 0 { continue }
+            for ticket in 0..2 { out.push(.Ack { ticket, ack: delivery }) }
+        }
+        for keep in 0..s.target {
+            if keep & s.target == keep { out.push(.Rollback { keep }) }
+        }
+    }
+
+    // The expectation uses set membership only, never Replica operations.
+    fn step(_m: AckProtocol, s: AckState, a: AckStep) -> Option<AckState> {
+        let next = s
+        match a {
+            .Deliver { delivery } => {
+                next.target = s.target | delivery_mask(delivery)
+                next.issued = s.issued | (delivery + 1)
+                next.outcome = .Idle
+            },
+            .Ack { ticket, ack } => {
+                if s.issued & (ack + 1) == 0 { return .None }
+                let mask = delivery_mask(ticket)
+                if ticket == ack && s.target & mask == mask {
+                    next.receipt = mask | (s.receipt & s.target)
+                    next.outcome = .Accepted
+                } else { next.outcome = .Rejected }
+            },
+            .Rollback { keep } => {
+                if keep >= s.target || keep & s.target != keep { return .None }
+                next.target = keep
+                next.outcome = .Idle
+            },
+        }
+        .Some(next)
+    }
+
+    fn check(_m: AckProtocol, s: AckState, mut broken: Vec<verify.FailureId>) {
+        if s.outcome == .Accepted && s.receipt & s.target != s.receipt {
+            broken.push(verify.FailureId.invariant("ack", .Custom("receipt exceeds receiver")))
+        }
+        let delivered = (if s.issued & 1 != 0 { 3 } else { 0 }) | (if s.issued & 2 != 0 { 6 } else { 0 })
+        if s.receipt & delivered != s.receipt {
+            broken.push(verify.FailureId.invariant("ack", .Custom("receipt exceeds deliveries")))
+        }
+    }
+}
+
+priv struct AckLink {
+    source: circulation.Replica = ack_source()
+    target: circulation.Replica = circulation.Replica.new(2)
+    receipt: circulation.Replica = circulation.Replica.new(1)
+    issued: u64 = 0
+    outcome: AckOutcome = .Idle
+}
+
+priv fn ack_source() -> circulation.Replica {
+    let source = circulation.Replica.new(1)
+    for i in 0..4 { source.append("$i", "same") }
+    source
+}
+
+priv fn pick_entries(id: u64, mask: u64) -> circulation.Replica fails { verify.Refused } {
+    let picked = circulation.Replica.new(id)
+    let batches = ack_source().batches_for(picked, 1) ?? { fail verify.Refused {} }
+    for i in 0..4 {
+        if mask >> i & 1 == 0 { continue }
+        let _ = picked.apply(batches[i]) ?? { fail verify.Refused {} }
+    }
+    picked
+}
+
+priv fn ack_ticket(delivery: u64) -> Ticket fails { verify.Refused } {
+    let payload = pick_entries(1, delivery_mask(delivery))?.snapshot()
+    Ticket { sender: 1, peer: 2, serial: 11 + delivery, payload: move payload }
+}
+
+// Each entry has its own document. Missing, duplicated or foreign content
+// yields a mask outside the model.
+priv fn read_mask(log: circulation.Replica) -> u64 {
+    let mask: u64 = 0
+    let count: u64 = 0
+    for i in 0..4 {
+        let lines = log.lines("$i")
+        if lines.is_empty() { continue }
+        if lines.len() != 1 || lines[0] != "same" { return 99 }
+        mask = mask | (1 << i)
+        count += 1
+    }
+    if count == log.entry_count() { mask } else { 99 }
+}
+
+impl verify.Sut<AckState, AckStep> for AckLink {
+    fn reset(mut link: AckLink) { link = AckLink {} }
+
+    fn apply(mut link: AckLink, a: AckStep) fails { verify.Refused } {
+        match a {
+            .Deliver { delivery } => {
+                let sent = pick_entries(1, delivery_mask(delivery))?
+                let _ = link.target.receive(sent) ?? { fail verify.Refused {} }
+                link.issued = link.issued | (delivery + 1)
+                link.outcome = .Idle
+            },
+            .Ack { ticket, ack } => {
+                let result = accept_ack(ack_ticket(ticket)?, ack_ticket(ack)?, link.source, link.target, link.receipt) ??
+                    { fail verify.Refused {} }
+                match move result {
+                    .Some(next) => {
+                        link.receipt = move next
+                        link.outcome = .Accepted
+                    },
+                    .None => link.outcome = .Rejected,
+                }
+            },
+            .Rollback { keep } => {
+                link.target = pick_entries(2, keep)?
+                link.outcome = .Idle
+            },
+        }
+    }
+
+    fn observe(link: AckLink) -> AckState {
+        AckState {
+            target: read_mask(link.target)
+            receipt: if link.receipt.writer_id() == 1 { read_mask(link.receipt) } else { 99 }
+            issued: link.issued
+            outcome: link.outcome
+        }
+    }
+}
+
+test "delayed acknowledgements conform across every receiver rollback" {
+    let spec = verify.spec<AckProtocol, AckState, AckStep>(AckProtocol {})
+    let result = spec.try_explore(verify.ExploreOptions { max_states: .Some(1024) })
+    result.verdict.assert_proved()
+    let graph = result.space
+    assert graph.is_exhausted()
+    assert graph.states_len() == 104
+    assert graph.generated_edges() == 777
+    let link = AckLink {}
+    let proof = spec.try_conform(graph, mut link, verify.ConformOptions {})
+    proof.assert_proved()
+}

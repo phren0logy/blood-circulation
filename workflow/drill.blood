@@ -1,0 +1,206 @@
+namespace workflow
+
+// Independent ledger in wire order. No append, merge or replica encoder
+// computes the expected contents of either file.
+@derive(std.Json)
+priv struct Record { writer: u64, tick: u64, document: str, text: str }
+
+@derive(std.Json)
+priv struct Ledger { id: u64, clock: u64, entries: Vec<Record> }
+
+priv fn ledger(id: u64, clock: u64, entries: Vec<Record>) -> str {
+    std.json.encode(Ledger { id, clock, entries: entries.clone() })
+}
+
+priv fn expect(mut child: std.sys.IoChild, marker: str) fails { Failed, std.sys.IoError } {
+    let buf = std.bytes.Bytes.new()
+    let n = child.read_stdout_within(mut buf, 3000000000)?
+    if n != 1 || (buf.to_str() ?? "") != marker {
+        fail Failed { reason: "expected child barrier $marker" }
+    }
+}
+
+priv struct Worker { exe: str, dir: str, slot: u64 = 0, peer: u64 = 2 }
+
+priv fn planned(worker: Worker) -> Vec<circulation.Batch> needs { std.sys.Fs } fails { Failed, std.sys.IoError, circulation.Collision, circulation.InvalidLimit } {
+    let source = reopen(std.path.join(worker.dir, "sender"))?
+    let target = reopen(std.path.join(worker.dir, "receiver"))?
+    if source.writer_id() != 1 || target.writer_id() != worker.peer {
+        fail Failed { reason: "wrong endpoints for route 1 to ${worker.peer}" }
+    }
+    let known = confirmed(std.path.join(worker.dir, "receipt"), target)?
+    source.batches_for(known, 2)?
+}
+
+priv fn stage(worker: Worker, count: u64, index: u64) needs { std.sys.Fs } fails { Failed, std.sys.IoError, circulation.Collision, circulation.InvalidLimit } {
+    let batches = planned(worker)?
+    if batches.len() != count || index >= count {
+        fail Failed { reason: "expected $count batches, got ${batches.len()} for index $index" }
+    }
+    freeze(worker, batches[index])?
+}
+
+priv fn freeze(worker: Worker, batch: circulation.Batch) needs { std.sys.Fs } fails { Failed, std.sys.IoError, circulation.Collision } {
+    let frozen = circulation.Replica.new(1)
+    let _ = frozen.apply(batch)?
+    let path = std.path.join(worker.dir, "delivery-${worker.slot}")
+    // Slot zero is reused only by the sequential cases.
+    let serial = if std.sys.Fs.exists(path)? { read_ticket(path)?.serial + 1 } else { worker.slot + 1 }
+    let ticket = Ticket { sender: 1, peer: worker.peer, serial, payload: frozen.snapshot() }
+    std.sys.write_text(path, std.json.encode(ticket))?
+}
+
+
+priv fn launch(worker: Worker, role: str, ack_slot: u64) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(worker.exe)
+    cmd.cwd = worker.dir.clone()
+    cmd.args = ["--worker", role.clone(), "${worker.slot}", "$ack_slot"]
+    cmd.timeout_ns = 30000000000
+    let opts = std.sys.SpawnOptions.piped()
+    opts.stderr = .Inherit
+    std.sys.spawn_io(cmd, opts)?
+}
+
+priv fn interrupt(worker: Worker, role: str, stop: str) needs { std.sys.Process, std.sys.Stdio } fails { Failed, std.sys.IoError } {
+    let child = launch(worker, if stop == "race" { "race" } else { role }, worker.slot)?
+    defer std.sys.IoChild.abort(move child)
+    let steps: Vec<str> = if role == "sender" { ["W","R","S"] } else { ["B","C","A"] }
+    for step in steps {
+        expect(mut child, step)?
+        std.sys.Stdio.eprintln("  $role reached $step")
+        if step == stop { break }
+        if stop == "timeout" {
+            let buf = std.bytes.Bytes.new()
+            let expired = try {
+                let _ = child.read_stdout_within(mut buf, 20000000)?
+                false
+            } catch {
+                std.sys.IoError { kind: .TimedOut, .. } => true,
+                _ => ?
+            }
+            if !expired { fail Failed { reason: "blocked child did not time out" } }
+            break
+        }
+        child.write_all(if step == "W" { "A" } else { "+" })?
+        if stop == "race" {
+            expect(mut child, "I")?
+            break
+        }
+    }
+    terminate(mut child, role, stop)?
+}
+
+priv fn terminate(mut child: std.sys.IoChild, role: str, stop: str) needs { std.sys.Process } fails { Failed, std.sys.IoError } {
+    std.sys.Process.kill(child.pid().to_u64(), std.sys.SIGKILL) catch {
+        _ => { fail Failed { reason: "could not kill $role at $stop" } }
+    }
+    let status = child.wait_within(3000000000)?
+    if status != .Some(.Signal { number: 9 }) {
+        fail Failed { reason: "$role did not exit by SIGKILL at $stop" }
+    }
+}
+
+priv fn scenario(exe: str, stop: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Failed, std.sys.IoError, circulation.InvalidLimit, circulation.Collision } {
+    let tmp = std.r#test.TempDir.with_prefix("circulation-restart")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let sender = tmp.join("sender")?
+    let receiver = tmp.join("receiver")?
+    let receipt = tmp.join("receipt")?
+    let first = Record { writer: 1, tick: 1, document: "a", text: "same" }
+    let second = Record { writer: 1, tick: 2, document: "b", text: "later" }
+    let local = Record { writer: 2, tick: 1, document: "a", text: "same" }
+    let outbound = ledger(1, 2, [first.clone(), second.clone()])
+    let old = ledger(2, 1, [local.clone()])
+    let complete = ledger(2, 2, [first.clone(), local.clone(), second.clone()])
+    std.sys.write_text(sender, outbound)?
+    std.sys.write_text(receiver, old)?
+    std.sys.Stdio.eprintln("restart $stop")
+    let sending = stop == "W" || stop == "R" || stop == "S"
+    let worker = Worker { exe: exe.clone(), dir: tmp.path().clone() }
+    stage(worker, 1, 0)?
+    interrupt(worker, "receiver", if sending { "A" } else { stop })?
+    if sending { interrupt(worker, "sender", stop)? }
+
+    // Both peers are stopped. Check the full logs before allowing any retry.
+    let source = reopen(sender)?
+    let target = reopen(receiver)?
+    let committed = target.snapshot() == complete
+    let previous = target.snapshot() == old
+    if stop == "race" { std.sys.Stdio.eprintln("  recovered committed batch: $committed") }
+    let valid = if stop == "race" { previous || committed }
+        else if stop == "B" || stop == "timeout" { previous }
+        else { committed }
+    if source.snapshot() != outbound || !valid {
+        fail Failed { reason: "unexpected offline state at $stop: ${source.snapshot()} / ${target.snapshot()}" }
+    }
+    if std.sys.Fs.exists(receipt)? != (stop == "S") {
+        fail Failed { reason: "wrong receipt presence at $stop" }
+    }
+    if stop == "S" {
+        let confirmed = progress(receipt, target.writer_id())?
+        if confirmed.snapshot() != outbound || !confirmed.batches_for(target, 2)?.is_empty() ||
+            !source.batches_for(confirmed, 2)?.is_empty() {
+            fail Failed { reason: "receipt skips missing entries" }
+        }
+        std.sys.Fs.remove(receipt)?
+        source = reopen(sender)?
+        target = reopen(receiver)?
+    }
+    let batch = planned(worker)?
+    if batch.len() != 1 || batch[0].len() != 2 {
+        fail Failed { reason: "lost outbound batch after restart at $stop" }
+    }
+    let retry = reopen(receiver)?
+    if retry.apply(batch[0])? != (if committed { 0 } else { 2 }) || retry.snapshot() != complete {
+        fail Failed { reason: "retry failed at $stop" }
+    }
+    source.append("a", "left")
+    target.append("b", "right")
+    let left = Record { writer: 1, tick: 3, document: "a", text: "left" }
+    let tick: u64 = if committed { 3 } else { 2 }
+    let right = Record { writer: 2, tick, document: "b", text: "right" }
+    let entries: Vec<Record> = [move first, move local, move second]
+    if committed {
+        entries.push(move left)
+        entries.push(move right)
+    } else {
+        entries.push(move right)
+        entries.push(move left)
+    }
+    let _ = source.receive(target)?
+    let _ = target.receive(source)?
+    if source.snapshot() != ledger(1, 3, entries) || target.snapshot() != ledger(2, 3, entries) {
+        fail Failed { reason: "wrong next tick or lost offline edit at $stop" }
+    }
+    if stop == "S" {
+        std.sys.write_text(sender, outbound.replace("\"id\":1,", ""))?
+        let refused = try {
+            let _ = reopen(sender)?
+            false
+        } catch {
+            Failed { .. } => true,
+            _ => ?
+        }
+        if !refused { fail Failed { reason: "reopened without writer identity" } }
+    }
+}
+
+priv fn drill() needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Failed, std.sys.IoError } {
+    let exe = std.sys.Process.self_path()?
+    ownership_drill(exe)?
+    pipe_drill(exe)?
+    rollback_drill(exe)?
+    reset_drill(exe)?
+    for stop in ["timeout", "B", "race", "C", "W", "R", "S", "gaps", "overlap", "peers"] {
+        try {
+            if stop == "gaps" { gaps(exe)? }
+            else if stop == "overlap" { overlap(exe)? }
+            else if stop == "peers" { peers(exe)? }
+            else { scenario(exe, stop)? }
+        } catch {
+            circulation.InvalidLimit { .. } => { fail Failed { reason: "invalid limit at $stop" } },
+            circulation.Collision { .. } => { fail Failed { reason: "collision at $stop" } },
+            _ => ?
+        }
+    }
+}

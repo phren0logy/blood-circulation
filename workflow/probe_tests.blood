@@ -1,0 +1,188 @@
+namespace workflow
+
+priv fn probe_ticket(serial: u64, record: Record) -> Ticket {
+    Ticket { sender: 1, peer: 2, serial, payload: ledger(1, record.tick, [record.clone()]) }
+}
+
+priv fn probe_refused(data: str, target: circulation.Replica) -> bool fails { circulation.Collision } {
+    try {
+        let _ = answer_probe(data, target)?
+        false
+    } catch {
+        Failed { .. } => true,
+        _ => ?
+    }
+}
+
+test "probe reports a missing entry behind a retained later tick" {
+    let records = protocol_records()
+    let target = circulation.Replica.restore(ledger(2, 3, records.slice(2, 3)))?
+    let before = target.snapshot()
+    for i in 0..records.len() {
+        let ticket = probe_ticket(i + 1, records[i])
+        let reply = answer_probe(probe(ticket)?, target)?
+        assert present(ticket, reply)? == (i == 2)
+        assert reply == answer_probe(probe(ticket)?, target)?
+    }
+    assert target.snapshot() == before
+}
+
+test "probe wire form and both replies echo every field" {
+    let ticket = probe_ticket(7, protocol_records()[0])
+    let tail = "\"from\":1,\"to\":2,\"id\":7,\"body\":${std.json.encode(ticket.payload)}}"
+    let query = probe(ticket)?
+    assert query == "{\"op\":\"ask\",$tail"
+    let target = circulation.Replica.new(2)
+    assert answer_probe(query, target)? == "{\"op\":\"no\",$tail"
+    assert target.receive(circulation.Replica.restore(ticket.payload)?)? == 1
+    assert answer_probe(query, target)? == "{\"op\":\"yes\",$tail"
+}
+
+test "probe distinguishes writers with equal ticks and text" {
+    let ticket = probe_ticket(1, protocol_records()[0])
+    let target = circulation.Replica.new(2)
+    target.append("a", "first")
+    assert !present(ticket, answer_probe(probe(ticket)?, target)?)?
+    assert target.receive(circulation.Replica.restore(ticket.payload)?)? == 1
+    assert present(ticket, answer_probe(probe(ticket)?, target)?)?
+}
+
+test "probe fails on a collision in document or text" {
+    let ticket = probe_ticket(1, protocol_records()[0])
+    for record in [
+        Record { writer: 1, tick: 1, document: "a", text: "different" },
+        Record { writer: 1, tick: 1, document: "b", text: "first" }
+    ] {
+        let target = circulation.Replica.restore(ledger(2, 1, [record.clone()]))?
+        let collided = try {
+            let _ = answer_probe(probe(ticket)?, target)?
+            false
+        } catch {
+            circulation.Collision { writer, tick } => writer == 1 && tick == 1,
+            _ => ?
+        }
+        assert collided
+    }
+}
+
+test "probe refuses invalid tickets on every side" {
+    let records = protocol_records()
+    let valid = probe_ticket(1, records[0])
+    let sender = valid.clone()
+    sender.sender = 3
+    let peer = valid.clone()
+    peer.peer = 3
+    let serial = valid.clone()
+    serial.serial = 0
+    let tickets: Vec<Ticket> = [move sender, move peer, move serial]
+    for payload in [
+        "",
+        "{}",
+        ledger(1, 0, []),
+        ledger(1, 2, records.slice(0, 2)),
+        ledger(2, 1, records.slice(0, 1)),
+        ledger(1, 2, records.slice(0, 1)),
+        " ${valid.payload}"
+    ] {
+        tickets.push(Ticket { sender: 1, peer: 2, serial: 1, payload: payload.clone() })
+    }
+    let target = circulation.Replica.new(2)
+    for ticket in tickets {
+        assert (try probe(ticket)).is_err()
+        assert probe_refused(encode_probe("ask", ticket), target)?
+        assert (try present(ticket, encode_probe("yes", ticket))).is_err()
+        assert (try present(ticket, encode_probe("no", ticket))).is_err()
+    }
+}
+
+test "probe server refuses other messages shapes and targets" {
+    let ticket = probe_ticket(1, protocol_records()[0])
+    let query = probe(ticket)?
+    let target = circulation.Replica.restore(ledger(2, 1, protocol_records().slice(0, 1)))?
+    for data in [
+        "",
+        "{",
+        "{}",
+        "null",
+        "[$query]",
+        std.json.encode(ticket),
+        encode_message("delivery", ticket),
+        encode_message("ack", ticket),
+        encode_message("ask", ticket),
+        encode_probe("yes", ticket),
+        encode_probe("no", ticket),
+        encode_probe("delivery", ticket),
+        " $query",
+        "$query\n",
+        "${query}x",
+        query.replace("\"from\":1,\"to\":2", "\"to\":2,\"from\":1"),
+        query.replace("\"to\":2", "\"to\":2,\"extra\":0"),
+        query.replace("\"id\":1,", ""),
+        query.replace("\"id\":1", "\"id\":\"1\"")
+    ] {
+        assert probe_refused(data, target)?
+    }
+    for id in [1u64, 3] { assert probe_refused(query, circulation.Replica.new(id))? }
+    // Nor can the delivery protocol take a probe or its replies.
+    for data in [query.clone(), encode_probe("yes", ticket), encode_probe("no", ticket)] {
+        for kind in ["delivery", "ack"] { assert decode_refused(data, kind) }
+    }
+}
+
+test "probe client refuses delayed foreign and malformed responses" {
+    let records = protocol_records()
+    let ticket = probe_ticket(2, records[0])
+    let earlier = probe_ticket(1, records[0])
+    let other = probe_ticket(2, records[1])
+    let sender = ticket.clone()
+    sender.sender = 3
+    let peer = ticket.clone()
+    peer.peer = 3
+    let wrongs: Vec<Ticket> = [earlier.clone(), move other, move sender, move peer]
+    for op in ["yes", "no"] {
+        let reply = encode_probe(op, ticket)
+        assert present(ticket, reply)? == (op == "yes")
+        for wrong in wrongs {
+            assert (try present(ticket, encode_probe(op, wrong))).is_err()
+        }
+        for data in [" $reply", "$reply\n", "${reply}x", "[$reply]", reply.replace("\"from\":1,\"to\":2", "\"to\":2,\"from\":1")] {
+            assert (try present(ticket, data)).is_err()
+        }
+    }
+    for data in ["", "{}", "true", probe(ticket)?, encode_probe("maybe", ticket), encode_message("ack", ticket), encode_message("delivery", ticket)] {
+        assert (try present(ticket, data)).is_err()
+    }
+
+    // Replies crossing on the wire each answer only their own query.
+    let target = circulation.Replica.new(2)
+    let absent = answer_probe(probe(earlier)?, target)?
+    assert target.receive(circulation.Replica.restore(ticket.payload)?)? == 1
+    let held = answer_probe(probe(ticket)?, target)?
+    assert present(ticket, held)?
+    assert !present(earlier, absent)?
+    assert (try present(ticket, absent)).is_err()
+    assert (try present(earlier, held)).is_err()
+}
+
+test "probe and replies fit whenever the original delivery fits" {
+    let target = circulation.Replica.new(2)
+    // Quotes grow under JSON escaping, so cover both plain and escaped text.
+    for unit in ["x", "\""] {
+        let record = Record { writer: 1, tick: 1, document: "a", text: "" }
+        let empty = encode_message("delivery", probe_ticket(1, record)).len()
+        record.text = unit.clone()
+        let step = encode_message("delivery", probe_ticket(1, record)).len() - empty
+        let count = (FRAME_LIMIT - empty) / step
+        // Plain characters top the entry up to the exact limit.
+        record.text = "${std.text.repeat(unit, count)}${std.text.repeat("x", (FRAME_LIMIT - empty) % step)}"
+        let delivery = probe_ticket(1, record)
+        assert encode_message("delivery", delivery).len() == FRAME_LIMIT
+        let ticket = probe_ticket(std.u64.MAX, record)
+        let query = probe(ticket)?
+        assert unframe(frame(query)?)? == .Some(query.clone())
+        for op in ["yes", "no"] { assert encode_probe(op, ticket).len() <= query.len() }
+        let reply = answer_probe(query, target)?
+        assert unframe(frame(reply)?)? == .Some(reply.clone())
+        assert !present(ticket, reply)?
+    }
+}

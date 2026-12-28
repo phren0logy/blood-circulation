@@ -1,0 +1,15 @@
+namespace circulation
+
+// Collect the completed audit in one pass without creating a new writer.
+pub fn Replica.entry_batch(local: Replica, index: u64) -> Batch fails { NotFound } {
+    Batch { entries: [local.entries.get(index)?] }
+}
+
+pub fn Replica.selected(local: Replica, kept: [bool]) -> Batch fails { NotFound } {
+    if kept.len() != local.entries.len() { fail NotFound {} }
+    let entries: Vec<Entry> = []
+    for i in 0..kept.len() {
+        if kept[i] { entries.push(local.entries[i].clone()) }
+    }
+    Batch { entries: move entries }
+}

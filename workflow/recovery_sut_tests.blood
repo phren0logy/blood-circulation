@@ -1,0 +1,89 @@
+namespace workflow
+
+priv layer RecoveryCut(cut: u64): std.sys.Fs needs { std.sys.Fs } {
+    fn write(path: str, bytes: Vec<u8>) fails { std.sys.IoError } {
+        if cut != 1 { std.sys.Fs.write(path, bytes)? }
+        if cut != 0 { fail std.sys.IoError { kind: .TimedOut, path: path.clone() } }
+    }
+    ..
+}
+
+priv fn reopened_mask(log: circulation.Replica, writer: u64) -> u64 fails { Failed } {
+    let mask = read_mask(log)
+    if mask > 7 { fail Failed { reason: "unexpected recovery entries" } }
+    let expected = pick_entries(writer, mask) ?? { fail Failed { reason: "invalid recovery fixture" } }
+    if log.snapshot() != expected.snapshot() { fail Failed { reason: "wrong recovery identities" } }
+    mask
+}
+
+priv fn seed_recovery() needs { std.sys.Fs } fails { Failed } {
+    storage.save_snapshot("target", circulation.Replica.new(2)) ?? { fail Failed { reason: "seed target" } }
+    storage.save_receipt("receipt", 2, circulation.Replica.new(1)) ?? { fail Failed { reason: "seed receipt" } }
+}
+
+priv fn recovery_save(log: circulation.Replica, cut: u64) needs { std.sys.Fs } fails { Failed } {
+    let timed_out = try {
+        provide { RecoveryCut(cut) } {
+            if log.writer_id() == 2 {
+                storage.save_snapshot("target", log)?
+            } else {
+                storage.save_receipt("receipt", 2, log)?
+            }
+        }
+        false
+    } catch {
+        std.sys.IoError { kind: .TimedOut, .. } => true,
+        _ => { fail Failed { reason: "unexpected recovery write error" } }
+    }
+    if timed_out != (cut != 0) { fail Failed { reason: "recovery cut missed" } }
+}
+
+priv fn run_recovery_step(a: RecoveryAction) -> RecoveryView needs { std.sys.Fs } fails { Failed } {
+    let owner = storage.acquire("state") catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => { fail Failed { reason: "busy" } },
+        _ => { fail Failed { reason: "recovery lock" } }
+    }
+    defer std.sys.Fs.Lock.release(move owner)
+    let target = storage.load_snapshot("target") ?? { fail Failed { reason: "load target" } }
+    let prior = storage.load_receipt("receipt", 1, 2) ?? { fail Failed { reason: "load receipt" } }
+    match a {
+        .Deliver { slot, cut } => {
+            let sent = pick_entries(1, delivery_mask(slot)) ?? { fail Failed { reason: "delivery fixture" } }
+            let _ = target.receive(sent) ?? { fail Failed { reason: "receive delivery" } }
+            recovery_save(target, cut)?
+        },
+        .Confirm { slot, stale, cut } => {
+            let source = pick_entries(1, 7) ?? { fail Failed { reason: "sender fixture" } }
+            let ticket = ack_ticket(slot) ?? { fail Failed { reason: "ticket fixture" } }
+            let ack = ticket.clone()
+            if stale { ack.serial += 1 }
+            let result = accept_ack(ticket, ack, source, target, prior) ?? { fail Failed { reason: "confirm delivery" } }
+            if result is .Some(next) { recovery_save(next, cut)? }
+        },
+        .Rollback { keep } => {
+            let mask = reopened_mask(target, 2)? & keep
+            let restored = pick_entries(2, mask) ?? { fail Failed { reason: "rollback fixture" } }
+            recovery_save(restored, 0)?
+        },
+        .Audit => {
+            let shared = prior.shared_entries(target) ?? { fail Failed { reason: "audit collision" } }
+            let audited = circulation.Replica.new(1)
+            let _ = audited.apply(shared) ?? { fail Failed { reason: "apply audit" } }
+            recovery_save(audited, 0)?
+        },
+        .Contend => {
+            let blocked = try {
+                let second = storage.acquire("state")?
+                std.sys.Fs.Lock.release(move second)
+                false
+            } catch {
+                std.sys.IoError { kind: .WouldBlock, .. } => true,
+                _ => { fail Failed { reason: "unexpected contention error" } }
+            }
+            if !blocked { fail Failed { reason: "expected lock contention" } }
+        }
+    }
+    let reopened = storage.load_snapshot("target") ?? { fail Failed { reason: "reopen target" } }
+    let receipt = storage.load_receipt("receipt", 1, 2) ?? { fail Failed { reason: "reopen receipt" } }
+    RecoveryView { target: reopened_mask(reopened, 2)?, receipt: reopened_mask(receipt, 1)? }
+}

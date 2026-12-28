@@ -1,0 +1,95 @@
+namespace comparison
+
+// Compare only add-only membership. Fibrine's dot is the (writer, tick)
+// identity in this fixture. Equal payloads must survive under distinct dots.
+@derive(Eq, Ord)
+priv struct Payload { document: str, text: str }
+
+@derive(Eq, Hash, std.Json)
+priv struct Event { writer: u64, tick: u64, document: str, text: str }
+
+@derive(std.Json)
+priv struct Snapshot { id: u64, clock: u64, entries: Vec<Event> }
+
+priv struct State {
+    log: circulation.Replica = circulation.Replica.new(3)
+    other: fibrine.core.OrSet<Payload> = fibrine.core.OrSet.new<Payload>()
+    expected: Set<Event> = Set.new<Event>()
+}
+
+// The implementations order their entries differently. Require the same
+// exact tuples and reject duplicates before comparing unordered sets.
+priv fn agrees(s: State) -> bool fails { std.json.Bad } {
+    let snapshot = std.json.decode<Snapshot>(s.log.snapshot())?
+    let local = Set.new<Event>()
+    for event in snapshot.entries {
+        if !local.insert(event.clone()) { return false }
+    }
+    let remote = Set.new<Event>()
+    for pair in s.other.pairs {
+        let event = Event { writer: pair.dot.agent.to_u64(), tick: pair.dot.seq,
+            document: pair.elem.document.clone(), text: pair.elem.text.clone() }
+        if !remote.insert(move event) { return false }
+    }
+    local.len() == s.expected.len() && local.is_subset(s.expected) &&
+        remote.len() == s.expected.len() && remote.is_subset(s.expected) &&
+        s.other.tombstones.is_empty()
+}
+
+test "Circulation and Fibrine add-only merges match set union for all 256 ordered pairs" {
+    let events: Vec<Event> = [
+        Event { writer: 1, tick: 1, document: "a", text: "same" },
+        Event { writer: 1, tick: 2, document: "a", text: "same" },
+        Event { writer: 2, tick: 1, document: "a", text: "same" },
+        Event { writer: 2, tick: 2, document: "b", text: "λ" }
+    ]
+    let packets: Vec<circulation.Batch> = []
+    for writer in 1..=2 {
+        let author = circulation.Replica.new(writer)
+        for event in events {
+            if event.writer == writer { author.append(event.document, event.text) }
+        }
+        for packet in author.batches_for(circulation.Replica.new(3), 1)? {
+            packets.push(packet.clone())
+        }
+    }
+    assert packets.len() == events.len()
+
+    // Include every hole, delivering later entries before earlier ones.
+    let states: Vec<State> = []
+    let order: [u64; 4] = [3, 1, 2, 0]
+    for mask: u64 in 0..16 {
+        let s = State {}
+        assert agrees(s)?
+        for index in order {
+            if (mask & (1 << index)) == 0 { continue }
+            let event = events[index]
+            let dot = fibrine.core.Dot.new(event.writer.to_u32(), event.tick)
+            let item = Payload { document: event.document.clone(), text: event.text.clone() }
+            assert s.expected.insert(event.clone())
+            assert s.log.apply(packets[index])? == 1
+            s.other.add(item, dot)
+            assert agrees(s)?
+            assert s.log.apply(packets[index])? == 0
+            s.other.add(item, dot)
+            assert agrees(s)?
+        }
+        states.push(move s)
+    }
+
+    let pairs: u64 = 0
+    for a in states {
+        for b in states {
+            let merged = a.clone()
+            merged.expected = Set.union(a.expected.clone(), b.expected.clone())
+            assert merged.log.receive(b.log)? == merged.expected.len() - a.expected.len()
+            merged.other = fibrine.core.OrSet.merge(a.other, b.other)
+            assert agrees(merged)?
+            assert merged.log.receive(b.log)? == 0
+            merged.other = fibrine.core.OrSet.merge(merged.other, b.other)
+            assert agrees(merged)?
+            pairs += 1
+        }
+    }
+    assert pairs == 256
+}

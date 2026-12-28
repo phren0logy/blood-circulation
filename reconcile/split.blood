@@ -1,0 +1,10 @@
+namespace reconcile
+
+// A rejected range must split into two strictly smaller, nonempty ranges.
+priv fn right_width(width: u64) -> u64
+    requires 1 < width
+    ensures { right => 1 <= right && right < width }
+{
+    // Round up without adding one to a possibly maximal width.
+    1 + (width - 1) / 2
+}

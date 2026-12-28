@@ -1,0 +1,30 @@
+namespace circulation
+
+// Keep decoding separate from Replica so only validated state can enter merge.
+@derive(std.Json)
+priv struct Snapshot {
+    id: u64
+    clock: u64
+    entries: Vec<Entry>
+}
+
+@derive(Copy)
+pub struct InvalidSnapshot {}
+
+pub fn Replica.snapshot(local: Replica) -> str {
+    std.json.encode(Snapshot { id: local.id, clock: local.clock, entries: local.entries.clone() })
+}
+
+pub fn Replica.restore(data: str) -> Replica fails { InvalidSnapshot } {
+    let state = std.json.decode<Snapshot>(data) ?? { fail InvalidSnapshot {} }
+    let clock: u64 = 0
+    for i in 0..state.entries.len() {
+        let entry = state.entries[i]
+        if entry.tick == 0 || (i > 0 && !before(state.entries[i - 1], entry)) {
+            fail InvalidSnapshot {}
+        }
+        clock = entry.tick
+    }
+    if clock != state.clock || clock == std.u64.MAX { fail InvalidSnapshot {} }
+    Replica { id: state.id, clock, entries: move state.entries }
+}
