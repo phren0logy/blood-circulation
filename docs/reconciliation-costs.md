@@ -146,3 +146,5 @@ singleton. A missing edit in the long range adds two queries per split
 level. Keep the existing planner for this measurement. A future grouping
 strategy must handle unrelated writers between singleton keys and preserve
 the query budget. A second wire codec would leave this query count intact.
+
+[Global bisection comparison](skew-comparison.md) measures both dense and sparse peer edits on this same sender.

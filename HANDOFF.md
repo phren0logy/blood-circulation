@@ -27,7 +27,7 @@ blood run workflow.main -- verify
 The workflow bypasses verdict caching. It runs native cases, then the VM
 schedule and range tests over seeds 0 through 63, checks nine mutations, runs the
 restart and lease drills, lints and builds. The 2026-12-28 baseline is
-117 tests (114 native and three VM), with zero lint findings.
+123 tests (120 native and three VM), with zero lint findings.
 On this host Blood warns about a Clang 23.1.5 loop-vectorization issue at
 `-O2` and `-O3`. Use a corrected compiler before release benchmarking.
 
@@ -143,7 +143,7 @@ Build the index from the frozen replica for each audit and discard it afterward.
 The [framed proof](workflow/interleaved_proof_tests.blood) exhausts 4,096
 states and 49,152 transitions. The process drill additionally repairs gaps
 from two writers. See [claims](CLAIMS.md) for scope. The [skew measurements](docs/reconciliation-costs.md#skewed-histories) show
-130 queries for 256 entries with extra peer edits. The [offline revision experiment](docs/revisions.md) covers edit versus deletion and competing reviews. Preserve the
+130 queries for 256 entries with extra peer edits. [Global bisection](docs/skew-comparison.md) took 269 with dense extras and 17 with a single extra. The [offline revision experiment](docs/revisions.md) covers edit versus deletion and competing reviews. Preserve the
 query high-water mark, [fresh digests](docs/cicatrix.md) and [JSON](docs/sera.md).
 
 Keep file access in [storage](storage/files.blood) and process I/O in workflow.
@@ -161,3 +161,10 @@ collision checks in the shared merge behind apply and receive. The worker
 uses a direct intersection when both logs are local. The pipe planner uses
 scoped summaries for remote membership. Both use the same snapshot format.
 No consumer, dependency, stored format or public API change was needed.
+
+[Competing review tests](docs/revisions.md#competing-reviews-on-disk)
+reuse the replica snapshot and test-only application projection. Reacquire,
+reload and revalidate after interruption. Visible replacement can precede
+directory durability. Separate offline decisions remain siblings until the
+application explicitly resolves them. Keep Marrow draft identity and review
+policy outside replication. No runtime consumer needs a new pin for these tests.

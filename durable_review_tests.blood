@@ -1,0 +1,215 @@
+namespace circulation
+
+@derive(Copy, Eq)
+priv enum ReviewOutcome { Saved, Stale, Busy, Interrupted }
+
+priv fn read_review(path: str) -> Replica needs { std.sys.Fs } fails { std.sys.IoError, InvalidSnapshot } {
+    let data = std.sys.Fs.read_text(path) catch { std.Malformed { .. } => { fail InvalidSnapshot {} }, _ => ? }
+    Replica.restore(data)?
+}
+
+priv fn publish_review(path: str, log: Replica) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.bytes.of_str(log.snapshot())
+    std.sys.Fs.write_durable(path, bytes.view_of(), .Stable)?
+}
+
+// Only the application interprets the review. Every attempt, including
+// retries after an ambiguous write, must reacquire and reload before use.
+priv fn decide(path: str, reviewed: Vec<VersionKey>, text: str) -> ReviewOutcome needs { std.sys.Fs } fails { std.sys.IoError, InvalidSnapshot } {
+    let .Some(owner) = std.sys.Fs.try_lock_path(path)? else { return .Busy }
+    defer owner.release()
+    let log = read_review(path)?
+    if !resolve_review(mut log, reviewed, text) { return .Stale }
+    publish_review(path, log)?
+    .Saved
+}
+
+priv layer CutReview(path: str, after: bool): std.sys.Fs needs { std.sys.Fs } {
+    fn rename_os(r#from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        // Probe from a second descriptor at the exact publication boundary.
+        if std.sys.Fs.try_lock_path(path)? is .Some(contender) {
+            contender.release()
+            fail std.sys.IoError { kind: .Invalid, path: "review unlocked before replacement" }
+        }
+        if !after { fail std.sys.IoError { kind: .TimedOut, path: "review cut" } }
+        std.sys.Fs.rename_os(r#from, to)?
+    }
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } {
+        fail std.sys.IoError { kind: .TimedOut, path: "review cut" }
+    }
+    ..
+}
+
+priv fn interrupted_decision(path: str, heads: Vec<VersionKey>, text: str) -> ReviewOutcome needs { std.sys.Fs } fails { std.sys.IoError, InvalidSnapshot } {
+    decide(path, heads, text) catch {
+        std.sys.IoError { kind: .TimedOut, .. } => .Interrupted,
+        _ => ?
+    }
+}
+
+// Two competing decisions reviewed the same siblings on one device.
+// After each interruption exactly the old or new snapshot is visible.
+// The first published decision wins locally and neither retry duplicates it.
+test "competing reviews reopen after interrupted durable replacement on disk" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("review")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        for scenario in 0..8 {
+            let path = tmp.join("case-$scenario")?
+            let log = offline_branch(2, .Replace("edit"))?
+            let _ = log.receive(offline_branch(3, .Delete)?)?
+            publish_review(path, log)?
+            let a = revision_heads(read_review(path)?) ?? { assert false; return }
+            let b = revision_heads(read_review(path)?) ?? { assert false; return }
+            let first = if scenario & 1 == 0 { "keep" } else { "rewrite" }
+            let second = if scenario & 1 == 0 { "rewrite" } else { "keep" }
+            let after = scenario & 2 != 0
+            let retry_first = scenario & 4 != 0
+            let lock = std.sys.Fs.lock_path(path)?
+            let blocked: Option<ReviewOutcome> = try decide(path, b, second)
+            lock.release()
+            assert blocked is .Some(.Busy)
+            provide { CutReview(path, after) } {
+                assert interrupted_decision(path, a, first)? == .Interrupted
+            }
+            let interrupted = read_review(path)?
+            if after {
+                assert interrupted.entry_count() == 4
+            } else { assert interrupted.snapshot() == log.snapshot() }
+            let winner = if after || retry_first { first.clone() } else { second.clone() }
+            let next = if retry_first { decide(path, a, first)? } else { decide(path, b, second)? }
+            assert next == (if after { ReviewOutcome.Stale } else { ReviewOutcome.Saved })
+            let saved = read_review(path)?
+            assert saved.entry_count() == 4 && saved.clock == 3
+            if after { assert saved.snapshot() == interrupted.snapshot() }
+            let entry = saved.entries.get(3)?
+            let decision = std.json.decode<Revision>(entry.text)?
+            let .Replace(body) = decision.body else { assert false; return }
+            assert body == winner && decision.parents == a && entry.writer == 2
+            assert decide(path, a, first)? == .Stale && decide(path, b, second)? == .Stale
+            assert read_review(path)?.snapshot() == saved.snapshot()
+        }
+    }
+}
+
+// Model the read/modify/replace part under exclusive ownership. The cut
+// selects which bytes survive, never a partial file. Two orders of review,
+// two outcomes of interruption and two orders of retry give eight schedules.
+// Every stale request must preserve the first committed decision exactly.
+@derive(Copy)
+priv struct ReviewRetry {}
+
+priv fn retry_case(bits: u64) -> bool fails { Collision, InvalidSnapshot, NotFound, std.json.Bad } {
+    let original = offline_branch(2, .Replace("edit"))?
+    let _ = original.receive(offline_branch(3, .Delete)?)?
+    let heads: Vec<VersionKey> = [version_key(original.entries[1]), version_key(original.entries[2])]
+    let choices = ["keep", "rewrite"]
+    let first = bits & 1
+    let published = bits & 2 != 0
+    let next = bits >> 2
+    let pending = Replica.restore(original.snapshot())?
+    if !resolve_review(mut pending, heads, choices[first]) { return false }
+    let bytes = if published { pending.snapshot() } else { original.snapshot() }
+    let winner = if published { first } else { next }
+    let committed = published
+    for reviewer in [next, 1 - next, first] {
+        let current = Replica.restore(bytes)?
+        let accepted = resolve_review(mut current, heads, choices[reviewer])
+        if accepted == committed { return false }
+        if committed && current.snapshot() != bytes { return false }
+        committed = true
+        bytes = current.snapshot()
+    }
+    let result = Replica.restore(bytes)?
+    if result.entry_count() != 4 || result.clock != 3 { return false }
+    let entry = result.entries.get(3)?
+    let saved = std.json.decode<Revision>(entry.text)?
+    let .Replace(text) = saved.body else { return false }
+    entry.writer == 2 && saved.parents == heads && text == choices[winner]
+}
+
+impl verify.Model<u64, u64> for ReviewRetry {
+    fn init(_m: ReviewRetry, mut out: Vec<u64>) { out.push(0) }
+    fn actions(_m: ReviewRetry, _s: u64, mut out: Vec<u64>) {
+        for bit in 0..3 { out.push(bit) }
+    }
+    fn step(_m: ReviewRetry, s: u64, bit: u64) -> Option<u64> { .Some(s ^ (1 << bit)) }
+    fn check(_m: ReviewRetry, s: u64, mut broken: Vec<verify.FailureId>) {
+        let ok = retry_case(s) ?? false
+        if !ok { broken.push(verify.FailureId.invariant("review retry", .Custom("first publication"))) }
+    }
+}
+
+test "the first published review survives stale retries across modeled interruptions" {
+    let result = verify.spec<ReviewRetry, u64, u64>(ReviewRetry {}).try_explore(verify.ExploreOptions {})
+    result.verdict.assert_proved()
+    assert result.space.is_exhausted()
+    assert result.space.states_len() == 8
+    assert result.space.generated_edges() == 24
+}
+
+test "offline decisions survive disk exchange and a late sibling until fresh review" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("offline")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let a = tmp.join("a")?
+        let b = tmp.join("b")?
+        let left = offline_branch(2, .Replace("edit"))?
+        let right = offline_branch(3, .Delete)?
+        let late = offline_branch(4, .Replace("later"))?
+        let parents: Vec<VersionKey> = [version_key(left.entries[1]), version_key(right.entries[1])]
+        assert left.receive(right)? == 1 && right.receive(left)? == 1
+        publish_review(a, left)?
+        publish_review(b, right)?
+        assert decide(a, parents, "keep")? == .Saved
+        assert decide(b, parents, "rewrite")? == .Saved
+        let x = read_review(a)?
+        let y = read_review(b)?
+        let choices: Vec<VersionKey> = [version_key(x.entries[3]), version_key(y.entries[3])]
+        assert x.receive(y)? == 1 && y.receive(x)? == 1
+        publish_review(a, x)?
+        publish_review(b, y)?
+        assert revision_heads(read_review(a)?) == .Some(choices.clone())
+        assert revision_heads(read_review(b)?) == .Some(choices.clone())
+        assert x.receive(late)? == 1
+        publish_review(a, x)?
+        assert decide(a, choices, "missed sibling")? == .Stale
+        assert read_review(a)?.snapshot() == x.snapshot()
+        let all: Vec<VersionKey> = [version_key(late.entries[1]), choices[0].clone(), choices[1].clone()]
+        assert decide(a, all, "combined")? == .Saved
+        let final_log = read_review(a)?
+        assert final_log.entry_count() == 7
+        assert y.receive(final_log)? == 2
+        publish_review(b, y)?
+        assert read_review(b)?.lines("note") == final_log.lines("note")
+        assert revision_heads(read_review(b)?) == .Some([version_key(final_log.entries[6])])
+    }
+}
+
+test "disk review refuses an omitted or substituted ancestor and preserves the file" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("parents")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.join("note")?
+        let source = offline_branch(2, .Replace("child"))?
+        let reviewed: Vec<VersionKey> = [version_key(source.entries[1])]
+        let child = source.entry_batch(1)?
+        let missing = Replica.new(5)
+        assert missing.apply(child)? == 1
+        let other = Replica.new(1)
+        record_revision(mut other, [], .Replace("substitute"))
+        for substituted in [false, true] {
+            if substituted { assert missing.receive(other)? == 1 }
+            publish_review(path, missing)?
+            let before = std.sys.Fs.read(path)?
+            assert decide(path, reviewed, "unsafe")? == .Stale
+            assert std.sys.Fs.read(path)? == before
+        }
+        let complete = Replica.new(6)
+        assert complete.apply(child)? == 1
+        assert complete.apply(source.entry_batch(0)?)? == 1
+        publish_review(path, complete)?
+        assert decide(path, reviewed, "reviewed")? == .Saved
+        assert read_review(path)?.entry_count() == 3
+    }
+}

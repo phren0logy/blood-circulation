@@ -60,6 +60,47 @@ deletion, disk transactions and simultaneous store writers.
   does not require a text CRDT. A Hemodiff-style comparison could display
   differences later without owning the choice of parents.
 - Before exposing editing, coordinate a real caller's identity requirements,
-  test recovery when an ancestor cannot be obtained, and exercise competing
-  review commits through a single durable owner. Stale review must fail
+  decide how to recover when an ancestor cannot be obtained, and serialize
+  local review commits through one durable owner. Stale review must fail
   inside the same transaction that publishes the decision.
+
+## Competing reviews on disk
+
+Run `blood test durable_review_tests.blood --engine native`. The [application
+fixture](../durable_review_tests.blood) uses disposable files and the existing
+snapshot encoding. Only tests gain filesystem and environment access. No
+application dependency, public API or second storage format is needed.
+
+Two reviewers on one device can independently inspect the same heads.
+A decision attempts the sibling lock, reloads the file, validates every
+parent and the reviewed heads, then replaces the snapshot with
+`Fs.write_durable` in stable mode while holding the lock. Another
+descriptor must fail to acquire ownership even at the rename boundary.
+After a busy result or timeout, release ownership and start again from
+the file. Never save an old in-memory candidate over a newer decision.
+
+| Injected interruption | Observed on reopen | Retry with original heads |
+|---|---|---|
+| Before rename | Original siblings | Either reviewer can commit first |
+| Before parent-directory flush | First decision visible | Both old reviews are stale |
+
+The finite proof checks both choices of first reviewer, both publication
+outcomes and both retry orders. It exercises the actual review logic and
+snapshot codec under exclusive ownership. The host test injects failures
+in the filesystem calls and compares reopened files for the same eight
+cases. These tests cannot guarantee persistence after a power cut between
+rename and directory flush. A timeout alone cannot tell the caller whether
+its decision survived. A stale response requires inspecting current history.
+
+Independent offline stores have no shared owner. Both can resolve the same
+heads. After exchange and reopen, both decisions remain heads. A third
+late sibling invalidates the pending two-way review. Only a fresh decision
+naming all three heads unifies the branches, and all seven records remain.
+Separate disk examples reject missing and substituted ancestors without
+changing the file, then accept the complete ancestry on a fresh store.
+
+For Marrow, keep draft identity, review policy, and the meaning of deletion
+in the application. This fixture assumes every local writer shares the
+same lock. Setup and offline exchange are serialized by the harness. It
+does not cover simultaneous device access to a shared file, live drafts,
+remote permission checks or recovery of a lost writer identity.

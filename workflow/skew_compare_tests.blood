@@ -1,0 +1,56 @@
+namespace workflow
+
+// Check each plan against a direct intersection, including sender order.
+// Neither plan serves as the oracle for the other.
+priv fn compare_skew(label: str, prior: circulation.Replica, peer: circulation.Replica,
+                      retained: u64, indexed_queries: u64, global_queries: u64)
+    needs { std.sys.Stdio, std.r#test.Asserts } fails { Failed, circulation.Collision, NotFound } {
+    let expected = circulation.Replica.new(1)
+    assert expected.apply(prior.shared_entries(peer)?)? == retained
+    for (grouped, queries) in [(true, indexed_queries), (false, global_queries)] {
+        let cost = measure_plan(prior, peer, grouped)?
+        let actual = circulation.Replica.new(1)
+        assert actual.apply(cost.selected)? == retained
+        assert actual.snapshot() == expected.snapshot()
+        let name = if grouped { "indexed" } else { "global" }
+        std.sys.Stdio.eprintln("$label $name queries=${cost.queries} bytes=${cost.sent + cost.received} hashed=${cost.sender_hashed_entries}")
+        assert cost.queries == queries
+    }
+}
+
+test "indexed and global audits recover each skew intersection" {
+    provide { std.sys.SystemStdio } {
+        for (scenario, label, retained, indexed, global) in [
+            (SkewCase.Equal, "equal", 256u64, 1u64, 1u64),
+            (SkewCase.Extra, "extra", 256, 130, 269),
+            (SkewCase.ProlificGap, "prolific gap", 255, 144, 269),
+            (SkewCase.SingletonGap, "singleton gap", 255, 130, 281)
+        ] {
+            let (prior, peer) = skew_pair(128, scenario)?
+            compare_skew(label, prior, peer, retained, indexed, global)?
+        }
+    }
+}
+
+test "one interleaved peer edit takes fewer global queries on the same skewed sender" {
+    provide { std.sys.SystemStdio } {
+        let (prior, _equal) = skew_pair(128, .Equal)?
+        let peer = circulation.Replica.new(2)
+        peer.append("doc", "peer")
+        assert peer.receive(prior)? == 256
+        compare_skew("one extra", prior, peer, 256, 130, 17)?
+    }
+}
+
+priv fn bench_skew_plan(mut b: std.perf.Bencher, grouped: bool) -> u64 {
+    let (prior, peer) = skew_pair(128, .Extra) ?? { assert false; return 0 }
+    let total: u64 = 0
+    while b.step() {
+        let cost = measure_plan(prior, peer, grouped) ?? { assert false; return 0 }
+        total += cost.sent + cost.received + cost.selected.len()
+    }
+    total
+}
+
+pub fn bench_compare_skew_indexed(mut b: std.perf.Bencher) -> u64 { bench_skew_plan(mut b, true) }
+pub fn bench_compare_skew_global(mut b: std.perf.Bencher) -> u64 { bench_skew_plan(mut b, false) }

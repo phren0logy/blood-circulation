@@ -11,9 +11,13 @@ priv struct AuditCost {
 // Measure a frozen pair. Keep fixture generation and the independent
 // intersection outside the timed exchange. Both directions use real frames.
 priv fn measure_audit(prior: circulation.Replica, peer: circulation.Replica) -> AuditCost fails { Failed, circulation.Collision, NotFound } {
+    measure_plan(prior, peer, true)?
+}
+
+priv fn measure_plan(prior: circulation.Replica, peer: circulation.Replica, grouped: bool) -> AuditCost fails { Failed, circulation.Collision, NotFound } {
     let index = circulation.WriterIndex.new(prior)
     let witness = circulation.WriterIndex.new(peer)
-    let plan = reconcile.Plan.indexed(index)
+    let plan = if grouped { reconcile.Plan.indexed(index) } else { reconcile.Plan.new(prior.entry_count()) }
     let queries: u64 = 0
     let hashed: u64 = 0
     let sent: u64 = 0
