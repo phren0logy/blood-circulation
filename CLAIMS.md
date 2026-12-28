@@ -2,7 +2,7 @@
 
 Run `blood run workflow.main -- verify` from the workspace root with Blood
 0.0.26. To run just the in-workspace proofs, use
-`blood test durable_review_tests.blood revision_tests.blood selection_replay_tests.blood merge_laws_tests.blood conformance_tests.blood reconcile/split_proof_tests.blood storage/ownership_proof_tests.blood storage/recovery_proof_tests.blood workflow/interleaved_proof_tests.blood workflow/ack_proof_tests.blood workflow/recovery_model_tests.blood lease_lab/lease_proof_tests.blood --engine native`.
+`blood test writer_recovery_tests.blood durable_review_tests.blood revision_tests.blood selection_replay_tests.blood merge_laws_tests.blood conformance_tests.blood reconcile/split_proof_tests.blood storage/ownership_proof_tests.blood storage/recovery_proof_tests.blood workflow/interleaved_proof_tests.blood workflow/ack_proof_tests.blood workflow/recovery_model_tests.blood lease_lab/lease_proof_tests.blood --engine native`.
 A change to the model, its bounds or its observation function requires
 reviewing the associated claim. A partial exploration fails the proof tests.
 
@@ -10,6 +10,7 @@ reviewing the associated claim. A partial exploration fails the proof tests.
 
 | Claim | Domain and executable evidence |
 | --- | --- |
+| A fresh writer preserves imported keys and converges with an intact peer after both append identical text offline. | [Recovery proof](writer_recovery_tests.blood) exhausts 32 fixtures and 160 bit flips. Eight subsets of three entries from two writers × fresh ID 1 or 5 × two delivery orders. Checks import, reopen, exact union, retry and next append. Assumes unused ID, compatible history and clock space. Edges vary fixtures, not crash schedules. |
 | At most one owner writes. No pending read becomes stale. Both writers eventually finish, leaving two increments and a free lock. | [Ownership proof](storage/ownership_proof_tests.blood) exhausts 64 states and 104 edges with MemFs conformance. Two writers increment once each, with at most one precommit crash per writer. Assume atomic replacement, release on crash and weak fairness for each writer's progress. The model excludes death between commit and release. Negative controls remove exclusion, rereading, progress or fairness. |
 | Both edits eventually arrive and both queues remain empty. | [Delivery liveness](conformance_tests.blood) uses the same 22 states and 38 edges as protocol conformance. Each direction requires weak fairness for writes and sends and strong fairness for delivery. Weak delivery fairness admits an infinite send/drop cycle, which the test requires the verifier to find. |
 | Selecting a conflicting key rejects the full batch without changing entries or clock. Excluding that key permits the other selected edits. | [Conflict proof](selection_replay_tests.blood) exhausts 49 states including the root and 48 edges. Eight masks × document-only or text-only change at tick 2 × direct, relay or restored relay. Three source edits, a fixed two-entry receiver, one source append after selection and in-memory restore. Successful retries add zero. No claim about a process crash or global detection of writer reuse. |
@@ -64,6 +65,7 @@ associativity violation and a trace showing distinct outer operands.
 
 | Claim under test | Evidence and limits |
 | --- | --- |
+| Writer reuse can escape detection. Changing writer cannot resolve an existing conflict. | [Clone examples](writer_reuse_tests.blood) cover equal edits, disjoint ticks and atomic rejection on delayed replay. [Disk example](writer_recovery_tests.blood) reopens a separate profile and rejects a prior fork. No proof of global uniqueness or crash durability. |
 | Review ownership spans replacement and the reopened state governs retry. | [Disk tests](durable_review_tests.blood) exercise eight interrupted schedules, contention at rename, omitted and substituted parents, separate offline resolutions and a late sibling. Faults are injected before rename or directory flush. [Limits](docs/revisions.md#competing-reviews-on-disk) include the power-loss window and serialized exchange. |
 | Review can reopen after a late sibling or competing offline resolutions. | [Revision examples](revision_tests.blood) check edit versus deletion, equal text, replay, concurrent decisions and missing or substituted parents. [Design limits](docs/revisions.md) apply. |
 | Identical payloads under different keys survive replay and merge. | [Differential test](comparison/differential_tests.blood) compares complete event tuples in Circulation, Fibrine's add-only OR-Set and an independent Blood set for all 256 ordered pairs of four-event subsets. Ordering, deletion and Fibrine's sync protocol are outside this comparison. |

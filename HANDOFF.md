@@ -27,7 +27,7 @@ blood run workflow.main -- verify
 The workflow bypasses verdict caching. It runs native cases, then the VM
 schedule and range tests over seeds 0 through 63, checks nine mutations, runs the
 restart and lease drills, lints and builds. The 2026-12-28 baseline is
-123 tests (120 native and three VM), with zero lint findings.
+128 tests (125 native and three VM), with zero lint findings.
 On this host Blood warns about a Clang 23.1.5 loop-vectorization issue at
 `-O2` and `-O3`. Use a corrected compiler before release benchmarking.
 
@@ -168,3 +168,14 @@ reload and revalidate after interruption. Visible replacement can precede
 directory durability. Separate offline decisions remain siblings until the
 application explicitly resolves them. Keep Marrow draft identity and review
 policy outside replication. No runtime consumer needs a new pin for these tests.
+
+## Restored writer identity
+
+[Recovery procedure](docs/writer-recovery.md) and [claims](CLAIMS.md)
+cover cloned profiles, sparse backups and fresh writers. Keep the existing
+`Replica.new` and `receive` operations. They preserve historical keys without
+adding a profile allocator or a second restore format. Fibril owns draft
+bindings and operation prefixes. Marrow owns submission retry identity.
+Neither can derive exclusive authorship from a valid snapshot. Global ID
+allocation and recovery of already divergent branches remain outside the
+library. Use disposable profiles only.

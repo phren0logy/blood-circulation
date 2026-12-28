@@ -35,14 +35,17 @@ Each writer has a unique numeric ID and a logical clock. An append moves the
 clock past every tick the writer has already observed. The [library](replica.blood)
 orders concurrent entries deterministically by tick and then writer ID.
 Receiving the same entry twice has no effect. Two independent appends of
-identical text both survive. Reusing an entry ID for different data rejects
-the whole incoming batch.
+identical text under distinct keys both survive. Reusing an entry ID for
+different data rejects the whole incoming batch.
 
-The caller must assign a distinct ID to each writer. A replica contains one
-library and shares **all** its documents with each peer. Only use invented
-data. The demo compares full logs in memory and loses its data on exit.
-Only the restart drill writes snapshots. There is no networking, access
-control, text replacement or deletion.
+The caller must assign a distinct ID to each writer. A restored copy can
+repeat an old key and silently lose an identical edit. Follow the
+[writer recovery procedure](docs/writer-recovery.md) before authoring.
+
+A replica contains one library and shares **all** its documents with each
+peer. Use invented data only. The demo compares full logs in memory and
+loses its data on exit. Tests and drills use disposable snapshots. The demo
+has no networking, access control, text replacement or deletion.
 
 ## Interrupted delivery
 

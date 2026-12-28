@@ -1,0 +1,129 @@
+namespace circulation
+
+// A restored profile is a read-only history source. A previously unused
+// writer imports that history, then writes offline before learning the
+// original writer's tail. Both edits must survive with their original keys.
+// Assume immutable keys, an available intact peer and room for another tick.
+// Three old records allow sparse history and two writers sharing a tick.
+// Exercise all eight backup masks, fresh IDs below and above the old ones,
+// and both directions of first delivery. Every payload is deliberately equal.
+@derive(Copy)
+priv struct WriterRecovery {}
+
+// Independent ledger in (tick, writer) order, including the new edit.
+priv fn expected_recovery(log: Replica, fresh: u64, at: u64) -> bool {
+    if log.entry_count() != 5 || log.clock != 3 { return false }
+    let i: u64 = 0
+    for tick in 1..=3 {
+        for writer in [1u64, 2, 4, 5] {
+            if writer == 2 || (writer == 4 && tick == 1) || (writer == fresh && tick == at) {
+                let e = log.entries[i]
+                if e.writer != writer || e.tick != tick || e.document != "ref" || e.text != "same" { return false }
+                i += 1
+            }
+        }
+    }
+    i == 5
+}
+
+priv fn recover_history(bits: u64) -> bool fails { Collision, InvalidSnapshot, NotFound } {
+    let original = Replica.new(2)
+    original.append("ref", "same")
+    original.append("ref", "same")
+    let other = Replica.new(4)
+    other.append("ref", "same")
+    let _ = original.receive(other)?
+    let backup = Replica.new(2)
+    let mask = [bits & 1 != 0, bits & 2 != 0, bits & 4 != 0]
+    let _ = backup.apply(original.selected(mask)?)?
+    let saved = backup.snapshot()
+    original.append("ref", "same")
+
+    let recovered = Replica.restore(saved)?
+    let fresh: u64 = if bits & 8 == 0 { 1 } else { 5 }
+    let replacement = Replica.new(fresh)
+    let _ = replacement.receive(recovered)?
+    // Check before the intact peer can fill any holes in the import.
+    let j: u64 = 0
+    for i in 0..3 {
+        if mask[i] {
+            let e = replacement.entries.get(j)?
+            let writer: u64 = if i == 1 { 4 } else { 2 }
+            let tick: u64 = if i == 2 { 2 } else { 1 }
+            if e.writer != writer || e.tick != tick || e.document != "ref" || e.text != "same" { return false }
+            j += 1
+        }
+    }
+    if replacement.entry_count() != j { return false }
+    let at: u64 = if mask[2] { 3 } else if mask[0] || mask[1] { 2 } else { 1 }
+    replacement.append("ref", "same")
+    if replacement.clock != at || recovered.snapshot() != saved { return false }
+    let reopened = Replica.restore(replacement.snapshot())?
+    if reopened.writer_id() != fresh { return false }
+
+    // Freeze both messages before either delivery, then retry after restore.
+    let old = original.clone()
+    let new = reopened.clone()
+    if bits & 16 == 0 {
+        let _ = original.receive(new)?
+        let _ = reopened.receive(old)?
+    } else {
+        let _ = reopened.receive(old)?
+        let _ = original.receive(new)?
+    }
+    if !expected_recovery(original, fresh, at) || !expected_recovery(reopened, fresh, at) { return false }
+    let retry = Replica.restore(reopened.snapshot())?
+    if retry.receive(old)? != 0 || original.receive(new)? != 0 { return false }
+    retry.append("ref", "next")
+    let last = retry.entries.get(5)?
+    last.tick == 4 && last.writer == fresh && last.text == "next"
+}
+
+impl verify.Model<u64, u64> for WriterRecovery {
+    fn init(_m: WriterRecovery, mut out: Vec<u64>) { out.push(0) }
+    fn actions(_m: WriterRecovery, _s: u64, mut out: Vec<u64>) {
+        for i in 0..5 { out.push(i) }
+    }
+    fn step(_m: WriterRecovery, s: u64, i: u64) -> Option<u64> { .Some(s ^ (1 << i)) }
+    fn check(_m: WriterRecovery, s: u64, mut broken: Vec<verify.FailureId>) {
+        let ok = recover_history(s) ?? false
+        if !ok { broken.push(verify.FailureId.invariant("writer", .Custom("recovery lost identity"))) }
+    }
+}
+
+test "fresh writer preserves sparse restored history and concurrent identical edits" {
+    let result = verify.spec<WriterRecovery, u64, u64>(WriterRecovery {}).try_explore(verify.ExploreOptions {})
+    result.verdict.assert_proved()
+    assert result.space.is_exhausted()
+    assert result.space.states_len() == 32
+    assert result.space.generated_edges() == 160
+}
+
+test "reopening a fresh writer keeps the backup intact and cannot erase a prior fork" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("writer")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let backup = tmp.join("backup")?
+        let active = tmp.join("active")?
+        let source = Replica.new(7)
+        source.append("trail", "oak")
+        let saved = source.snapshot()
+        std.sys.write_text(backup, saved)?
+        let replacement = Replica.new(8)
+        assert replacement.receive(Replica.restore(std.sys.Fs.read_text(backup)?)?)? == 1
+        std.sys.write_text(active, replacement.snapshot())?
+        let reopened = Replica.restore(std.sys.Fs.read_text(active)?)?
+        assert reopened.writer_id() == 8
+        reopened.append("trail", "pine")
+        assert reopened.entries[1].writer == 8 && reopened.entries[1].tick == 2
+        let fork = Replica.new(7)
+        fork.append("trail", "elm")
+        let before = reopened.snapshot()
+        let rejected = try {
+            let _ = reopened.receive(fork)?
+            false
+        } catch { Collision { writer, tick } => writer == 7 && tick == 1 }
+        assert rejected && reopened.snapshot() == before
+        assert std.sys.Fs.read_text(backup)? == saved
+    }
+}

@@ -83,7 +83,7 @@ Write a test-only model in a sibling `*_tests.blood` file. Use a small unsorted 
 
 Check the **physical order** of every stored log and each batch, including entries across different documents. Require strictly increasing (tick, writer), exact cardinality and tuple membership. A reversal across two documents can leave both displayed lists correct while breaking the next merge. Compare each batch to its frozen payload again immediately before delivery, even on replay. An empty replay can otherwise pass a zero-count assertion.
 
-Keep intentional duplicate writer IDs in separate negative tests. An ID collision is detectable only when the same writer and tick carry different contents. The normal model assumes unique writers.
+Keep intentional duplicate writer IDs in [separate negative tests](../writer_reuse_tests.blood). Compare with the [fresh writer proof](../writer_recovery_tests.blood) and [recovery procedure](writer-recovery.md). An ID collision is detectable only when the same writer and tick carry different contents. The normal model assumes unique writers.
 
 ## Finite schedules and progress
 

@@ -1,0 +1,56 @@
+namespace circulation
+
+priv fn sample_profile_snapshot() -> str {
+    let profile = Replica.new(7)
+    profile.append("trail", "oak")
+    profile.snapshot()
+}
+
+test "identical edits from two profile copies collapse into one entry" {
+    let saved = sample_profile_snapshot()
+    let left = Replica.restore(saved)?
+    let right = Replica.restore(saved)?
+    left.append("trail", "pine")
+    right.append("trail", "pine")
+
+    assert left.receive(right)? == 0
+    assert left.lines("trail") == ["oak", "pine"]
+    assert left.entry_count() == 2
+}
+
+test "delayed replay from a profile copy rejects the whole batch on writer reuse" {
+    let saved = sample_profile_snapshot()
+    let left = Replica.restore(saved)?
+    let right = Replica.restore(saved)?
+    let peer = Replica.new(9)
+    left.append("trail", "pine")
+    left.append("trail", "ash")
+    let delayed = left.batches_for(peer, 3)?
+    right.append("trail", "birch")
+    // Only the conflicting tick arrives first. Both surrounding edits are new.
+    assert peer.apply(right.entry_batch(1)?)? == 1
+    let before = peer.snapshot()
+    for _ in 0..2 {
+        let rejected = try {
+            let _ = peer.apply(delayed[0])?
+            false
+        } catch { Collision { writer, tick } => writer == 7 && tick == 2 }
+        assert rejected
+        assert peer.snapshot() == before
+    }
+}
+
+test "profile copies can reuse a writer undetected at disjoint ticks" {
+    let saved = sample_profile_snapshot()
+    let left = Replica.restore(saved)?
+    let right = Replica.restore(saved)?
+    left.append("trail", "pine")
+    let peer = Replica.new(9)
+    assert peer.receive(right)? == 1
+    peer.append("trail", "elm")
+    assert right.receive(peer)? == 1
+    right.append("trail", "birch")
+
+    assert left.receive(right)? == 2
+    assert left.lines("trail") == ["oak", "pine", "elm", "birch"]
+}
