@@ -1,0 +1,146 @@
+namespace circulation
+
+// The application freezes each reviewed batch before either peer changes.
+// On an uncertain result retry the identical batch against the current file.
+priv fn deliver_selected(path: str, batch: Batch) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, InvalidSnapshot, Collision } {
+    let owner = std.sys.Fs.lock_path(path)?
+    defer owner.release()
+    let log = read_disk_replica(path)?
+    let added = log.apply(batch)?
+    if added > 0 {
+        publish_disk_replica(path, log)?
+    } else {
+        // A prior rename may still need its parent directory flushed.
+        confirm_publication(path)?
+    }
+    added
+}
+
+// With unique writers, atomic replacements and serialized local writes,
+// reopening and retrying must yield exactly each local history plus the
+// other peer's frozen selection. No private or later entry may cross.
+// Two optional edits straddle a private one. Each publication may survive
+// independently, then both peers append privately and retry in either order.
+@derive(Copy)
+priv struct SelectedExchange {}
+
+priv fn exchange_source(id: u64) -> Replica {
+    let log = Replica.new(id)
+    log.append("shared", "same")
+    log.append("private", "only-$id")
+    log.append("shared", "same")
+    move log
+}
+
+priv fn freeze_exchange(log: Replica, picks: u64) -> Batch fails { NotFound } {
+    log.selected([picks & 1 != 0, false, picks & 2 != 0])?
+}
+
+// Check the actual payload as well as the final files. Extra entries can
+// otherwise disappear during deduplication before the receiver is checked.
+priv fn exact_packet(packet: Batch, sender: u64, picks: u64) -> bool fails { NotFound } {
+    let pos: u64 = 0
+    for i in 0..2 {
+        if picks & (1 << i) != 0 {
+            let e = packet.entries.get(pos)?
+            if e.writer != sender || e.tick != 1 + i * 2 || e.document != "shared" || e.text != "same" { return false }
+            pos += 1
+        }
+    }
+    packet.entries.len() == pos
+}
+
+priv fn exact_exchange(log: Replica, id: u64, incoming: u64, late: bool) -> bool fails { NotFound } {
+    let end: u64 = if late { 4 } else { 3 }
+    if log.writer_id() != id || log.clock != end { return false }
+    let pos: u64 = 0
+    for tick in 1..=end {
+        for writer in 1..=2 {
+            if writer != id && !((tick == 1 && incoming & 1 != 0) || (tick == 3 && incoming & 2 != 0)) { continue }
+            let e = log.entries.get(pos)?
+            if e.writer != writer || e.tick != tick { return false }
+            if tick == 2 || tick == 4 {
+                let label = if tick == 2 { "only-$id" } else { "late-$id" }
+                if e.document != "private" || e.text != label { return false }
+            } else if e.document != "shared" || e.text != "same" { return false }
+            pos += 1
+        }
+    }
+    log.entry_count() == pos
+}
+
+priv fn exchange_case(bits: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError, InvalidSnapshot, Collision, NotFound } {
+    let a = exchange_source(1)
+    let b = exchange_source(2)
+    let picks = [bits & 3, (bits >> 2) & 3]
+    let frozen = [freeze_exchange(a, picks[0])?, freeze_exchange(b, picks[1])?]
+    let paths = ["a", "b"]
+    publish_disk_replica("a", a)?
+    publish_disk_replica("b", b)?
+    for i in 0..2 {
+        if !exact_packet(frozen[i], i + 1, picks[i])? { return false }
+        let peer = 1 - i
+        let survived = bits & (16 << i) != 0
+        if survived {
+            if deliver_selected(paths[i], frozen[peer])? != frozen[peer].entries.len() { return false }
+        }
+        let log = read_disk_replica(paths[i])?
+        let visible: u64 = if survived { picks[peer] } else { 0 }
+        if !exact_exchange(log, i + 1, visible, false)? { return false }
+        log.append("private", "late-${i + 1}")
+        publish_disk_replica(paths[i], log)?
+    }
+    let first = bits >> 6
+    for i in [first, 1 - first] {
+        let peer = 1 - i
+        let count: u64 = if bits & (16 << i) == 0 { frozen[peer].entries.len() } else { 0 }
+        if deliver_selected(paths[i], frozen[peer])? != count { return false }
+        let log = read_disk_replica(paths[i])?
+        if !exact_exchange(log, i + 1, picks[peer], true)? { return false }
+        if deliver_selected(paths[i], frozen[peer])? != 0 { return false }
+        if read_disk_replica(paths[i])?.snapshot() != log.snapshot() { return false }
+    }
+    true
+}
+
+impl verify.Model<u64, u64> for SelectedExchange {
+    fn init(_m: SelectedExchange, mut out: Vec<u64>) { out.push(0) }
+    fn actions(_m: SelectedExchange, _s: u64, mut out: Vec<u64>) {
+        for bit in 0..7 { out.push(bit) }
+    }
+    fn step(_m: SelectedExchange, s: u64, bit: u64) -> Option<u64> { .Some(s ^ (1 << bit)) }
+    fn check(_m: SelectedExchange, s: u64, mut broken: Vec<verify.FailureId>) {
+        provide { std.sys.MemFs } {
+            let ok = exchange_case(s) ?? false
+            if !ok { broken.push(verify.FailureId.invariant("selected exchange", .Custom("unexpected disclosure or loss"))) }
+        }
+    }
+}
+
+test "two frozen selections preserve both private histories through interrupted exchange" {
+    let result = verify.spec<SelectedExchange, u64, u64>(SelectedExchange {}).try_explore(verify.ExploreOptions {})
+    result.verdict.assert_proved()
+    assert result.space.is_exhausted()
+    assert result.space.states_len() == 128
+    assert result.space.generated_edges() == 896
+}
+
+test "duplicate selected delivery still needs directory confirmation after a lost flush" {
+    provide { std.sys.MemFs } {
+        let packet = exchange_source(1).selected([true, false, true])?
+        publish_disk_replica("target", Replica.new(2))?
+        // First allow rename. On retry even attempting rename fails this test.
+        for allow in [true, false] {
+            provide { CutPublication("target", allow) } {
+                let interrupted = try {
+                    let _ = deliver_selected("target", packet)?
+                    false
+                } catch { std.sys.IoError { kind: .TimedOut, path } => path == "directory cut", _ => ? }
+                assert interrupted
+            }
+            let visible = read_disk_replica("target")?
+            assert visible.lines("shared") == ["same", "same"] && visible.entry_count() == 2
+        }
+        assert deliver_selected("target", packet)? == 0
+    }
+}

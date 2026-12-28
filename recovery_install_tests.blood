@@ -23,7 +23,7 @@ priv fn install_history(backup: str, target: str, fresh: u64, reservation: Reser
         let data = std.sys.Fs.read_text(target) catch { std.Malformed { .. } => { return .Occupied }, _ => ? }
         if data != wanted.snapshot() { return .Occupied }
         // A previous rename may have succeeded without a directory flush.
-        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(std.path.parent(target) ?? "."))?
+        confirm_publication(target)?
     } else {
         publish_disk_replica(target, wanted)?
     }
@@ -49,6 +49,17 @@ test "retry after publication never replaces a later edit" {
                 assert cut
             }
             assert std.sys.Fs.exists(target)? == (i == 1)
+            if i == 1 {
+                let visible = std.sys.Fs.read(target)?
+                provide { CutPublication(target, false) } {
+                    let unconfirmed = try {
+                        let _ = install_history(backup, target, 8, .Reserved)?
+                        false
+                    } catch { std.sys.IoError { kind: .TimedOut, path } => path == "directory cut", _ => ? }
+                    assert unconfirmed
+                }
+                assert std.sys.Fs.read(target)? == visible
+            }
             assert install_history(backup, target, 8, .Reserved)? == .Ready
             let next = read_disk_replica(target)?
             assert next.writer_id() == 8 && next.lines("trail") == ["oak"]

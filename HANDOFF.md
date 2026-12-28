@@ -29,7 +29,7 @@ blood run workflow.main -- verify
 The workflow bypasses verdict caching. It runs native cases, then the VM
 schedule and range tests over seeds 0 through 63, checks nine mutations, runs the
 restart and lease drills, lints and builds. The 2026-12-28 baseline is
-136 tests (133 native and three VM), with zero lint findings.
+139 tests (136 native and three VM), with zero lint findings.
 On this host Blood warns about a Clang 23.1.5 loop-vectorization issue at
 `-O2` and `-O3`. Use a corrected compiler before release benchmarking.
 
@@ -188,3 +188,14 @@ Application provisioning supplies exclusive, durable reservation state.
 Keep this test-only until a caller supplies that lifecycle. Fibril uses
 selected delivery for private bindings. Marrow provisions its own profile
 token. Neither needs a full-profile copy or a new Circulation API.
+
+## Two-peer selected delivery
+
+Run `blood test selected_exchange_tests.blood selected_disk_tests.blood --engine native`.
+The [shared disk fixture](disk_fixture_tests.blood) supplies durable writes,
+lock checks and fault cuts for review, installation and selected delivery.
+On duplicate delivery the example flushes the directory again before
+reporting success. No second rename is required. The sender retains its
+original batch across receiver reopen. Losing that batch or changing grants
+requires application review. Fibril owns tag and binding policy. Existing
+selection and apply operations suffice without a new wire or storage format.

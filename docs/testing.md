@@ -85,6 +85,11 @@ Check the **physical order** of every stored log and each batch, including entri
 
 Keep intentional duplicate writer IDs in [separate negative tests](../writer_reuse_tests.blood). Compare with the [fresh writer proof](../writer_recovery_tests.blood) and [recovery procedure](writer-recovery.md). An ID collision is detectable only when the same writer and tick carry different contents. The normal model assumes unique writers.
 
+The [two-peer proof](../selected_exchange_tests.blood) checks the frozen
+packets before deduplication and both complete histories after retry. The
+[disk test](../selected_disk_tests.blood) cuts each publication separately.
+A second failed directory flush must still be reported on a duplicate.
+
 ## Finite schedules and progress
 
 Begin with three replicas, two documents, batch limits 1–3 and up to 32 events. Draw append, plan, deliver, drop, duplicate and disconnect/reconnect actions. Select among legal actions so shrinking cannot produce an invalid queue index. Let old batches survive new edits. Keep a deterministic regression for every important schedule even if random exploration rarely reaches it.

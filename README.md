@@ -60,7 +60,7 @@ The caller must assign a distinct ID to each writer. A restored copy can
 repeat an old key and silently lose an identical edit. Follow the
 [writer recovery procedure](docs/writer-recovery.md) before authoring.
 
-A replica contains one library and shares **all** its documents with each
+The demo shares **all** documents in a replica with each
 peer. Use invented data only. The demo compares full logs in memory and
 loses its data on exit. Tests and drills use disposable snapshots. The demo
 has no networking, access control, text replacement or deletion.
@@ -77,6 +77,21 @@ plan again against the current target. This finds gaps even below the highest
 tick seen and includes any changes made since the previous snapshot.
 Planning still reads both logs and materializes all missing entries in memory.
 The limit bounds entry count per batch, not total memory or byte size.
+
+## Selected exchange
+
+Freeze the reviewed entries with `Replica.selected` while the source still
+matches the review. Retain that batch for retry. New entries can shift
+positions, so reusing the mask against a later snapshot can disclose a
+different edit. A full-log repair would also include unselected entries.
+
+The [two-peer exercise](selected_disk_tests.blood) interrupts both writes,
+reopens both stores, adds local edits and retries the frozen batches. The
+[proof](selected_exchange_tests.blood) checks packet contents and each
+peer’s exact history. Applications own authorization, local bindings and
+retention of reviewed batches. The example keeps both batches in memory.
+Selection excludes records. Gaps in ticks or references in selected payloads
+can still reveal that other edits exist.
 
 ## Receiver rollback
 

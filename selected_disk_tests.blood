@@ -1,0 +1,63 @@
+namespace circulation
+
+test "two frozen selections survive independent disk cuts and intervening local edits" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("selected")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        for cuts in 0..4 {
+            let paths = [tmp.join("left-$cuts")?, tmp.join("right-$cuts")?]
+            let left = Replica.new(1)
+            left.append("note", "left shared")
+            left.append("note", "left private")
+            let right = Replica.new(2)
+            right.append("note", "right private")
+            right.append("note", "right shared")
+            publish_disk_replica(paths[0], left)?
+            publish_disk_replica(paths[1], right)?
+
+            // Capture both reviews before either publication can shift positions.
+            let incoming = [
+                read_disk_replica(paths[1])?.selected([false, true])?,
+                read_disk_replica(paths[0])?.selected([true, false])?
+            ]
+            let original = [inspect(left.entries), inspect(right.entries)]
+            let shared = [original[1][1].clone(), original[0][0].clone()]
+            let after = [cuts & 1 != 0, cuts & 2 != 0]
+            for i in 0..2 {
+                assert inspect(incoming[i].entries) == [shared[i].clone()]
+                provide { CutPublication(paths[i], after[i]) } {
+                    let cut = try {
+                        let _ = deliver_selected(paths[i], incoming[i])?
+                        false
+                    } catch { std.sys.IoError { kind: .TimedOut, .. } => true, _ => ? }
+                    assert cut
+                }
+            }
+
+            // Each owner reopens and writes while both deliveries are uncertain.
+            for i in 0..2 {
+                let owner = std.sys.Fs.lock_path(paths[i])?
+                defer owner.release()
+                let local = read_disk_replica(paths[i])?
+                let visible = original[i].clone()
+                if after[i] { visible.push(shared[i].clone()) }
+                assert local.writer_id() == i + 1 && local.clock == 2
+                assert inspect(local.entries) == ordered(visible)
+                local.append("note", "later $i")
+                publish_disk_replica(paths[i], local)?
+            }
+
+            for i in 0..2 {
+                let expected = original[i].clone()
+                expected.push(shared[i].clone())
+                expected.push(Record { writer: i + 1, tick: 3, document: "note", text: "later $i" })
+                assert deliver_selected(paths[i], incoming[i])? == (if after[i] { 0 } else { 1 })
+                let saved = read_disk_replica(paths[i])?
+                assert saved.writer_id() == i + 1 && saved.clock == 3
+                assert inspect(saved.entries) == ordered(expected)
+                assert deliver_selected(paths[i], incoming[i])? == 0
+                assert std.sys.Fs.read_text(paths[i])? == saved.snapshot()
+            }
+        }
+    }
+}
