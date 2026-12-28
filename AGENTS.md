@@ -29,7 +29,8 @@ Run `blood run workflow.main -- verify` before finishing. It includes lint, unca
 ## Testing and verification
 
 - Keep the compiler pinned and commit `package.lock` with dependency changes.
-  Check a fresh checkout with `blood pkg fetch --frozen`.
+  Follow [package setup](README.md#package-setup) with an empty
+  `BLOOD_PKG_CACHE` for a cold check. A fresh clone can reuse receipts.
 - Test observable behavior against independently derived expectations.
   Cover boundaries, invalid inputs and unchanged state after rejected writes.
   Avoid copying production logic into the test oracle.

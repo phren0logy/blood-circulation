@@ -59,9 +59,11 @@ pins Sera separately.
 ```sh
 work=$(mktemp -d)
 cp -R lab/sera/. "$work/"
+cp "$work/package.lock" "$work/expected.lock"
 cd "$work"
 git clone https://github.com/m-srk/sera upstream
 git -C upstream checkout --detach 17468086afddec3f8773b970d2172773130ef0de
+blood pkg fetch && cmp expected.lock package.lock || exit 1
 blood pkg fetch --frozen
 blood pkg fetch --offline --frozen
 blood check

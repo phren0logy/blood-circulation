@@ -49,6 +49,9 @@ normally updates it already. Check for deferred changes and bridge releases.
 
 ## Verify and switch the default
 
+For a cold cache, verify [package setup](../README.md#package-setup)
+against the committed upgrade in a clean checkout.
+
 ```sh
 blood --version
 blood pkg fetch --frozen

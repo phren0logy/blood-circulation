@@ -50,6 +50,9 @@ Two cloned owners can independently assign request 2 and draft 2 to
 different notes. Cross-retry then fails with `ReusedRequest`. Marrow needs
 a fresh profile token before registering a clone or rolled-back profile.
 Allocating that token remains an application responsibility.
+Marrow at `17088a5` issues the account on profile initialization. Its fork
+operation preserves receipts and assigns a distinct account. A fork still
+needs a separate writer reservation before authoring replicated entries.
 
 [Clone regressions](../writer_reuse_tests.blood) and the
 [bounded proof and disposable disk test](../writer_recovery_tests.blood)

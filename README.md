@@ -11,6 +11,24 @@ See [How the phren0logy Blood projects fit together](docs/blood-ecosystem.md) fo
 Use Blood 0.0.26 from the repository root.
 See the [upgrade checklist](docs/upgrading.md) for future releases.
 
+### Package setup
+
+Blood stores package receipts outside the checkout. A fresh clone can reuse
+a warm cache. For a cold cache, run these commands from a clean checkout
+with network access. Stop and investigate if the lockfile changes.
+
+```sh
+blood pkg fetch &&
+git diff --exit-code HEAD -- package.lock &&
+blood pkg fetch --frozen
+```
+
+With a populated cache, use `blood pkg fetch --offline --frozen`. To test
+cold setup independently, point `BLOOD_PKG_CACHE` at a new empty directory
+outside the checkout for the whole sequence.
+
+### Commands
+
 ```sh
 blood run demo.main
 blood run workflow.main -- drill

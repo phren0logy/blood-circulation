@@ -56,7 +56,7 @@ library's compiler requirements from blocking the main workspace.
    third-party types behind one adapter. Own the data format, invariants,
    replay examples and negative controls in blood-circulation.
 2. Pin revisions and review the content hashes in [package.lock](../package.lock).
-   Run `blood pkg fetch --frozen`, then `blood pkg fetch --offline --frozen`
+   After [package setup](../README.md#package-setup), run `blood pkg fetch --offline --frozen`
    and `BLOOD_OFFLINE=1 blood run workflow.main -- verify`. A lockfile
    identifies bytes. A warm cache only protects that machine.
 3. Do not archive or vendor third-party libraries. When a better option

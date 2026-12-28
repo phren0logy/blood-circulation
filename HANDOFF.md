@@ -16,6 +16,8 @@ upstream sources. The separate labs under `lab/` have their own setup steps.
 
 ## Reproduce the checks
 
+Complete [package setup](README.md#package-setup) first on a cold cache.
+
 ```sh
 blood pkg fetch --frozen
 blood check

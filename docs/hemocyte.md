@@ -10,6 +10,7 @@ Neither condition holds for the current demo.
 ## Reproduce
 
 From the workspace root on Blood 0.0.26, use disposable data only.
+Complete [package setup](../README.md#package-setup) first on a cold cache.
 
 ```sh
 blood pkg fetch --frozen
