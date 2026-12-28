@@ -45,3 +45,73 @@ test "a collision rolls back even earlier valid entries" {
     assert result.is_err()
     assert std.text.join(left.lines("list"), ",") == "start,one"
 }
+
+test "every subset of three batches can resume after reverse delivery" {
+    let sender = Replica.new(1)
+    for line in ["a", "b", "c", "d", "e"] { sender.append("list", line) }
+    for mask in 0..8 {
+        let target = Replica.new(2)
+        let outgoing = sender.batches_for(target, 2)?
+        assert outgoing.len() == 3
+        assert outgoing[0].len() == 2
+        assert outgoing[1].len() == 2
+        assert outgoing[2].len() == 1
+        let delivered: u64 = 0
+        for n in 0..3 {
+            let index = 2 - n
+            if (mask & (1 << index)) == 0 { continue }
+            delivered += target.apply(outgoing[index])?
+            assert target.apply(outgoing[index])? == 0
+        }
+        let retry = sender.batches_for(target, 1)?
+        assert retry.len() == 5 - delivered
+        for batch in retry { assert target.apply(batch)? == 1 }
+        assert target.lines("list") == sender.lines("list")
+        assert sender.batches_for(target, 2)?.is_empty()
+    }
+}
+
+test "in-flight batches stay stable while both writers append" {
+    let sender = Replica.new(2)
+    let target = Replica.new(1)
+    sender.append("doc", "first")
+    sender.append("doc", "second")
+    let snapshot = sender.batches_for(target, 1)?
+    sender.append("doc", "later")
+    assert target.apply(snapshot[1])? == 1
+    target.append("doc", "local")
+    assert target.apply(snapshot[0])? == 1
+    assert std.text.join(target.lines("doc"), ",") == "first,second,local"
+    let retry = sender.batches_for(target, 1)?
+    assert retry.len() == 1
+    assert target.apply(retry[0])? == 1
+    assert sender.receive(target)? == 1
+    assert sender.lines("doc") == target.lines("doc")
+}
+
+test "invalid limits and conflicting IDs are rejected even after planning" {
+    let sender = Replica.new(2)
+    let target = Replica.new(2)
+    sender.append("doc", "a")
+    let invalid = try {
+        let _ = sender.batches_for(target, 0)?
+        false
+    } catch {
+        InvalidLimit { .. } => true,
+        _ => ?
+    }
+    assert invalid
+    let snapshot = sender.batches_for(target, 1)?
+    target.append("doc", "b")
+    let collision = try {
+        let _ = sender.batches_for(target, 1)?
+        false
+    } catch {
+        Collision { .. } => true,
+        _ => ?
+    }
+    assert collision
+    let stale = try target.apply(snapshot[0])
+    assert stale.is_err()
+    assert target.lines("doc")[0] == "b"
+}

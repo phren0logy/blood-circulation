@@ -38,31 +38,79 @@ priv fn before(a: Entry, b: Entry) -> bool {
     a.tick < b.tick || (a.tick == b.tick && a.writer < b.writer)
 }
 
-// Merge sorted logs into a temporary buffer so a collision leaves no partial import.
+// A batch owns its entries so later edits cannot change an in-flight delivery.
+pub struct Batch {
+    priv entries: Vec<Entry>
+}
+
+@derive(Copy)
+pub struct InvalidLimit {}
+
+pub fn Batch.len(batch: Batch) -> u64 {
+    batch.entries.len()
+}
+
+// Scan actual entries instead of a high-water mark. A later tick does not
+// prove that earlier changes made it through an interrupted exchange.
+pub fn Replica.batches_for(source: Replica, target: Replica, limit: u64) -> Vec<Batch> fails { InvalidLimit, Collision } {
+    if limit == 0 { fail InvalidLimit {} }
+    let batches: Vec<Batch> = []
+    let pending: Vec<Entry> = []
+    let i: u64 = 0
+    for entry in source.entries {
+        while i < target.entries.len() && before(target.entries[i], entry) {
+            i += 1
+        }
+        if i < target.entries.len() && !before(entry, target.entries[i]) {
+            check_duplicate(entry, target.entries[i])?
+            continue
+        }
+        pending.push(entry.clone())
+        if pending.len() == limit {
+            batches.push(Batch { entries: std.mem.take(mut pending) })
+        }
+    }
+    if !pending.is_empty() { batches.push(Batch { entries: move pending }) }
+    batches
+}
+
+priv fn check_duplicate(a: Entry, b: Entry) fails { Collision } {
+    if a.document != b.document || a.text != b.text {
+        fail Collision { writer: a.writer, tick: a.tick }
+    }
+}
+
 pub fn Replica.receive(mut local: Replica, peer: Replica) -> u64 fails { Collision } {
+    merge(mut local, peer.entries)?
+}
+
+pub fn Replica.apply(mut local: Replica, batch: Batch) -> u64 fails { Collision } {
+    merge(mut local, batch.entries)?
+}
+
+// Merge sorted logs into a temporary buffer so a collision leaves no partial import.
+priv fn merge(mut local: Replica, incoming: Vec<Entry>) -> u64 fails { Collision } {
     let merged: Vec<Entry> = []
     let i: u64 = 0
     let j: u64 = 0
-    while i < local.entries.len() || j < peer.entries.len() {
-        if j == peer.entries.len() || (i < local.entries.len() && before(local.entries[i], peer.entries[j])) {
+    while i < local.entries.len() || j < incoming.len() {
+        if j == incoming.len() || (i < local.entries.len() && before(local.entries[i], incoming[j])) {
             merged.push(local.entries[i].clone())
             i += 1
-        } else if i == local.entries.len() || before(peer.entries[j], local.entries[i]) {
-            merged.push(peer.entries[j].clone())
+        } else if i == local.entries.len() || before(incoming[j], local.entries[i]) {
+            merged.push(incoming[j].clone())
             j += 1
         } else {
             let a = local.entries[i]
-            let b = peer.entries[j]
-            if a.document != b.document || a.text != b.text {
-                fail Collision { writer: a.writer, tick: a.tick }
-            }
+            check_duplicate(a, incoming[j])?
             merged.push(a.clone())
             i += 1
             j += 1
         }
     }
     let added = merged.len() - local.entries.len()
-    local.clock = std.num.max(local.clock, peer.clock)
+    if added == 0 { return 0 }
+    local.clock = merged[merged.len() - 1].tick
     local.entries = move merged
     added
 }

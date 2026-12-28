@@ -1,6 +1,6 @@
 namespace demo
 
-pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError, circulation.Collision } {
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError, circulation.Collision, circulation.InvalidLimit } {
     let desktop = circulation.Replica.new(1)
     let laptop = circulation.Replica.new(2)
     let phone = circulation.Replica.new(3)
@@ -11,7 +11,14 @@ pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError, circulation.Colli
     // Only the laptop meets both other replicas.
     let _ = laptop.receive(desktop)?
     let _ = laptop.receive(phone)?
-    let _ = phone.receive(laptop)?
+    // The second batch arrives twice and the first is lost.
+    let outbound = laptop.batches_for(phone, 1)?
+    let _ = phone.apply(outbound[1])?
+    let _ = phone.apply(outbound[1])?
+    show("Phone before retry", phone)?
+    for missing in laptop.batches_for(phone, 1)? {
+        let _ = phone.apply(missing)?
+    }
     let _ = desktop.receive(laptop)?
     show("Desktop", desktop)?
     show("Laptop", laptop)?

@@ -17,6 +17,7 @@ each. The laptop collects both other devices’ entries and carries the combined
 list back to them. Desktop and phone never exchange data directly.
 
 ```text
+Phone before retry  Bread, Eggs
 Desktop  Milk, Bread, Eggs
 Laptop  Milk, Bread, Eggs
 Phone  Milk, Bread, Eggs
@@ -36,9 +37,21 @@ library and shares **all** its documents with each peer. Only use invented
 data. This implementation compares full logs in memory and has no storage,
 networking, access control, text replacement or deletion. Exiting loses the data.
 
+## Interrupted delivery
+
+`source.batches_for(target, limit)` returns an owned snapshot of missing
+entries grouped into batches of at most `limit` entries. The limit must be
+positive. Call `target.apply(batch)` in any order. It returns the number
+of new entries. Each batch commits independently in memory.
+
+The demo drops the first batch and delivers the second twice. On reconnect,
+plan again against the current target. This finds gaps even below the highest
+tick seen and includes any changes made since the previous snapshot.
+Planning still reads both logs and materializes all missing entries in memory.
+The limit bounds entry count per batch, not total memory or byte size.
+
 ## Next experiments
 
-1. Simulate interrupted delivery and out-of-order batches with gaps.
-2. Persist the writer identity, clock and entries together and test restart.
-3. Add document revisions and preserve concurrent replacements for review.
-4. Test two local processes before adding Tailscale discovery and a Keeper.
+1. Persist the writer identity, clock and entries together and test restart.
+2. Add document revisions and preserve concurrent replacements for review.
+3. Test two local processes before adding Tailscale discovery and a Keeper.
