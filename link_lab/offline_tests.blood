@@ -82,3 +82,43 @@ test "opaque draft text cannot choose a receiver or authorize release" {
         assert std.sys.Fs.read_text(path)? == "receiver draft"
     }
 }
+
+test "offline retry never promotes a complete sibling or disturbs unrelated files" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Stdio.Capture } {
+        let tmp = std.r#test.TempDir.with_prefix("offline-siblings")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.join("released.json")?
+        let orphan = tmp.join(".released.json.blood-tmp-1-2")?
+        let other = tmp.join(".released.json.blood-tmp-3-4")?
+        let data = "reviewed bytes"
+        let d = Decision { run: "offline-01", sender: "source", receiver: "target", digest: payload_digest(data) }
+        let staged = stage_offline(d, data) ?? ""
+        std.sys.write_text(orphan, data)?
+        std.sys.write_text(other, "another writer")?
+        let orphan_id = std.sys.Fs.stat(orphan)?.file_id()
+        let other_id = std.sys.Fs.stat(other)?.file_id()
+        assert orphan_id.is_some() && other_id.is_some() && orphan_id != other_id
+
+        // Pre-link. Even an exact sibling cannot stand in for the envelope.
+        assert !release_offline(path, .Some(d.clone()), "")?
+        assert !release_offline(path, .None, staged)?
+        assert !std.sys.Fs.exists(path)?
+        assert release_offline(path, .Some(d.clone()), staged)?
+        let released = std.sys.Fs.stat(path)?.file_id()
+        assert released.is_some() && released != orphan_id && released != other_id
+        assert std.sys.Fs.read_text(path)? == data
+
+        // Recreate the post-link layout without killing a process.
+        let alias = tmp.join(".released.json.blood-tmp-5-6")?
+        std.sys.Fs.link_os(std.path.OsPath.from_str(path), std.path.OsPath.from_str(alias))?
+        assert !release_offline(path, .Some(d.clone()), "wrong")?
+        assert release_offline(path, .Some(d), staged)?
+        assert std.sys.Fs.stat(alias)?.file_id() == released
+        assert std.sys.Fs.stat(path)?.file_id() == released
+        assert std.sys.Fs.stat(orphan)?.file_id() == orphan_id
+        assert std.sys.Fs.stat(other)?.file_id() == other_id
+        assert std.sys.Fs.read_text(alias)? == data
+        assert std.sys.Fs.read_text(orphan)? == data
+        assert std.sys.Fs.read_text(other)? == "another writer"
+    }
+}

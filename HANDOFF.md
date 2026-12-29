@@ -35,7 +35,7 @@ blood run workflow.main -- verify
 The workflow bypasses verdict caching. It runs native cases, then the VM
 schedule and range tests over seeds 0 through 63, checks nine mutations, runs the
 restart and lease drills, lints and builds. The 2026-12-28 baseline is
-204 tests (201 native and three VM), with zero lint findings.
+205 tests (202 native and three VM), with zero lint findings.
 On this host Blood warns about a Clang 23.1.5 loop-vectorization issue at
 `-O2` and `-O3`. Use a corrected compiler before release benchmarking.
 
@@ -301,6 +301,7 @@ receiver acceptance to the disposable lab. Marrow `77427cf` and Fibril
 `b6873cf` checked the same released pair after retry. Keep the transport
 opaque and decisions local. Both consumers repeated their checks on the
 same post-link [SIGKILL recovery](docs/paired-link.md#interrupted-publication).
-Run `blood run workflow.main -- publication` for both cuts. Discard the
-whole disposable directory after use because a temporary hard link may
-survive. Power loss and a separately approved device handoff remain open.
+Run `blood run workflow.main -- publication` for both cuts. Follow the
+[inspection procedure](docs/paired-link.md#inspect-an-interrupted-release)
+before retrying. A temporary file may alias the destination or belong to
+another writer. Power loss and a separately approved device handoff remain open.

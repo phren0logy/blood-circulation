@@ -124,7 +124,7 @@ and checks the directory before starting another process. On Linux the
 first cut left the destination absent and the second left the exact 296
 bytes. Both left one complete temporary sibling. After linking, both
 names referred to the same inode. A write through either name changes
-both. Treat the whole directory as private and discard it after use.
+both. Keep the entire directory private.
 Retry creates no additional leftovers. It never promotes an abandoned
 file or sweeps other writers' files.
 
@@ -134,6 +134,31 @@ Marrow and Fibril repeated their checks above on the same post-link
 file at the same revisions. Both confirmed unchanged bytes. The drill
 covers process death on one host. Power loss and storage reordering
 remain untested.
+
+### Inspect an interrupted release
+
+Stop writers first. Confirm the private run directory and intended
+destination from the independent review. Inspect regular files without
+following links. A temporary-looking name, timestamp or matching content
+cannot establish ownership. Compare device and inode on Linux, or use
+Blood's `Stat.file_id()` when both identities are available. Stop for
+review if a path is unexpected, symbolic or of uncertain ownership.
+
+- **Destination absent.** Treat release as unconfirmed, even if a sibling
+  contains the exact payload. Never rename, link or import that sibling.
+  Retry only from the original staged envelope with fresh receiver approval.
+  If it is missing, obtain a newly reviewed export.
+- **Destination present.** Matching file identities mean two names share
+  the same data. Never edit or truncate either name. Compare the destination
+  with the reviewed bytes and repeat acceptance to confirm the result.
+  On disagreement preserve both versions and refer the conflict to the
+  application. A different identity alone says nothing about ownership.
+
+Leave unrelated files untouched. Retire a disposable directory only after
+its owner confirms every entry belongs to the finished run and no reader
+still needs it. Never sweep a directory by filename pattern. The
+[sibling regression](../link_lab/offline_tests.blood) recreates both
+layouts with an unrelated file present.
 
 ## Send a reviewed export
 
