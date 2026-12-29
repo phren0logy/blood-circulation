@@ -35,7 +35,7 @@ blood run workflow.main -- verify
 The workflow bypasses verdict caching. It runs native cases, then the VM
 schedule and range tests over seeds 0 through 63, checks nine mutations, runs the
 restart and lease drills, lints and builds. The 2026-12-29 baseline is
-217 tests (214 native and three VM), with zero lint findings.
+218 tests (215 native and three VM), with zero lint findings.
 On this host Blood warns about a Clang 23.1.5 loop-vectorization issue at
 `-O2` and `-O3`. Use a corrected compiler before release benchmarking.
 
@@ -348,6 +348,7 @@ endpoint is an optional external comparison. Its loopback tests passed
 with a 4 MiB envelope, but the sample handler returned stale bytes for
 a reused job key. Keep it outside the product. The new Blood handler
 binds one pending trial to the actual peer and complete request. The
-optional suite passed 11 tests. The normal workflow proves 16 staging
+optional suite passed 11 tests. The local approval writer and staging
+reader now serialize [withdrawal and retry](docs/iroh.md#withdrawal-and-exact-retry). The normal workflow proves 16 staging
 fixtures without Iroh. A real pairing interface, independent route
 without a shared VPN and user-controlled approval remain open.

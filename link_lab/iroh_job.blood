@@ -5,11 +5,24 @@ namespace link_lab
 // Approval is for staging only. Its contents are prepared independently.
 priv const JOB_LIMIT: u64 = ENVELOPE_LIMIT + 6
 
-priv fn stage_job(store: str, peer: str, request: str) -> Option<str>
-    needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn bound_job(peer: str, request: str) -> Option<str> {
     if peer.len() != 64 || !std.enc.is_lower_hex(peer) ||
         !request.starts_with("trial\n") || request.len() <= 6 || request.len() > JOB_LIMIT { return .None }
-    let bound = "$peer\n$request"
+    .Some("$peer\n$request")
+}
+
+// Only a separate local invocation can change the receiver's decision.
+// An empty approval denies every job and leaves any pending bytes intact.
+priv fn set_job_approval(store: str, approval: Option<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let value = approval ?? ""
+    std.sys.Fs.with_lock("$store/lock", .Exclusive) {
+        std.sys.Fs.write_durable("$store/approved", std.bytes.of_str(value).view_of(), .Stable)?
+    }?
+}
+
+priv fn stage_job(store: str, peer: str, request: str) -> Option<str>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bound = bound_job(peer, request) ?? { return .None }
     let bytes = std.bytes.of_str(bound)
     let pending = "$store/pending"
     std.sys.Fs.with_lock("$store/lock", .Exclusive) {
@@ -24,6 +37,20 @@ priv fn stage_job(store: str, peer: str, request: str) -> Option<str>
         }
         .Some("staged ${payload_digest(bound)}")
     }?
+}
+
+priv fn local_job_decision(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if args[0] == "--iroh-withdraw-test" {
+        if args.len() != 2 { return 2 }
+        set_job_approval(args[1], .None)?
+    } else {
+        if args.len() != 3 { return 2 }
+        let input = std.sys.Stdio.read_all_bytes(JOB_LIMIT)?
+        let request = input.to_str() ?? { return 3 }
+        let bound = bound_job(args[2], request) ?? { return 3 }
+        set_job_approval(args[1], .Some(move bound))?
+    }
+    0
 }
 
 // The adapter appends the authenticated peer and a diagnostic route.

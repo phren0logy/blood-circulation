@@ -204,6 +204,9 @@ priv const HELP: str = "usage: link_lab digest RUN\n       link_lab offline-dige
 
 priv fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Net } fails { std.sys.IoError, ReviewRefused } {
     if !args.is_empty() && args[0] == "--iroh-test" { return iroh_handler(args)? }
+    if !args.is_empty() && (args[0] == "--iroh-approve-test" || args[0] == "--iroh-withdraw-test") {
+        return local_job_decision(args)?
+    }
     if args == ["--help"] { std.sys.Stdio.write_out(HELP)?; return 0 }
     if !args.is_empty() && (args[0] == "stage" || args[0] == "accept" || args[0] == "--cut") {
         let code = offline(args)?

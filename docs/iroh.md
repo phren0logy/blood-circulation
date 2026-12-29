@@ -59,8 +59,25 @@ suite passed all 11 tests with both handlers on Blood 0.0.26.
 This is staging only. The harness supplies trusted local approval and
 assumes the adapter owns the invocation. Calling the test entry point
 by hand cannot authenticate anyone. No receiver UI, general job registry
-or automatic publication is included. Keep the directory private and
-serialize approval changes with the same lock when writers overlap.
+or automatic publication is included. Keep the directory private.
+
+### Withdrawal and exact retry
+
+The fixture changes approval only through a local process. Both approval
+and withdrawal take the same exclusive store lock as staging. Withdrawal
+durably replaces the approval with an empty file and preserves pending
+bytes. A retry that acquired the lock first can still return its receipt,
+even if the response arrives after withdrawal. A retry ordered after
+withdrawal gets no receipt until fresh matching approval. Withdrawal
+cannot recall bytes already staged.
+
+The [disk test](../link_lab/iroh_job_tests.blood) invokes the competing
+operation on a second descriptor during each directory flush. Only the
+contender uses nonblocking flock, so the test observes contention without
+depending on timing. Moving the writer to a separate lock in a disposable
+copy failed the expected contention assertion. The loopback probe also
+checks refusal after withdrawal and an identical receipt after reapproval.
+Direct edits to the approval file bypass this cooperative protocol.
 
 ## Integration decision
 

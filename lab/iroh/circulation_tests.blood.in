@@ -106,11 +106,11 @@ test "circulation binds the trial receipt to the actual Iroh peer and complete r
         assert one.code == 0 && two.code == 0
         let request = "trial\n${one.out.to_str()?}"
         let different = "trial\n${two.out.to_str()?}"
-        let approval = "$dir/store/approved"
+        let approve: Vec<str> = ["--iroh-approve-test","$dir/store",l.a.clone()]
         let saved = "$dir/store/pending"
         let bound = "${l.a}\n$request"
         let expected = "staged ${std.enc.hex_32(std.hash.blake3(std.bytes.of_str(bound).view_of()))}"
-        std.sys.write_text(approval,bound)?
+        assert link_command(approve,request)?.code == 0
         let wrong = cli(second,request)?
         assert wrong.code == 4 && wrong.out.len() == 0 && !std.sys.Fs.exists(saved)?
         let ok = cli(first,request)?
@@ -118,13 +118,17 @@ test "circulation binds the trial receipt to the actual Iroh peer and complete r
         let id = std.sys.Fs.stat(saved)?.file_id()
         assert id.is_some()
         // Even a new approval cannot repurpose an occupied job.
-        std.sys.write_text(approval,"$c\n$request")?
+        assert link_command(["--iroh-approve-test","$dir/store",c.clone()],request)?.code == 0
         let crossed = cli(second,request)?
         assert crossed.code == 4 && crossed.out.len() == 0
-        std.sys.write_text(approval,"${l.a}\n$different")?
+        assert link_command(approve,different)?.code == 0
         let drift = cli(first,different)?
         assert drift.code == 4 && drift.out.len() == 0
-        std.sys.write_text(approval,bound)?
+        assert link_command(approve,request)?.code == 0
+        assert link_command(["--iroh-withdraw-test","$dir/store"],"")?.code == 0
+        let withdrawn = cli(first,request)?
+        assert withdrawn.code == 4 && withdrawn.out.len() == 0
+        assert link_command(approve,request)?.code == 0
         let retry = cli(first,request)?
         assert retry.code == 0 && retry.out.to_str()? == expected
         assert std.sys.Fs.stat(saved)?.file_id() == id
