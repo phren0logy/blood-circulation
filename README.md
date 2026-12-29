@@ -1,29 +1,30 @@
 # blood-circulation
 
-Circulation reconciles append-only histories between offline replicas and
-retries delivery of selected records. The [Blood library](replica.blood)
-runs in memory without a server or host capabilities. The application
-chooses what may travel, checks permissions and resolves competing edits.
+Circulation helps devices catch up after working offline. Suppose you add
+items to a shopping list on your laptop and your phone. When the devices
+next exchange records, Circulation works out what each one
+is missing and adds it once, even if a delivery arrives twice.
 
-[Fibril](https://github.com/phren0logy/blood-fibril) helps you tag and
-search files. It uses Circulation to record and exchange catalogue edits.
-[Marrow](https://github.com/phren0logy/blood-marrow) is an offline note
-editor. In the [two-note trial](docs/paired-link.md#two-selected-notes),
-it hands a fixed export to a separate delivery process. The Circulation demo
-runs independently of both applications.
+It is an experimental library for programmers using
+[Blood](https://github.com/anomalyco/blood), an early-stage programming
+language. It is not a sync app or a service. The [library](replica.blood) works
+in memory. It cannot open files or use the network, and it needs no server.
 
-The [Iroh trials](docs/iroh.md#automatic-path-selection) use an optional
-external adapter. A connection between two networks started on a relay
-and switched to a direct path. Allow automatic selection only when the
-user approves both routes.
+| Circulation does | Your application does |
+| --- | --- |
+| Finds missing records and adds them in the same order on every copy | Chooses which records may be shared, and with whom |
+| Ignores exact repeats | Saves data and moves it between devices |
+| Refuses a delivery that contradicts a record it already has | Asks a person to settle competing edits |
 
-See [how the Blood projects fit together](docs/blood-ecosystem.md) and
-[Weftbook rules for selection and delivery](docs/weftbook.md).
+Records are only ever added. Circulation does not merge the text of two edits,
+and it does not check who sent something. **Receiving a record gives nobody
+permission to open anything else.**
 
 ## Quick start
 
-Use Blood 0.0.26 at the workspace root. With dependencies cached, run
-these commands in order. On a missing package, follow [package setup](#package-setup).
+You need Blood 0.0.26 and the Clang C compiler, version 16 or later. Install
+Blood from its [releases](https://github.com/anomalyco/blood/releases). From the
+root of this repository, do the [package setup](#package-setup) once. Then run
 
 ```sh
 blood --version
@@ -31,9 +32,10 @@ blood pkg fetch --offline --frozen
 blood run demo.main
 ```
 
-The [demo](demo/main.blood) uses an invented shopping list. The laptop
-collects the desktop and phone entries. The phone misses the first batch
-and gets the second twice. On retry the laptop finds the gap.
+The [demo](demo/main.blood) uses an invented shopping list on three devices.
+The laptop collects entries from the desktop and the phone. It sends the phone
+two deliveries. The first is lost and the second arrives twice. On retry, the
+laptop finds the gap and fills it.
 
 ```text
 Phone before retry  Bread, Eggs
@@ -42,15 +44,17 @@ Laptop  Milk, Bread, Eggs
 Phone  Milk, Bread, Eggs
 ```
 
-The demo shares **every document** in each replica. It opens no sockets
-and discards the lists on exit.
+The three “devices” are variables in one program. The demo opens no network
+connection and discards the lists on exit. It shares **every document** in each
+copy. The next example shares only part of one.
 
 ### Package setup
 
-Blood stores receipts outside the checkout. For a cold cache, run from
-a clean checkout with network access. Stop if [package.lock](package.lock)
-changes. To test setup in isolation, set `BLOOD_PKG_CACHE` to a new empty
-directory outside the checkout for the entire sequence.
+Blood keeps downloaded packages outside this folder. Run this once with
+network access, from a checkout without local changes. Stop if
+[package.lock](package.lock) changes. To test setup in isolation, set
+`BLOOD_PKG_CACHE` to a new empty directory outside the checkout for the entire
+sequence.
 
 ```sh
 blood pkg fetch &&
@@ -58,44 +62,129 @@ git diff --exit-code HEAD -- package.lock &&
 blood pkg fetch --frozen
 ```
 
+## Use it in your own program
+
+Start in a disposable directory outside this repository. The last command
+downloads a published version of the library.
+
+```sh
+blood new sync_demo
+cd sync_demo
+blood pkg add github:phren0logy/blood-circulation@b86ec998d9ac41a7dd94657a63dd83b40b455048 --name circulation
+```
+
+Replace the generated `main.blood` with this. The laptop shares two shopping
+entries and keeps an invented diary entry to itself.
+
+```blood
+namespace sync_demo
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError, NotFound, circulation.Collision } {
+    let laptop = circulation.Replica.new(1)
+    laptop.append("shopping", "Bread")
+    laptop.append("diary", "Private entry")
+    laptop.append("shopping", "Milk")
+
+    // One choice per record, oldest first. The diary entry stays behind.
+    let reviewed = laptop.selected([true, false, true])?
+
+    let phone = circulation.Replica.new(2)
+    let first = phone.apply(reviewed)?
+    let retry = phone.apply(reviewed)?
+    std.sys.Stdio.write_out("added $first, retry added $retry\n")?
+    std.sys.Stdio.write_out("${std.text.join(phone.lines("shopping"), ", ")}\n")?
+    std.sys.Stdio.write_out("diary entries ${phone.lines("diary").len()}\n")?
+}
+```
+
+`blood run` prints
+
+```text
+added 2, retry added 0
+Bread, Milk
+diary entries 0
+```
+
+A `Replica` is one copy of the history. A copy that creates records is a
+**writer**. The other copy in an exchange is its **peer**. Give each writer
+its own number. Never assign that number to another writer.
+
 ## Choose what to replicate
 
-Each writer owns a unique ID. Appending advances its clock past all
-observed ticks. Replicas order entries by tick and then writer ID. Two
-identical edits under different keys survive. An exact replay adds zero.
-A different document or text under the same key rejects the whole batch.
+Each new record gets a counter value, called a tick, that is higher than any its
+writer has seen. Records are ordered by tick, then by writer number. Two writers
+can add the same text and both records are kept. If a delivery has different
+content for a tick and writer already present, `apply` fails with `Collision`
+and adds nothing from it.
 
-- **Selected records.** Call [`Replica.selected`](selection.blood) on the
-  reviewed snapshot. Keep the owned batch. Reusing positions after edits
-  can expose a different record. Check the entire selection, including
-  references and gaps in ticks that might reveal private information.
-- **Entire history.** Only when every record is in scope, use
-  `source.batches_for(target, limit)` and `target.apply(batch)`. Each batch
-  commits independently. A positive limit caps entries per batch. Planning
-  still materializes all missing entries. Replan after interruptions.
+- **Selected records.** Let the user review the records, then call
+  [`Replica.selected`](selection.blood) and keep the batch it returns. Do not
+  reuse the list of choices after an edit, because positions can shift and
+  expose a different record. Check references in the text. A gap in the ticks
+  can hint at other activity, even when the text stays private.
+- **Entire history.** Use this only when every record may be shared. Call
+  `source.batches_for(target, limit)` and then `target.apply(batch)` for each.
+  `limit` is the most records per batch and must be above zero. All missing
+  records are still held in memory. Each batch is added on its own, so plan
+  again after an interruption.
 
 ## Recover safely
 
 | Situation | Next step |
 | --- | --- |
-| Sender restarted | [Rebuild the exact selection](docs/sender-retry.md) from the retained review. Require current authorization and independent receiver acceptance before replay. |
-| Receipt may be stale | [Recheck receiver state](docs/testing.md#receiver-rollback-over-pipes) within the authorized scope. Past delivery cannot establish present membership. |
-| Backup restored or writer cloned | [Stop before appending](docs/writer-recovery.md). If ownership or clock history is uncertain, reserve a fresh writer ID. |
-| Offline release interrupted | [Inspect the destination](docs/paired-link.md#inspect-an-interrupted-release). Keep conflicting files. Retry only with the original envelope and fresh receiver approval. |
+| The sender restarted | [Rebuild the exact selection](docs/sender-retry.md) from the saved review. Check that both sides still agree before sending again. |
+| A delivery receipt may be out of date | [Ask what the receiver has now](docs/testing.md#receiver-rollback-over-pipes), within the permitted records. Past delivery does not prove the record is still there. |
+| A backup was restored, or a copy was cloned | [Stop before adding records](docs/writer-recovery.md). Reserve a new writer number unless you can confirm exclusive use and the latest counter value. |
+| An offline file delivery was interrupted | [Inspect the destination](docs/paired-link.md#inspect-an-interrupted-release). Keep conflicting files. Retry only with the original file and new approval from the receiver. |
 
-The optional [link lab](docs/paired-link.md) handles one opaque UTF-8 export
-per reviewed route. [Offline delivery](docs/paired-link.md#offline-handoff) accepts up to 4 MiB with `offline-digest`.
-Paired UDP uses `digest` and accepts up to 384 bytes within its packet budget.
-Use invented data only. A local save, confirmed receipt
-and application import are separate outcomes. Marrow checks draft history.
-Fibril checks local grants. Delivery grants no access and settles no conflict.
-The [pairing lab](docs/iroh.md#receiver-controlled-pairing) uses separate local
-staging and release prompts for one export. It requires a trusted adapter.
-The optional [pair_protocol package](docs/bloodchat.md#package-boundaries)
-checks transport permissions and frames offers without opening sockets or
-files. Applications using only replication need no pairing dependency.
+A local save, a confirmed delivery and acceptance by the receiving application
+are three separate events. Report only those you have checked.
+
+## Optional delivery experiments
+
+The library does not send anything. These labs show ways to do it. Use invented
+data only.
+
+- **[By file](docs/paired-link.md#offline-handoff).** The sender prepares a
+  reviewed UTF-8 text file of up to 4 MiB. The receiver must approve those exact
+  bytes before it is released. No network connection is opened.
+- **[Between two paired computers](docs/paired-link.md#send-a-reviewed-export).** This sends a
+  reviewed text of up to 384 bytes over Tailscale, a private network service. You
+  can also try it on one computer.
+- **[Through Iroh](docs/iroh.md#receiver-controlled-pairing)**, an outside
+  connection library. The receiver approves storing and then releasing one file.
+  It needs a separate adapter that you trust. In one
+  [trial between two networks](docs/iroh.md#automatic-path-selection), the
+  connection started through a relay server and switched to a direct path. Allow
+  automatic switching only if the user approves both routes.
+- [Finding a device's address](docs/discovery.md) covers optional checks on an
+  address reply and a simulated network of 25 writers.
+
+The [pair_protocol package](docs/bloodchat.md#package-boundaries) checks which
+kinds of connection were approved. It opens no connections or files. Programs
+that use only the library do not need it.
+
+## Where other projects fit
+
+Circulation does not need either of these applications.
+
+- [Fibril](https://github.com/phren0logy/blood-fibril) is a catalogue that tags
+  and searches files. It uses Circulation to record its tag edits and to
+  exchange them offline. Fibril decides who may read each file.
+- [Marrow](https://github.com/phren0logy/blood-marrow) is an offline scratchpad.
+  In one [two-note trial](docs/paired-link.md#two-selected-notes) it hands a
+  fixed export to a separate delivery program. Marrow keeps each draft's history
+  and checks for conflicts.
+
+Weftbook is a separate set of rules for handling shared notes. The
+[rules for choosing and delivering records](docs/weftbook.md) are written here,
+so you do not need its repository.
+
+See [how the five Blood projects fit together](docs/blood-ecosystem.md).
 
 ## Verification
+
+These checks are for people changing the library.
 
 [Discovery and retry](docs/discovery.md) describes the optional address
 checks and the reproducible 25-writer network simulation.

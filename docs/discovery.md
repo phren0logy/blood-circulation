@@ -1,5 +1,11 @@
 # Endpoint discovery and retry
 
+This page is for developers connecting Circulation to a network. Circulation is
+a library for exchanging records between devices and does no networking itself.
+The other device is called a **peer**. **Discovery** means asking a service
+for that device's current address. The
+answer is only a hint. It does not prove who is there or permit sending anything.
+
 The optional [discovery package](../discovery/lookup.blood) decides whether
 a caller may use a returned socket address as a candidate. It has no host
 capabilities. The current caller is the [SimNet exercise](../link_lab/mesh_tests.blood).

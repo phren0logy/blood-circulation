@@ -1,5 +1,11 @@
 # Restarting a selected transfer
 
+Use this when a program that shares selected Circulation records stops before
+it knows whether they arrived. Circulation is a library for exchanging records
+between copies of a history. The other copy is the **peer**. Each copy that
+adds records is a **writer**. A **tick** is the counter value that orders
+its records. This guide describes a tested example.
+
 **Recheck both decisions before replay.** Retain the sender's review and
 obtain current, independent receiver acceptance for the entire selection.
 If either is missing, stop. In the [counterexample](../sender_retry_tests.blood),

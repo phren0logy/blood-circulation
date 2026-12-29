@@ -1,8 +1,14 @@
 # Recovering a writer from a backup
 
+Read this before adding records to a restored or copied Circulation history.
+Circulation is a library for exchanging records between copies of a history.
+Each copy that adds records is a **writer** with its own number. A **tick** is
+the counter value that orders its records. If two copies use the same number,
+they can create different records with the same identity.
+
 A snapshot records a writer ID and clock. It cannot tell whether that writer
 has since appended elsewhere. A file lock on one copy cannot protect another
-copy. Losing a peer receipt only calls for rechecking what that peer holds.
+copy. If you lose a receipt, check what the other copy (the **peer**) holds now.
 Losing confidence in the writer's identity or latest clock requires a
 decision **before the next append**.
 

@@ -1,5 +1,9 @@
 # Weftbook in Circulation
 
+Weftbook is a separate set of rules for people and programs that share notes.
+This page lists the rules Circulation follows. In an exchange, a **peer**
+is another participant, such as the device receiving a note.
+
 Reviewed against Weftbook `b0c6064c14b4818dc93c0b4a5410d8f5e20a59bb`
 on 2026-12-28 with Blood 0.0.26.
 

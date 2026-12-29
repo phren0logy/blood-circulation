@@ -1,7 +1,13 @@
 # Paired replication lab
 
+Circulation is a library that brings copies of a history back into agreement.
+It does not send anything itself. This lab is a small separate program,
+`circulation-link`, that delivers reviewed text through a file or directly
+between two computers. Each participant is called a **peer**. Use this
+tool only for tests. Its labels and addresses do not prove who sent something.
+
 Use invented data in private, disposable directories. The [link lab](../link_lab/main.blood)
-offers three exercises. Choose one before starting.
+offers three exercises. Start with the offline one, which needs no network.
 
 | Exercise | What success establishes |
 | --- | --- |

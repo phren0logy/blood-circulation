@@ -1,5 +1,10 @@
 # Offline revision review
 
+What should happen when two people edit the same document offline? This test
+keeps both versions and models a person's choice. It uses Circulation to
+exchange records between copies of a history (called **peers**). The
+experiment handles the review decisions separately.
+
 The [executable experiment](../revision_tests.blood) uses one invented
 document and the existing append-only replica. Run it with
 `blood test revision_tests.blood --engine native`. No application API,
