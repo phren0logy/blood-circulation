@@ -1,0 +1,107 @@
+namespace workflow
+
+priv fn lose_pending_counter() -> (Ticket, u64) needs { std.sys.Fs } fails { Failed, std.sys.IoError, circulation.Collision, circulation.InvalidLimit } {
+    let source = circulation.Replica.new(1)
+    source.append("a", "first")
+    storage.save_snapshot("sender", source)?
+    let pending = begin_delivery()? ?? { fail Failed { reason: "expected a pending delivery" } }
+    std.sys.Fs.remove("queries")?
+    move pending
+}
+
+priv fn lose_counter_with_receipt() needs { std.sys.Fs } fails { Failed, std.sys.IoError, circulation.Collision, circulation.InvalidLimit } {
+    let source = circulation.Replica.new(1)
+    source.append("a", "first")
+    storage.save_snapshot("sender", source)?
+    let _ = begin_audit()?
+    // An empty receipt after rollback still records prior activity.
+    save_receipt("receipt", 2, circulation.Replica.new(1))?
+    std.sys.Fs.remove("queries")?
+}
+
+priv fn check_counter_loss(survivor: str, missing: str, audit: bool) needs { std.sys.Fs, std.r#test.Asserts } fails { std.sys.IoError, circulation.Collision, circulation.InvalidLimit } {
+    let sender = std.sys.Fs.read("sender")?
+    let saved = std.sys.Fs.read(survivor)?
+    let refused = try {
+        if audit { let _ = begin_audit()? } else { let _ = begin_delivery()? }
+        false
+    } catch { Failed { .. } => true, _ => ? }
+    assert refused
+    assert !std.sys.Fs.exists("queries")?
+    assert !std.sys.Fs.exists(missing)?
+    assert std.sys.Fs.read(survivor)? == saved
+    assert std.sys.Fs.read("sender")? == sender
+}
+
+test "lost query counter cannot reissue a pending delivery generation" {
+    provide { std.sys.MemFs } {
+        let (pending, id) = lose_pending_counter()?
+        let delayed = encode_message("ack", pending)
+        check_counter_loss("outbox", "receipt", false)?
+        let rejected = try {
+            finish_delivery(pending, id, delayed)?
+            false
+        } catch { WrongAck {} => true, Failed { .. } => true, _ => ? }
+        assert rejected
+        assert !std.sys.Fs.exists("receipt")?
+        assert !std.sys.Fs.exists("queries")?
+    }
+}
+
+test "audit refuses a lost query counter with a pending outbox" {
+    provide { std.sys.MemFs } {
+        let _ = lose_pending_counter()?
+        check_counter_loss("outbox", "receipt", true)?
+    }
+}
+
+test "delivery refuses a lost query counter before creating an outbox beside an empty receipt" {
+    provide { std.sys.MemFs } {
+        lose_counter_with_receipt()?
+        check_counter_loss("receipt", "outbox", false)?
+    }
+}
+
+test "audit refuses a lost query counter with only an empty receipt" {
+    provide { std.sys.MemFs } {
+        lose_counter_with_receipt()?
+        check_counter_loss("receipt", "outbox", true)?
+    }
+}
+
+test "counter loss leaves confirmed progress untouched by delayed replies and new attempts" {
+    provide { std.sys.MemFs } {
+        let source = circulation.Replica.new(1)
+        source.append("a", "confirmed")
+        storage.save_snapshot("sender", source)?
+        let .Some((first, id)) = begin_delivery()? else { assert false; return }
+        finish_delivery(first, id, encode_message("ack", first))?
+        let (prior, query, count) = begin_audit()?
+        assert count == 1
+        source.append("a", "pending")
+        storage.save_snapshot("sender", source)?
+        let .Some((tail, generation)) = begin_delivery()? else { assert false; return }
+        let saved = std.sys.Fs.read("receipt")?
+        let pending = std.sys.Fs.read("outbox")?
+        std.sys.Fs.remove("queries")?
+        let meter = std.sync.Shared.new_mutex(FileTraffic {})
+        defer std.sync.Shared.release_mutex(move meter)
+        provide { MeasureWrites(meter.share()) } {
+            for attempt in 0..4 {
+                let stopped = try {
+                    if attempt == 0 { let _ = begin_delivery()? }
+                    if attempt == 1 { let _ = begin_audit()? }
+                    if attempt == 2 { finish_delivery(tail, generation, encode_message("ack", tail))? }
+                    if attempt == 3 { let _ = finish_audit(query, prior, circulation.Replica.new(1))? }
+                    false
+                } catch { Failed { reason } => reason == "missing sender query counter", _ => ? }
+                assert stopped
+            }
+        }
+        assert meter.with_mutex { mut traffic => traffic.writes } == 0
+        assert !std.sys.Fs.exists("queries")?
+        assert std.sys.Fs.read("receipt")? == saved
+        assert std.sys.Fs.read("outbox")? == pending
+        assert progress("receipt", 2)?.snapshot() == first.payload
+    }
+}

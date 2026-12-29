@@ -123,6 +123,9 @@ can no longer block another receiver while waiting for input. On exit 6,
 retry the entire frame. Senders release ownership while waiting for replies.
 Only the newest reserved session may commit its result. A witness answers
 from one frozen view while other workers can commit new deliveries.
+Keep the sender counter intact. If it disappears while an outbox or receipt
+survives, [the workflow stops](docs/testing.md#first-publication-and-counter-loss)
+before reusing session IDs.
 
 The [liveness proofs](CLAIMS.md#finite-proofs) check when two writers
 finish and when two replicas eventually drain their queues. They assume

@@ -339,6 +339,27 @@ can cause harmless retransmission. Coordinate destructive restores outside
 the exchange. A busy witness has consumed the first question, so restart
 the audit rather than continuing its stream.
 
+### First publication and counter loss
+
+Under the sender lock, plan the ticket without publishing it. Reserve its
+wait ID in `queries` before saving a new `outbox`. A cut before reservation
+leaves no ticket. A cut after reservation can consume an unused ID. Once
+the ticket is visible, retries keep its payload even if the source grows.
+The [bounded proof](../workflow/reservation_tests.blood) exercises both
+sides of each replacement. The outbox-only benchmark excludes reservations.
+
+At `b657ab3`, a direct first delivery could stop between publishing the
+ticket and reserving its ID. No reply had yet been issued for that wait.
+Reusing an issued ID required a separate loss of the counter. In the
+[regression](../workflow/counter_loss_tests.blood), deleting `queries`
+allowed a retry to reuse ID 1 and an old ACK to create a receipt.
+
+Both delivery and audit now refuse a missing counter if either `outbox` or
+`receipt` exists, even when the receipt is empty. Never reset the counter
+to recover. A well-formed older value cannot be detected in general. With
+all three files gone the directory looks unused. This check covers neither
+a coordinated rollback nor power loss.
+
 ### Receiver rollback over pipes
 
 Before each delivery attempt or silence check, a separate [audit](../workflow/audit.blood)

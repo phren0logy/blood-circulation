@@ -1,0 +1,79 @@
+namespace workflow
+
+// A supported interruption can publish a counter without a ticket, never
+// a ticket without a counter. A retry must preserve any published ticket,
+// use a fresh wait ID and keep later edits out of a frozen delivery.
+// Then model external loss of just the counter. A surviving outbox
+// must prevent the same wait from being issued or completed again.
+priv layer SenderCut(file: str, after: bool): std.sys.Fs needs { std.sys.Fs } {
+    fn write(path: str, bytes: Vec<u8>) fails { std.sys.IoError } {
+        if path != file || after { std.sys.Fs.write(path, bytes)? }
+        if path == file { fail std.sys.IoError { kind: .TimedOut, path: path.clone() } }
+    }
+    ..
+}
+
+priv fn first_attempt(bits: u64) -> bool needs { std.sys.Fs } fails { Failed, std.sys.IoError, circulation.Collision, circulation.InvalidLimit } {
+    let source = circulation.Replica.new(1)
+    source.append("a", "one")
+    storage.save_snapshot("sender", source)?
+    let first = source.snapshot()
+    let after = bits & 1 != 0
+    let publishing = bits & 2 != 0
+    let file = if publishing { "outbox" } else { "queries" }
+    let cut = try {
+        provide { SenderCut(file, after) } { let _ = begin_delivery()? }
+        false
+    } catch { std.sys.IoError { kind: .TimedOut, path } => path == file, _ => ? }
+    let published = publishing && after
+    let reserved = publishing || after
+    if !cut || std.sys.Fs.exists("outbox")? != published || std.sys.Fs.exists("queries")? != reserved { return false }
+    if bits & 4 != 0 {
+        source.append("b", "later")
+        storage.save_snapshot("sender", source)?
+    }
+    let .Some((ticket, id)) = begin_delivery()? else { return false }
+    let wanted = if published { first } else { source.snapshot() }
+    if ticket.serial != 1 || ticket.payload != wanted || id != (if reserved { 2 } else { 1 }) ||
+        last_query()? != id || outbox_ticket("outbox")? != ticket { return false }
+    std.sys.Fs.remove("queries")?
+    for step in 0..3 {
+        let refused = try {
+            if step == 0 { let _ = begin_audit()? }
+            if step == 1 { let _ = begin_delivery()? }
+            if step == 2 { finish_delivery(ticket, id, encode_message("ack", ticket))? }
+            false
+        } catch {
+            Failed { reason } => reason == "missing sender query counter",
+            WrongAck {} => false,
+            _ => ?
+        }
+        if !refused { return false }
+    }
+    !std.sys.Fs.exists("queries")? && !std.sys.Fs.exists("receipt")? && outbox_ticket("outbox")? == ticket
+}
+
+@derive(Copy)
+priv struct FirstAttempt {}
+
+impl verify.Model<u64, u64> for FirstAttempt {
+    fn init(_m: FirstAttempt, mut out: Vec<u64>) { out.push(0) }
+    fn actions(_m: FirstAttempt, _s: u64, mut out: Vec<u64>) {
+        for bit in 0..3 { out.push(bit) }
+    }
+    fn step(_m: FirstAttempt, s: u64, bit: u64) -> Option<u64> { .Some(s ^ (1 << bit)) }
+    fn check(_m: FirstAttempt, s: u64, mut broken: Vec<verify.FailureId>) {
+        provide { std.sys.MemFs } {
+            let ok = first_attempt(s) ?? false
+            if !ok { broken.push(verify.FailureId.invariant("sender", .Custom("first publication"))) }
+        }
+    }
+}
+
+test "sender first publication recovers at both sides of each replacement" {
+    let proof = verify.spec<FirstAttempt, u64, u64>(FirstAttempt {}).try_explore(verify.ExploreOptions {})
+    proof.verdict.assert_proved()
+    assert proof.space.is_exhausted()
+    assert proof.space.states_len() == 8
+    assert proof.space.generated_edges() == 24
+}

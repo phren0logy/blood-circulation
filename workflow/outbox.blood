@@ -52,12 +52,12 @@ priv fn reconcile_receipt(prior: circulation.Replica, kept: circulation.Replica)
     save_receipt("receipt", 2, kept)?
 }
 
-priv fn outgoing() -> Option<Ticket> needs { std.sys.Fs } fails { Failed, std.sys.IoError, circulation.Collision, circulation.InvalidLimit } {
+priv fn plan_delivery() -> Option<(Ticket, bool)> needs { std.sys.Fs } fails { Failed, std.sys.IoError, circulation.Collision, circulation.InvalidLimit } {
     let source = reopen("sender")?
     let receipt = progress("receipt", 2)?
     let serial: u64 = 0
     if checked_outbox(source, receipt)? is .Some(saved) {
-        if !saved.confirmed { return .Some(saved.ticket) }
+        if !saved.confirmed { return .Some((saved.ticket, false)) }
         serial = saved.ticket.serial
     }
 
@@ -77,8 +77,7 @@ priv fn outgoing() -> Option<Ticket> needs { std.sys.Fs } fails { Failed, std.sy
     }
     check_frame_size(encode_message("delivery", ticket).len())?
     ticket.serial = serial + 1
-    save_outbox(ticket, false)?
-    .Some(move ticket)
+    .Some((move ticket, true))
 }
 
 // A second session can finish this ticket while the first awaits its ACK.
@@ -86,8 +85,15 @@ priv fn outgoing() -> Option<Ticket> needs { std.sys.Fs } fails { Failed, std.sy
 priv fn begin_delivery() -> Option<(Ticket, u64)> needs { std.sys.Fs } fails { Failed, std.sys.IoError, circulation.Collision, circulation.InvalidLimit } {
     let owner = storage.acquire("state")?
     defer owner.release()
-    let .Some(ticket) = outgoing()? else { return .None }
-    .Some((move ticket, reserve_queries(1)?))
+    let .Some((ticket, publish)) = plan_delivery()? else {
+        let _ = last_query()?
+        return .None
+    }
+    // A failed publication can burn an ID. Never expose a new ticket
+    // before the durable reservation that distinguishes it from first use.
+    let generation = reserve_queries(1)?
+    if publish { save_outbox(ticket, false)? }
+    .Some((move ticket, generation))
 }
 
 priv fn finish_delivery(ticket: Ticket, generation: u64, data: str) needs { std.sys.Fs } fails { Failed, WrongAck, std.sys.IoError, circulation.Collision, circulation.InvalidLimit } {

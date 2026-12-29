@@ -277,3 +277,10 @@ test "outbox reserves enough frame space to repair under the longest serial" {
         assert encode_message("delivery", repair).len() == FRAME_LIMIT
     }
 }
+
+// The file baseline measures only outbox writes, without pipe reservations.
+priv fn outgoing() -> Option<Ticket> needs { std.sys.Fs } fails { Failed, std.sys.IoError, circulation.Collision, circulation.InvalidLimit } {
+    let .Some((ticket, publish)) = plan_delivery()? else { return .None }
+    if publish { save_outbox(ticket, false)? }
+    .Some(move ticket)
+}

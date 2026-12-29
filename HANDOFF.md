@@ -29,7 +29,7 @@ blood run workflow.main -- verify
 The workflow bypasses verdict caching. It runs native cases, then the VM
 schedule and range tests over seeds 0 through 63, checks nine mutations, runs the
 restart and lease drills, lints and builds. The 2026-12-28 baseline is
-163 tests (160 native and three VM), with zero lint findings.
+169 tests (166 native and three VM), with zero lint findings.
 On this host Blood warns about a Clang 23.1.5 loop-vectorization issue at
 `-O2` and `-O3`. Use a corrected compiler before release benchmarking.
 
@@ -230,3 +230,13 @@ matching ACK and a genuine audit answer across other sessions. There is no
 new session file or wire field. A new reservation supersedes an older one
 even if the new worker dies. Retry after contention subsides. Coordinate
 restores separately and never roll back the sender counter.
+
+### First sender publication
+
+The pipe plans without writing, reserves the wait ID and only then publishes
+a new ticket. Retry can skip an unused ID. The outbox-only file benchmark
+still measures ticket publication separately from session reservations.
+[Counter loss](workflow/counter_loss_tests.blood) now stops both roles
+when either sender progress file survives. Keep the counter intact. A valid
+older counter or loss of all progress files remains indistinguishable from
+a legitimate earlier state without independent evidence.
