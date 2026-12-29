@@ -5,6 +5,16 @@ retries delivery of selected records. The [Blood library](replica.blood)
 runs in memory without a server or host capabilities. The application
 chooses what may travel, checks permissions and resolves competing edits.
 
+Fibril uses Circulation for its catalogue journal and offline exchange.
+In the [two-note trial](docs/paired-link.md#two-selected-notes), Marrow
+hands a fixed export to a separate delivery process. The Circulation demo
+runs independently of both applications.
+
+The [Iroh trials](docs/iroh.md#automatic-path-selection) use an optional
+external adapter. A connection between two networks started on a relay
+and switched to a direct path. Allow automatic selection only when the
+user approves both routes.
+
 See [how the Blood projects fit together](docs/blood-ecosystem.md) and
 [Weftbook rules for selection and delivery](docs/weftbook.md).
 
