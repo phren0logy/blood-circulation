@@ -203,6 +203,7 @@ priv struct ReviewRefused {}
 priv const HELP: str = "usage: link_lab digest RUN\n       link_lab offline-digest RUN\n       link_lab stage RUN FROM TO DIGEST\n       link_lab accept RUN FROM TO DIGEST OUTPUT\n       link_lab hub|2|3 RUN HUB_IP:PORT SECOND_IP:PORT [THIRD_IP:PORT|BLAKE3]\nExit codes: 0 success, 1 I/O failure or incomplete exchange, 2 usage error, 3 review refused.\n"
 
 priv fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Net } fails { std.sys.IoError, ReviewRefused } {
+    if !args.is_empty() && args[0] == "--iroh-test" { return iroh_handler(args)? }
     if args == ["--help"] { std.sys.Stdio.write_out(HELP)?; return 0 }
     if !args.is_empty() && (args[0] == "stage" || args[0] == "accept" || args[0] == "--cut") {
         let code = offline(args)?

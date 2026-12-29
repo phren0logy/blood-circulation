@@ -38,6 +38,30 @@ prove cross-network traversal, or exercise application import. The previous
 [Mac-to-Linux run](paired-link.md#delivery-across-distinct-networks) used
 Tailscale and a different transport.
 
+## Peer-bound staging
+
+The follow-up [Blood handler](../link_lab/iroh_job.blood) runs only in
+the disposable lab. The external adapter appends the authenticated peer
+and route to the handler arguments. Only the peer enters the receipt.
+The test prepares a private receiver directory and a local approval file
+containing the expected peer ID, LF and the entire request. The request
+contains a fixed `trial` line and one bounded envelope. Neither the peer
+field nor approval comes from the incoming body.
+
+Under a cooperative lock the handler checks that approval on every call.
+It saves the bound bytes once. An exact retry confirms the same file
+and returns `staged` followed by the digest of the bound bytes. A second
+paired sender and a changed reviewed envelope were both refused without
+reply bytes, even after changing local approval. The original retry
+returned the same receipt and retained file identity. The optional
+suite passed all 11 tests with both handlers on Blood 0.0.26.
+
+This is staging only. The harness supplies trusted local approval and
+assumes the adapter owns the invocation. Calling the test entry point
+by hand cannot authenticate anyone. No receiver UI, general job registry
+or automatic publication is included. Keep the directory private and
+serialize approval changes with the same lock when writers overlap.
+
 ## Integration decision
 
 Blood 0.0.26's `blood pkg search iroh` found no first-party Iroh package.
@@ -47,7 +71,7 @@ relay protocol. Use the existing Blood process and bounded I/O services
 for the comparison. Keep the external executable out of the workspace,
 lockfile and normal verification. See [replacement criteria](../lab/REPLACEMENTS.md).
 
-For a future receiver, bind a locally approved endpoint to the expected
+For a deployed receiver, bind a locally approved endpoint to the expected
 sender and local recipient. Stage only the bounded opaque envelope.
 Distinguish an exact replay from a reused request ID with different
 bytes or a different sender. Reject the latter without changing state.

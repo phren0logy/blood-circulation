@@ -75,3 +75,59 @@ test "circulation requires fresh acceptance after direct and forced relay delive
         }
     }
 }
+
+@timeout(ms: 60000)
+test "circulation binds the trial receipt to the actual Iroh peer and complete reviewed request" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("iroh")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let l = lab(t.path())?
+        let dir = l.dir.clone()
+        let c = trimmed(cli(["id","$dir/c.key"],"")?)?
+        assert c.len() == 64 && c != l.a && c != l.b
+        std.sys.write_text("$dir/b.peers","${l.a}\n$c\n")?
+        std.sys.write_text("$dir/c.peers","${l.b}\n")?
+        let b = launch(["serve","--key","$dir/b.key","--peers","$dir/b.peers","--socket","$dir/b.sock",
+            "--handler","../target/debug/link","--iroh-test","$dir/store"],move .Null)?
+        defer std.sys.IoChild.abort(move b)
+        ready(dir,"b")?
+        let a = node(l,"a",[],false)?
+        defer std.sys.IoChild.abort(move a)
+        let third = node(l,"c",[],false)?
+        defer std.sys.IoChild.abort(move third)
+        let addr = card(l,"b")?.addrs[0].clone()
+        let first = sending(l,addr,"10")
+        let second = first.clone()
+        second[2] = "$dir/c.sock"
+        let digest = std.enc.hex_32(std.hash.blake3(std.bytes.of_str("pond").view_of()))
+        let changed = std.enc.hex_32(std.hash.blake3(std.bytes.of_str("reed").view_of()))
+        let one = link_command(["stage","iroh-001","source","target",digest],"pond")?
+        let two = link_command(["stage","iroh-001","source","target",changed],"reed")?
+        assert one.code == 0 && two.code == 0
+        let request = "trial\n${one.out.to_str()?}"
+        let different = "trial\n${two.out.to_str()?}"
+        let approval = "$dir/store/approved"
+        let saved = "$dir/store/pending"
+        let bound = "${l.a}\n$request"
+        let expected = "staged ${std.enc.hex_32(std.hash.blake3(std.bytes.of_str(bound).view_of()))}"
+        std.sys.write_text(approval,bound)?
+        let wrong = cli(second,request)?
+        assert wrong.code == 4 && wrong.out.len() == 0 && !std.sys.Fs.exists(saved)?
+        let ok = cli(first,request)?
+        assert ok.code == 0 && ok.out.to_str()? == expected
+        let id = std.sys.Fs.stat(saved)?.file_id()
+        assert id.is_some()
+        // Even a new approval cannot repurpose an occupied job.
+        std.sys.write_text(approval,"$c\n$request")?
+        let crossed = cli(second,request)?
+        assert crossed.code == 4 && crossed.out.len() == 0
+        std.sys.write_text(approval,"${l.a}\n$different")?
+        let drift = cli(first,different)?
+        assert drift.code == 4 && drift.out.len() == 0
+        std.sys.write_text(approval,bound)?
+        let retry = cli(first,request)?
+        assert retry.code == 0 && retry.out.to_str()? == expected
+        assert std.sys.Fs.stat(saved)?.file_id() == id
+        assert std.sys.Fs.read_text(saved)? == bound
+    }
+}

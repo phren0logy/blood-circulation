@@ -1,0 +1,37 @@
+namespace link_lab
+
+// Optional loopback fixture. One private store per local receiver and
+// one fixed job. The transport supplies peer, never the request body.
+// Approval is for staging only. Its contents are prepared independently.
+priv const JOB_LIMIT: u64 = ENVELOPE_LIMIT + 6
+
+priv fn stage_job(store: str, peer: str, request: str) -> Option<str>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    if peer.len() != 64 || !std.enc.is_lower_hex(peer) ||
+        !request.starts_with("trial\n") || request.len() <= 6 || request.len() > JOB_LIMIT { return .None }
+    let bound = "$peer\n$request"
+    let bytes = std.bytes.of_str(bound)
+    let pending = "$store/pending"
+    std.sys.Fs.with_lock("$store/lock", .Exclusive) {
+        let approved = std.sys.Fs.read_regular_bounded_nofollow("$store/approved", JOB_LIMIT + 65)?
+        if approved.view_of() != bytes.view_of() { return .None }
+        if std.sys.Fs.exists(pending)? {
+            let saved = std.sys.Fs.read_regular_bounded_nofollow(pending, JOB_LIMIT + 65)?
+            if saved.view_of() != bytes.view_of() { return .None }
+            std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(store))?
+        } else {
+            std.sys.Fs.write_durable(pending, bytes.view_of(), .Stable)?
+        }
+        .Some("staged ${payload_digest(bound)}")
+    }?
+}
+
+// The adapter appends the authenticated peer and a diagnostic route.
+priv fn iroh_handler(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if args.len() != 4 { return 2 }
+    let input = std.sys.Stdio.read_all_bytes(JOB_LIMIT)?
+    let request = input.to_str() ?? { return 3 }
+    let ack = stage_job(args[1], args[2], request)? ?? { return 3 }
+    std.sys.Stdio.write_out(ack)?
+    0
+}

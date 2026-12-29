@@ -1,0 +1,55 @@
+namespace link_lab
+
+// One private receiver, one fixed job and two authenticated peers. Start
+// empty or occupied. Vary peer, request and approval independently. Only
+// an approved first stage or exact approved retry may return a receipt.
+// Serial calls under a cooperative lock, no disk faults or digest collisions.
+priv fn job_case(bits: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let occupied = bits & 1 != 0
+    let other = bits & 2 != 0
+    let changed = bits & 4 != 0
+    let approved = bits & 8 != 0
+    let initial = std.text.repeat("a",64)
+    let peer = if other { std.text.repeat("b",64) } else { initial.clone() }
+    let request = if changed { "trial\nreed" } else { "trial\npond" }
+    let original = "$initial\ntrial\npond"
+    let candidate = "$peer\n$request"
+    std.sys.Fs.create_dir("store")?
+    if occupied { std.sys.write_text("store/pending",original)? }
+    std.sys.write_text("store/approved",if approved { candidate.clone() } else { "" })?
+    let ok = approved && (!occupied || (!other && !changed))
+    let result = stage_job("store",peer,request)?
+    if result.is_some() != ok { return false }
+    if ok {
+        let receipt = "staged ${payload_digest(candidate)}"
+        if result != .Some(receipt.clone()) || stage_job("store",peer,request)? != .Some(receipt) { return false }
+    }
+    if !occupied && !ok { return !std.sys.Fs.exists("store/pending")? }
+    std.sys.Fs.read_text("store/pending")? == (if occupied { original } else { candidate })
+}
+
+@derive(Copy)
+priv struct JobCases {}
+
+impl verify.Model<u64, u64> for JobCases {
+    fn init(_m: JobCases, mut out: Vec<u64>) { out.push(0) }
+    fn actions(_m: JobCases, _s: u64, mut out: Vec<u64>) {
+        for bit in 0..4 { out.push(bit) }
+    }
+    fn step(_m: JobCases, s: u64, bit: u64) -> Option<u64> { .Some(s ^ (1 << bit)) }
+    fn check(_m: JobCases, s: u64, mut broken: Vec<verify.FailureId>) {
+        provide { std.sys.MemFs } {
+            if !(job_case(s) ?? false) {
+                broken.push(verify.FailureId.invariant("job", .Custom("peer and exact request")))
+            }
+        }
+    }
+}
+
+test "Iroh trial receipts require the approved peer and exact job bytes" {
+    let proof = verify.spec<JobCases, u64, u64>(JobCases {}).try_explore(verify.ExploreOptions {})
+    proof.verdict.assert_proved()
+    assert proof.space.is_exhausted()
+    assert proof.space.states_len() == 16
+    assert proof.space.generated_edges() == 64
+}
