@@ -90,7 +90,8 @@ completion datagrams can all be lost.
 ## Offline handoff
 
 Use a fresh private directory with one owner on a filesystem that supports
-hard links. Review an invented UTF-8 export of 1–384 bytes in `pair.json`. Agree
+hard links. Review one invented UTF-8 export of 1–4,194,304 bytes in
+`pair.json`. Agree
 on the run and distinct sender and receiver labels independently. Use
 1–48 ASCII letters, digits, underscores or hyphens, with at least eight
 characters for the run. The receiver must supply the trusted review digest
@@ -99,12 +100,20 @@ the sender's approved snapshot. Treat the pending envelope as plaintext.
 
 ```sh
 # Sender only. Compare the printed digest with the frozen review.
-"$LINK" digest offline-01 < pair.json
+"$LINK" offline-digest offline-01 < pair.json
 ```
 
 Stop on failure or a mismatch. The digest covers the payload only.
-`digest` checks the UDP packet budget for the run. `stage` separately
-checks the offline envelope, including labels, against 1,200 bytes.
+`offline-digest` checks the offline byte limit. Reserve `digest` for UDP.
+The offline limit matches Marrow's maximum profile bundle. A larger
+selection needs a new review. Never truncate or divide it automatically.
+
+Recreate disposable pending files after this format change. Each contains
+a canonical JSON decision header, one LF and the exact unescaped export.
+The header and LF take at most 257 bytes. The receiver reconstructs the
+header from its own decision and compares the complete prefix before
+checking the body digest. Newlines inside the body are ordinary data.
+The prior nested JSON envelope is refused.
 
 ```sh
 (
@@ -134,6 +143,25 @@ directory flush succeeds. A conflicting file stays untouched.
 If the read or flush fails, stop and inspect
 the destination. A new release still needs space. Labels cannot authenticate
 a peer.
+
+### Larger local exports
+
+On 2026-12-29, two disposable callers supplied separate exports larger
+than a UDP review. Both were staged and accepted locally. Independent
+byte comparisons matched the supplied files.
+
+* Marrow `965c359` produced a 521-byte profile bundle with three invented
+  notes. Its separate `preview-import` showed IDs 1–3 at revision zero.
+  The target status stayed byte-identical. No import was requested.
+* Fibril `ad04e85` supplied a 5,658-byte selection. Its disposable test
+  restored the received bytes, delivered 30 operations beside a local
+  item and added zero on replay. It created no bindings or search grants.
+
+The [command tests](../link_lab/offline_tests.blood) also exercise a
+4 MiB body, maximum labels, one extra byte and incomplete UTF-8.
+Keep the fixed two-note workflow separate from these checks.
+
+### Retrying a release
 
 After a lost result, [inspect the destination](#inspect-an-interrupted-release)
 before repeating `accept`. Supply the receiver's current approval again,
@@ -206,6 +234,29 @@ successful release gave 33 missing files, 21 damaged files and 10 complete
 files. With both flushes, all 64 retained the exact export, as did all
 64 after retrying an uncertain directory flush. These samples cover
 one payload on Blood 0.0.26 with a separately retained review and envelope.
+Another 64 seeds cut power in SimDisk after a failed directory flush
+with an 8 KiB body. Both absence and an intact release occurred. Fresh
+acceptance recovered the exact file through a second simulated crash.
+
+### Guest restart and physical power
+
+On 2026-12-29, a disposable ext4 guest ran the Blood 0.0.26 publisher
+as init under QEMU 11.1.3 with Linux 7.3.11 and a virtio disk. The
+invented payload was `abc`. Killing the guest before linking left only
+a temporary file. Two kills after linking but before directory sync gave
+different results after journal replay. An early kill lost the link and
+a later one retained it. Fresh retries recovered the same three bytes.
+A completed release survived a guest kernel panic. A pre-existing
+`abX` was refused unchanged. These are single observations per schedule.
+
+The host cache stayed powered. A physical check still needs a disposable
+drive with independent power control and bounded recovery. Keep the
+controller and approved envelope on a separate powered host. On that
+rig, cut drive power at each barrier and immediately after confirmation.
+After recovery inspect the destination before retrying. Before linking
+expect absence, after linking allow absence or exact bytes, and after
+confirmation require exact bytes. Retain failures and never promote
+a temporary sibling. Do not power-cycle a working host for this check.
 
 ### Inspect an interrupted release
 
@@ -292,6 +343,23 @@ mkdir reviewed-run-01 &&
   ID can push the same export over the encoded limit.
 * Approval covers one invocation. Cancel the run to stop it. The digest
   cannot authenticate the sender or grant access.
+
+### Delivery across distinct networks
+
+Run `wan-1229-7f31` on 2026-12-29 used a Mac sender at `58c7e60`
+and the Linux receiver built with this offline change on Blood 0.0.26.
+The hosts reported different local subnets, gateways and public endpoints
+on a direct Tailscale path. One sender invocation delivered the three
+invented bytes `abc` without a newline. The hub restarted without an
+initial acknowledgement and returned exactly those bytes. Both exits
+were zero. The sender rejected the stale reply, retained its private
+entry and saw no change on duplicate delivery. No application import
+was involved. This observation covers one path, with no claim of
+independent upstream failure domains or arbitrary network reliability.
+
+The [SimNet test](../link_lab/partition_tests.blood) independently drops
+each of three replies from a scripted hub. After 400 ms the real peer
+repeats the same request and completes on healing.
 
 ### Two selected notes
 

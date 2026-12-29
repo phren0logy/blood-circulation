@@ -15,7 +15,7 @@ test "offline release requires current consent even after a lost result and pres
         std.sys.Fs.write_durable(pending, std.bytes.of_str(staged), .Stable)?
         let wrong = d.clone()
         wrong.receiver = "other"
-        let truncated = staged[0..staged.len() - 1].clone()
+        let truncated = staged[0..staged.floor_char_boundary(staged.len() - 1)].clone()
         assert !release_offline(path, .None, staged)?
         assert !release_offline(path, .Some(wrong.clone()), staged)?
         assert !release_offline(path, .Some(d.clone()), truncated)?
@@ -181,5 +181,60 @@ test "offline confirmation stops on a read error and leaves the existing release
         assert id.is_some() && std.sys.Fs.stat("released")?.file_id() == id
         assert std.sys.Fs.read_text("released")? == data
         assert release_offline("released", .Some(d), staged)?
+    }
+}
+
+test "offline commands keep one whole selection at four MiB and reject one extra byte" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs } {
+        // Every chunk includes a newline and quotes. No JSON expansion
+        // or line splitting is allowed in the payload.
+        let data = std.text.repeat("\"x\"\n", 1048576)
+        let digest = payload_digest(data)
+        let run = std.text.repeat("r", 48)
+        let sender = std.text.repeat("s", 48)
+        let receiver = std.text.repeat("t", 48)
+        let path = "/received"
+        let stage: Vec<str> = ["stage", run.clone(), sender.clone(), receiver.clone(), digest.clone()]
+        let accept: Vec<str> = ["accept", run.clone(), sender.clone(), receiver.clone(), digest.clone(), path.clone()]
+        std.sys.Stdio.Capture.feed_text(data)
+        assert digest_export(run, true)? == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == digest
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.feed_text(data)
+        assert offline(stage)? == 0
+        let pending = std.sys.Stdio.Capture.stdout_text()?
+        assert pending.len() == 4194561
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.feed_text("${pending}x")
+        assert offline(accept)? == 3
+        assert !std.sys.Fs.exists(path)?
+        std.sys.Stdio.Capture.feed_text(pending)
+        assert offline(accept)? == 0
+        let first = std.sys.Fs.stat(path)?.file_id()
+        assert first.is_some()
+        std.sys.Stdio.Capture.feed_text("${data}x")
+        assert offline(stage)? == 3
+        std.sys.Stdio.Capture.feed_text("${pending}x")
+        assert offline(accept)? == 3
+        std.sys.Stdio.Capture.feed_text(pending)
+        assert offline(accept)? == 0
+        assert std.sys.Fs.stat(path)?.file_id() == first
+        assert std.sys.Fs.read_text(path)? == data
+        assert std.sys.Stdio.Capture.stdout_bytes().is_empty()
+    }
+}
+
+test "offline acceptance refuses a partial UTF-8 scalar and mismatched header without publishing" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs } {
+        let data = std.text.repeat("ø", 193)
+        let d = exact_decision(payload_digest(data))
+        let staged = stage_offline(d, data) ?? ""
+        let bytes = std.bytes.of_str(staged)
+        std.sys.Stdio.Capture.feed(bytes[0..bytes.len() - 1])
+        assert offline(["accept", "offline-01", "source", "target", d.digest.clone(), "/released"])? == 3
+        assert !std.sys.Fs.exists("/released")?
+        assert !release_offline("/released", .Some(d.clone()), staged.replace("\n", "\r\n"))?
+        assert !release_offline("/released", .Some(d), staged.replace("\n", ""))?
+        assert !std.sys.Fs.exists("/released")?
     }
 }

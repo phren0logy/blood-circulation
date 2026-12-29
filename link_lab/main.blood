@@ -173,9 +173,9 @@ priv fn run(args: Vec<str>, p: Pairing) -> bool needs { std.sys.Fs, std.sys.Env,
     true
 }
 
-priv fn read_export() -> Option<str> needs { std.sys.Stdio } fails { std.sys.IoError } {
-    let bytes = std.sys.Stdio.read_all_bytes(EXPORT_LIMIT) catch {
-        std.sys.IoError { kind: .Invalid, .. } => { std.sys.Stdio.eprintln("cannot read export within $EXPORT_LIMIT bytes"); return .None },
+priv fn read_export(limit: u64 = EXPORT_LIMIT) -> Option<str> needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let bytes = std.sys.Stdio.read_all_bytes(limit) catch {
+        std.sys.IoError { kind: .Invalid, .. } => { std.sys.Stdio.eprintln("cannot read export within $limit bytes"); return .None },
         _ => ?
     }
     let data = bytes.to_str() ?? ""
@@ -183,11 +183,12 @@ priv fn read_export() -> Option<str> needs { std.sys.Stdio } fails { std.sys.IoE
     .Some(move data)
 }
 
-priv fn digest_export(id: str) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+priv fn digest_export(id: str, local: bool = false) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     let .Some(run) = wire_run(id, true) else { std.sys.Stdio.eprintln("expected an 8–48 byte run ID"); return 2 }
-    let .Some(data) = read_export()? else { return REFUSED }
+    if local && !label_valid(id) { return 2 }
+    let .Some(data) = read_export(if local { OFFLINE_LIMIT } else { EXPORT_LIMIT })? else { return REFUSED }
     let digest = payload_digest(data)
-    if !fits_exchange(Review { payload: .Some(move data) }, run) {
+    if !local && !fits_exchange(Review { payload: .Some(move data) }, run) {
         std.sys.Stdio.eprintln("encoded export exceeds packet limit")
         return REFUSED
     }
@@ -199,7 +200,7 @@ priv const REFUSED: u8 = 3
 @derive(Copy)
 priv struct ReviewRefused {}
 
-priv const HELP: str = "usage: link_lab digest RUN\n       link_lab stage RUN FROM TO DIGEST\n       link_lab accept RUN FROM TO DIGEST OUTPUT\n       link_lab hub|2|3 RUN HUB_IP:PORT SECOND_IP:PORT [THIRD_IP:PORT|BLAKE3]\nExit codes: 0 success, 1 I/O failure or incomplete exchange, 2 usage error, 3 review refused.\n"
+priv const HELP: str = "usage: link_lab digest RUN\n       link_lab offline-digest RUN\n       link_lab stage RUN FROM TO DIGEST\n       link_lab accept RUN FROM TO DIGEST OUTPUT\n       link_lab hub|2|3 RUN HUB_IP:PORT SECOND_IP:PORT [THIRD_IP:PORT|BLAKE3]\nExit codes: 0 success, 1 I/O failure or incomplete exchange, 2 usage error, 3 review refused.\n"
 
 priv fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Net } fails { std.sys.IoError, ReviewRefused } {
     if args == ["--help"] { std.sys.Stdio.write_out(HELP)?; return 0 }
@@ -209,6 +210,7 @@ priv fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.
         return code
     }
     if args.len() == 2 && args[0] == "digest" { return digest_export(args[1])? }
+    if args.len() == 2 && args[0] == "offline-digest" { return digest_export(args[1], true)? }
     let .Some(p) = pairing(args) else { std.sys.Stdio.eprintln(HELP); return 2 }
     if run(args, p)? { return 0 }
     std.sys.Stdio.eprintln("incomplete link exercise")

@@ -1,0 +1,67 @@
+namespace link_lab
+
+// Drive the hub synchronously after each peer send. Both directions cross
+// SimNet. Only the return path is cut, until the repeated request arrives.
+priv layer PartitionedHub(hub: std.os.Fd, p: Pairing, steps: [(str, str); 3], cut: u64): std.sys.Net
+    needs { std.sys.Net, std.sys.Clock, std.sim.NetCtrl } {
+    let sends: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+
+    fn send_to(fd: std.os.Fd, addr: std.sys.SocketAddr, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        let sent = std.sys.Net.send_to(fd, addr, bytes)?
+        let i = sends.fetch_add(1, .Relaxed)
+        // One extra request repeats the cut step. Leave the three
+        // completion datagrams queued for the test.
+        let requests = steps.len() + 1
+        assert i < requests + 3
+        if i >= requests { return sent }
+        let (request, reply) = steps[if i > cut { i - 1 } else { i }]
+        assert receive_packet(hub, 0)? == .Some((p.peers[1], request.clone()))
+        let source = std.sim.Endpoint { addr: std.sim.SIMNET_LOOPBACK, port: p.peers[0].port() }
+        let dest = std.sim.Endpoint { addr: std.sim.SIMNET_LOOPBACK, port: p.peers[1].port() }
+        if i == cut { std.sim.Env.partition(source, dest) }
+        if i == cut + 1 {
+            // The peer must wait out its 400 ms receive window.
+            assert std.sys.Clock.now() == 400000000
+            std.sim.Env.heal(source, dest)
+        }
+        send(hub, p.peers[1], reply)?
+        sent
+    }
+    ..
+}
+
+test "paired peer repeats the frozen request after each lost UDP reply and completes after healing" {
+    let item = inbox_cases()[1]
+    let .Some(p) = pairing(["2", "partition", "127.0.0.1:45001", "127.0.0.1:45002", item.digest.clone()]) else {
+        assert false
+        return
+    }
+    let .Some(review) = reviewed_input(p.digest, item.data) else {
+        assert false
+        return
+    }
+    let frozen = wire_inbox_offer(item.data)
+    let group = wire_log(1, 1, [wire_entry(1, 1, "shared", "edit-1"), wire_item(item.data)])
+    let steps = [
+        (message(p.run, 2, 1, "offer", frozen), message(p.run, 2, 1, "resume", "")),
+        (message(p.run, 2, 2, "offer", frozen), message(p.run, 2, 1, "ack", group)),
+        (message(p.run, 2, 2, "retry", frozen), message(p.run, 2, 2, "ack", group)),
+    ]
+    for cut in 0..steps.len() {
+        provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv, std.sys.Stdio.Null } {
+            std.sim.Env.seed(0)
+            let hub = std.sys.bind_udp(p.peers[0])?
+            defer std.sys.Net.close_quiet(move hub)
+            std.sys.Net.set_nonblocking(hub, true)?
+            provide { PartitionedHub(hub, p, steps, cut) } {
+                assert peer(p, review)?
+            }
+            assert std.sim.Env.now_ns() == 400000000
+            assert std.sim.NetCtrl.partition_count() == 0
+            for _ in 0..3 {
+                assert receive_packet(hub, 0)? == .Some((p.peers[1], message(p.run, 2, 2, "done", group)))
+            }
+            assert receive_packet(hub, 0)?.is_none()
+        }
+    }
+}

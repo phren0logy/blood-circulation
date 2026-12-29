@@ -131,7 +131,7 @@ priv fn offline_grant(kind: OfflineGrant, digest: str) -> Option<Decision> {
 }
 
 // Each drift edits one value and keeps the rest of the envelope canonical,
-// except padding and truncation at the final ASCII brace.
+// except for trailing padding and truncation.
 priv fn offline_envelope(kind: OfflineStage, item: InboxCase) -> str {
     let exact = stage_offline(exact_decision(item.digest), item.data) ?? ""
     match kind {
@@ -141,7 +141,7 @@ priv fn offline_envelope(kind: OfflineStage, item: InboxCase) -> str {
         .Sender => exact.replace("\"source\"", "\"source-3\""),
         .Receiver => exact.replace("\"target\"", "\"target-3\""),
         .Digest => exact.replace(item.digest, "1111111111111111111111111111111111111111111111111111111111111111"),
-        .Altered => exact.replace(r#"id\":1"#, r#"id\":7"#),
+        .Altered => exact.replace(r#"id":1"#, r#"id":7"#),
         .Padded => "$exact ",
         .Truncated => exact[0..exact.len() - 1].clone(),
         .Other => {
@@ -293,32 +293,49 @@ test "offline drifts differ from the exact envelope and one another" {
     }
 }
 
-priv fn staged(data: str) -> Option<str> { stage_offline(exact_decision(payload_digest(data)), data) }
+// Independently construct the wire bytes. Check both label extremes and
+// lengths on either side of the two payload boundaries. These are fixtures,
+// not an enumeration of possible UTF-8 strings.
+@derive(Copy)
+priv struct EnvelopeBounds {}
 
-test "offline staging enforces payload and envelope limits" {
-    for data in ["a", std.text.repeat("a", 384), std.text.repeat("ø", 192), std.text.repeat("\"", 384)] {
-        let envelope = staged(data) ?? ""
-        assert envelope.len() > 0 && envelope.len() <= 1200
-        assert accepted_bytes(.Some(exact_decision(payload_digest(data))), envelope) == .Some(data.clone())
-    }
-    for data in ["", std.text.repeat("a", 385), "${std.text.repeat("ø", 192)}a"] { assert staged(data).is_none() }
-    assert stage_offline(exact_decision(payload_digest("b")), "a").is_none()
-
-    // JSON spends six bytes on U+0001, so 150 of them reach the envelope limit
-    // before the payload limit.
-    let overhead = (staged("a") ?? "").len() - 1
-    let largest = "${std.text.repeat("\u{1}", 150)}${std.text.repeat("a", 300 - overhead)}"
-    assert (staged(largest) ?? "").len() == 1200
-    assert staged("${largest}a").is_none()
+priv fn envelope_boundary(bits: u64) -> bool {
+    let large = bits & 1 != 0
+    let valid = bits & 2 != 0
+    let longest = bits & 4 != 0
+    let run = if longest { std.text.repeat("r", 48) } else { "run-0001" }
+    let sender = if longest { std.text.repeat("s", 48) } else { "s" }
+    let receiver = if longest { std.text.repeat("t", 48) } else { "t" }
+    let body = if large { std.text.repeat("ø", 2097152) } else { "" }
+    if large != valid { body = "${body}x" }
+    let digest = payload_digest(body)
+    let d = offline_decision(run, sender, receiver, digest)
+    let header = "{\"run\":\"$run\",\"sender\":\"$sender\",\"receiver\":\"$receiver\",\"digest\":\"$digest\"}\n"
+    let forged = "$header$body"
+    if longest && header.len() != 257 { return false }
+    let sent = stage_offline(d, body)
+    let got = accepted_bytes(.Some(d), forged)
+    if !valid { return sent.is_none() && got.is_none() }
+    sent == .Some(move forged) && got == .Some(move body)
 }
 
-test "offline acceptance repeats the limits on a forged envelope" {
-    let exact = staged("a") ?? ""
-    let short = payload_digest("a")
-    for data in ["", std.text.repeat("a", 385)] {
-        let digest = payload_digest(data)
-        let forged = exact.replace("\"a\"", "\"$data\"").replace(short, digest)
-        assert forged != exact
-        assert accepted_bytes(.Some(exact_decision(digest)), forged).is_none()
+impl verify.Model<u64, u64> for EnvelopeBounds {
+    fn init(_m: EnvelopeBounds, mut out: Vec<u64>) { out.push(0) }
+    fn actions(_m: EnvelopeBounds, _s: u64, mut out: Vec<u64>) {
+        for bit in 0..3 { out.push(bit) }
     }
+    fn step(_m: EnvelopeBounds, s: u64, bit: u64) -> Option<u64> { .Some(s ^ (1 << bit)) }
+    fn check(_m: EnvelopeBounds, s: u64, mut broken: Vec<verify.FailureId>) {
+        if !envelope_boundary(s) {
+            broken.push(verify.FailureId.invariant("offline", .Custom("whole envelope boundary")))
+        }
+    }
+}
+
+test "offline staging and acceptance enforce whole payload boundaries" {
+    let proof = verify.spec<EnvelopeBounds, u64, u64>(EnvelopeBounds {}).try_explore(verify.ExploreOptions {})
+    proof.verdict.assert_proved()
+    assert proof.space.is_exhausted()
+    assert proof.space.states_len() == 8
+    assert proof.space.generated_edges() == 24
 }

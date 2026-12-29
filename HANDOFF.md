@@ -35,7 +35,7 @@ blood run workflow.main -- verify
 The workflow bypasses verdict caching. It runs native cases, then the VM
 schedule and range tests over seeds 0 through 63, checks nine mutations, runs the
 restart and lease drills, lints and builds. The 2026-12-29 baseline is
-213 tests (210 native and three VM), with zero lint findings.
+216 tests (213 native and three VM), with zero lint findings.
 On this host Blood warns about a Clang 23.1.5 loop-vectorization issue at
 `-O2` and `-O3`. Use a corrected compiler before release benchmarking.
 
@@ -308,8 +308,7 @@ another writer. The drill now also checks that a symbolic link to the
 complete pre-link leftover cannot confirm publication, even with fresh
 acceptance. The [interrupted two-device trial](docs/paired-link.md#interrupted-two-device-delivery)
 passed on one existing private route. Marrow preserved conflicting edits
-and Fibril kept revoked access closed. Power loss and delivery across
-independent networks remain open. Prior approval covered that run only.
+and Fibril kept revoked access closed. Prior approval covered that run only.
 
 An exact offline retry now checks existing bytes before allocating a
 temporary copy. [SimFs tests](link_lab/offline_tests.blood) reproduce
@@ -324,4 +323,20 @@ Keep the no-replace hard link because atomic replacement would overwrite
 a competing release. Blood’s AtomicFile supplies the private staging file
 and its descriptor for stable sync before linking. The bounded race and
 flush proofs are in [CLAIMS.md](CLAIMS.md). SimDisk retained all 128
-sampled confirmations across two paths. No new device run was performed.
+sampled confirmations across two paths. The later device trial is recorded below.
+
+### Larger offline exports and network recovery
+
+Use `offline-digest RUN` for [offline delivery](docs/paired-link.md#offline-handoff).
+Recreate pending files with a fresh review. The canonical decision line
+and raw body keep a whole 4 MiB selection within a fixed bound without
+escaping it twice. Refuse larger selections whole. Keep `digest RUN`
+and the 384-byte limit for paired UDP. Marrow `965c359` previewed three
+notes without importing. Fibril `ad04e85` verified 30 operations and
+zero additions on replay. Neither caller needs a transport schema.
+
+The [Mac-to-Linux trial](docs/paired-link.md#delivery-across-distinct-networks)
+passed on distinct networks with three invented bytes. The [guest cuts](docs/paired-link.md#guest-restart-and-physical-power)
+also recovered exact bytes. No linked machine had a designated disposable
+drive with independent power control and bounded recovery. Physical power
+loss remains unverified. Keep the guest, SimDisk and hardware claims separate.

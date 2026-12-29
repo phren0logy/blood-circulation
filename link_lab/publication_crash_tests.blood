@@ -88,3 +88,39 @@ test "offline release survives simulated power loss after success or directory r
         }
     }
 }
+
+// A directory flush can fail after the link is visible. Lose volatile
+// state before any retry, including data spanning several disk sectors.
+test "offline interrupted directory flush recovers absent or whole across simulated power loss" {
+    let data = std.text.repeat("1234567\n", 1024)
+    let d = exact_decision(payload_digest(data))
+    let envelope = stage_offline(d, data) ?? ""
+    let present: u64 = 0
+    for seed in 0..64 {
+        provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Stdio.Capture } {
+            let uncertain = try {
+                provide { ReleaseFault(true, false) } {
+                    let _ = release_offline("released", .Some(d.clone()), envelope)?
+                }
+                false
+            } catch {
+                std.sys.IoError { kind: .TimedOut, path } => path == "directory",
+                _ => ?
+            }
+            assert uncertain
+            assert std.sys.Fs.read_text("released")? == data
+            std.sim.Disk.crash(seed)
+            let retained = std.sys.Fs.exists("released")?
+            if retained {
+                present += 1
+                assert std.sys.Fs.read_text("released")? == data
+            }
+            assert !release_offline("released", .None, envelope)?
+            assert std.sys.Fs.exists("released")? == retained
+            assert release_offline("released", .Some(d.clone()), envelope)?
+            std.sim.Disk.crash(seed)
+            assert std.sys.Fs.read_text("released")? == data
+        }
+    }
+    assert present > 0 && present < 64
+}

@@ -72,7 +72,9 @@ A different document or text under the same key rejects the whole batch.
 | Offline release interrupted | [Inspect the destination](docs/paired-link.md#inspect-an-interrupted-release). Keep conflicting files. Retry only with the original envelope and fresh receiver approval. |
 
 The optional [link lab](docs/paired-link.md) handles one opaque UTF-8 export
-per reviewed route. Use invented data only. A local save, confirmed receipt
+per reviewed route. [Offline delivery](docs/paired-link.md#offline-handoff) accepts up to 4 MiB with `offline-digest`.
+Paired UDP uses `digest` and accepts up to 384 bytes within its packet budget.
+Use invented data only. A local save, confirmed receipt
 and application import are separate outcomes. Marrow checks draft history.
 Fibril checks local grants. Delivery grants no access and settles no conflict.
 
@@ -81,7 +83,7 @@ Fibril checks local grants. Delivery grants no access and settles no conflict.
 Check selection and refusal locally without opening sockets.
 
 ```sh
-blood test selection_replay_tests.blood link_lab/publication_race_tests.blood link_lab/publication_race_proof_tests.blood link_lab/publication_crash_tests.blood link_lab/offline_tests.blood link_lab/inbox_tests.blood --engine native
+blood test selection_replay_tests.blood link_lab/publication_race_tests.blood link_lab/publication_race_proof_tests.blood link_lab/publication_crash_tests.blood link_lab/offline_tests.blood link_lab/offline_proof_tests.blood link_lab/partition_tests.blood link_lab/inbox_tests.blood --engine native
 ```
 
 For full verification in a disposable development checkout, run
