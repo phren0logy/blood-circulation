@@ -72,6 +72,7 @@ associativity violation and a trace showing distinct outer operands.
 
 | Claim under test | Evidence and limits |
 | --- | --- |
+| The local digest command refuses an export that cannot fit the planned exchange before involving a peer. | [Captured stdin and stdout](link_lab/inbox_tests.blood) check a 385-byte input and a 1,200-byte completion packet. One extra byte in the export or escaping a run ID quote causes refusal with empty stdout. No network or import claim. |
 | Two selected drafts cross the paired link together while application decisions remain local. | [Live two-note exchange](docs/paired-link.md#two-selected-notes) matched all 296 bytes after restart. Marrow preserved edits on replay and refused a stale update. Fibril revoked one grant without exposing the second draft. One disposable trial, no atomic import or ongoing authorization guarantee. |
 | A synthetic reply cannot confirm an identical caller-selected export. | [Same text regression](link_lab/reply_tests.blood) reproduced the false acceptance for `edit-2` under a shared run ID. Distinct run prefixes separate the modes. [Boundary cases](link_lab/inbox_tests.blood) check digest syntax, changed bytes, private state and encoded size. |
 | An explicitly selected Inbox export survives the paired worker restart. | [Live two-host result](docs/paired-link.md#live-inbox-result) matched the sender and receiver bytes. Marrow and Fibril exercised local conflict and permission checks on the recovered file. One fixed fixture only. |

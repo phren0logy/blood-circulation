@@ -9,7 +9,7 @@ test "bounded stdin preserves exact bytes and never accepts a truncated prefix" 
         std.sys.Stdio.Capture.feed(invalid)
         assert read_export()?.is_empty()
         std.sys.Stdio.Capture.feed_text("$exact\n")
-        assert (try read_export()) is .Err(_)
+        assert digest_export("boundary-run") == 2
         assert std.sys.Stdio.Capture.stdout_bytes().is_empty()
     }
 }
@@ -25,10 +25,19 @@ test "a one byte change crosses the encoded completion packet limit" {
     let suffix = std.text.repeat("x", 1200 - used)
     let data = "$quotes$suffix"
     let exact = Review { payload: .Some(data.clone()) }
-    let over = Review { payload: .Some("${data}x") }
     assert message(run, 2, 2, "done", group_payload(exact, expected_hub(exact, 2), 2)).len() == 1200
-    assert fits_exchange(exact, run)
-    assert !fits_exchange(over, run)
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text(data)
+        assert digest_export("boundary-run") == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == payload_digest(data)
+        std.sys.Stdio.Capture.clear_stdout()
+        // Same raw run length, one extra byte after escaping the quote.
+        std.sys.Stdio.Capture.feed_text(data)
+        assert digest_export("boundary\"run") == 2
+        std.sys.Stdio.Capture.feed_text("${data}x")
+        assert digest_export("boundary-run") == 2
+        assert std.sys.Stdio.Capture.stdout_bytes().is_empty()
+    }
 }
 
 test "only two hosts can pair with a caller supplied digest" {

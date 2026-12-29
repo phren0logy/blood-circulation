@@ -68,20 +68,24 @@ destination, the run ID and the BLAKE3 digest of the reviewed bytes.
 Keep that decision separate from the candidate input. Computing a fresh
 digest over whatever arrives would defeat this check.
 
-After reviewing the invented export, calculate its fingerprint locally.
+After reviewing the invented export, check it locally before starting
+either socket. Use the planned run ID (8–48 bytes). Its JSON escaping
+affects the packet size. The digest itself covers only the export.
 
 ```sh
-/tmp/circulation-link digest < selected.json
+/tmp/circulation-link digest reviewed-run-01 < selected.json
 ```
 
-Set `REVIEW` on each host to the agreed 64 lowercase hex digits. Set a
-fresh run ID on each side and start the hub first. Use a fresh private
-directory for output. Never overwrite a previously received file.
+Stop on a nonzero exit. Oversize input or encoded packet overflow emits
+no digest. Set `REVIEW` on each host to the agreed 64 lowercase hex digits.
+Use the same fresh run ID throughout and start the hub first. Use a fresh
+private directory for output. Never overwrite a previously received file.
 
 ```sh
 # Hub
 umask 077
-/tmp/circulation-link hub reviewed-run-01 127.0.0.1:45861 127.0.0.1:45862 "${REVIEW:?}" > received.json
+/tmp/circulation-link hub reviewed-run-01 127.0.0.1:45861 127.0.0.1:45862 "${REVIEW:?}" > received.partial &&
+  mv received.partial received.json
 # Sender, in a separate terminal
 /tmp/circulation-link 2 reviewed-run-01 127.0.0.1:45861 127.0.0.1:45862 "${REVIEW:?}" < selected.json
 ```
@@ -102,7 +106,7 @@ umask 077
 * Check the sender’s exit separately. It confirms protocol replay only.
   In a Linux check with stdout directed to
   `/dev/full`, the peer exited zero and the hub exited one on the refused
-  write. Discard failed output. Retry from the retained approved export
+  write. Never import `received.partial`. Discard failed output. Retry from the retained approved export
   under a fresh run ID after checking authorization again.
 * An approval is frozen for one invocation. Cancel the run to stop it.
   The digest neither authenticates a sender nor grants access to the
@@ -111,6 +115,7 @@ umask 077
 
 ### Two selected notes
 
+Use the current Circulation checkout for the run-aware digest command.
 The live `selected-two-01` run used Blood 0.0.26, Circulation `79f2896`
 and [Marrow at f01d4bd](https://github.com/phren0logy/blood-marrow/tree/f01d4bdffe7721efdb132951644cdc41b6343dfe).
 The sender exported saved drafts 1 and 3 (`pond` and `willow`) from a
