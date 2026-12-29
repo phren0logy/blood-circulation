@@ -1,6 +1,6 @@
 # How blood-circulation tests replication
 
-Blood 0.0.26. The [original tests](../replica_tests.blood), [schedule harness](../schedule_tests.blood), [finite conformance test](../conformance_tests.blood) and [mutation checks](../workflow/mutations.blood) cover append-only replication. The restart drills exercise disposable local files. Networking and library isolation remain future gates.
+Blood 0.0.26. The [original tests](../replica_tests.blood), [schedule harness](../schedule_tests.blood), [finite conformance test](../conformance_tests.blood) and [mutation checks](../workflow/mutations.blood) cover append-only replication. The restart drills exercise disposable local files. The [paired lab](paired-link.md) exercises temporary sockets. Production networking and library isolation remain future gates.
 
 **Two replicas can agree because both lost the same edit.** We need independent evidence of what each replica should contain, when delivery must finish and what survives a restart. Start with the in-memory model before adding storage.
 

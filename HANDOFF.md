@@ -29,7 +29,7 @@ blood run workflow.main -- verify
 The workflow bypasses verdict caching. It runs native cases, then the VM
 schedule and range tests over seeds 0 through 63, checks nine mutations, runs the
 restart and lease drills, lints and builds. The 2026-12-28 baseline is
-169 tests (166 native and three VM), with zero lint findings.
+182 tests (179 native and three VM), with zero lint findings.
 On this host Blood warns about a Clang 23.1.5 loop-vectorization issue at
 `-O2` and `-O3`. Use a corrected compiler before release benchmarking.
 
@@ -148,9 +148,10 @@ from two writers. See [claims](CLAIMS.md) for scope. The [skew measurements](doc
 130 queries for 256 entries with extra peer edits. [Global bisection](docs/skew-comparison.md) took 269 with dense extras and 17 with a single extra. The [offline revision experiment](docs/revisions.md) covers edit versus deletion and competing reviews. Preserve the
 query high-water mark, [fresh digests](docs/cicatrix.md) and [JSON](docs/sera.md).
 
-Keep file access in [storage](storage/files.blood) and process I/O in workflow.
+Keep demo file access in [storage](storage/files.blood) and process drills in workflow.
+The [paired lab](docs/paired-link.md) owns its temporary sockets, snapshot and worker.
 
-There is no persistent demo store, network transport, access control, production document
+There is no persistent demo store, production network transport, access control, production document
 replacement or deletion yet. Use invented data only. Do not connect to a
 live library. Process interruption tests cannot establish power-loss safety.
 
@@ -240,3 +241,13 @@ still measures ticket publication separately from session reservations.
 when either sender progress file survives. Keep the counter intact. A valid
 older counter or loss of all progress files remains indistinguishable from
 a legitimate earlier state without independent evidence.
+
+### Paired selected replication
+
+At `763bb4a` the [two- and three-host Tailscale runs](docs/paired-link.md#observed-on-2026-12-28)
+passed with invented edits. A fresh worker reopened the hub after a lost
+reply. Each peer rejected a stale reply, applied the current group twice
+without duplicates and retained its own private edit. The socket closed
+between workers. The tailnet stayed up. The lab has no application import
+API and changes no durable library format or consumer pin. Keep reviewed
+selection and grants with Fibril and draft conflict decisions with Marrow.

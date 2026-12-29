@@ -65,6 +65,14 @@ peer. Use invented data only. The demo compares full logs in memory and
 loses its data on exit. Tests and drills use disposable snapshots. The demo
 has no networking, access control, text replacement or deletion.
 
+## Paired replication lab
+
+The optional [two- and three-host exercise](docs/paired-link.md) uses
+Blood UDP sockets on loopback or explicitly paired Tailscale endpoints.
+It tests a lost acknowledgement, worker restart, stale reply and duplicate
+delivery using invented records. The replication library retains zero host
+capabilities. No application profiles or grants are exchanged.
+
 ## Interrupted delivery
 
 `source.batches_for(target, limit)` returns an owned snapshot of missing

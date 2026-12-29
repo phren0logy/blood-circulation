@@ -71,6 +71,7 @@ associativity violation and a trace showing distinct outer operands.
 
 | Claim under test | Evidence and limits |
 | --- | --- |
+| Selected edits survive a lost reply and hub worker restart across hosts. | [Two live runs](docs/paired-link.md#observed-on-2026-12-28) observed stale refusal and unchanged replay with two and three hosts. Fixed invented selections only. No guarantee of eventual delivery or application authorization. |
 | Writer reuse can escape detection. Changing writer cannot resolve an existing conflict. | [Clone examples](writer_reuse_tests.blood) cover equal edits, disjoint ticks and atomic rejection on delayed replay. [Disk example](writer_recovery_tests.blood) reopens a separate profile and rejects a prior fork. No proof of global uniqueness or crash durability. |
 | Both stores can reopen after a lost reply and shifted positions without persisting a payload queue. | [Disk example](sender_disk_tests.blood) injects two publication cuts after saving a trusted approval. [Refusals](sender_refusal_tests.blood) cover endpoint, history, syntax and key conflicts. [Limits](docs/sender-retry.md) include stale peer evidence. |
 | Retrying selected batches preserves local writes across publication errors. | [Two-disk exercise](selected_disk_tests.blood) covers four combinations of faults before rename and during directory flush. [Duplicate flush example](selected_exchange_tests.blood) requires a second flush failure to stay visible without another rename. Injected errors only. |
