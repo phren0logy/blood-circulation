@@ -122,6 +122,17 @@ one and zero results across the three permission states and excluded the
 withheld document. The digest records this observation, without providing
 sender authentication.
 
+A separate Tailscale run, `pond-mac-strix-01`, used Blood 0.0.26,
+Circulation `31f368d` and Marrow `8bd5dc6`. A macOS sender exported one
+fresh disposable draft. The Linux hub closed without acknowledging it,
+then a new worker reopened the log and confirmed the peer. The sender
+rejected the stale reply, retained its private entry and reported unchanged
+duplicate replay. Both processes exited zero. The Mac export and the
+Linux worker’s original stdout each contained 145 bytes with the same
+SHA-256 shown above. The run ID distinguishes these two deliveries of
+identical content. The Linux receipt was retained for a separate local
+retrieval check.
+
 ## Observed on 2026-12-28
 
 Blood 0.0.26 at `763bb4a` passed two live Tailscale runs. The two Linux
