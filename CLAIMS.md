@@ -97,6 +97,9 @@ associativity violation and a trace showing distinct outer operands.
   sampled 16 plans with seed 42. This is separate from the two-writer proof.
 * [Partial transfers](docs/chunks.md) exercised a 50-piece host example,
   a 34-piece command-line transfer and SimFs crash seeds 17 and 42.
+  The [command regression](link_lab/parts_tests.blood) reopens a complete
+  checkpoint after an interrupted accept. The caller must obtain fresh
+  consent. The CLI cannot detect replay of a valid accept command.
   No hardware power-loss or concurrent checkpoint ownership claim.
 
 | Claim under test | Evidence and limits |

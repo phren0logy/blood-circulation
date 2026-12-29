@@ -78,7 +78,9 @@ and digest collisions. It does not show that delivery eventually happens.
 The fixed test uses seed 43. Coag, a tool that samples and replays test
 schedules, tries 16 more with campaign seed 42. They vary both chosen
 devices, how much arrives before the outage, and the seed for order, routes,
-delays and losses. Four workers run the campaign.
+delays and losses. Four workers run the campaign. Each trial has a
+25-second wall-clock budget within the 120-second test. A budget
+overrun fails separately from a short count or a replay mismatch.
 
 ```sh
 blood test link_lab/mesh_proof_tests.blood link_lab/mesh_fleet_tests.blood --engine native

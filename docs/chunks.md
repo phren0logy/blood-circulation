@@ -67,6 +67,21 @@ exercises the full sequence with an independently pinned example.
 
 ## Recovery and evidence
 
+After a restart, inspect the destination before deciding what to do.
+An empty missing list only confirms that the pieces are intact. The
+checkpoint stores no release decision. The CLI treats each complete
+`parts accept` invocation as the caller's authorization for that plan
+and destination. It cannot tell a new human decision from a replay of
+the same command. Never schedule an automatic retry of that command.
+
+The [command regression](../link_lab/parts_tests.blood) injects a timeout
+after the temporary file flush and before publication, then simulates a
+disk crash with seed 42. Listing the intact pieces, omitting the output
+path and supplying a different digest all leave the destination absent.
+Only a new matching invocation publishes the file. The
+[lower-level test](../link_lab/chunks_tests.blood) separately checks that
+the release function refuses a missing decision after restart.
+
 In a separate process-per-command run, a 2,162,690-byte invented export
 split into 34 pieces. We sent 1 then 0. Early acceptance returned 3
 with no destination. The next process listed only 2 through 33. After

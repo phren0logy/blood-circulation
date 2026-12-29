@@ -406,6 +406,9 @@ impl coag.campaign.Target for FleetTarget {
 priv fn fleet_options() -> coag.campaign.Options {
     coag.campaign.Options {
         name: "circulation-fleet-v1", seed: 42, workers: 4, max_execs: 16,
+        // Four rounds share the outer 120-second test budget. Coag drops
+        // an over-budget trial before recording its coverage or verdict.
+        exec_timeout_ns: 25000000000,
         corpus: coag.corpus.Options { dir: "corpus" }, ledger: "ledger.jsonl"
     }
 }
@@ -430,7 +433,9 @@ test "Coag fleet campaign" {
             let w = result.failures[0]
             std.sys.Stdio.eprintln("${w.detail} replay ${w.token}")
         }
-        assert result.stats.accepted == 16 && result.stats.drifts == 0
+        assert !result.stats.budget_exceeded
+        assert result.stats.accepted == 16
+        assert result.stats.drifts == 0
         assert result.proof is .Sampled { .. }
     }
 }
