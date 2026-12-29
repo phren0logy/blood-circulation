@@ -164,7 +164,12 @@ both. Keep the entire directory private.
 Retry creates no additional leftovers. It never promotes an abandoned
 file or sweeps other writers' files.
 
-An empty or wrong receiver failed without changing the destination.
+After each cut, an empty or wrong receiver failed without changing the
+destination. With the correct receiver, empty input and an envelope
+missing its final byte also exited 3 with empty stdout. The drill checked
+file identities, the original pending bytes and the abandoned sibling
+after every refusal. The destination stayed absent before linking and
+shared the sibling's identity after linking.
 Two fresh matching accepts succeeded. A later local edit blocked replay.
 Marrow and Fibril repeated their checks above on the same post-link
 file at the same revisions. Both confirmed unchanged bytes. The drill

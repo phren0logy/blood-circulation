@@ -32,10 +32,11 @@ priv fn publication_usage(exe: str, path: str) needs { std.sys.Process, std.sys.
     if std.sys.Fs.exists(path)? { fail Failed { reason: "usage error created a release" } }
 }
 
-priv fn retry_release(trial: Publication, path: str, receiver: str, code: u8) needs { std.sys.Process, std.sys.Fs } fails { Failed, std.sys.IoError } {
+priv fn retry_release(trial: Publication, path: str, receiver: str, code: u8, prefix: Option<u64> = .None) needs { std.sys.Process, std.sys.Fs } fails { Failed, std.sys.IoError } {
+    let input = read_data(trial.pending)?
     let child = publication_child(trial.exe, ["accept","offline-01","source",receiver.clone(),REVIEW,path.clone()])?
     defer std.sys.IoChild.abort(move child)
-    child.write_all(read_data(trial.pending)?)?
+    child.write_all(input[0..(prefix ?? input.len())])?
     child.close_stdin()
     exited(mut child, code)?
 }
@@ -66,12 +67,23 @@ priv fn publication_cut(trial: Publication, dir: str, marker: str) needs { std.s
         std.sys.Fs.remove(path)?
         std.sys.Stdio.eprintln("pre-link retry refused a symbolic link to the exact abandoned export")
     }
-    for attempt in 0..3 {
-        if std.sys.Fs.exists(path)? != linked || (linked && read_data(path)? != PAIR) {
-            fail Failed { reason: "wrong release after cut $marker or refusal" }
+    // Even a matching destination cannot substitute for the original envelope.
+    let sibling = std.path.join(dir, leftovers[0])
+    let id = std.sys.Fs.stat(sibling)?.file_id() ?? { fail Failed { reason: "missing sibling identity" } }
+    if std.sys.Fs.exists(path)? != linked || (linked && std.sys.Fs.stat(path)?.file_id() != .Some(id)) {
+        fail Failed { reason: "wrong release after cut $marker" }
+    }
+    let refusals: Vec<(str, Option<u64>)> = [
+        ("", .None), ("wrong", .None),
+        ("target", .Some(0)), ("target", .Some(staged.len() - 1)),
+    ]
+    for (receiver, prefix) in refusals {
+        retry_release(trial, path, receiver, 3, prefix)?
+        if std.sys.Fs.exists(path)? != linked || (linked && std.sys.Fs.stat(path)?.file_id() != .Some(id)) ||
+            std.sys.Fs.stat(sibling)?.file_id() != .Some(id) || read_data(sibling)? != PAIR ||
+            read_data(trial.pending)? != staged || std.sys.Fs.list(dir)?.len() != (if linked { 2 } else { 1 }) {
+            fail Failed { reason: "refusal changed publication state after cut $marker" }
         }
-        if attempt == 0 { retry_release(trial, path, "", 3)? }
-        if attempt == 1 { retry_release(trial, path, "wrong", 3)? }
     }
     for _ in 0..2 {
         retry_release(trial, path, "target", 0)?
@@ -79,7 +91,7 @@ priv fn publication_cut(trial: Publication, dir: str, marker: str) needs { std.s
             fail Failed { reason: "retry changed the export or leaked another sibling at $marker" }
         }
     }
-    std.sys.Stdio.eprintln("SIGKILL $marker: one abandoned sibling, wrong receiver refused, exact retry confirmed $path")
+    std.sys.Stdio.eprintln("SIGKILL $marker: receiver mismatch and incomplete envelopes refused, exact retry confirmed $path")
     if !linked {
         std.sys.write_text(path, "local edit")?
         retry_release(trial, path, "target", 3)?

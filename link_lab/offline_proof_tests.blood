@@ -17,7 +17,7 @@ namespace link_lab
 // separate BLAKE3 implementation. Envelope and decision drifts use different
 // values, so no two drifts can agree with each other.
 @derive(Copy, Eq, Hash, Show)
-priv enum OfflineStage { Missing, Exact, Run, Sender, Receiver, Digest, Altered, Padded, Other }
+priv enum OfflineStage { Missing, Exact, Run, Sender, Receiver, Digest, Altered, Padded, Truncated, Other }
 
 @derive(Copy, Eq, Hash, Show)
 priv enum OfflineGrant { Absent, Exact, Run, Sender, Receiver, Swapped, Digest }
@@ -47,7 +47,7 @@ priv enum OfflineStep {
 }
 
 priv fn offline_stages() -> Vec<OfflineStage> {
-    [.Missing, .Exact, .Run, .Sender, .Receiver, .Digest, .Altered, .Padded, .Other]
+    [.Missing, .Exact, .Run, .Sender, .Receiver, .Digest, .Altered, .Padded, .Truncated, .Other]
 }
 
 priv fn offline_grants() -> Vec<OfflineGrant> {
@@ -128,7 +128,7 @@ priv fn offline_grant(kind: OfflineGrant, digest: str) -> Option<Decision> {
 }
 
 // Each drift edits one value and keeps the rest of the envelope canonical,
-// except Padded, which adds a trailing space to valid JSON.
+// except padding and truncation at the final ASCII brace.
 priv fn offline_envelope(kind: OfflineStage, item: InboxCase) -> str {
     let exact = stage_offline(exact_decision(item.digest), item.data) ?? ""
     match kind {
@@ -140,6 +140,7 @@ priv fn offline_envelope(kind: OfflineStage, item: InboxCase) -> str {
         .Digest => exact.replace(item.digest, "1111111111111111111111111111111111111111111111111111111111111111"),
         .Altered => exact.replace(r#"id\":1"#, r#"id\":7"#),
         .Padded => "$exact ",
+        .Truncated => exact[0..exact.len() - 1].clone(),
         .Other => {
             for other in inbox_cases() {
                 if other.digest != item.digest { return stage_offline(exact_decision(other.digest), other.data) ?? "" }
@@ -152,7 +153,7 @@ priv fn offline_envelope(kind: OfflineStage, item: InboxCase) -> str {
 @derive(Copy, Eq)
 priv enum OfflineDefect {
     None, IgnoresRun, IgnoresSender, IgnoresReceiver, IgnoresDigest, AssumesAcceptance, TrustsStage, ClobbersPrior,
-    KeepsDecision
+    KeepsDecision, TrustsExisting
 }
 
 // Publication and restart are modeled here. The release decision is the
@@ -167,6 +168,10 @@ priv struct OfflineDesk {
 }
 
 priv fn OfflineDesk.release(desk: OfflineDesk) -> Option<str> {
+    if desk.defect == .TrustsExisting && desk.stage == .Truncated &&
+        desk.grant == .Exact && desk.target == .Some(desk.item.data.clone()) {
+        return desk.target.clone()
+    }
     let digest = desk.item.digest
     let grant = match desk.defect {
         .IgnoresRun => if desk.grant == .Run { OfflineGrant.Exact } else { desk.grant },
@@ -174,7 +179,7 @@ priv fn OfflineDesk.release(desk: OfflineDesk) -> Option<str> {
         .IgnoresReceiver => if desk.grant == .Receiver { OfflineGrant.Exact } else { desk.grant },
         .IgnoresDigest => if desk.grant == .Digest { OfflineGrant.Exact } else { desk.grant },
         .AssumesAcceptance => if desk.grant == .Absent { OfflineGrant.Exact } else { desk.grant },
-        .None | .TrustsStage | .ClobbersPrior | .KeepsDecision => desk.grant,
+        .None | .TrustsStage | .ClobbersPrior | .KeepsDecision | .TrustsExisting => desk.grant,
     }
     let stage = if desk.defect == .TrustsStage && desk.stage == .Altered { OfflineStage.Exact } else { desk.stage }
     accepted_bytes(offline_grant(grant, digest), offline_envelope(stage, desk.item))
@@ -222,13 +227,13 @@ test "every bounded offline schedule publishes only currently accepted exact byt
     result.verdict.assert_proved()
     let graph = result.space
     assert graph.is_exhausted()
-    // 9 envelopes x 7 decisions = 63 pairs, of which one releases. Across
-    // 3 destinations: 189 idle, 1 released and 62 + 63 + 62 refused, since a
+    // 10 envelopes x 7 decisions = 70 pairs, of which one releases. Across
+    // 3 destinations: 210 idle, 1 released and 69 + 70 + 69 refused, since a
     // prior file refuses the exact pair too.
-    // Each state has 9 + 7 + 2 steps, plus a seed from 63 + 62 absent states.
-    assert graph.states_len() == 377
+    // Each state has 10 + 7 + 2 steps, plus a seed from 70 + 69 absent states.
+    assert graph.states_len() == 419
     // Two interrupt edges from the one accepted pair with no destination.
-    assert graph.generated_edges() == 6913
+    assert graph.generated_edges() == 8102
     for item in inbox_cases() {
         let desk = OfflineDesk { item: item.clone() }
         spec.try_conform(graph, mut desk, verify.ConformOptions {}).assert_proved()
@@ -255,6 +260,7 @@ test "removing an offline acceptance check is caught" {
         verify.breaks("digest ignored", offline_conformance(.IgnoresDigest, item), offline_drift(.Publish)),
         verify.breaks("absence accepted", offline_conformance(.AssumesAcceptance, item), offline_drift(.Publish)),
         verify.breaks("stage trusted", offline_conformance(.TrustsStage, item), offline_drift(.Publish)),
+        verify.breaks("existing file substitutes for truncated input", offline_conformance(.TrustsExisting, item), offline_drift(.Publish)),
         verify.breaks("prior clobbered", offline_conformance(.ClobbersPrior, item), offline_drift(.Publish)),
         verify.breaks("decision kept", offline_conformance(.KeepsDecision, item), offline_drift(.Restart)),
     ])
@@ -265,7 +271,7 @@ test "offline drifts differ from the exact envelope and one another" {
         // A drift equal to the exact envelope would make its refusal meaningless.
         let seen: Set<str> = Set.new()
         for kind in offline_stages() { assert seen.insert(offline_envelope(kind, item)) }
-        assert seen.len() == 9
+        assert seen.len() == 10
     }
 }
 
