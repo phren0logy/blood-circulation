@@ -6,6 +6,7 @@ namespace link_lab
 // the receiver's current decision names its run, both identities and digest.
 // Then it holds exactly the reviewed bytes, and a replay changes nothing. A
 // different prior file is never replaced, and a refusal changes nothing.
+// An existing readable file gives the same decision with no room to grow.
 //
 // Assumptions: each step is atomic. The envelope and destination survive a
 // restart, while the decision does not and must be supplied again. A kill
@@ -42,6 +43,7 @@ priv enum OfflineStep {
     Decide { kind: OfflineGrant }
     Seed,
     Publish,
+    RetryFull,
     Interrupted { linked: bool }
     Restart,
 }
@@ -68,6 +70,7 @@ impl verify.Model<OfflineState, OfflineStep> for OfflinePolicy {
         for kind in offline_stages() { out.push(.Stage { kind }) }
         for kind in offline_grants() { out.push(.Decide { kind }) }
         out.push(.Publish)
+        if s.target != .Absent { out.push(.RetryFull) }
         out.push(.Restart)
         if s.target == .Absent && s.stage == .Exact && s.grant == .Exact {
             out.push(.Interrupted { linked: false })
@@ -86,7 +89,7 @@ impl verify.Model<OfflineState, OfflineStep> for OfflinePolicy {
                 if s.target != .Absent { return .None }
                 next.target = .Prior
             },
-            .Publish => {
+            .Publish | .RetryFull => {
                 if s.stage == .Exact && s.grant == .Exact && s.target != .Prior {
                     next.target = .Published
                     next.outcome = .Released
@@ -156,8 +159,8 @@ priv enum OfflineDefect {
     KeepsDecision, TrustsExisting
 }
 
-// Publication and restart are modeled here. The release decision is the
-// production function.
+// Ordinary publication and restart are modeled. RetryFull also exercises
+// the real publisher on a fresh simulated disk with no growth allowed.
 priv struct OfflineDesk {
     defect: OfflineDefect = .None
     item: InboxCase
@@ -194,6 +197,19 @@ impl verify.Sut<OfflineState, OfflineStep> for OfflineDesk {
             .Stage { kind } => desk.stage = kind,
             .Decide { kind } => desk.grant = kind,
             .Seed => desk.target = .Some("prior"),
+            .RetryFull => {
+                let prior = desk.target ?? { fail verify.Refused {} }
+                let decision = offline_grant(desk.grant, desk.item.digest)
+                let envelope = offline_envelope(desk.stage, desk.item)
+                provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Stdio.Capture } {
+                    std.sys.write_text("released", prior) ?? { fail verify.Refused {} }
+                    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 1 })
+                    let ok = release_offline("released", decision, envelope) ?? { fail verify.Refused {} }
+                    desk.outcome = if ok { .Released } else { .Refused }
+                    let saved = std.sys.Fs.read_text("released") ?? { fail verify.Refused {} }
+                    desk.target = .Some(move saved)
+                }
+            },
             .Publish => {
                 desk.outcome = .Refused
                 if desk.release() is .Some(bytes) {
@@ -232,8 +248,9 @@ test "every bounded offline schedule publishes only currently accepted exact byt
     // prior file refuses the exact pair too.
     // Each state has 10 + 7 + 2 steps, plus a seed from 70 + 69 absent states.
     assert graph.states_len() == 419
-    // Two interrupt edges from the one accepted pair with no destination.
-    assert graph.generated_edges() == 8102
+    // Two interrupt edges plus one full-disk retry from each of 280
+    // states with a prior or published file.
+    assert graph.generated_edges() == 8382
     for item in inbox_cases() {
         let desk = OfflineDesk { item: item.clone() }
         spec.try_conform(graph, mut desk, verify.ConformOptions {}).assert_proved()

@@ -122,3 +122,53 @@ test "offline retry never promotes a complete sibling or disturbs unrelated file
         assert std.sys.Fs.read_text(other)? == "another writer"
     }
 }
+
+test "offline replay confirms existing bytes when the disk cannot grow" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Stdio.Capture } {
+        let data = "approved"
+        let d = Decision { run: "offline-01", sender: "source", receiver: "target", digest: payload_digest(data) }
+        let staged = stage_offline(d, data) ?? ""
+        std.sys.write_text("released", data)?
+        std.sys.write_text("conflict", "local edit")?
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 1 })
+        assert !release_offline("released", .None, staged)?
+        assert release_offline("released", .Some(d.clone()), staged)?
+        assert !release_offline("conflict", .Some(d.clone()), staged)?
+        let full = try {
+            let _ = release_offline("missing", .Some(d.clone()), staged)?
+            false
+        } catch {
+            std.sys.IoError { path, kind } => kind == std.sys.io_of(std.os.ENOSPC, path).kind,
+        }
+        assert full
+        assert !std.sys.Fs.exists("missing")?
+        assert std.sys.Fs.read_text("released")? == data
+        assert std.sys.Fs.read_text("conflict")? == "local edit"
+        assert std.sys.Fs.list(".")?.len() == 2
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+        assert release_offline("missing", .Some(d), staged)?
+        assert std.sys.Fs.read_text("missing")? == data
+    }
+}
+
+test "offline confirmation stops on a read error and leaves the existing release intact" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Stdio.Capture } {
+        let data = "approved"
+        let d = Decision { run: "offline-01", sender: "source", receiver: "target", digest: payload_digest(data) }
+        let staged = stage_offline(d, data) ?? ""
+        std.sys.write_text("released", data)?
+        let id = std.sys.Fs.stat("released")?.file_id()
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0, read_eio_at: 1 })
+        let failed = try {
+            let _ = release_offline("released", .Some(d.clone()), staged)?
+            false
+        } catch {
+            std.sys.IoError { path, kind } => kind == std.sys.io_of(std.os.EIO, path).kind,
+        }
+        assert failed
+        assert std.sys.Fs.list(".")?.len() == 1
+        assert id.is_some() && std.sys.Fs.stat("released")?.file_id() == id
+        assert std.sys.Fs.read_text("released")? == data
+        assert release_offline("released", .Some(d), staged)?
+    }
+}

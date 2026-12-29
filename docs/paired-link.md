@@ -127,8 +127,12 @@ run and endpoints. Withhold release if any detail is missing or disputed.
 
 Require both acceptance and byte comparison to succeed. The [offline code](../link_lab/offline.blood)
 checks the canonical envelope against the receiver's decision, then links
-a complete file into place or confirms identical existing bytes. It leaves
-a conflicting file untouched. Labels cannot authenticate a peer.
+a complete file into place or confirms identical existing bytes. After
+validation, it reads an existing regular file without creating a second
+copy. An exact retry can therefore succeed even when the disk is full.
+A conflicting file stays untouched. If the read fails, stop and inspect
+the destination. A new release still needs space. Labels cannot authenticate
+a peer.
 
 After a lost result, [inspect the destination](#inspect-an-interrupted-release)
 before repeating `accept`. Supply the receiver's current approval again,

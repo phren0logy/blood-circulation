@@ -34,8 +34,8 @@ blood run workflow.main -- verify
 
 The workflow bypasses verdict caching. It runs native cases, then the VM
 schedule and range tests over seeds 0 through 63, checks nine mutations, runs the
-restart and lease drills, lints and builds. The 2026-12-28 baseline is
-205 tests (202 native and three VM), with zero lint findings.
+restart and lease drills, lints and builds. The 2026-12-29 baseline is
+207 tests (204 native and three VM), with zero lint findings.
 On this host Blood warns about a Clang 23.1.5 loop-vectorization issue at
 `-O2` and `-O3`. Use a corrected compiler before release benchmarking.
 
@@ -310,3 +310,8 @@ acceptance. The [interrupted two-device trial](docs/paired-link.md#interrupted-t
 passed on one existing private route. Marrow preserved conflicting edits
 and Fibril kept revoked access closed. Power loss and delivery across
 independent networks remain open. Prior approval covered that run only.
+
+An exact offline retry now checks existing bytes before allocating a
+temporary copy. [SimFs tests](link_lab/offline_tests.blood) reproduce
+the former out-of-space failure and check that a read error cannot confirm
+delivery. Recovery still requires the original envelope and fresh approval.
