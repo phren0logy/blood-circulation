@@ -77,6 +77,10 @@ sends one caller-approved UTF-8 export to a single destination. It can
 contain multiple selected notes. Marrow checks conflicts and Fibril
 requires its own local grants. The lab treats the export as opaque bytes.
 
+For a disconnected handoff, [stage the reviewed export](docs/paired-link.md#offline-handoff)
+and supply the receiver's decision again at release. A retry confirms an
+identical file and refuses to replace a local edit.
+
 ## Interrupted delivery
 
 `source.batches_for(target, limit)` returns an owned snapshot of missing

@@ -29,7 +29,7 @@ blood run workflow.main -- verify
 The workflow bypasses verdict caching. It runs native cases, then the VM
 schedule and range tests over seeds 0 through 63, checks nine mutations, runs the
 restart and lease drills, lints and builds. The 2026-12-28 baseline is
-195 tests (192 native and three VM), with zero lint findings.
+202 tests (199 native and three VM), with zero lint findings.
 On this host Blood warns about a Clang 23.1.5 loop-vectorization issue at
 `-O2` and `-O3`. Use a corrected compiler before release benchmarking.
 
@@ -289,3 +289,10 @@ at `95f350c` recovered neither note before commit and both notes and
 receipts after commit, before reply. Retry left exactly two notes in
 both cases. These observations exclude interruption during commit and
 power loss.
+
+The [offline handoff](docs/paired-link.md#offline-handoff) adds explicit
+receiver acceptance to the disposable lab. Marrow `77427cf` and Fibril
+`b6873cf` checked the same released pair after retry. Keep the transport
+opaque and decisions local. The next useful fault drill is process
+termination immediately before and after linking the release file,
+followed by fresh acceptance and inspection of temporary files.

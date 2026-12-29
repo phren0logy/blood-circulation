@@ -1,0 +1,55 @@
+namespace link_lab
+
+test "offline release requires current consent even after a lost result and preserves local edits" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("offline-release")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.join("released")?
+        let payload = "selected α\nselected β"
+        let d = Decision { run: "offline-01", sender: "source", receiver: "target", digest: payload_digest(payload) }
+        let .Some(staged) = stage_offline(d, payload) else {
+            assert false
+            return
+        }
+        let pending = tmp.join("pending")?
+        std.sys.Fs.write_durable(pending, std.bytes.of_str(staged), .Stable)?
+        let wrong = d.clone()
+        wrong.receiver = "other"
+        let truncated = staged[0..staged.len() - 1].clone()
+        assert !release_offline(path, .None, staged)?
+        assert !release_offline(path, .Some(wrong.clone()), staged)?
+        assert !release_offline(path, .Some(d.clone()), truncated)?
+        assert !std.sys.Fs.exists(path)?
+        assert release_offline(path, .Some(d.clone()), staged)?
+        // Drop the result, then retry using the saved offer only.
+        let reopened = std.sys.Fs.read_text(pending)?
+        assert !release_offline(path, .None, reopened)?
+        assert !release_offline(path, .Some(wrong), reopened)?
+        assert std.sys.Fs.read_text(path)? == payload
+        assert release_offline(path, .Some(d.clone()), reopened)?
+        assert std.sys.Fs.read_text(path)? == payload
+        std.sys.write_text(path, "local edit")?
+        assert !release_offline(path, .Some(d), reopened)?
+        assert std.sys.Fs.read_text(path)? == "local edit"
+        assert std.sys.Fs.read_text(pending)? == staged
+    }
+}
+
+test "offline command rejects a missing decision or changed export without emitting payload" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs } {
+        let digest = payload_digest("approved")
+        std.sys.Stdio.Capture.feed_text("changed")
+        assert !offline(["stage", "offline-01", "source", "target", digest.clone()])?
+        assert !offline(["accept", "offline-01", "source", "target", "/released"])?
+        assert !std.sys.Fs.exists("/released")?
+        assert std.sys.Stdio.Capture.stdout_bytes().is_empty()
+        let d = Decision { run: "offline-01", sender: "source", receiver: "target", digest }
+        assert stage_offline(d, "approved").is_some()
+        assert stage_offline(d, "approved\n").is_none()
+        let invalid = d.clone()
+        invalid.sender = "target"
+        assert stage_offline(invalid, "approved").is_none()
+        invalid.sender = " "
+        assert stage_offline(invalid, "approved").is_none()
+    }
+}

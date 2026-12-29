@@ -1,0 +1,284 @@
+namespace link_lab
+
+// One frozen export is staged offline and published to a disposable destination.
+//
+// Safety: the destination changes only when the staged envelope is exact and
+// the receiver's current decision names its run, both identities and digest.
+// Then it holds exactly the reviewed bytes, and a replay changes nothing. A
+// different prior file is never replaced, and a refusal changes nothing.
+//
+// Assumptions: each step is atomic. The envelope and destination survive a
+// restart, while the decision does not and must be supplied again. The desk
+// models create-or-confirm publication. Files, links, torn writes, who decides
+// and BLAKE3 collisions are outside the model.
+//
+// The oracle compares step labels only. Payload digests are literals from a
+// separate BLAKE3 implementation. Envelope and decision drifts use different
+// values, so no two drifts can agree with each other.
+@derive(Copy, Eq, Hash, Show)
+priv enum OfflineStage { Missing, Exact, Run, Sender, Receiver, Digest, Altered, Padded, Other }
+
+@derive(Copy, Eq, Hash, Show)
+priv enum OfflineGrant { Absent, Exact, Run, Sender, Receiver, Swapped, Digest }
+
+@derive(Copy, Eq, Hash, Show)
+priv enum OfflineTarget { Absent, Prior, Published, Corrupt }
+
+@derive(Copy, Eq, Hash, Show)
+priv enum OfflineOutcome { Idle, Released, Refused }
+
+@derive(Copy, Eq, Hash, Show)
+priv struct OfflineState {
+    stage: OfflineStage = .Missing
+    grant: OfflineGrant = .Absent
+    target: OfflineTarget = .Absent
+    outcome: OfflineOutcome = .Idle
+}
+
+@derive(Copy, Show)
+priv enum OfflineStep {
+    Stage { kind: OfflineStage }
+    Decide { kind: OfflineGrant }
+    Seed,
+    Publish,
+    Restart,
+}
+
+priv fn offline_stages() -> Vec<OfflineStage> {
+    [.Missing, .Exact, .Run, .Sender, .Receiver, .Digest, .Altered, .Padded, .Other]
+}
+
+priv fn offline_grants() -> Vec<OfflineGrant> {
+    [.Absent, .Exact, .Run, .Sender, .Receiver, .Swapped, .Digest]
+}
+
+@derive(Copy)
+priv struct OfflinePolicy {}
+
+impl verify.Named<OfflineStep> for OfflinePolicy {
+    fn action_name(_m: OfflinePolicy, a: OfflineStep) -> str { "$a" }
+}
+
+impl verify.Model<OfflineState, OfflineStep> for OfflinePolicy {
+    fn init(_m: OfflinePolicy, mut out: Vec<OfflineState>) { out.push(OfflineState {}) }
+
+    fn actions(_m: OfflinePolicy, s: OfflineState, mut out: Vec<OfflineStep>) {
+        for kind in offline_stages() { out.push(.Stage { kind }) }
+        for kind in offline_grants() { out.push(.Decide { kind }) }
+        out.push(.Publish)
+        out.push(.Restart)
+        if s.target == .Absent { out.push(.Seed) }
+    }
+
+    fn step(_m: OfflinePolicy, s: OfflineState, a: OfflineStep) -> Option<OfflineState> {
+        let next = s
+        next.outcome = .Idle
+        match a {
+            .Stage { kind } => next.stage = kind,
+            .Decide { kind } => next.grant = kind,
+            .Seed => {
+                if s.target != .Absent { return .None }
+                next.target = .Prior
+            },
+            .Publish => {
+                if s.stage == .Exact && s.grant == .Exact && s.target != .Prior {
+                    next.target = .Published
+                    next.outcome = .Released
+                } else { next.outcome = .Refused }
+            },
+            .Restart => next.grant = .Absent,
+        }
+        .Some(next)
+    }
+
+    fn check(_m: OfflinePolicy, s: OfflineState, mut broken: Vec<verify.FailureId>) {
+        let exact = s.stage == .Exact && s.grant == .Exact && s.target == .Published
+        if s.outcome == .Released && !exact {
+            broken.push(verify.FailureId.invariant("offline", .Custom("release without acceptance")))
+        }
+    }
+}
+
+priv fn offline_decision(run: str, sender: str, receiver: str, digest: str) -> Decision {
+    Decision { run: run.clone(), sender: sender.clone(), receiver: receiver.clone(), digest: digest.clone() }
+}
+
+priv fn exact_decision(digest: str) -> Decision { offline_decision("offline-01", "source", "target", digest) }
+
+priv fn offline_grant(kind: OfflineGrant, digest: str) -> Option<Decision> {
+    match kind {
+        .Absent => .None,
+        .Exact => .Some(exact_decision(digest)),
+        .Run => .Some(offline_decision("offline-02", "source", "target", digest)),
+        .Sender => .Some(offline_decision("offline-01", "source-2", "target", digest)),
+        .Receiver => .Some(offline_decision("offline-01", "source", "target-2", digest)),
+        .Swapped => .Some(offline_decision("offline-01", "target", "source", digest)),
+        .Digest => .Some(exact_decision("0000000000000000000000000000000000000000000000000000000000000000")),
+    }
+}
+
+// Each drift edits one value and keeps the rest of the envelope canonical,
+// except Padded, which adds a trailing space to valid JSON.
+priv fn offline_envelope(kind: OfflineStage, item: InboxCase) -> str {
+    let exact = stage_offline(exact_decision(item.digest), item.data) ?? ""
+    match kind {
+        .Missing => "",
+        .Exact => exact.clone(),
+        .Run => exact.replace("\"offline-01\"", "\"offline-03\""),
+        .Sender => exact.replace("\"source\"", "\"source-3\""),
+        .Receiver => exact.replace("\"target\"", "\"target-3\""),
+        .Digest => exact.replace(item.digest, "1111111111111111111111111111111111111111111111111111111111111111"),
+        .Altered => exact.replace(r#"id\":1"#, r#"id\":7"#),
+        .Padded => "$exact ",
+        .Other => {
+            for other in inbox_cases() {
+                if other.digest != item.digest { return stage_offline(exact_decision(other.digest), other.data) ?? "" }
+            }
+            ""
+        },
+    }
+}
+
+@derive(Copy, Eq)
+priv enum OfflineDefect {
+    None, IgnoresRun, IgnoresSender, IgnoresReceiver, IgnoresDigest, AssumesAcceptance, TrustsStage, ClobbersPrior,
+    KeepsDecision
+}
+
+// Publication and restart are modeled here. The release decision is the
+// production function.
+priv struct OfflineDesk {
+    defect: OfflineDefect = .None
+    item: InboxCase
+    stage: OfflineStage = .Missing
+    grant: OfflineGrant = .Absent
+    target: Option<str> = .None
+    outcome: OfflineOutcome = .Idle
+}
+
+priv fn OfflineDesk.release(desk: OfflineDesk) -> Option<str> {
+    let digest = desk.item.digest
+    let grant = match desk.defect {
+        .IgnoresRun => if desk.grant == .Run { OfflineGrant.Exact } else { desk.grant },
+        .IgnoresSender => if desk.grant == .Sender { OfflineGrant.Exact } else { desk.grant },
+        .IgnoresReceiver => if desk.grant == .Receiver { OfflineGrant.Exact } else { desk.grant },
+        .IgnoresDigest => if desk.grant == .Digest { OfflineGrant.Exact } else { desk.grant },
+        .AssumesAcceptance => if desk.grant == .Absent { OfflineGrant.Exact } else { desk.grant },
+        .None | .TrustsStage | .ClobbersPrior | .KeepsDecision => desk.grant,
+    }
+    let stage = if desk.defect == .TrustsStage && desk.stage == .Altered { OfflineStage.Exact } else { desk.stage }
+    accepted_bytes(offline_grant(grant, digest), offline_envelope(stage, desk.item))
+}
+
+impl verify.Sut<OfflineState, OfflineStep> for OfflineDesk {
+    fn reset(mut desk: OfflineDesk) { desk = OfflineDesk { defect: desk.defect, item: desk.item.clone() } }
+
+    fn apply(mut desk: OfflineDesk, a: OfflineStep) fails { verify.Refused } {
+        desk.outcome = .Idle
+        match a {
+            .Stage { kind } => desk.stage = kind,
+            .Decide { kind } => desk.grant = kind,
+            .Seed => desk.target = .Some("prior"),
+            .Publish => {
+                desk.outcome = .Refused
+                if desk.release() is .Some(bytes) {
+                    let held = desk.target ?? bytes
+                    if held == bytes || desk.defect == .ClobbersPrior {
+                        desk.target = .Some(bytes.clone())
+                        desk.outcome = .Released
+                    }
+                }
+            },
+            .Restart => if desk.defect != .KeepsDecision { desk.grant = .Absent },
+        }
+    }
+
+    fn observe(desk: OfflineDesk) -> OfflineState {
+        let target: OfflineTarget = if desk.target is .Some(bytes) {
+            if bytes == desk.item.data { .Published } else if bytes == "prior" { .Prior } else { .Corrupt }
+        } else { .Absent }
+        OfflineState { stage: desk.stage, grant: desk.grant, target, outcome: desk.outcome }
+    }
+}
+
+test "every bounded offline schedule publishes only currently accepted exact bytes" {
+    let spec = verify.spec<OfflinePolicy, OfflineState, OfflineStep>(OfflinePolicy {})
+    let result = spec.try_explore(verify.ExploreOptions { max_states: .Some(512) })
+    result.verdict.assert_proved()
+    let graph = result.space
+    assert graph.is_exhausted()
+    // 9 envelopes x 7 decisions = 63 pairs, of which one releases. Across
+    // 3 destinations: 189 idle, 1 released and 62 + 63 + 62 refused, since a
+    // prior file refuses the exact pair too.
+    // Each state has 9 + 7 + 2 steps, plus a seed from 63 + 62 absent states.
+    assert graph.states_len() == 377
+    assert graph.generated_edges() == 6911
+    for item in inbox_cases() {
+        let desk = OfflineDesk { item: item.clone() }
+        spec.try_conform(graph, mut desk, verify.ConformOptions {}).assert_proved()
+    }
+}
+
+priv fn offline_conformance(defect: OfflineDefect, item: InboxCase) -> verify.Proof<OfflineStep> {
+    let spec = verify.spec<OfflinePolicy, OfflineState, OfflineStep>(OfflinePolicy {})
+    let result = spec.try_explore(verify.ExploreOptions { max_states: .Some(512) })
+    let desk = OfflineDesk { defect, item: item.clone() }
+    spec.try_conform(result.space, mut desk, verify.ConformOptions {})
+}
+
+priv fn offline_drift(a: OfflineStep) -> verify.BreakOptions {
+    verify.BreakOptions { op: .Some("$a"), kind: .Some(.ConformDrift) }
+}
+
+test "removing an offline acceptance check is caught" {
+    let item = inbox_cases()[0]
+    verify.assert_all_break([
+        verify.breaks("run ignored", offline_conformance(.IgnoresRun, item), offline_drift(.Publish)),
+        verify.breaks("sender ignored", offline_conformance(.IgnoresSender, item), offline_drift(.Publish)),
+        verify.breaks("receiver ignored", offline_conformance(.IgnoresReceiver, item), offline_drift(.Publish)),
+        verify.breaks("digest ignored", offline_conformance(.IgnoresDigest, item), offline_drift(.Publish)),
+        verify.breaks("absence accepted", offline_conformance(.AssumesAcceptance, item), offline_drift(.Publish)),
+        verify.breaks("stage trusted", offline_conformance(.TrustsStage, item), offline_drift(.Publish)),
+        verify.breaks("prior clobbered", offline_conformance(.ClobbersPrior, item), offline_drift(.Publish)),
+        verify.breaks("decision kept", offline_conformance(.KeepsDecision, item), offline_drift(.Restart)),
+    ])
+}
+
+test "offline drifts differ from the exact envelope and one another" {
+    for item in inbox_cases() {
+        // A drift equal to the exact envelope would make its refusal meaningless.
+        let seen: Set<str> = Set.new()
+        for kind in offline_stages() { assert seen.insert(offline_envelope(kind, item)) }
+        assert seen.len() == 9
+    }
+}
+
+priv fn staged(data: str) -> Option<str> { stage_offline(exact_decision(payload_digest(data)), data) }
+
+test "offline staging enforces payload and envelope limits" {
+    for data in ["a", std.text.repeat("a", 384), std.text.repeat("ø", 192), std.text.repeat("\"", 384)] {
+        let envelope = staged(data) ?? ""
+        assert envelope.len() > 0 && envelope.len() <= 1200
+        assert accepted_bytes(.Some(exact_decision(payload_digest(data))), envelope) == .Some(data.clone())
+    }
+    for data in ["", std.text.repeat("a", 385), "${std.text.repeat("ø", 192)}a"] { assert staged(data).is_none() }
+    assert stage_offline(exact_decision(payload_digest("b")), "a").is_none()
+
+    // JSON spends six bytes on U+0001, so 150 of them reach the envelope limit
+    // before the payload limit.
+    let overhead = (staged("a") ?? "").len() - 1
+    let largest = "${std.text.repeat("\u{1}", 150)}${std.text.repeat("a", 300 - overhead)}"
+    assert (staged(largest) ?? "").len() == 1200
+    assert staged("${largest}a").is_none()
+}
+
+test "offline acceptance repeats the limits on a forged envelope" {
+    let exact = staged("a") ?? ""
+    let short = payload_digest("a")
+    for data in ["", std.text.repeat("a", 385)] {
+        let digest = payload_digest(data)
+        let forged = exact.replace("\"a\"", "\"$data\"").replace(short, digest)
+        assert forged != exact
+        assert accepted_bytes(.Some(exact_decision(digest)), forged).is_none()
+    }
+}

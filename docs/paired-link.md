@@ -58,6 +58,45 @@ Circulation transports selected immutable entries. Fibril owns local
 retrieval, bindings and grants. Marrow owns draft ancestry and conflict
 decisions. The synthetic exercise above exchanges no application records.
 
+## Offline handoff
+
+Use a fresh private directory on a filesystem with hard links. After
+building the lab, review an invented UTF-8 export in `pair.json`. Agree
+on the run and distinct sender and receiver labels independently. Use
+1–48 ASCII letters, digits, underscores or hyphens, with at least eight
+characters for the run. The receiver must supply the trusted review digest
+and labels independently of the pending file.
+
+```sh
+umask 077
+REVIEW=$(/tmp/circulation-link digest offline-01 < pair.json)
+/tmp/circulation-link stage offline-01 source target "$REVIEW" < pair.json > pending
+# In a new process, after receiver approval
+/tmp/circulation-link accept offline-01 source target "$REVIEW" released.json < pending
+cmp pair.json released.json
+```
+
+Repeat the same accept command after a lost result. Check the exit status
+before consuming the file. An exact retry succeeds. A different existing
+file stays untouched. The [lab](../link_lab/offline.blood) checks the
+canonical envelope against the supplied decision and payload digest,
+then links a complete temporary file into place without replacing a name.
+Use a trusted directory with one owner. The export is 1–384 bytes and
+the encoded envelope is at most 1,200 bytes. The pending file is readable
+plaintext. The digest covers only the payload. Labels do not authenticate
+peers. Publication provides no power-loss guarantee or application grant.
+
+On 2026-12-28, separate local processes staged the frozen 296-byte pair
+(IDs 1 and 3, withholding 2), refused a wrong receiver with no output
+file, then released and retried with the same inode and bytes. Both
+consumers read that file. [Marrow](https://github.com/phren0logy/blood-marrow/commit/77427cf05faf55b4192ea0cb9253eafae3d8f322)
+reconstructed the invented source, reopened both journals and refused
+both stale offers. Independent edits retained their common history and
+required review. [Fibril](https://github.com/phren0logy/blood-fibril/commit/b6873cf5b4dbdc74e0ab3828f0a7ed88f38e13da)
+revoked the first note's grant. Reopening and replay preserved its local
+tag and revision 4 without restoring access or preview. No later edits
+or permissions crossed the handoff.
+
 ## Send a reviewed export
 
 Use two paired endpoints and one disposable file selected by the application.

@@ -102,6 +102,12 @@ files match byte for byte. If the source is unavailable, flag the stale copy.
 
 ## Pre-release design review
 
+First establish behavior with real callers, failure cases and integration
+checks. Then simplify using pinned Blood guidance, existing types and
+packages, and clear ownership. Reverify behavior before optimizing. Measure
+speed and resource use on matched workloads with the same coverage. Keep
+the simpler version when gains do not justify added complexity.
+
 Review the design at each milestone, before changing a public API or stored
 format, and when a second caller exposes an awkward abstraction. Read actual
 call sites. Keep one owner per responsibility, independent concerns separately
