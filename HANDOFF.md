@@ -358,4 +358,9 @@ The [public relay trial](docs/iroh.md#public-relay-trial) at `d2b41c5`
 passed on separate networks without a VPN. A timeout left an exact
 pending copy after delayed approval. Unpairing blocked retry without
 changing either session. This was relay-only with temporary identities.
-Physical power loss remains open at the user's direction.
+The [automatic route trial](docs/iroh.md#automatic-path-selection) at
+`7d134bb` observed relay-assisted NAT traversal on separate networks and
+both directions of failover on isolated loopback. A short retry finished
+direct on the sender even though the receiver read the body on relay.
+Allow automatic routing only when both paths are approved. Public endpoint
+discovery remains untested. Physical power loss stays open by request.

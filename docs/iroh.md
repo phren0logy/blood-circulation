@@ -220,6 +220,77 @@ This observation covers a forced public relay. It leaves automatic path
 selection, direct NAT traversal and persistent pairing outside the claim.
 Neither live session ran an application import.
 
+## Automatic path selection
+
+On 2026-12-29 Circulation `7d134bb` used Blood 0.0.26 and the same
+locked Iroh 1.7.0 fixture. Both UDP and relay transports were enabled.
+The sender waited 15 seconds after the authenticated size handshake
+before writing the body. This gave Iroh time to change paths. The
+receiver recorded the selected path at connection acceptance and again
+after reading the body. Path counters include probes and protocol traffic.
+The selected path at a sample does not identify every packet's route.
+
+The test approved either path for the same invented `auto-0001` request
+using the [peer-bound staging handler](#peer-bound-staging). The 143 bytes
+were the trial line and a canonical envelope from `source` to `target`
+carrying `abc`. This choice isolates transport behavior. A receiver
+session configured for one route still requires that route at review.
+No release, import or persistent grant was requested.
+
+### Controlled path changes
+
+Two endpoints and a private relay ran inside one disposable Linux
+network namespace with only loopback. The sender knew the receiver's
+UDP address and relay. A temporary output rule dropped UDP to both
+endpoint ports while leaving the relay's TCP connection alone.
+
+* Four seconds into the first send, blocking UDP caused 41 packet drops.
+  The receiver observed direct at acceptance and relay before staging.
+  The sender finished on relay.
+* An exact retry began with the drop rule active. Removing it after
+  three seconds let the connection move from relay to direct before
+  handling. The sender finished on direct. The two receipts matched
+  and pending bytes, inode and modification time stayed unchanged.
+
+These timings describe two observations. They give no deadline for
+failover. The private network and its rules disappeared on exit.
+
+### Across two networks
+
+The sender used a single Ethernet IPv4 socket. The receiver used the
+Wi-Fi namespace from the public relay trial, with a single IPv4 socket
+and no inbound port forwarding configured. The endpoints shared a
+known HTTPS relay and exchanged fresh IDs separately. Neither supplied
+a peer IP hint, used a VPN path or enabled router port mapping.
+
+The sender observed relay at the size handshake. After the 15-second
+pause it observed direct. Between that sample and completion its direct
+counter rose from 19,404 to 19,688 bytes while its relay counter stayed
+at 34,854. The receiver independently observed relay at acceptance and
+direct before staging. The exact pending file matched local approval
+and the sender received the expected digest over peer and request.
+
+A fresh sender retried the exact request without the pause. The send
+command took 0.608 seconds in this one run. The receiver still reported
+relay and zero direct bytes after reading the body. The sender reported
+relay before writing and direct at completion, with 8,047 direct and
+23,792 relay bytes. The receipt matched the first attempt byte for byte.
+Pending contents, inode and modification time were unchanged.
+
+This demonstrates NAT traversal for this pair of networks with relay
+assistance. It does not establish direct reachability from a cold start
+without a rendezvous service. The known relay and out-of-band IDs also
+leave public endpoint discovery untested.
+
+### Route policy
+
+Enable automatic selection only when the user permits both paths.
+The receiver's route prompt describes a sample taken after the bytes
+arrived. A direct sample cannot guarantee that a relay saw no traffic.
+If relay use is forbidden, disable relays before connecting and refuse
+when no approved direct path exists. Do not add a fixed sleep to the
+application or use a path change as a reason to resubmit a request.
+
 ## Reproduce locally
 
 Use a private disposable Linux directory and a local checkout retaining
