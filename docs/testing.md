@@ -19,14 +19,11 @@ After checking the full review and current receiver acceptance, it can
 replay the entire selection. Filtering to missing entries requires fresh
 evidence of what the receiver holds.
 
-### Direct predecessor and related application designs
+### Related application designs
 
-- **Continuum** is the direct design predecessor for scoped transfer.
-  Reviewed the archived [design](https://github.com/phren0logy/blood-language-experiments/blob/b7b5165d94f1f06d4082f36fe88ee29b73c68f28/DESIGN.md),
-  [journal](https://github.com/phren0logy/blood-language-experiments/blob/b7b5165d94f1f06d4082f36fe88ee29b73c68f28/journal.blood)
-  and [tests](https://github.com/phren0logy/blood-language-experiments/blob/b7b5165d94f1f06d4082f36fe88ee29b73c68f28/journal_tests.blood).
-  Keep the distinction between the reviewed revision and a later edit.
-  Leave journal ancestry, review UI and the permission decision to the caller.
+Keep the reviewed revision distinct from later edits. The caller owns
+journal ancestry, review UI and the permission decision.
+
 - **Heddly** precedes Fibril. Its [exchange and idle tests](https://github.com/phren0logy/heddly/blob/cf0a18234c72e40829770033c46b265235dfc3d3/src/sync.rs)
   separate durable integration from remote confirmation. Keep distinct
   writer IDs and retry after lost confirmation. Circulation can test this

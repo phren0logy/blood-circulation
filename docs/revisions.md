@@ -54,7 +54,7 @@ deletion, disk transactions and simultaneous store writers.
 - Keep direct intersection for co-located logs and range audits for separated
   peers. Both establish entry membership. Neither decides ancestry, grants,
   review policy or whether removing a tag deletes a document.
-- [Continuum and Dashtext](testing.md#selection-and-replay-for-fibril) motivate
+- [Related application designs](testing.md#selection-and-replay-for-fibril) motivate
   stale-review checks and explicit conflict handling. [Fibrine](ecosystem.md#fibrine)
   remains a comparison for add-only membership. Whole-revision selection
   does not require a text CRDT. A Hemodiff-style comparison could display

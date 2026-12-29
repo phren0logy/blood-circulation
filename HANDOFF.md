@@ -343,8 +343,8 @@ loss remains unverified. Keep the guest, SimDisk and hardware claims separate.
 
 ### Iroh investigation
 
-Circulation owns [Iroh research](docs/iroh.md). The archived Continuum
-endpoint is an optional external comparison. Its loopback tests passed
+Circulation owns [Iroh research](docs/iroh.md). The external Iroh
+endpoint is an optional comparison. Its loopback tests passed
 with a 4 MiB envelope, but the sample handler returned stale bytes for
 a reused job key. Keep it outside the product. The new Blood handler
 binds one pending trial to the actual peer and complete request. The

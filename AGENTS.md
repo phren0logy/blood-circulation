@@ -95,10 +95,10 @@ and test framework availability do not qualify.
 
 ## Shared project overview
 
-Before handoff or release, refresh [the overview](docs/blood-ecosystem.md)
-verbatim from the working copy of `docs/blood-ecosystem.md` in the
-`blood-language-experiments` workspace on `experiment/next`. Verify the
-files match byte for byte. If the source is unavailable, flag the stale copy.
+Before handoff or release, compare [the overview](docs/blood-ecosystem.md)
+with the public copies in Marrow, Fibril, Avidity and Affinity. Coordinate
+changes with their maintainers and copy the agreed text verbatim. Verify
+byte equality and report any unavailable or differing copies.
 
 ## Pre-release design review
 

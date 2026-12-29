@@ -118,8 +118,9 @@ delivery claims until the affected checks pass.
 ## Refresh at interface milestones and before release
 
 Compare the reviewed revision with current Weftbook main for editing,
-folders, context, discovery and interchange. Check the shared guidance
-in `blood-language-experiments/docs/weftbook.md` on `experiment/next`.
+folders, context, discovery and interchange. Compare the public Weftbook
+guidance in Marrow and Fibril for shared selection and delivery rules.
+Keep project-specific checks and reviewed revisions local.
 If a source is unavailable, retain the last reviewed pin and report the gap.
 Trace changed rules through callers, examples and refusal tests. Coordinate
 changes in meaning with consumers. Update the pin and date together after

@@ -50,7 +50,7 @@ test "circulation requires fresh acceptance after direct and forced relay delive
                 assert counters(l)?.bytes_in > data.len()
             } else { assert report.relay_bytes == 0 && report.direct_bytes > data.len() }
             assert accepted(l) == ["trial ${l.a} $route"]
-            // The archived handler returns the first response for a repeated
+            // The sample handler returns the first response for a repeated
             // job key, even if the caller submits different reviewed bytes.
             let other = "different"
             let changed = std.enc.hex_32(std.hash.blake3(std.bytes.of_str(other).view_of()))

@@ -1,8 +1,8 @@
 # Iroh transport investigation
 
-Circulation owns this investigation. Continuum is an archived experiment.
+Circulation owns this investigation.
 Keep [Iroh](https://github.com/n0-computer/iroh) as a candidate for
-authenticated connections across networks. Do not ship the archived
+authenticated connections across networks. Do not ship the sample
 handler. Keep Circulation's offline format and explicit receiver decision.
 
 ## What the comparison established
@@ -10,12 +10,10 @@ handler. Keep Circulation's offline format and explicit receiver decision.
 On 2026-12-29 the nine existing loopback tests and one new
 [Blood probe](../lab/iroh/circulation_tests.blood.in) passed uncached on
 Linux. Circulation was at `9cf50ec`, Blood 0.0.26. The external comparison
-used the unmodified Rust endpoint and locked Iroh and iroh-relay 1.7.0
-from `blood-language-experiments` at
-`b7b5165d94f1f06d4082f36fe88ee29b73c68f28`. Only the disposable Blood
-harness pin changed from 0.0.25. Cargo was 1.100.1.
+used an external Rust endpoint with Iroh and iroh-relay locked to 1.7.0.
+Only the disposable Blood harness pin changed from 0.0.25. Cargo was 1.100.1.
 
-* The archived cases exercised pairing, grant refusal, changing addresses,
+* The fixture cases exercised pairing, grant refusal, changing addresses,
   relay interruption, revocation during transfer and a lost reply.
 * The probe staged a 4 MiB invented payload containing quotes and newlines.
   Two separate identity pairs carried the complete envelope directly and
@@ -23,7 +21,7 @@ harness pin changed from 0.0.25. Cargo was 1.100.1.
   The receiver's saved body matched the staged bytes after stripping the
   harness job line. The sender also received an exact echo.
 * Reusing the job key with a different valid envelope returned success and
-  the **old response** on both paths. The archived handler stores by job
+  the **old response** on both paths. The sample handler stores by job
   key alone. It never compares the new request to that stored job. This
   is a fixture limitation, independent of Iroh's connection handling.
 * Receipt alone created no published destination. Circulation refused the
@@ -151,7 +149,7 @@ from Marrow `038a978`. Draft 2 was withheld.
   excluded. The file matched the producer before and after both checks.
 
 To repeat the joint case, set `CIRC_PAIR` to the absolute path of a
-fresh invented Marrow pair before the optional test command below.
+fresh invented Marrow pair in a compatible external harness.
 Export that variable and bypass cached verdicts. The test checks the
 fixed digest and retains only the successful session beside the input
 at `$CIRC_PAIR.session`. Compare its `released` file with the original
@@ -293,36 +291,15 @@ application or use a path change as a reason to resubmit a request.
 
 ## Reproduce locally
 
-Use a private disposable Linux directory and a local checkout retaining
-the archived commit. No public relay or real data is needed. The external
-fixture builds from its own lockfile. The optional overlay uses private
-helpers from that fixture, so it is copied only into the disposable test
-package. Run from the Circulation root after normal package setup.
+Run the receiver and staging tests from the Circulation root with the
+pinned Blood toolchain. They require no external endpoint or live peer.
 
 ```sh
-(
-  set -eu
-  umask 077
-  root=$PWD
-  tmp=$(mktemp -d /tmp/circ-iroh.XXXXXXXX)
-  trap 'rm -rf -- "$tmp"' EXIT
-  git -C ../blood-language-experiments archive \
-    b7b5165d94f1f06d4082f36fe88ee29b73c68f28 lab/iroh > "$tmp/fixture.tar"
-  tar -xf "$tmp/fixture.tar" -C "$tmp"
-  blood build link_lab.main -o "$tmp/link"
-  cd "$tmp/lab/iroh"
-  cargo build --locked -j 4
-  cp "$tmp/link" target/debug/link
-  cd check
-  sed -i 's/0.0.25/0.0.26/' package.blood
-  cp "$root/lab/iroh/circulation_tests.blood.in" circulation_tests.blood
-  blood --version
-  blood check
-  blood build -o ../target/debug/iroh-check-handler
-  blood lint
-  BLOOD_NO_VERDICT_CACHE=1 blood test --engine native
-)
+blood test link_lab/pair_session_tests.blood link_lab/iroh_job_tests.blood --engine native
 ```
 
-If the archived reference is unavailable, report the comparison as
-unavailable. No source mirror or permanent device keys are needed.
+The optional [transport probe](../lab/iroh/circulation_tests.blood.in)
+requires a separate compatible loopback harness with its own endpoint,
+relay, process helpers and test handler. The public checkout alone cannot
+repeat those transport observations. Report the comparison as unavailable
+when the harness is absent. Keep its results separate from local proofs.
