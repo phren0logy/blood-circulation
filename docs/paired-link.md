@@ -150,7 +150,14 @@ blood run workflow.main -- received "$received"
 [Marrow’s receiving evidence](https://github.com/phren0logy/blood-marrow/blob/c135f31b4d0658267534f1531fb6793ed3b7a4c5/CLAIMS.md#L454-L464)
 records unchanged replay after a local edit and refusal of a competing
 stale edit. The receiver used a fresh disposable profile. The two local
-submissions do not establish atomic import across a crash.
+submissions in that revision did not establish atomic import across a crash.
+
+In a separate [Linux process drill](https://github.com/phren0logy/blood-marrow/blob/95f350c1042ccf71184b9d868f5df317dfe5cd09/CLAIMS.md#L439-L449),
+Marrow `95f350c` staged both notes and both submission receipts in one
+transaction. Killing the writer before commit left the store unchanged.
+Killing it after commit but before reply preserved both notes and both
+receipts. Retry left exactly two notes in either case. The drill did
+not interrupt the storage engine during commit or simulate power loss.
 
 [Fibril’s receiving evidence](https://github.com/phren0logy/blood-fibril/blob/8ded0d58d8eb64b48a7d5dadcd95dd6cf804dde5/CLAIMS.md#L376-L382)
 records that only `pond` became searchable after local approval. The

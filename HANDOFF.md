@@ -283,5 +283,9 @@ Circulation `79f2896`, Marrow `f01d4bd` and Fibril `35ed9d6`. Both
 consumers verified the same 296-byte received file. The approved pair
 fit in one datagram. No chunking or application schema was needed.
 Hub exit zero confirms recovery and output of the reviewed bytes only.
-Marrow owns atomic local import and submission receipts. Its next check
-is interruption between local submissions and recovery of the pair.
+Marrow owns atomic local import and submission receipts. Its separate
+[local recovery drill](https://github.com/phren0logy/blood-marrow/blob/95f350c1042ccf71184b9d868f5df317dfe5cd09/CLAIMS.md#L439-L449)
+at `95f350c` recovered neither note before commit and both notes and
+receipts after commit, before reply. Retry left exactly two notes in
+both cases. These observations exclude interruption during commit and
+power loss.
