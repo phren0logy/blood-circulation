@@ -350,5 +350,8 @@ a reused job key. Keep it outside the product. The new Blood handler
 binds one pending trial to the actual peer and complete request. The
 optional suite passed 11 tests. The local approval writer and staging
 reader now serialize [withdrawal and retry](docs/iroh.md#withdrawal-and-exact-retry). The normal workflow proves 16 staging
-fixtures without Iroh. A real pairing interface, independent route
-without a shared VPN and user-controlled approval remain open.
+fixtures without Iroh. Marrow and Fibril reviewed the
+[session-only pairing proposal](docs/iroh.md#receiver-controlled-pairing-proposal).
+Circulation owns the pending joint refusal test. Run consumer checks
+only on the original authorized file. The pairing interface, combined
+test and independent route without a shared VPN remain open.

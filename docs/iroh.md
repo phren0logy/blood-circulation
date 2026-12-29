@@ -79,6 +79,70 @@ copy failed the expected contention assertion. The loopback probe also
 checks refusal after withdrawal and an identical receipt after reapproval.
 Direct edits to the approval file bypass this cooperative protocol.
 
+## Receiver-controlled pairing proposal
+
+Start with **one sender, one receiver session, one reviewed export**.
+This is a design for the next local experiment. The current harness
+supplies approval from a file and has no human confirmation surface.
+
+1. The receiving application selects its local profile and shows the
+   intended sender, destination, purpose, route, run, byte count and
+   digest of the independently reviewed snapshot. Compare the complete
+   peer ID from the authenticated connection with the sender's ID over
+   a separate trusted channel. Stop on a mismatch or missing evidence.
+   A device name, address or label inside the export cannot identify a peer.
+2. Offer **Allow staging for this export** and **Decline**, with no
+   default approval. Keep the association in the receiver process's
+   memory. Bind the observed peer, local profile and exact reviewed
+   scope together. Require the same explicit decision for agent requests.
+   Keep endpoint IDs out of application records and the wire envelope.
+3. A staging receipt confirms pending bytes only. Show the actual peer,
+   destination and verified snapshot again before **Release this copy**.
+   Recheck the active decision under the same lock as withdrawal before
+   release or dispatch. Report delivery only after checking the released
+   file. Marrow import and Fibril access each require their own local
+   decision. A late receipt cannot authorize either step.
+
+**Withdraw** clears the association. End it on session exit, restart,
+profile switch, unpairing or a change to the approved peer, route, run,
+purpose or snapshot. Reject unrelated arrivals without displacing the
+legitimate session. Inspect pending or released bytes after interruption.
+Never rebuild consent from a receipt, pending file or old lab approval.
+Require fresh confirmation before resuming. Withdrawal cannot recall a
+copy, undo an import or revoke a Fibril grant. Revoking a Fibril grant
+does not withdraw transport approval.
+
+Keep this experiment reversible by discarding session state. A different
+transport must supply a verifiable peer identity and the same exact bytes.
+If it cannot, decline. Remembering devices across sessions would require
+a separate user decision about storage, expiration and key replacement.
+
+### Joint regression to run before adoption
+
+Circulation owns the joint run and records each outcome separately.
+Use the [296-byte invented pair](paired-link.md#two-selected-notes)
+with source IDs 1 and 3 at revision zero. Withhold ID 2. The following
+expectations were reviewed with both consumers. The combined session
+test has not run.
+
+* **Circulation** confirms, stages and explicitly releases one copy.
+  Record its identity and exact bytes. Withdraw, then retry the identical
+  job. Require refusal, no new receipt, unchanged pending and released
+  files, and zero new consumer calls. Also withdraw between staging and
+  release in a fresh session and require the destination to stay absent.
+  An earlier receipt arriving late must not change either result.
+* **Marrow** checks the first authorized file in one disposable store.
+  Import creates local IDs 1 and 2 with receipts 21 and 22. Replay in
+  that store adds nothing. Preserve divergent pond edits and history,
+  reject stale cross-edits and retain willow metadata. Separate CLI
+  invocations recreate stores and cannot establish deduplication.
+* **Fibril** checks the first authorized file only. Delivery grants
+  nothing. Allow pond locally, check willow and the withheld item stay
+  excluded, then revoke pond. Reopen and replay the local file. Require
+  no grants or preview and byte-identical catalogue state, including
+  local file bindings and the receiver's reviewed tag at revision 4.
+  This checks no Marrow binding or transport receipt.
+
 ## Integration decision
 
 Blood 0.0.26's `blood pkg search iroh` found no first-party Iroh package.
