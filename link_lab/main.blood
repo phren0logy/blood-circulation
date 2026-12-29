@@ -150,7 +150,7 @@ priv fn peer(p: Pairing, review: Review) -> bool needs { std.sys.Net, std.sys.Cl
 priv fn run(args: Vec<str>, p: Pairing) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Net } fails { std.sys.IoError } {
     if p.id != 1 {
         if p.digest.is_empty() { return peer(p, Review {})? }
-        let data = read_export()?
+        let .Some(data) = read_export() else { return false }
         let .Some(review) = reviewed_input(p.digest, data) else { std.sys.Stdio.eprintln("export differs from review"); return false }
         if !fits_exchange(review, p.run) { std.sys.Stdio.eprintln("encoded export exceeds packet limit"); return false }
         return peer(p, review)?
@@ -173,15 +173,18 @@ priv fn run(args: Vec<str>, p: Pairing) -> bool needs { std.sys.Fs, std.sys.Env,
     true
 }
 
-priv fn read_export() -> str needs { std.sys.Stdio } fails { std.sys.IoError } {
-    let bytes = std.sys.Stdio.read_all_bytes(EXPORT_LIMIT)?
-    bytes.to_str() ?? ""
+priv fn read_export() -> Option<str> needs { std.sys.Stdio } {
+    let bytes = std.sys.Stdio.read_all_bytes(EXPORT_LIMIT) catch {
+        _ => { std.sys.Stdio.eprintln("cannot read export within $EXPORT_LIMIT bytes"); return .None }
+    }
+    let data = bytes.to_str() ?? ""
+    if data.is_empty() { std.sys.Stdio.eprintln("expected nonempty UTF-8"); return .None }
+    .Some(move data)
 }
 
 priv fn digest_export(id: str) -> u8 needs { std.sys.Stdio } {
     let .Some(run) = wire_run(id, true) else { std.sys.Stdio.eprintln("expected an 8–48 byte run ID"); return 2 }
-    let data = read_export() catch { _ => { std.sys.Stdio.eprintln("cannot read export within $EXPORT_LIMIT bytes"); return 2 } }
-    if data.is_empty() { std.sys.Stdio.eprintln("expected nonempty UTF-8"); return 2 }
+    let .Some(data) = read_export() else { return 2 }
     let digest = payload_digest(data)
     if !fits_exchange(Review { payload: .Some(move data) }, run) {
         std.sys.Stdio.eprintln("encoded export exceeds packet limit")

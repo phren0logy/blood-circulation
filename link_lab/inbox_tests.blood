@@ -4,12 +4,16 @@ test "bounded stdin preserves exact bytes and never accepts a truncated prefix" 
     provide { std.sys.Stdio.Capture } {
         let exact = std.text.repeat("ø", 192)
         std.sys.Stdio.Capture.feed_text(exact)
-        assert read_export()? == exact
+        assert read_export() == .Some(exact.clone())
+        assert read_export().is_none()
         let invalid: Vec<u8> = [97, 255]
         std.sys.Stdio.Capture.feed(invalid)
-        assert read_export()?.is_empty()
+        assert read_export().is_none()
+        assert std.sys.Stdio.Capture.stderr_text()? == "expected nonempty UTF-8\nexpected nonempty UTF-8\n"
+        std.sys.Stdio.Capture.clear_stderr()
         std.sys.Stdio.Capture.feed_text("$exact\n")
         assert digest_export("boundary-run") == 2
+        assert std.sys.Stdio.Capture.stderr_text()? == "cannot read export within 384 bytes\n"
         assert std.sys.Stdio.Capture.stdout_bytes().is_empty()
     }
 }

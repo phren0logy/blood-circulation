@@ -78,14 +78,16 @@ affects the packet size. The digest itself covers only the export.
 
 Stop on a nonzero exit. Oversize input or encoded packet overflow emits
 no digest. Set `REVIEW` on each host to the agreed 64 lowercase hex digits.
-Use the same fresh run ID throughout and start the hub first. Use a fresh
-private directory for output. Never overwrite a previously received file.
+Use the same fresh run ID throughout and start the hub first. The hub
+example creates a private directory named for the run. If it already
+exists, stop. Files in that directory belong to an earlier attempt.
 
 ```sh
 # Hub
 umask 077
-/tmp/circulation-link hub reviewed-run-01 127.0.0.1:45861 127.0.0.1:45862 "${REVIEW:?}" > received.partial &&
-  mv received.partial received.json
+mkdir reviewed-run-01 &&
+  /tmp/circulation-link hub reviewed-run-01 127.0.0.1:45861 127.0.0.1:45862 "${REVIEW:?}" > reviewed-run-01/received.partial &&
+  mv reviewed-run-01/received.partial reviewed-run-01/received.json
 # Sender, in a separate terminal
 /tmp/circulation-link 2 reviewed-run-01 127.0.0.1:45861 127.0.0.1:45862 "${REVIEW:?}" < selected.json
 ```
@@ -106,8 +108,11 @@ umask 077
 * Check the sender’s exit separately. It confirms protocol replay only.
   In a Linux check with stdout directed to
   `/dev/full`, the peer exited zero and the hub exited one on the refused
-  write. Never import `received.partial`. Discard failed output. Retry from the retained approved export
-  under a fresh run ID after checking authorization again.
+  write. Never import `received.partial`. Discard failed output.
+* On timeout, compare the ordered endpoints, run ID and approved digest
+  on both hosts. The hub silently ignores mismatched offers. Before retrying,
+  recheck authorization and rerun `digest` with the new run ID. A different
+  ID can push the same export over the encoded limit.
 * An approval is frozen for one invocation. Cancel the run to stop it.
   The digest neither authenticates a sender nor grants access to the
   received data. Applications recheck local permissions and versions.
@@ -145,7 +150,7 @@ applications. Check each application’s exit independently. Use
 for the local retrieval check.
 
 ```sh
-received="$PWD/received.json"
+received="$PWD/reviewed-run-01/received.json"
 /tmp/marrow-transfer receive "$received"
 # From the Fibril root, keeping the same received variable
 blood build cli.main -o blood-fibril

@@ -1,7 +1,9 @@
 At the start of every task in this repository, load the Blood skill before
 planning, reviewing or editing. This applies to subagents too. Read the
 `toolchain` version from `workspace.blood` and open
-`~/.blood/toolchains/v<version>/share/skill/SKILL.md`. A skill listing alone
+`~/.blood/toolchains/v<version>/share/skill/SKILL.md`. For a standalone
+installation, verify `blood --version` matches the workspace pin and open
+`share/skill/SKILL.md` under that installation's root. A skill listing alone
 does not load its instructions. Also consult `~/.codex/skills/blood/SKILL.md`
 for upstream changes when available. Prefer the pinned compiler's skill and
 `blood guide` if they differ.
