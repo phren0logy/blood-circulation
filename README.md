@@ -1,4 +1,4 @@
-# blood-circulation
+# Circulation
 
 Circulation helps devices catch up after working offline. Suppose you add
 items to a shopping list on your laptop and your phone. When the devices
@@ -230,7 +230,7 @@ and include the proof in the uncached workflow.
 the last pending index and the decision to use an address hint. It runs
 outside the normal verification workflow.
 
-See the [roadmap](docs/ecosystem.md#blood-circulation-roadmap),
+See the [roadmap](docs/ecosystem.md#circulation-roadmap),
 [reconciliation costs](docs/reconciliation-costs.md) and
 [upgrade checklist](docs/upgrading.md).
 

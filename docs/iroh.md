@@ -452,7 +452,7 @@ models delayed discovery separately.
 To reproduce with the external blood-language-experiments fixture at `b7b5165d94f1f06d4082f36fe88ee29b73c68f28`,
 use a disposable copy of its lab/iroh directory. Remove the old toolchain
 entry from check/package.blood. Build with `cargo build --locked` and
-build this project's `link_lab.main` into that fixture's target/debug/link.
+build this project's `link_lab.main` into that fixture's target/debug/circulation-link.
 In check, rename node_tests.blood to node.blood so the handler can use
 the process helpers. Copy [the comparison](../lab/iroh/circulation_tests.blood.in)
 as circulation.blood and the parts overlay as handler.blood in place of

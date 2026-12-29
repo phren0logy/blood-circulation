@@ -54,7 +54,7 @@ library's compiler requirements from blocking the main workspace.
 
 1. Check the current standard library and first-party packages. Isolate
    third-party types behind one adapter. Own the data format, invariants,
-   replay examples and negative controls in blood-circulation.
+   replay examples and negative controls in Circulation.
 2. Pin revisions and review the content hashes in [package.lock](../package.lock).
    After [package setup](../README.md#package-setup), run `blood pkg fetch --offline --frozen`
    and `BLOOD_OFFLINE=1 blood run workflow.main -- verify`. A lockfile

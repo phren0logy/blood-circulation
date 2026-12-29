@@ -55,3 +55,12 @@ test "parts commands pin the reviewed plan across invocations and require explic
         assert std.sys.Fs.read_text("out")? == "local"
     }
 }
+
+test "help names the link executable in both command lists" {
+    for help in [HELP, PARTS_HELP] {
+        assert help.starts_with("usage: circulation-link parts ")
+        for line in help.split("\n") {
+            if line.starts_with(" ") { assert line.starts_with("       circulation-link ") }
+        }
+    }
+}

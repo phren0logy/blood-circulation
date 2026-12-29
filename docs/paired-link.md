@@ -395,15 +395,17 @@ and run `blood build cli.transfer.main -o "$MARROW"`. In a fresh private
 sender directory, run `"$MARROW" export "$PWD/selected.json"`. Review the file and
 use the paired commands above with a fresh run ID. After both processes
 exit zero, pass the same absolute path to the received file to both
-applications. Check each application’s exit independently. Use
-[Fibril at 35ed9d6](https://github.com/phren0logy/blood-fibril/tree/35ed9d645d054ee3cea1e693b228f80424004544)
-for the local retrieval check.
+applications. Check each application’s exit independently. The original
+[local retrieval check](https://github.com/phren0logy/blood-fibril/tree/35ed9d645d054ee3cea1e693b228f80424004544)
+used Fibril revision `35ed9d6`. The commands below use
+[Fibril revision `273be88`](https://github.com/phren0logy/blood-fibril/tree/273be880c14c22e66cdd7ebe70be1fb9701bd7d3).
+Its receiving workflow runs `./build/fibril` and returns 0 on acceptance or 1 on refusal.
 
 ```sh
 received="$PWD/reviewed-run-01/received.json"
 "${MARROW:?}" receive "$received"
 # From the Fibril root, keeping the same received variable
-blood build cli.main -o blood-fibril
+blood build cli.main --opt 1 -o build/fibril
 blood run workflow.main -- received "$received"
 ```
 

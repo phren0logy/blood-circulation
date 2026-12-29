@@ -1,4 +1,4 @@
-# How blood-circulation tests replication
+# How Circulation tests replication
 
 Blood 0.0.26. The [original tests](../replica_tests.blood), [schedule harness](../schedule_tests.blood), [finite conformance test](../conformance_tests.blood) and [mutation checks](../workflow/mutations.blood) cover append-only replication. The restart drills exercise disposable local files. The [paired lab](paired-link.md) exercises temporary sockets. Production networking and library isolation remain future gates.
 
@@ -67,7 +67,7 @@ Blood checks executed.
 
 These are source reviews at fixed commits. We have not run either external suite. Use the questions they ask and write our own scenarios in Blood.
 
-| Evidence | What we learn | blood-circulation experiment |
+| Evidence | What we learn | Circulation experiment |
 | --- | --- | --- |
 | [Automerge regression for issue 702 and sync helper](https://github.com/automerge/automerge/blob/bc2d09ef52672fc7b1453d249c2995e9345ea381/rust/automerge/src/sync.rs#L1420-L1497) | Both peers could go quiet with different histories. The test edits between receipt and reply, bounds the exchange and compares the final heads. | Plan both directions before delivering either. Append between deliveries. Check contents independently even when both plans are empty. We have no Bloom filters or heads to emulate. |
 | [Automerge triangle](https://github.com/automerge/automerge/blob/bc2d09ef52672fc7b1453d249c2995e9345ea381/rust/automerge/src/sync.rs#L1985-L2035) | The same change can reach a peer through a relay and directly. The test also checks which changes a read-only peer accepts. | Hold A’s direct batch for C. Deliver A → B → C, then replay the direct batch. Its added count must be zero. Later test membership independently of route. |
@@ -143,7 +143,7 @@ The [campaign guide](coag.md) explains coverage and strict token replay.
 The [proof](../workflow/recovery_model_tests.blood) checks every modeled
 transition. The campaign reaches the same states through longer histories
 and compares both files after each operation. Keep real process death in
-the restart drills. See the [design roadmap](ecosystem.md#blood-circulation-roadmap)
+the restart drills. See the [design roadmap](ecosystem.md#circulation-roadmap)
 for follow-up experiments.
 
 ## Restart evidence

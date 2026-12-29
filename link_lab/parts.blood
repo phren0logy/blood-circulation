@@ -2,7 +2,7 @@ namespace link_lab
 
 // The manifest digest is supplied independently on each invocation.
 // Only the operator's accept command can name a release destination.
-priv const PARTS_HELP: str = "usage: link_lab parts plan RUN FROM TO DIGEST < EXPORT\n       link_lab parts send RUN FROM TO DIGEST PLAN_DIGEST INDEX < EXPORT\n       link_lab parts start PLAN_DIGEST NEW_DIR < PLAN\n       link_lab parts missing PLAN_DIGEST DIR\n       link_lab parts put PLAN_DIGEST DIR INDEX < PART\n       link_lab parts accept PLAN_DIGEST DIR OUTPUT\n"
+priv const PARTS_HELP: str = "usage: circulation-link parts plan RUN FROM TO DIGEST < EXPORT\n       circulation-link parts send RUN FROM TO DIGEST PLAN_DIGEST INDEX < EXPORT\n       circulation-link parts start PLAN_DIGEST NEW_DIR < PLAN\n       circulation-link parts missing PLAN_DIGEST DIR\n       circulation-link parts put PLAN_DIGEST DIR INDEX < PART\n       circulation-link parts accept PLAN_DIGEST DIR OUTPUT\n"
 
 priv fn parts_command(args: Vec<str>, cut: str = "") -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
     if args == ["parts","--help"] { std.sys.Stdio.write_out(PARTS_HELP)?; return 0 }

@@ -27,9 +27,12 @@ follow the machine default. Verify the effective version independently.
 When adopting or upgrading a third-party package, follow the
 [dependency checklist](docs/diagnostics.md#before-relying-on-a-package).
 Pin the source, isolate its API and document how to replace it without archiving its source.
-Keep durable formats and regression fixtures under blood-circulation’s control.
+Keep durable formats and regression fixtures under Circulation’s control.
 
-This blood-circulation workspace contains the `circulation` library, demo and verification workflow.
+Use Circulation for the project and lowercase commands such as
+`circulation-demo`. Reserve the `blood-` prefix for repository names and URLs.
+
+This Circulation workspace contains the `circulation` library, demo and verification workflow.
 Run `blood guide` for syntax/laws, `blood guide std` for typed stdlib signatures, and `blood guide list` for all topics.
 Run `blood check` and `blood test --skip-tag desktop` after edits.
 

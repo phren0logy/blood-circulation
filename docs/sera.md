@@ -74,4 +74,4 @@ blood test probe --skip-tag desktop
 To repeat with another codec, keep the fixture values and JSON assertions,
 replace the Sera derives and codec calls in the probe, and update only the
 lab dependencies. Discard the temporary workspace after use. No upstream
-source or format becomes part of blood-circulation’s durable data.
+source or format becomes part of Circulation’s durable data.

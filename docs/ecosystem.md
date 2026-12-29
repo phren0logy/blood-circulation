@@ -1,12 +1,12 @@
-# Blood ecosystem decisions for blood-circulation
+# Blood ecosystem decisions for Circulation
 
 Reviewed 2026-12-28. Start with the [claims ledger](../CLAIMS.md),
 [upgrade checklist](upgrading.md) and [Awesome Blood](https://github.com/hashgraph-online/awesome-blood).
 Catalog entries are leads. Check the source, compiler compatibility, dependency grants
-and standard library again before adopting a package. blood-circulation now uses
+and standard library again before adopting a package. Circulation now uses
 Blood 0.0.26. External results below are attributed to their projects.
 
-## blood-circulation roadmap
+## Circulation roadmap
 
 The [Awesome Blood follow-ups](#other-projects-worth-revisiting) below
 are candidates for experiments. Check native Blood support first. Keep

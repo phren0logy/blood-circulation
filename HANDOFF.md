@@ -1,10 +1,10 @@
-# blood-circulation handoff
+# Circulation handoff
 
 The repository is `phren0logy/blood-circulation`, branch `main`. Use the latest
 official Blood release, including prereleases, from the workspace root. Read [AGENTS.md](AGENTS.md) first. All project
 code and automation use Blood. [package.lock](package.lock) pins Blood’s
 `verify`, Coag and Fibrine as test dependencies. No security exceptions were needed.
-See [the roadmap](docs/ecosystem.md#blood-circulation-roadmap), [Coag campaigns](docs/coag.md)
+See [the roadmap](docs/ecosystem.md#circulation-roadmap), [Coag campaigns](docs/coag.md)
 and [upgrade checklist](docs/upgrading.md). [Blood Oath 0.7.4](docs/ecosystem.md#blood-oath)
 proved and replayed split progress on embedded Blood 0.0.26, BIR 32.
 The earlier left-half formulation remains inconclusive.
@@ -53,8 +53,8 @@ The live receiver ran on Strix. Both endpoints stopped and temporary
 keys were removed. The simulation uses local permission decisions.
 The receiver application remains responsible for any import.
 
-The T3 project and checkout are now `blood-circulation`.
-Keep the Blood package and namespace
+Use Circulation in product names and `blood-circulation` for the repository.
+Build the private link helper as `circulation-link`. Keep the Blood package and namespace
 `circulation`, the `circulation-demo` binary and existing replay suite IDs.
 The root lockfile also covers Hemocyte and SQLite for the lease experiment.
 Keep optional library checkouts disposable and replaceable. Do not archive
@@ -184,7 +184,7 @@ adapter and fixtures in this repository.
 
 The [Coag handler campaign](docs/coag.md) now exercises receiver and sender
 yield points in MemFs. Keep the [process drill](workflow/ownership.blood)
-for owner death and real file locks. Follow the [roadmap](docs/ecosystem.md#blood-circulation-roadmap).
+for owner death and real file locks. Follow the [roadmap](docs/ecosystem.md#circulation-roadmap).
 
 ## Per-writer reconciliation checkpoint
 
