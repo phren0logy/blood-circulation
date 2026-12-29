@@ -1,0 +1,278 @@
+namespace workflow
+
+// One reconciliation attempt between sender 1 and peer 2. It tries the
+// two-turn repair first and falls back to the exact planner on any refusal.
+// Both machines are pure. The pipe workers and the proof drive the same code.
+@derive(Copy, Eq, Hash)
+priv enum Ending { Open, Stored, Conflict }
+
+@derive(Copy)
+priv enum SendPhase { Offered, Repairing, Auditing, Delivering, Ended }
+
+priv struct Sending {
+    log: circulation.Replica
+    index: circulation.WriterIndex
+    fast: Option<reconcile.RepairSender>
+    plan: reconcile.Plan
+    asked: Option<Question> = .None
+    parcels: Vec<Ticket> = []
+    // Most entries in one fallback batch.
+    limit: u64
+    // The offer or fallback id. Later questions and parcels count up from it.
+    first: u64
+    next: u64
+    phase: SendPhase
+    ending: Ending = .Open
+}
+
+// One id for the offer, at most 2n for the audit and n for the parcels.
+priv fn exchange_budget(entries: u64) -> u64 fails { Failed } {
+    if entries > (std.u64.MAX - 1) / 3 { fail Failed { reason: "exchange too large" } }
+    3 * entries + 1
+}
+
+priv fn control(op: str, id: u64) -> str {
+    encode_probe(op, Ticket { sender: 1, peer: 2, serial: id, payload: "" })
+}
+
+// Exact mode skips the offer. A log too large to offer does so by itself.
+priv fn new_sending(log: circulation.Replica, first: u64, exact: bool, limit: u64 = PARCEL_ENTRIES) -> Sending fails { Failed } {
+    if log.writer_id() != 1 || log.entry_count() == 0 || first == 0 || limit == 0 { fail Failed { reason: "nothing to reconcile from sender 1" } }
+    let index = circulation.WriterIndex.new(log)
+    let plan = reconcile.Plan.indexed(index)
+    let fast: Option<reconcile.RepairSender> = if exact { .None } else { reconcile.RepairSender.new(log.clone(), 2, first) }
+    let phase = if fast.is_some() { SendPhase.Offered } else { SendPhase.Auditing }
+    Sending { log: log.clone(), index: move index, fast: move fast, plan: move plan, limit, first, next: first + 1, phase }
+}
+
+priv fn open_turn(mut s: Sending) -> Vec<str> fails { Failed, circulation.Collision } {
+    if s.fast is .Some(fast) { return [fast.offer()] }
+    s.fall_back()?
+}
+
+// The marker ends the two-turn attempt, so the receiver can drop whatever is
+// left of a repair it refused.
+priv fn Sending.fall_back(mut s: Sending) -> Vec<str> fails { Failed, circulation.Collision } {
+    s.fast = .None
+    s.phase = .Auditing
+    let out: Vec<str> = [control("exact", s.first)]
+    for text in s.ask()? { out.push(text.clone()) }
+    out
+}
+
+priv fn Sending.ask(mut s: Sending) -> Vec<str> fails { Failed, circulation.Collision } {
+    if s.plan.current() is .Some(w) {
+        let q = question(s.log, s.index, s.plan, w, s.next)?
+        s.next += 1
+        let text = match q {
+            .Range { summary } => summary.request(),
+            .Exact { ticket } => probe(ticket)?,
+        }
+        s.asked = .Some(move q)
+        return [move text]
+    }
+    // Deliver only after the whole audit, so a conflict found by it refuses
+    // the exchange before the peer changes.
+    s.asked = .None
+    let plan = std.mem.replace(mut s.plan, reconcile.Plan.new(0))
+    let kept = reconcile.Plan.finish(move plan) ?? { fail Failed { reason: "incomplete exchange audit" } }
+    s.parcels = pack(s.log, kept, s.next, s.limit)?
+    s.parcels.reverse()
+    s.phase = .Delivering
+    s.deliver()
+}
+
+priv fn Sending.deliver(mut s: Sending) -> Vec<str> {
+    if s.parcels.is_empty() {
+        s.phase = .Ended
+        s.ending = .Stored
+        return []
+    }
+    [encode_probe("batch", s.parcels[s.parcels.len() - 1])]
+}
+
+// One reply in, the next turn out. An empty turn means the attempt ended.
+// Exact mode accepts only the reply to its own last question.
+priv fn next_turn(mut s: Sending, text: str) -> Vec<str> fails { Failed, circulation.Collision } {
+    match s.phase {
+        .Offered => {
+            let .Some(fast) = s.fast else { fail Failed { reason: "missing repair offer" } }
+            let step = fast.answer(text)
+            match step {
+                .Done => { s.phase = .Ended; s.ending = .Stored; [] },
+                .Fallback => s.fall_back()?,
+                .Send { frames } => { s.phase = .Repairing; frames.clone() },
+            }
+        },
+        .Repairing => {
+            let stored = if s.fast is .Some(fast) { fast.is_stored(text) } else { false }
+            if !stored { return s.fall_back()? }
+            s.phase = .Ended
+            s.ending = .Stored
+            []
+        },
+        .Auditing => {
+            if text == control("conflict", s.next - 1) { return s.conflict() }
+            let .Some(asked) = s.asked else { fail Failed { reason: "answer without a question" } }
+            let found = match asked {
+                .Range { summary } => summary.result(text) ?? { fail Failed { reason: "answer does not match question" } },
+                .Exact { ticket } => present(ticket, text)?,
+            }
+            s.plan.answer(found) ?? { fail Failed { reason: "unexpected exchange answer" } }
+            s.ask()?
+        },
+        .Delivering => {
+            let sent = s.parcels.pop() ?? { fail Failed { reason: "reply without a batch" } }
+            if text == control("conflict", sent.serial) { return s.conflict() }
+            if text != stored_batch(sent) { fail Failed { reason: "reply does not match batch" } }
+            s.deliver()
+        },
+        .Ended => { fail Failed { reason: "reply after the exchange ended" } },
+    }
+}
+
+priv fn Sending.conflict(mut s: Sending) -> Vec<str> {
+    s.phase = .Ended
+    s.ending = .Conflict
+    []
+}
+
+priv fn stored_batch(ticket: Ticket) -> str {
+    let digest = std.enc.hex_32(std.hash.blake3(std.bytes.of_str(ticket.payload)))
+    encode_probe("stored", Ticket { sender: ticket.sender, peer: ticket.peer, serial: ticket.serial, payload: digest })
+}
+
+priv const PARCEL_ENTRIES: u64 = 256
+
+// Halve a batch until its message fits one frame.
+priv fn pack(log: circulation.Replica, kept: [bool], first: u64, limit: u64) -> Vec<Ticket> fails { Failed, circulation.Collision } {
+    let missing = [i for i in 0..kept.len() if !kept[i]]
+    let out: Vec<Ticket> = []
+    let start: u64 = 0
+    while start < missing.len() {
+        let count = std.num.min(limit, missing.len() - start)
+        loop {
+            let body = circulation.Replica.new(1)
+            let mask = Vec.filled(log.entry_count(), false)
+            for i in missing.slice(start, start + count) { mask[i] = true }
+            let _ = body.apply(log.selected(mask) ?? { fail Failed { reason: "exchange log changed" } })?
+            let ticket = Ticket { sender: 1, peer: 2, serial: first + out.len(), payload: body.snapshot() }
+            if encode_probe("batch", ticket).len() <= FRAME_LIMIT {
+                out.push(move ticket)
+                break
+            }
+            if count == 1 { fail Failed { reason: "entry does not fit one frame" } }
+            count /= 2
+        }
+        start += count
+    }
+    out
+}
+
+@derive(Copy)
+priv enum TakePhase { Waiting, Taking, Discarding, Exact }
+
+priv enum Taken {
+    Quiet
+    Reply { text: str }
+    // Reopen the saved replica under its lock and call commit.
+    Commit
+}
+
+priv struct Commit { text: str, save: bool }
+
+priv struct Receiving {
+    // What the last reload held. It only answers questions. Commits always
+    // use the latest saved replica, which may have gained local edits.
+    view: circulation.Replica
+    index: circulation.WriterIndex
+    fast: Option<reconcile.RepairReceiver> = .None
+    batch: Option<Ticket> = .None
+    phase: TakePhase = .Waiting
+}
+
+priv fn new_receiving(view: circulation.Replica) -> Receiving fails { Failed } {
+    if view.writer_id() != 2 { fail Failed { reason: "wrong exchange peer" } }
+    Receiving { view: view.clone(), index: circulation.WriterIndex.new(view) }
+}
+
+priv fn take_request(mut r: Receiving, text: str) -> Taken fails { Failed } {
+    if r.phase is .Exact { return r.exact(text)? }
+    if is_marker(text) {
+        r.fast = .None
+        r.phase = .Exact
+        return .Quiet
+    }
+    match r.phase {
+        .Waiting => {
+            r.fast = reconcile.RepairReceiver.open(text, 1, r.view)
+            if r.fast is .Some(fast) {
+                r.phase = .Taking
+                return .Reply { text: fast.reply() }
+            }
+            r.refuse()
+        },
+        .Taking => {
+            let .Some(fast) = r.fast.take() else { fail Failed { reason: "missing repair" } }
+            let state = fast.take(text)
+            r.fast = .Some(move fast)
+            if state is .Some(complete) { return if complete { .Commit } else { .Quiet } }
+            r.refuse()
+        },
+        // The sender is still writing the repair it planned.
+        .Discarding => .Quiet,
+        .Exact => .Quiet,
+    }
+}
+
+priv fn Receiving.refuse(mut r: Receiving) -> Taken {
+    r.fast = .None
+    r.phase = .Discarding
+    .Reply { text: control("refused", 0) }
+}
+
+priv fn is_marker(text: str) -> bool {
+    let mark = std.json.decode<Probe>(text) ?? { return false }
+    mark.id != 0 && text == control("exact", mark.id)
+}
+
+priv fn Receiving.exact(mut r: Receiving, text: str) -> Taken fails { Failed } {
+    if reconcile.respond(text, 1, r.view, r.index) is .Some(reply) { return .Reply { text: reply.clone() } }
+    let query = std.json.decode<Probe>(text) ?? { fail Failed { reason: "invalid exchange request" } }
+    if query.op != "batch" {
+        let reply = answer_probe(text, r.view) catch {
+            circulation.Collision { .. } => control("conflict", query.id),
+            _ => ?
+        }
+        return .Reply { text: move reply }
+    }
+    let ticket = Ticket { sender: query.from, peer: query.to, serial: query.id, payload: query.body.clone() }
+    if ticket.sender != 1 || ticket.peer != 2 || ticket.serial == 0 || encode_probe("batch", ticket) != text {
+        fail Failed { reason: "invalid exchange batch" }
+    }
+    r.batch = .Some(move ticket)
+    .Commit
+}
+
+// The caller holds the storage lock and passes the latest saved replica. It
+// saves when told to, before it sends the text. A refusal changes nothing.
+priv fn commit_request(mut r: Receiving, mut local: circulation.Replica) -> Commit fails { Failed } {
+    if local.writer_id() != 2 { fail Failed { reason: "wrong exchange peer" } }
+    if r.batch.take() is .Some(ticket) {
+        let delivery = circulation.Replica.restore(ticket.payload) ?? { fail Failed { reason: "invalid exchange batch" } }
+        if delivery.writer_id() != 1 || delivery.entry_count() == 0 || delivery.snapshot() != ticket.payload {
+            fail Failed { reason: "invalid exchange batch" }
+        }
+        let _ = local.receive(delivery) catch {
+            circulation.Collision { .. } => { return Commit { text: control("conflict", ticket.serial), save: false } }
+        }
+        return Commit { text: stored_batch(ticket), save: true }
+    }
+    let ack: Option<str> = if r.fast is .Some(fast) { fast.commit(mut local) } else { .None }
+    if ack is .Some(text) { return Commit { text: text.clone(), save: true } }
+    // Answer the exact questions from this newer replica.
+    r.view = local.clone()
+    r.index = circulation.WriterIndex.new(local)
+    let _ = r.refuse()
+    Commit { text: control("refused", 0), save: false }
+}

@@ -79,20 +79,22 @@ sender before it connected to the other device.
    deliveries after healing. Preserve conflicts and local-only records.
 3. **Slow-link reconciliation.** [Task T013](https://github.com/bloodchat/core/blob/aa8fcf3/specs/004-rooms-directory-files/tasks.md)
    targets a thousand missed events in two round trips. The [experiment](slow-link.md)
-   met that target in memory. Compare batched
-   range queries first against our [per-writer baseline](reconciliation-costs.md).
+   met that target in memory. [Independent workers](slow-link.md#independent-processes)
+   also repaired 5,000 missing entries in two turns. Over the size limit,
+   the exact planner took 10,168 turns in a different history. Compare
+   batched range queries against our [per-writer baseline](reconciliation-costs.md).
    Measure sequential rounds separately from query count, bytes, CPU and
    allocation. Evaluate Merkle prefixes and Bloom hints only if needed.
    Force false positives and require an exact check before declaring
    completion. A high sequence number alone cannot close a gap.
 4. **Resumable transfers.** The [offline lab](chunks.md) now freezes
    a manifest and requests only missing pieces within the existing
-   4 MiB limit. [Iroh loopback](iroh.md#resuming-across-endpoint-restarts) carried
-   two pieces across restarts. Keep larger budgets and public trials separate until
-   a caller needs them.
-5. **Other transports.** [Private I2P](i2p.md) exchanged invented lines via SAM.
-   Measure setup, latency and operating costs. Do not infer anonymity
-   from relay selection. Keep Iroh experimental.
+   4 MiB limit. [Iroh](iroh.md#withdrawal-during-a-live-write) kept a
+   completed tail across sender death on loopback and through a public
+   relay. Separate acceptance still controls release.
+5. **Other transports.** [Public I2P](i2p.md#public-i2p-trial) recovered
+   by replaying a complete stream after a cut. One earlier lookup failed.
+   Keep both transports experimental. Neither result establishes anonymity.
 
 ## Boundaries to keep
 

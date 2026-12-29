@@ -86,8 +86,10 @@ priv struct Trial {
 }
 
 priv fn trial_args(args: Vec<str>) -> Option<Trial> {
-    let publish = args.len() >= 3 && args[1] == "--publish-in-isolated-lab"
     let recovery = args.len() == 4 && args[3] == "--two-hop-recovery"
+    // Public publication is only available with the two-hop drill.
+    let publish = args.len() >= 3 && (args[1] == "--publish-in-isolated-lab" ||
+        (recovery && args[1] == "--publish-on-public-i2p"))
     if args.len() != 1 && !(publish && (args.len() == 3 || recovery)) { return .None }
     let port = std.num.parse_u16(args[0]) ?? { return .None }
     let target = if publish { std.num.parse_u16(args[2]) ?? { return .None } } else { port }
@@ -129,7 +131,7 @@ priv fn sam_stream(trial: Trial, sender: str, receiver: str, exchange: Exchange)
     "open_ms=$open_ms rtt_us=$rtt_us $bulk"
 }
 
-priv fn sam_trial(trial: Trial) -> str needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+priv fn sam_trial(trial: Trial) needs { std.sys.Net, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
     let timer = std.time.Timer.start()
     let hops: u8 = if trial.recovery { 2 } else { 0 }
     let b = sam_open(trial.target)?
@@ -139,23 +141,29 @@ priv fn sam_trial(trial: Trial) -> str needs { std.sys.Net, std.sys.Clock } fail
     defer std.sys.Net.close_quiet(move a)
     let sender = sam_session(a, "circulationA", false, hops)?
     if sender == receiver { fail std.sys.io_of(std.os.EINVAL, "duplicate destination") }
-    if !trial.recovery { return sam_stream(trial, sender, receiver, .Lines)? }
+    if !trial.recovery {
+        let result = sam_stream(trial, sender, receiver, .Lines)?
+        std.sys.Stdio.write_out("$result\n")?
+        return
+    }
     let sessions = timer.elapsed_ms()
+    std.sys.Stdio.write_out("requested_hops=$hops sessions_ms=$sessions\n")?
     // i2pd can return NAME=ME while LeaseSet publication is still pending.
     std.time.sleep(std.time.millis(15000))
     let before = sam_stream(trial, sender, receiver, .Transfer)?
+    std.sys.Stdio.write_out("before $before\n")?
     let cut = sam_stream(trial, sender, receiver, .Interrupt)?
+    std.sys.Stdio.write_out("$cut\n")?
     let after = sam_stream(trial, sender, receiver, .Transfer)?
-    "requested_hops=$hops sessions_ms=$sessions\nbefore $before\n$cut\nafter $after"
+    std.sys.Stdio.write_out("after $after\n")?
 }
 
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         let .Some(trial) = trial_args(std.os.args()) else { return 2 }
-        let result = sam_trial(trial) catch {
+        sam_trial(trial) catch {
             std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("SAM $path ${kind.message()}"); return 1 }
         }
-        std.sys.Stdio.write_out("$result\n") catch { std.sys.IoError { .. } => { return 1 } }
         0
     }
 }

@@ -6,6 +6,5 @@ Package {
         Dep { name: "circulation" }
         Dep { name: "cicatrix.core" }
         Dep { name: "cicatrix.engine", caps: [.Fs] }
-        Dep { name: "cicatrix.obs" }
     ]
 }

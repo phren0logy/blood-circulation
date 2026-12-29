@@ -21,6 +21,8 @@ priv fn pipe_session(role: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails 
         return 0
     }
 
+    if role == "exchange-sender" { return exchange_sender()? }
+    if role == "exchange-receiver" { return exchange_receiver()? }
     if role == "audit" { return audit_sender()? }
     if role == "witness" { witness()?; return 0 }
     let .Some((ticket, generation)) = begin_delivery()? else { return 0 }

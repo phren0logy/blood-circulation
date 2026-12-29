@@ -19,6 +19,16 @@ pub fn main() -> u8 fails { std.sys.IoError, std.Malformed } {
         if bytes.len() == 65 { return 1 }
         let result = link_command(["parts","put",a[1].clone(),a[0].clone(),"${bytes[64]}"],bytes[65..bytes.len()])?
         if result.code != 0 { return 1 }
+        // The optional observer can delay a real receipt after the save.
+        let hold = "${a[0]}.hold"
+        if std.sys.Fs.exists(hold)? {
+            std.sys.write_text("${a[0]}.saved","saved")?
+            for _ in 0..1000 {
+                if !std.sys.Fs.exists(hold)? { break }
+                std.sys.Clock.sleep(std.time.millis(10))
+            }
+            if std.sys.Fs.exists(hold)? { return 1 }
+        }
         std.sys.Stdio.write_out(std.enc.hex_32(std.hash.blake3(bytes)))?
         0
     }

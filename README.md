@@ -160,13 +160,17 @@ data only.
   [trial between two networks](docs/iroh.md#automatic-path-selection), the
   connection started through a relay server and switched to a direct path. Allow
   automatic switching only if the user approves both routes.
-- [Resuming over Iroh](docs/iroh.md#resuming-across-endpoint-restarts) tests two pieces and a restart on loopback.
-- [I2P via SAM](docs/i2p.md#two-hop-recovery) detected four interrupted
-  transfers on a private network. Each fresh stream carried the full 64 KiB
-  from byte zero. This setup offers no anonymity.
-- [Slow-link reconciliation](docs/slow-link.md) repaired 1,000 missing
-  entries in two uninterrupted application turns. [Unix socket tests](docs/slow-link.md#local-stream-check)
-  cover partial frames, adjacent messages and retry on a fresh stream.
+- [Resuming over Iroh](docs/iroh.md#withdrawal-during-a-live-write) survived
+  a sender kill mid-piece on loopback and through a public relay. A delayed
+  receipt for identical bytes could not confirm the new attempt.
+- [Public I2P via SAM](docs/i2p.md#public-i2p-trial) failed its first
+  lookup. With fresh destinations in the reverse direction, it detected
+  EOF at 4,096 bytes and verified a new 64 KiB stream from byte zero.
+  Both routers ran on one host. Anonymity was not tested.
+- [Slow-link reconciliation](docs/slow-link.md) runs two workers with
+  separate stores. When a repair is too large or a concurrent edit makes
+  it stale, the sender checks the history in smaller ranges before sending
+  batches. A restart uses the entries already saved.
 - [Finding a device's address](docs/discovery.md) covers optional checks on
   an address reply. In the [live renewal trial](docs/iroh.md#live-renewal-before-a-delayed-answer),
   an old answer was refused even after permission was granted again.

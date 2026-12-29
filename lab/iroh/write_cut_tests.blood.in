@@ -1,0 +1,137 @@
+namespace iroh_check
+
+// Optional disposable instrumented fixture only. The marker comes from
+// the receiver's QUIC reader. The sender waits before writing the suffix.
+priv fn prefix_seen(dir: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    for _ in 0..600 {
+        if std.sys.Fs.exists("$dir/b.prefix")? && std.sys.Fs.read_text("$dir/b.prefix")? == "4096" {
+            std.sys.Fs.remove("$dir/b.prefix")?
+            return
+        }
+        std.sys.Clock.sleep(std.time.millis(25))
+    }
+    fail std.sys.io_of(std.os.ETIMEDOUT,"receiver prefix")
+}
+
+@timeout(ms: 150000)
+test "Iroh mid-write withdrawal and sender death require fresh approval" {
+    provide { std.sys.Host } {
+        let mode = std.sys.Env.var("CIRC_WRITE_TRIAL") ?? ""
+        assert mode == "direct" || mode == "public-relay"
+        let forced = mode == "public-relay"
+        let route = if forced { "relay" } else { "direct" }
+        let extra: Vec<str> = if forced { ["--relay","https://use1-1.relay.n0.iroh.link/","--relay-only"] } else { [] }
+        let t = std.r#test.TempDir.with_prefix("write-cut")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let l = lab(t.path())?
+        let dir = l.dir.clone()
+        let counter = "$dir/counter"
+        std.sys.Fs.write(counter, Vec.filled(8,0))?
+        let store = "$dir/pieces"
+        let path = "$dir/released"
+        let data = "${std.text.repeat("a",65535)}øtail"
+        let digest = std.enc.hex_32(std.hash.blake3(std.bytes.of_str(data)))
+        let plan = link_command(["parts","plan","write-01","source","target",digest.clone()],data)?
+        assert plan.code == 0
+        let pin = std.enc.hex_32(std.hash.blake3(plan.out.view_of()))
+        assert link_command(["parts","start",pin.clone(),store.clone()],plan.out.view_of())?.code == 0
+        let args: Vec<str> = ["serve","--key","$dir/b.key","--peers","$dir/b.peers","--socket","$dir/b.sock"]
+        for arg in extra { args.push(arg.clone()) }
+        for arg in ["--handler","../target/debug/parts-handler",store.clone(),pin.clone(),l.a.clone(),route.clone()] { args.push(arg.clone()) }
+        let b = launch(args,move .Null)?
+        defer std.sys.IoChild.abort(move b)
+        ready(dir,"b")?
+        if forced { online(dir,"b")? }
+        let addr = if forced { "" } else { card(l,"b")?.addrs[0].clone() }
+        let send = sending(l,addr,"25")
+        let frame = std.bytes.Bytes.new()
+        frame.push_str(pin)
+        frame.push_byte(0)
+        let part = link_command(["parts","send","write-01","source","target",digest.clone(),pin.clone(),"0"],data)?
+        assert part.code == 0 && part.out.len() == 65536
+        frame.push_bytes(part.out.view_of())
+        let ack = std.enc.hex_32(std.hash.blake3(frame.view_of()))
+        {
+            let a = node(l,"a",extra.clone(),false)?
+            defer std.sys.IoChild.abort(move a)
+            if forced { online(dir,"a")? }
+            let tail = std.bytes.Bytes.new()
+            tail.push_str(pin)
+            tail.push_byte(1)
+            tail.push_bytes(std.bytes.of_str(data).view_of()[65536..65541])
+            let _ = expect_reply(cli(send,tail.view_of())?,std.enc.hex_32(std.hash.blake3(tail.view_of())),l,route)?
+            std.sys.write_text("$dir/a.stop","hold")?
+            for n in [1u64,2] {
+                let active = approve_stream(counter,n,true)?
+                assert begin_piece(mut active,n)
+                let child = begin(send,frame.view_of())?
+                {
+                    errdefer std.sys.IoChild.abort(move child)
+                    prefix_seen(dir)?
+                    active = .None
+                    if n == 1 { std.sys.write_text("$dir/a.peers","")? }
+                    else {
+                        std.sys.Process.kill(a.pid().to_u64(),std.sys.SIGKILL)?
+                        assert a.wait_within(3000000000)? == .Some(.Signal { number: 9 })
+                    }
+                }
+                let lost = finish(move child)?
+                std.sys.Stdio.eprintln("attempt $n prefix 4096 status ${lost.code}")
+                assert lost.code == 6 && lost.out.len() == 0
+                assert !finish_piece(mut active,n)
+                if n == 1 {
+                    assert lost.err.contains("approval removed")
+                    assert cli(send,pin)?.code == 3
+                    std.sys.write_text("$dir/a.peers","${l.b}\n")?
+                }
+                assert !std.sys.Fs.exists("$store/0")? && !std.sys.Fs.exists(path)?
+            }
+        }
+        let a = node(l,"a",extra.clone(),false)?
+        defer std.sys.IoChild.abort(move a)
+        if forced { online(dir,"a")? }
+        assert approve_stream(counter,2,true)?.is_none() && approve_stream(counter,3,false)?.is_none()
+        let _ = expect_reply(cli(send,pin)?,"[0]",l,route)?
+        std.sys.Fs.remove("$dir/a.stop")?
+        let active = approve_stream(counter,3,true)?
+        assert begin_piece(mut active,3)
+        std.sys.write_text("$store.hold","hold")?
+        let delayed = begin(send,frame.view_of())?
+        let id: Option<std.sys.FileId> = .None
+        let retry = {
+            errdefer std.sys.IoChild.abort(move delayed)
+            prefix_seen(dir)?
+            for _ in 0..400 {
+                if std.sys.Fs.exists("$store.saved")? { break }
+                std.sys.Clock.sleep(std.time.millis(25))
+            }
+            assert std.sys.Fs.exists("$store.saved")?
+            id = std.sys.Fs.stat("$store/0")?.file_id()
+            assert id.is_some()
+            active = .None
+            active = approve_stream(counter,4,true)?
+            assert begin_piece(mut active,4)
+            std.sys.write_text("$dir/a.stop","hold")?
+            let pending = begin(send,frame.view_of())?
+            errdefer std.sys.IoChild.abort(move pending)
+            prefix_seen(dir)?
+            std.sys.Fs.remove("$store.hold")?
+            move pending
+        }
+        {
+            errdefer std.sys.IoChild.abort(move retry)
+            let _ = expect_reply(finish(move delayed)?,ack,l,route)?
+            assert !finish_piece(mut active,3) && !begin_piece(mut active,4)
+            assert !std.sys.Fs.exists(path)?
+            std.sys.Fs.remove("$dir/a.stop")?
+        }
+        let report = expect_reply(finish(move retry)?,ack,l,route)?
+        assert finish_piece(mut active,4)
+        assert std.sys.Fs.stat("$store/0")?.file_id() == id
+        assert !std.sys.Fs.exists(path)?
+        std.sys.Stdio.eprintln("retry direct ${report.direct_bytes} relay ${report.relay_bytes}")
+        assert if forced { report.direct_bytes == 0 && report.relay_bytes > 0 } else { report.direct_bytes > 0 && report.relay_bytes == 0 }
+        assert link_command(["parts","accept",pin,store,path.clone()],"")?.code == 0
+        assert std.sys.Fs.read_text(path)? == data
+    }
+}

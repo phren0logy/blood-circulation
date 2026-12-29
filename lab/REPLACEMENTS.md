@@ -45,3 +45,11 @@ generation at all three boundaries before proceeding.
 Keep the counter reservation and all chunk checks in Blood. Remove this
 instrumentation with the fixture after testing and require all three stale
 cases to fail before replacing it. No external adapter ships in the repo.
+
+For the mid-write drill the same disposable Iroh endpoint may split a
+65,601-byte request after 4,096 bytes. Pause the sender there under a
+bounded local file barrier. Record only the byte count after the remote
+QUIC reader has read the prefix. Keep the existing approval watcher,
+pairing, TLS, size and EOF checks. No transport decision grants release.
+Remove this instrumentation with the build. Require the replacement
+endpoint to match the interrupted, stale and fresh completion cases.

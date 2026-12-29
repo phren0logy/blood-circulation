@@ -100,6 +100,15 @@ priv fn terminate(mut child: std.sys.IoChild, role: str, stop: str) needs { std.
     }
 }
 
+priv fn check_and_remove_receipt(receipt: str, outbound: str, source: circulation.Replica, target: circulation.Replica) needs { std.sys.Fs } fails { Failed, std.sys.IoError, circulation.InvalidLimit, circulation.Collision } {
+    let confirmed = progress(receipt, target.writer_id())?
+    if confirmed.snapshot() != outbound || !confirmed.batches_for(target, 2)?.is_empty() ||
+        !source.batches_for(confirmed, 2)?.is_empty() {
+        fail Failed { reason: "receipt skips missing entries" }
+    }
+    std.sys.Fs.remove(receipt)?
+}
+
 priv fn scenario(exe: str, stop: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Failed, std.sys.IoError, circulation.InvalidLimit, circulation.Collision } {
     let tmp = std.r#test.TempDir.with_prefix("circulation-restart")?
     defer std.r#test.TempDir.close_quiet(move tmp)
@@ -126,10 +135,14 @@ priv fn scenario(exe: str, stop: str) needs { std.sys.Env, std.sys.Fs, std.sys.P
     let target = reopen(receiver)?
     let committed = target.snapshot() == complete
     let previous = target.snapshot() == old
-    if stop == "race" { std.sys.Stdio.eprintln("  recovered committed batch: $committed") }
-    let valid = if stop == "race" { previous || committed }
-        else if stop == "B" || stop == "timeout" { previous }
-        else { committed }
+    let valid = match stop {
+        "race" => {
+            std.sys.Stdio.eprintln("  recovered committed batch: $committed")
+            previous || committed
+        },
+        "B" | "timeout" => previous,
+        _ => committed,
+    }
     if source.snapshot() != outbound || !valid {
         fail Failed { reason: "unexpected offline state at $stop: ${source.snapshot()} / ${target.snapshot()}" }
     }
@@ -137,12 +150,7 @@ priv fn scenario(exe: str, stop: str) needs { std.sys.Env, std.sys.Fs, std.sys.P
         fail Failed { reason: "wrong receipt presence at $stop" }
     }
     if stop == "S" {
-        let confirmed = progress(receipt, target.writer_id())?
-        if confirmed.snapshot() != outbound || !confirmed.batches_for(target, 2)?.is_empty() ||
-            !source.batches_for(confirmed, 2)?.is_empty() {
-            fail Failed { reason: "receipt skips missing entries" }
-        }
-        std.sys.Fs.remove(receipt)?
+        check_and_remove_receipt(receipt, outbound, source, target)?
         source = reopen(sender)?
         target = reopen(receiver)?
     }
@@ -174,14 +182,11 @@ priv fn scenario(exe: str, stop: str) needs { std.sys.Env, std.sys.Fs, std.sys.P
     }
     if stop == "S" {
         std.sys.write_text(sender, outbound.replace("\"id\":1,", ""))?
-        let refused = try {
-            let _ = reopen(sender)?
-            false
-        } catch {
-            Failed { .. } => true,
+        let _ = reopen(sender) catch {
+            Failed { .. } => { return },
             _ => ?
         }
-        if !refused { fail Failed { reason: "reopened without writer identity" } }
+        fail Failed { reason: "reopened without writer identity" }
     }
 }
 
@@ -189,6 +194,7 @@ priv fn drill() needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio 
     let exe = std.sys.Process.self_path()?
     ownership_drill(exe)?
     pipe_drill(exe)?
+    exchange_drill(exe)?
     rollback_drill(exe)?
     reset_drill(exe)?
     for stop in ["timeout", "B", "race", "C", "W", "R", "S", "gaps", "overlap", "peers"] {

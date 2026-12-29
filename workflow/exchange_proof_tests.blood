@@ -1,0 +1,250 @@
+namespace workflow
+
+// Whole attempts of the machines the pipe workers run. Each attempt starts
+// from saved logs, may lose the link before any message or on either side of
+// a save, and may see the peer import one key the sender lacks. One writer,
+// three ticks, six cases per slot, one entry per fallback batch. Assumes one live pair at a time, honest
+// endpoints with a frozen sender log, saved logs that never lose entries,
+// atomic saves, ordered pipes and distinct full digests.
+priv const EXCHANGE_SLOTS: u64 = 3
+priv const EXCHANGE_HISTORIES: u64 = 216
+// More events than any attempt has. Running out breaks the invariant.
+priv const EXCHANGE_EVENTS: u64 = 40
+
+// Slot cases: absent (0), peer only (1), sender only (2), equal (3), or a
+// conflict where the peer (4) or the sender (5) has the other text. gained
+// marks slots the peer saved since, by delivery or by its own import.
+@derive(Copy, Eq, Hash)
+priv struct Exchange { history: u64, gained: u64, ending: Ending, sound: bool = true }
+
+@derive(Copy, Eq)
+priv struct Attempt {
+    // Skip the offer, as a log too large to offer does.
+    exact: bool
+    // Stop after this many events. The whole budget means no cut.
+    cut: u64
+    // Import before this event. None means never.
+    import: Option<u64>
+}
+
+@derive(Copy)
+priv struct ExchangeModel { ack_first: bool = false }
+
+@derive(Copy)
+priv struct Outcome { next: Exchange, events: u64, repair: bool, exact: bool }
+
+priv fn slot_kind(history: u64, slot: u64) -> u64 {
+    let rest = history
+    for _ in 0..slot { rest /= 6 }
+    rest % 6
+}
+
+priv fn slot_bit(slot: u64) -> u64 {
+    let bit: u64 = 1
+    for _ in 0..slot { bit *= 2 }
+    bit
+}
+
+// Both saved logs, written out from the cases alone.
+priv fn sender_text(history: u64) -> str {
+    let entries: Vec<Record> = []
+    for slot in 0..EXCHANGE_SLOTS {
+        let kind = slot_kind(history, slot)
+        if kind >= 2 { entries.push(Record { writer: 1, tick: slot + 1, document: "doc", text: if kind == 5 { "b" } else { "a" } }) }
+    }
+    let clock = if entries.is_empty() { 0 } else { entries[entries.len() - 1].tick }
+    ledger(1, clock, entries)
+}
+
+priv fn peer_text(history: u64, gained: u64) -> str {
+    let entries: Vec<Record> = []
+    for slot in 0..EXCHANGE_SLOTS {
+        let kind = slot_kind(history, slot)
+        if kind == 1 || kind >= 3 || gained / slot_bit(slot) % 2 == 1 {
+            entries.push(Record { writer: 1, tick: slot + 1, document: "doc", text: if kind == 4 { "b" } else { "a" } })
+        }
+    }
+    let clock = if entries.is_empty() { 0 } else { entries[entries.len() - 1].tick }
+    ledger(2, clock, entries)
+}
+
+// The first absent slot the peer has not imported yet.
+priv fn importable(x: Exchange) -> Option<u64> {
+    for slot in 0..EXCHANGE_SLOTS {
+        if slot_kind(x.history, slot) == 0 && x.gained / slot_bit(slot) % 2 == 0 { return .Some(slot_bit(slot)) }
+    }
+    .None
+}
+
+priv fn sent_slots(history: u64, only_missing: bool) -> u64 {
+    let mask: u64 = 0
+    for slot in 0..EXCHANGE_SLOTS {
+        let kind = slot_kind(history, slot)
+        if kind == 2 || (kind >= 3 && !only_missing) { mask += slot_bit(slot) }
+    }
+    mask
+}
+
+priv fn conflicts(history: u64) -> bool {
+    for slot in 0..EXCHANGE_SLOTS { if slot_kind(history, slot) >= 4 { return true } }
+    false
+}
+
+priv fn attempt(x: Exchange, go: Attempt, ack_first: bool) -> Outcome fails { Failed, circulation.Collision, circulation.InvalidSnapshot } {
+    let s = new_sending(circulation.Replica.restore(sender_text(x.history))?, 1, go.exact, 1)?
+    let disk = peer_text(x.history, x.gained)
+    let r = new_receiving(circulation.Replica.restore(disk)?)?
+    let out = Outcome { next: x, events: 0, repair: false, exact: false }
+    out.next.ending = .Open
+    let imported: u64 = 0
+    let turn = open_turn(mut s)?
+    let cut = false
+    while !turn.is_empty() && !cut {
+        let reply: Option<str> = .None
+        for text in turn {
+            if out.events == go.cut { cut = true; break }
+            if go.import == .Some(out.events) {
+                let .Some(bit) = importable(x) else { fail Failed { reason: "nothing to import" } }
+                imported = bit
+                let gained = saved_gain(x.history, disk)? + bit
+                disk = peer_text(x.history, gained)
+            }
+            out.events += 1
+            if text.starts_with("{\"op\":\"repair\"") { out.repair = true }
+            if text.starts_with("{\"op\":\"exact\"") { out.exact = true }
+            // Same bytes as the pipe.
+            let wire = unframe(frame(text)?)? ?? { fail Failed { reason: "incomplete frame" } }
+            let taken = take_request(mut r, wire)?
+            match taken {
+                .Quiet => {},
+                .Reply { text: answer } => {
+                    if reply.is_some() { fail Failed { reason: "two replies in one turn" } }
+                    reply = .Some(answer.clone())
+                },
+                .Commit => {
+                    let local = circulation.Replica.restore(disk)?
+                    let old = local.snapshot()
+                    let Commit { text: answer, save } = commit_request(mut r, mut local)?
+                    if !save && local.snapshot() != old { fail Failed { reason: "refusal changed the replica" } }
+                    if out.events == go.cut { cut = true; break }
+                    out.events += 1
+                    if save && !ack_first { disk = local.snapshot() }
+                    if reply.is_some() { fail Failed { reason: "two replies in one turn" } }
+                    reply = .Some(answer.clone())
+                },
+            }
+        }
+        if cut || out.events == go.cut { cut = true; break }
+        out.events += 1
+        let .Some(answer) = reply else { fail Failed { reason: "turn without a reply" } }
+        turn = next_turn(mut s, unframe(frame(answer)?)? ?? { fail Failed { reason: "incomplete frame" } })?
+    }
+    // The whole budget must be enough, or a cut was not a chosen one.
+    if cut && go.cut == EXCHANGE_EVENTS { out.next.sound = false }
+    if !cut { out.next.ending = s.ending }
+    out.next.gained = saved_gain(x.history, disk)?
+    // Nothing saved is lost, and nothing appears but sender entries and the import.
+    let fresh = out.next.gained - x.gained
+    let missing = sent_slots(x.history, true)
+    for slot in 0..EXCHANGE_SLOTS {
+        let bit = slot_bit(slot)
+        if x.gained / bit % 2 == 1 && out.next.gained / bit % 2 == 0 { out.next.sound = false }
+        if fresh / bit % 2 == 1 && missing / bit % 2 == 0 && bit != imported { out.next.sound = false }
+    }
+    if go.import.is_some() && imported != 0 && out.next.gained / imported % 2 == 0 { out.next.sound = false }
+    // Without a cut the attempt must finish, and only a conflict may refuse.
+    if !cut && out.next.ending != (if conflicts(x.history) { Ending.Conflict } else { Ending.Stored }) { out.next.sound = false }
+    out
+}
+
+// Which exact ledger this saved text is. Anything else breaks the model.
+priv fn saved_gain(history: u64, text: str) -> u64 fails { Failed } {
+    for gained in 0..8 {
+        let extra = true
+        for slot in 0..EXCHANGE_SLOTS {
+            let kind = slot_kind(history, slot)
+            if gained / slot_bit(slot) % 2 == 1 && (kind == 1 || kind >= 3) { extra = false }
+        }
+        if extra && text == peer_text(history, gained) { return gained }
+    }
+    fail Failed { reason: "peer saved an unexpected ledger" }
+}
+
+// Events in an uncut attempt, so every cut position below it is real.
+priv fn attempt_length(x: Exchange, exact: bool, import: Option<u64>) -> u64 {
+    let run = attempt(x, Attempt { exact, cut: EXCHANGE_EVENTS, import }, false) ?? { return EXCHANGE_EVENTS }
+    run.events
+}
+
+impl verify.Model<Exchange, Attempt> for ExchangeModel {
+    fn init(_m: ExchangeModel, mut out: Vec<Exchange>) {
+        for history in 0..EXCHANGE_HISTORIES {
+            // An empty sender log has nothing to reconcile.
+            if sent_slots(history, false) != 0 { out.push(Exchange { history, gained: 0, ending: .Open }) }
+        }
+    }
+    fn actions(_m: ExchangeModel, x: Exchange, mut out: Vec<Attempt>) {
+        for exact in [false, true] {
+            let plain = attempt_length(x, exact, .None)
+            for cut in 0..plain { out.push(Attempt { exact, cut, import: .None }) }
+            out.push(Attempt { exact, cut: EXCHANGE_EVENTS, import: .None })
+            if importable(x).is_none() { continue }
+            for at in 0..plain {
+                // An import numbered on a save or a reply changes nothing.
+                let length = attempt_length(x, exact, .Some(at))
+                for cut in at + 1..length { out.push(Attempt { exact, cut, import: .Some(at) }) }
+                out.push(Attempt { exact, cut: EXCHANGE_EVENTS, import: .Some(at) })
+            }
+        }
+    }
+    fn step(m: ExchangeModel, x: Exchange, go: Attempt) -> Option<Exchange> {
+        let run = attempt(x, go, m.ack_first) ?? {
+            return .Some(Exchange { history: x.history, gained: x.gained, ending: .Open, sound: false })
+        }
+        .Some(run.next)
+    }
+    fn check(_m: ExchangeModel, x: Exchange, mut broken: Vec<verify.FailureId>) {
+        let missing = sent_slots(x.history, true)
+        let whole = true
+        let touched = false
+        for slot in 0..EXCHANGE_SLOTS {
+            if missing / slot_bit(slot) % 2 == 0 { continue }
+            if x.gained / slot_bit(slot) % 2 == 1 { touched = true } else { whole = false }
+        }
+        let conflict = conflicts(x.history)
+        let ok = x.sound && (x.ending != .Stored || (whole && !conflict)) && !(conflict && touched)
+        if !ok { broken.push(verify.FailureId.invariant("exchange", .Custom("saved union, or only whole sender entries and no conflict"))) }
+    }
+}
+
+test "cuts restarts and fallback end in the saved union or an untouched conflict" {
+    let result = verify.spec<ExchangeModel, Exchange, Attempt>(ExchangeModel {}).try_explore(verify.ExploreOptions {})
+    result.verdict.assert_proved()
+    assert result.space.is_exhausted()
+    // By hand. Take a history with a absent and m missing slots. Imports land
+    // in slot order, so there are a + 1 of them. Fallback batches land in log
+    // order, so there are m + 1 delivered prefixes. Without a conflict that is
+    // (m + 1)(a + 1) open states and a + 1 stored ones. Over the 56 histories
+    // these sum to 256. The 152 with a conflict have a + 1 open and a + 1
+    // refused states, 424 in all.
+    assert result.space.states_len() == 256 + 424
+    // Depends on the length of each attempt. Review any change.
+    assert result.space.generated_edges() == 22182
+}
+
+test "an exchange that acknowledges before saving is caught" {
+    let result = verify.spec<ExchangeModel, Exchange, Attempt>(ExchangeModel { ack_first: true }).try_explore(verify.ExploreOptions {})
+    verify.breaks("exchange ack before save", result.verdict, verify.BreakOptions {}).assert_caught()
+}
+
+test "an import after the answer refuses the repair and the planner finishes" {
+    // Tick 1 is missing at the peer, tick 2 at the sender, tick 3 is equal.
+    let x = Exchange { history: 2 + 3 * 36, gained: 0, ending: .Open }
+    let plain = attempt(x, Attempt { exact: false, cut: EXCHANGE_EVENTS, import: .None }, false)?
+    assert plain.repair && !plain.exact
+    assert plain.next.gained == 1 && plain.next.ending == .Stored
+    let stale = attempt(x, Attempt { exact: false, cut: EXCHANGE_EVENTS, import: .Some(2) }, false)?
+    assert stale.repair && stale.exact
+    assert stale.next.gained == 3 && stale.next.ending == .Stored
+    assert stale.events < EXCHANGE_EVENTS
+}

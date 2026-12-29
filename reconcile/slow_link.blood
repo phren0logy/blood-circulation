@@ -202,15 +202,6 @@ priv fn freeze_sender(move log: circulation.Replica, to: u64, id: u64, shape: Sh
     SlowSender { log: move log, keys: move keys, offer: move offer, ranges: move ranges, shape }
 }
 
-// Reopen after a restart. The log must still produce the saved offer.
-priv fn resume_sender(move log: circulation.Replica, request: str, shape: Shape) -> SlowSender fails { Refused } {
-    if request.len() > FRAME_BYTES { fail Refused {} }
-    let offer = std.json.decode<Offer>(request) ?? { fail Refused {} }
-    let sender = freeze_sender(move log, offer.to, offer.id, shape)?
-    if std.json.encode(sender.offer) != request { fail Refused {} }
-    sender
-}
-
 // All frames of the second turn, header first. The sender does not wait
 // between them. None means the peer already verified the whole digest.
 priv fn plan_repair(s: SlowSender, data: str) -> Option<Vec<str>> fails { Refused } {
@@ -367,43 +358,4 @@ priv fn attests(offer: Offer, skip: [Ticks], ticks: u64, local: circulation.Repl
     let span = copy.span(0, copy.entry_count()) ?? { return false }
     let outside = delivery.batches_for(copy, 1) ?? { fail Refused {} }
     span == offer.whole && outside.is_empty()
-}
-
-@derive(Copy, Eq)
-priv enum SlowEnd { Done, Fallback }
-
-priv struct SlowCost {
-    end: SlowEnd = .Fallback
-    rounds: u64 = 0
-    // Bytes of each frame in order, without its four-byte length.
-    sizes: Vec<u64> = []
-    // The part of the repair that is entries, not reconciliation.
-    entries: u64 = 0
-}
-
-// Run the turns one after the other. A refusal means the caller must use the
-// existing exact planner. It is never evidence about any entry.
-priv fn slow_exchange(sender: SlowSender, mut local: circulation.Replica) -> SlowCost {
-    let cost = SlowCost {}
-    let request = std.json.encode(sender.offer)
-    cost.rounds += 1
-    cost.sizes.push(request.len())
-    let opened = open_offer(request, sender.log.writer_id(), local, sender.shape) ?? { return cost }
-    cost.sizes.push(opened.reply.len())
-    let next = plan_repair(sender, opened.reply) ?? { return cost }
-    let .Some(frames) = next else {
-        cost.end = .Done
-        return cost
-    }
-    cost.rounds += 1
-    for n in 0..frames.len() {
-        cost.sizes.push(frames[n].len())
-        if n > 0 { cost.entries += frames[n].len() }
-    }
-    let arrival = Arrival {}
-    for data in frames { take_frame(mut arrival, opened, data) ?? { return cost } }
-    let ack = commit_repair(opened, arrival, mut local) ?? { return cost }
-    cost.sizes.push(ack.len())
-    if is_stored(sender, ack) { cost.end = .Done }
-    cost
 }

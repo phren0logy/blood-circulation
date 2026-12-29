@@ -7,25 +7,32 @@ priv const PARTS_HELP: str = "usage: circulation-link parts plan RUN FROM TO DIG
 priv fn parts_command(args: Vec<str>, cut: str = "") -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
     if args == ["parts","--help"] { std.sys.Stdio.write_out(PARTS_HELP)?; return 0 }
     if args.len() < 4 { return 2 }
-    let op = args[1]
-    if op == "plan" || op == "send" {
-        if args.len() != (if op == "plan" { 6 } else { 8 }) { return 2 }
-        let decision = Decision { run: args[2].clone(), sender: args[3].clone(), receiver: args[4].clone(), digest: args[5].clone() }
-        let data = read_export(OFFLINE_LIMIT)? ?? { return REFUSED }
-        let plan = freeze_chunks(decision,data) ?? { return REFUSED }
-        let encoded = manifest_bytes(plan) ?? { return REFUSED }
-        if op == "plan" {
-            return if std.sys.Stdio.write_out_or_broken_pipe(encoded.view_of())? { 0 } else { 1 }
-        }
-        if chunk_hash(encoded.view_of()) != args[6] { return REFUSED }
-        let index = std.num.parse_u64(args[7]) ?? { return 2 }
-        if index >= plan.hashes.len() { return REFUSED }
-        let start = index * CHUNK_BYTES
-        let bytes = std.bytes.of_str(data)
-        return if std.sys.Stdio.write_out_or_broken_pipe(bytes[start..std.num.min(start+CHUNK_BYTES,plan.length)])? { 0 } else { 1 }
+    match (args[1], args.len()) {
+        ("plan", 6) | ("send", 8) => export_parts(args)?,
+        ("start", 4) | ("missing", 4) | ("put", 5) | ("accept", 5) => receive_parts(args, cut)?,
+        _ => 2
     }
-    if op != "start" && op != "missing" && op != "put" && op != "accept" { return 2 }
-    if args.len() != (if op == "put" || op == "accept" { 5 } else { 4 }) { return 2 }
+}
+
+priv fn export_parts(args: Vec<str>) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let decision = Decision { run: args[2].clone(), sender: args[3].clone(), receiver: args[4].clone(), digest: args[5].clone() }
+    let data = read_export(OFFLINE_LIMIT)? ?? { return REFUSED }
+    let plan = freeze_chunks(decision, data) ?? { return REFUSED }
+    let encoded = manifest_bytes(plan) ?? { return REFUSED }
+    if args[1] == "plan" {
+        return if std.sys.Stdio.write_out_or_broken_pipe(encoded.view_of())? { 0 } else { 1 }
+    }
+    if chunk_hash(encoded.view_of()) != args[6] { return REFUSED }
+    let index = std.num.parse_u64(args[7]) ?? { return 2 }
+    if index >= plan.hashes.len() { return REFUSED }
+    let start = index * CHUNK_BYTES
+    let end = std.num.min(start + CHUNK_BYTES, plan.length)
+    let bytes = std.bytes.of_str(data)
+    if std.sys.Stdio.write_out_or_broken_pipe(bytes[start..end])? { 0 } else { 1 }
+}
+
+priv fn receive_parts(args: Vec<str>, cut: str) -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    let op = args[1]
     let store = args[3]
     if store.is_empty() || args[2].len() != 64 || !std.enc.is_lower_hex(args[2]) { return 2 }
     // At most 64 hashes, three 48-byte labels and fixed JSON framing.

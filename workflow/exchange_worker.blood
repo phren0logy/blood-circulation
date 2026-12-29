@@ -1,0 +1,94 @@
+namespace workflow
+
+priv const CONFLICT: u8 = 8
+
+// Several frames can arrive in one read, and one frame in many. Split only
+// at the length words. The bound is one frame plus one read.
+priv struct Inbox { bytes: std.bytes.Bytes }
+
+priv fn new_inbox() -> Inbox { Inbox { bytes: std.bytes.Bytes.new() } }
+
+priv fn next_wire(mut b: Inbox) -> Option<Vec<u8>> fails { Failed } {
+    let end = framing.wire_size(b.bytes.view_of()) catch { framing.Invalid { reason } => { fail Failed { reason } } }
+    let .Some(size) = end else { return .None }
+    if b.bytes.len() < size { return .None }
+    let wire = std.bytes.Bytes.new()
+    wire.push_bytes(b.bytes.view_of()[0..size])
+    let rest = std.bytes.Bytes.new()
+    rest.push_bytes(b.bytes.view_of()[size..b.bytes.len()])
+    b.bytes = move rest
+    .Some(std.bytes.Bytes.into_vec(move wire))
+}
+
+// None is a clean end between frames.
+priv fn next_input(mut b: Inbox) -> Option<str> needs { std.sys.Stdio } fails { Failed, std.sys.IoError } {
+    loop {
+        if next_wire(mut b)? is .Some(wire) { return unframe(wire)? }
+        if std.sys.Stdio.read_in(mut b.bytes)? == 0 {
+            if b.bytes.len() != 0 { fail Failed { reason: "partial exchange frame" } }
+            return .None
+        }
+    }
+}
+
+// Freeze the log and reserve fresh ids together. An interrupted attempt
+// burns its ids, so no reply to it can match a later question.
+priv fn begin_exchange() -> (circulation.Replica, u64) needs { std.sys.Fs } fails { Failed, std.sys.IoError } {
+    let owner = storage.acquire("state")?
+    defer owner.release()
+    let log = reopen("sender")?
+    let first = reserve_queries(exchange_budget(log.entry_count())?)?
+    (move log, first)
+}
+
+priv fn exchange_sender() -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Failed, std.sys.IoError, circulation.Collision } {
+    let (log, first) = begin_exchange()?
+    if log.entry_count() == 0 { return 0 }
+    let s = new_sending(log, first, false)?
+    let input = new_inbox()
+    let turn = open_turn(mut s)?
+    while !turn.is_empty() {
+        for text in turn { std.sys.Stdio.write_out(frame(text)?)? }
+        let reply = next_input(mut input) catch {
+            Failed { .. } => { return DISCONNECTED },
+            _ => ?
+        }
+        let .Some(text) = reply else { return DISCONNECTED }
+        turn = next_turn(mut s, text) catch {
+            Failed { .. } => { return INVALID_EVIDENCE },
+            _ => ?
+        }
+    }
+    if s.ending == .Conflict { CONFLICT } else { 0 }
+}
+
+// The lock covers one reopen, merge and save. It is never held while waiting
+// for the link, so local edits can land between any two turns.
+priv fn exchange_receiver() -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Failed, std.sys.IoError } {
+    let r = new_receiving(witness_view()?)?
+    let input = new_inbox()
+    loop {
+        let request = next_input(mut input) catch {
+            Failed { .. } => { return DISCONNECTED },
+            _ => ?
+        }
+        let .Some(text) = request else { return 0 }
+        match take_request(mut r, text)? {
+            .Quiet => {},
+            .Reply { text: reply } => { std.sys.Stdio.write_out(frame(reply)?)? },
+            .Commit => {
+                let reply = commit_exchange(mut r)?
+                std.sys.Stdio.write_out(frame(reply)?)?
+            },
+        }
+    }
+}
+
+priv fn commit_exchange(mut r: Receiving) -> str needs { std.sys.Fs } fails { Failed, std.sys.IoError } {
+    let owner = storage.acquire("state")?
+    defer owner.release()
+    let local = reopen("receiver")?
+    let Commit { text, save } = commit_request(mut r, mut local)?
+    if save { storage.save_snapshot("receiver", local)? }
+    text
+}

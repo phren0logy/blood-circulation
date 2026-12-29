@@ -1,5 +1,10 @@
 # I2P stream feasibility
 
+**Observed on public I2P.** One of two attempts completed the two-hop
+drill. The first failed during destination lookup. The reverse run checked
+64 KiB before and after the cut at 16.20 and 12.95 KiB/s respectively.
+See the [public trial](#public-i2p-trial) for timing and limits.
+
 **Observed on an isolated network.** Two i2pd routers using two-hop
 destination tunnels exchanged 64 KiB of invented data, detected a stream
 cut after 4 KiB and repeated the full transfer over a new stream.
@@ -212,3 +217,85 @@ One process controls both endpoints and checks one frame per stream.
 This drill says nothing about bytes beyond a full frame, router crashes,
 resuming from an offset, application delivery, authorization, reviewed
 exports, persistence or anonymity.
+
+## Public I2P trial
+
+This is a manual, opt-in network experiment. It contacts public reseed
+servers and routers and publishes a transient receiver LeaseSet. Use only
+with explicit approval for that exposure. The [probe](../link_lab/i2p.blood)
+accepts no application data. It requires two distinct loopback SAM ports
+and `--two-hop-recovery` for public use. It cannot check which network a
+router uses. Never point it at a personal router.
+
+### Observed on 2026-12-29
+
+Base `2bdb1d4e06047b9d38c68b78c9e8ea862d82eda6` plus the public option
+and stage reporting, Blood 0.0.26 (`9278c48e`, dev build), i2pd 3.0.0,
+one Linux host. Two fresh routers started at 21:05:13 UTC. Their SAM
+bridges started about 2 and 3 seconds later. Only loopback TCP and UDP
+listeners were observed. Both logged two-hop inbound and outbound settings
+for each trial. Timings use the [private drill's definitions](#two-hop-recovery).
+Session setup includes tunnel preparation and local SAM work. It excludes
+router startup and the separate 15-second publication wait.
+
+1. **28613 → 28615**, about 16 seconds after router launch. Sessions took
+   42.019 s. Connect returned `CANT_REACH_PEER` and the client exited 1
+   after 66.492 s. The sender logged a destination miss on seven floodfills.
+   No application bytes were sent. The cause of the miss is inconclusive.
+2. **28615 → 28613**, about 87 seconds after launch. The same routers
+   used fresh transient destinations. Sessions took 30.015 s. The client
+   exited 0 after 64.722 s. On the middle stream the receiver verified
+   the first 4,096 bytes and EOF. It then checked a full new copy from
+   byte zero on the third stream.
+
+| Checked stream | Open (ms) | Line RTT (ms) | 65,536 bytes through reply (ms) | KiB/s |
+| --- | ---: | ---: | ---: | ---: |
+| Before cut | 6,049 | 1,287.105 | 3,949.508 | 16.20 |
+| After cut | 393 | 1,203.078 | 4,943.531 | 12.95 |
+
+Rates divide 64 KiB by checked transfer time. Both direction and router
+warm-up changed between attempts. This single success does not establish
+typical performance, path diversity, anonymity or recovery after a router
+restart. Both processes exited cleanly after about 161 seconds. The SAM
+sockets and disposable files were removed.
+
+### Reproduction
+
+Use the same signature-checked Arch packages as in the private two-hop
+trial. Set `PREFIX` to the absolute path of their extracted `usr` directory.
+Use two fresh private directories on tmpfs, one per router. In each, run
+the following with `PORT` set to 28613 or 28615. Reserve the preceding UDP
+port for each SAM bridge too. Keep logs private and disable core dumps.
+
+```sh
+umask 077
+ulimit -c 0
+timeout -k 8 300 env -i HOME="$PWD" PATH=/usr/bin LD_LIBRARY_PATH="$PREFIX/lib" \
+  "$PREFIX/bin/i2pd" --datadir="$PWD" --certsdir="$PREFIX/share/i2pd/certificates" \
+  --netid=2 --reseed.verify=1 --notransit --share=0 --limits.transittunnels=0 \
+  --ntcp2.enabled=1 --ntcp2.published=0 --ssu2.enabled=0 --upnp.enabled=0 \
+  --sam.address=127.0.0.1 --sam.enabled=1 --sam.singlethread=0 --sam.port="$PORT" \
+  --http.enabled=0 --httpproxy.enabled=0 --socksproxy.enabled=0 \
+  --addressbook.enabled=0 --loglevel=info >router.log 2>&1
+```
+
+Check both process IDs with `ss -lntup`. Stop if either has a listener
+outside loopback or if the bridges do not belong to these processes.
+From the workspace, with `CLIENT` in a private temporary directory, run
+once while both routers have enough time left.
+
+```sh
+ulimit -c 0
+blood build --dev link_lab.i2p.main -o "$CLIENT"
+timeout -k 2 230 "$CLIENT" 28613 --publish-on-public-i2p 28615 --two-hop-recovery
+```
+
+For the second attempt above, we confirmed that the first failed before
+any payload, swapped the ports and used a 180-second client limit within
+the original router deadlines. Do not retry an unknown outcome.
+
+The client reports completed stages as it goes. Require exit 0 and the
+final checked transfer for a successful drill. Stop both routers, verify
+their exit and remove both directories including keys, logs and router
+records, the extracted packages and the client. Deleting local files
+cannot retract previously published network information.

@@ -518,3 +518,77 @@ report the failed boundary. The overlay uses a copy of the counter helper’s
 Blood source with only its namespace changed to `iroh_check`. It requires
 `CIRC_PUBLIC_PARTS=approved` in addition to operator authorization for
 public discovery and relay use. Remove fixture builds and keys afterward.
+
+## Withdrawal during a live write
+
+**Observed** on Linux with Blood 0.0.26 (`9278c48e`), Circulation base
+`2bdb1d4`, and the locked 1.7.0 endpoint from the
+[resumable fixture](#resuming-across-endpoint-restarts).
+The [Blood driver](../lab/iroh/write_cut_tests.blood.in) passed on direct
+loopback and through the public US East relay with direct transport
+disabled. Separate processes on one host used fresh paired keys for each
+run. The relay address was fixed. These runs did not exercise public
+discovery or two independent networks.
+
+The sender first delivered the five-byte tail of an invented 65,541-byte
+export. The test controlled the other piece at a specific boundary.
+Its request contained a 64-byte plan digest, one index byte and 65,536
+data bytes. The receiver had to read the first 4,096 request bytes from
+QUIC before the driver took any action. The sender was paused before
+submitting the rest.
+
+1. The driver withdrew the pairing. The running endpoint reported
+   approval removed, with an uncertain result (6) and no receipt.
+   A subsequent request was refused locally (3). Piece zero was absent.
+2. After explicit reapproval, the driver killed the sending endpoint
+   with SIGKILL at the same boundary. The client again returned 6.
+   The restarted endpoint kept its key. The Blood caller reopened its
+   counter, refused reuse of 2 and refused 3 without fresh permission.
+   The receiver reported exactly piece zero missing.
+3. A newly approved request completed the checkpoint. The receiver
+   held its real reply **after saving**. The driver withdrew attempt 3
+   and approved attempt 4 with identical bytes.
+4. Once the receiver saw attempt 4’s prefix, the driver let the delayed
+   reply through. Its digest matched. The [sender gate](../link_lab/piece_sender.blood)
+   rejected its old attempt number and kept the new write busy.
+   Only attempt 4's own reply confirmed it. Piece zero kept its file
+   identity and the output remained absent until a separate local
+   `parts accept` produced the exact original bytes.
+
+The final retry reported 90,301 direct bytes on loopback and 87,818
+relay bytes on the public route, including overhead. Both had zero
+bytes on the other path. A disposable direct-run mutation that accepted
+attempt 3 failed the stale-completion assertion. The previous direct
+and private relay restart test remains separate.
+
+**Limits.** The observer forces a pause between two writes. These
+results say nothing about recalling submitted bytes, interrupting one
+blocked system call, or a receiver losing power. Attempt numbers and
+approval are kept by the Blood caller. The endpoint itself cannot infer
+which equally valid receipt belongs to that caller's current decision.
+
+### Repeat the live write trial
+
+Use the disposable checkout and build steps above. No keys, binaries
+or third-party source are retained. Before building the locked adapter,
+apply the [test-only instrumentation contract](../lab/REPLACEMENTS.md).
+For a request of exactly 65,601 bytes the reader takes 4,096 bytes,
+writes `4096` into `b.prefix` beside the peer list and reads the remainder
+with the original length and EOF checks. The sender checks for `a.stop`
+beside its peer list. When present it writes the prefix, waits in 10 ms
+intervals for removal under the existing request timeout and pairing
+watcher, then writes the suffix. The Blood handler waits up to ten
+seconds on the separate receipt barrier. The only additional relay
+URL allowed is `https://use1-1.relay.n0.iroh.link/`.
+
+Copy the write-cut overlay as `cut_tests.blood` in the fixture's check
+package. Copy the counter helper and the definitions preceding the
+private process drill in `piece_sender.blood`, changing only their
+namespace to `iroh_check`. Run the direct check first. The second
+command contacts the public relay and requires permission to disclose
+temporary endpoint IDs, addresses, timing and transfer sizes.
+
+```sh
+CIRC_WRITE_TRIAL=direct BLOOD_NO_VERDICT_CACHE=1 blood test --engine native -k 'Iroh mid-write' --show-output
+CIRC_WRITE_TRIAL=public-relay BLOOD_NO_VERDICT_CACHE=1 blood test --engine native -k 'Iroh mid-write' --show-output
+```

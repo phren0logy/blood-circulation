@@ -107,6 +107,12 @@ byte equality and report any unavailable or differing copies.
 
 ## Pre-release design review
 
+At milestones and before release, run `bandage --fail-on never` and
+`bandage complexity --fail-on never` on the project and each lab workspace.
+Use a source-only copy that excludes private inputs and downloaded code.
+Treat findings as advice. Check callers, proofs and transitive capability
+requirements before deleting anything. Reverify and rescan after cleanup.
+
 First establish behavior with real callers, failure cases and integration
 checks. Then simplify using current Blood guidance, existing types and
 packages, and clear ownership. Reverify behavior before optimizing. Measure

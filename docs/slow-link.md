@@ -4,8 +4,10 @@ A thousand missed events can be found, delivered and verified in **two
 application round trips** in the tested in-memory histories. The shipped
 planner needs 2,003 to 5,999 sequential
 questions to find the same gaps, before delivering anything. This is an
-[experiment](../reconcile/slow_link.blood) with private functions. No
-worker, wire format or public API uses it.
+[experiment](../reconcile/slow_link.blood). Two disposable workflow
+processes exchange it over [real pipes](#independent-processes) and switch
+to the exact planner by themselves when it refuses. The `circulation`
+library does not expose it.
 
 ## Exchange
 
@@ -20,7 +22,8 @@ worker, wire format or public API uses it.
 
 Hints only choose what to send. A false match, a content conflict or a
 peer edit that disturbs the check ends in a refusal with the peer
-unchanged. The caller must then fall back to the [exact planner](../reconcile/plan.blood).
+unchanged. The [workers](../workflow/exchange.blood) then fall back to the
+[exact planner](../reconcile/plan.blood) in the same session.
 A high tick never closes a gap.
 
 ## Frames and limits
@@ -52,8 +55,45 @@ again. A retry adds turns. The two-turn figure is for an uninterrupted run.
 
 The peer must save its replica before it sends the acknowledgement. If the
 acknowledgement is lost, the reopened peer already holds the union and a
-replay changes nothing. The [caller](../reconcile/slow_link_restart_tests.blood)
-that does this with files exists only in the tests.
+replay changes nothing. The [simulated caller](../reconcile/slow_link_restart_tests.blood)
+works this way. The process workers save less, as described next.
+
+## Independent processes
+
+`exchange-sender` and `exchange-receiver` are separate
+[worker processes](../workflow/exchange_worker.blood) with their own
+directories. They share only a pair of pipes and the frame codec.
+
+- The sender loads its log and reserves fresh ids in one locked step.
+  A restart begins again with a new offer, so no offer is saved.
+- The receiver answers from one view of its log. Each commit takes the lock,
+  reopens the latest replica, merges, saves and unlocks before replying.
+  The lock is never held while waiting for the link.
+- On any refusal, or when the log cannot be offered in one frame, the sender
+  sends an `exact` marker and runs the planner. It finishes the whole audit
+  before delivering, so a conflict found there leaves the peer unchanged.
+- The planner's missing entries travel in batches of up to 256 entries and
+  one frame. Each is saved and acknowledged before the next. A restart
+  keeps them, and the smaller gap may then fit a two-turn repair.
+- A conflict ends the session with exit code 8. A broken link gives 3 and a
+  planner reply that does not match its question gives 5.
+
+The [drill](../workflow/exchange_drill.blood) relays the real bytes between
+the processes, compares both files with an independently written ledger
+after every attempt and runs inside `verify`:
+
+| History | Observed result |
+|---|---|
+| 20,000 entries, every fourth missing, 10 peer edits | 2 turns, 9 frames, 340,812 bytes |
+| Same, 12 cuts at offer, answer, header, first and last piece and acknowledgement | Old file, or the union once saved. A restart takes 2 turns, or 1 after the save |
+| 6,000 entries of about 1,000 bytes, last 5,000 missing, over the 4 MiB limit | Planner finished in 10,168 turns, 154 batches and 19,135,174 bytes |
+| Same, two separate cuts at the reply to the 41st batch | 1,312 entries kept. The rest took one two-turn repair |
+| 400 entries, peer imports a key the sender lacks after its answer | Repair refused, planner finished in the same session |
+| 400 entries, one with different text | Conflict, no batch sent, peer file unchanged |
+
+Each cut kills one process with SIGKILL. A torn frame loses its last byte
+and its writer. A lost frame never arrives and its reader is killed. The
+other process sees its pipes close and exits. Bytes include frame lengths.
 
 ## Observed costs
 
@@ -118,6 +158,21 @@ their place on sparse ticks with few gaps. 128 is a compromise.
   1,126 states and 4,284 edges. Saved and acknowledged mean the union.
   Refused means the exact replica from before. Only a conflict refuses an
   undamaged stream. A control that acknowledges before saving is caught.
+- **Fallback and restart proved within bounds.** A
+  [third proof](../workflow/exchange_proof_tests.blood) drives the same state
+  machines as the processes, with one entry per batch. It covers 208 sender
+  histories of one writer with three ticks and six cases per entry. An
+  attempt may start with the offer or the planner, lose the link before any
+  message or on either side of a save, and see the peer import one key the
+  sender lacks. It exhausts 680 states and 22,182 edges. The state count was
+  also derived by hand. Every uncut attempt without a conflict ends with the
+  saved union. A conflict never delivers anything. A cut keeps earlier
+  deliveries and adds only whole sender entries. A control that acknowledges
+  before saving is caught.
+- **Worker mutations.** In a disposable copy, treating a refused repair as
+  stored, reporting a conflict as absent and dropping the last batch each
+  failed the proof. A worker that skipped the save and one that committed
+  onto its old view each failed the drill.
 - **Tested.** The [tests](../reconcile/slow_link_tests.blood) compare the
   thousand-event cases with a direct merge. They also cover forced false
   hints, stale or misrouted messages, dropped and unoffered entries,
@@ -137,8 +192,9 @@ their place on sparse ticks with few gaps. 128 is a compromise.
 
 Assumptions are a frozen honest sender, reliable ordered turns and no
 collision in the full BLAKE3 digest. The delivery proof also assumes atomic
-saves and a caller that ends the turn at the first refusal. The proofs cover
-neither the thousand-event size nor real I/O.
+saves and a caller that ends the turn at the first refusal. The fallback
+proof assumes one live pair of processes at a time and saved logs that never
+lose entries. The proofs cover neither the thousand-event size nor real I/O.
 
 ## Local stream check
 
@@ -160,8 +216,13 @@ step in a disposable mutation.
 
 ## Before adopting it
 
-- **Integration.** No independent workers exchange these repairs yet.
-  The socket tests do not drive fallback to the planner.
+- **Integration.** The workers are fixed to sender 1 and peer 2 and
+  disposable files. They save no sender receipt and are not connected to
+  the outbox, discovery or any network link.
+- **Fallback speed.** The planner asks one question per turn and waits for
+  each batch. The oversized case above needs over 10,000 turns.
+- **Large entries.** The planner cannot carry an entry whose escaped message
+  exceeds one 65,536-byte frame. The exchange then stops with an error.
 - **Transport.** These are application turns. Connection setup, loss and
   congestion control can add network round trips. No real or simulated
   slow link was measured, and neither was CPU time.
@@ -170,19 +231,21 @@ step in a disposable mutation.
   turn whenever there is a gap.
 - **Many writers.** Each writer needs its own block, so a log of singleton
   writers sends one hint per entry.
-- **Durability.** Restarts were simulated. No process was killed, no lock
-  was taken and power loss was not tested.
+- **Durability.** The process drill kills at frame boundaries, not inside a
+  file save. Overlapping old and new sessions and power loss were not tested.
 - **Interrupted deliveries.** Received pieces are not kept, so a link that
   drops often resends up to 4 MiB each time. The [chunk checkpoint](chunks.md)
   is an existing way to keep them.
-- **Larger gaps.** Beyond the limits the caller needs the planner. Splitting
-  one repair over several exchanges is not implemented.
+- **Larger gaps.** Beyond the limits the caller needs the planner. One
+  uninterrupted session never splits a repair to return to two turns.
 
 ## Reproduce
 
 Observed on base `2718cbe` plus these files, Blood 0.0.26 (`9278c48e`),
-native engine, deterministic inputs and the SimFs seeds above.
+native engine, deterministic inputs and the SimFs seeds above. The process
+drill and its proof were observed on base `2bdb1d4` plus these files.
 
 ```sh
-BLOOD_NO_VERDICT_CACHE=1 blood test reconcile/slow_link_socket_tests.blood reconcile/slow_link_tests.blood reconcile/slow_link_proof_tests.blood reconcile/slow_link_delivery_proof_tests.blood reconcile/slow_link_restart_tests.blood --engine native --show-output
+BLOOD_NO_VERDICT_CACHE=1 blood test reconcile/slow_link_socket_tests.blood reconcile/slow_link_tests.blood reconcile/slow_link_proof_tests.blood reconcile/slow_link_delivery_proof_tests.blood reconcile/slow_link_restart_tests.blood workflow/exchange_tests.blood workflow/exchange_proof_tests.blood --engine native --show-output
+blood run workflow.main -- drill
 ```

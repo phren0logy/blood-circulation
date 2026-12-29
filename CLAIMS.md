@@ -2,7 +2,7 @@
 
 Run `blood run workflow.main -- verify` from the workspace root with the latest
 official Blood release, including prereleases. To run just the in-workspace proofs, use
-`blood test link_lab/discovery_write_tests.blood link_lab/i2p_tests.blood reconcile/slow_link_delivery_proof_tests.blood reconcile/slow_link_proof_tests.blood link_lab/discovery_restart_tests.blood link_lab/chunk_proof_tests.blood link_lab/mesh_proof_tests.blood discovery/lookup_tests.blood pair_protocol/offer_tests.blood link_lab/pair_session_tests.blood link_lab/iroh_job_tests.blood link_lab/publication_race_proof_tests.blood link_lab/publication_crash_tests.blood link_lab/offline_proof_tests.blood link_lab/protocol_tests.blood link_lab/inbox_proof_tests.blood workflow/reservation_tests.blood workflow/session_tests.blood sender_retry_tests.blood selected_exchange_tests.blood recovery_install_tests.blood writer_recovery_tests.blood durable_review_tests.blood revision_tests.blood selection_replay_tests.blood merge_laws_tests.blood conformance_tests.blood reconcile/split_proof_tests.blood storage/ownership_proof_tests.blood storage/recovery_proof_tests.blood workflow/interleaved_proof_tests.blood workflow/ack_proof_tests.blood workflow/recovery_model_tests.blood lease_lab/lease_proof_tests.blood --engine native`.
+`blood test workflow/exchange_proof_tests.blood link_lab/discovery_write_tests.blood link_lab/i2p_tests.blood reconcile/slow_link_delivery_proof_tests.blood reconcile/slow_link_proof_tests.blood link_lab/discovery_restart_tests.blood link_lab/chunk_proof_tests.blood link_lab/mesh_proof_tests.blood discovery/lookup_tests.blood pair_protocol/offer_tests.blood link_lab/pair_session_tests.blood link_lab/iroh_job_tests.blood link_lab/publication_race_proof_tests.blood link_lab/publication_crash_tests.blood link_lab/offline_proof_tests.blood link_lab/protocol_tests.blood link_lab/inbox_proof_tests.blood workflow/reservation_tests.blood workflow/session_tests.blood sender_retry_tests.blood selected_exchange_tests.blood recovery_install_tests.blood writer_recovery_tests.blood durable_review_tests.blood revision_tests.blood selection_replay_tests.blood merge_laws_tests.blood conformance_tests.blood reconcile/split_proof_tests.blood storage/ownership_proof_tests.blood storage/recovery_proof_tests.blood workflow/interleaved_proof_tests.blood workflow/ack_proof_tests.blood workflow/recovery_model_tests.blood lease_lab/lease_proof_tests.blood --engine native`.
 A change to the model, its bounds or its observation function requires
 reviewing the associated claim. A partial exploration fails the proof tests.
 
@@ -10,6 +10,7 @@ reviewing the associated claim. A partial exploration fails the proof tests.
 
 | Claim | Domain and executable evidence |
 | --- | --- |
+| A finished attempt stores the union or refuses a conflicting history before adding sender entries. Cuts preserve prior saves. | [Exchange proof](workflow/exchange_proof_tests.blood) exhausts 680 states and 22,182 edges. Three ticks, one writer, 208 nonempty sender histories, one entry per fallback batch and at most one peer import per attempt. Ordered frames, honest peers, distinct digests, a frozen sender and atomic saves without rollback. Acknowledging without saving breaks the invariant. Completion requires an uninterrupted attempt. |
 | After withdrawal, a write already in flight may land. The stale attempt cannot send another piece, clear its successor’s slot or release the export. | [Write race](link_lab/discovery_write_tests.blood) exhausts 96 states and 668 edges for two attempts and two pieces. Four mutations caught, including a false completion result. Serialized owners, unique attempt numbers, independent receiver review, fault-free MemFs and one short arrival per piece size representing incomplete delivery. The permission check is modeled. No live Iroh cancellation guarantee. |
 | A fresh fixed-size SAM stream returns a reply only for a complete matching body. A lost reply cannot confirm either stream. | [SAM proof](link_lab/i2p_tests.blood) exhausts 64 pairs and 384 bit flips for two ordered simulated streams, all cuts of a four-byte body and three corruptions. Eight pairs also reset the first stream after its successful reply write. Fixed framing, reliable writes, otherwise clean EOF. Excludes tunnel creation and anonymity. |
 | A stale lookup or withdrawn dial cannot emit the selected job after sender restart. | [Sender model](link_lab/discovery_restart_tests.blood) exhausts 128 cases and 896 edges with delayed replies, renewed approval, peer and path mismatch and receiver occupancy. One serialized owner, intact durable counter, truthful adapter and fault-free MemFs. [Flush faults](docs/discovery.md#sender-restart-and-withdrawal-after-dialing) sampled separately. No live cancellation claim. |
@@ -120,6 +121,13 @@ associativity violation and a trace showing distinct outer operands.
   A one-byte truncation of each repair frame remained incomplete. This
   used a namespace-adjusted copy of the codec in a disposable test, without
   process termination or real network timing.
+* [Live Iroh write](docs/iroh.md#withdrawal-during-a-live-write) on one
+  Linux host, direct loopback and a fixed public relay. Withdrawal and
+  sender death after a 4,096-byte prefix left the prior tail intact.
+  A saved piece's delayed receipt could not confirm a renewed write.
+  The [Blood driver](lab/iroh/write_cut_tests.blood.in) checks attempt
+  identity. The adapter pause falls between writes. No claim about
+  recalling bytes, power loss or an interrupted system call.
 * [Public Iroh restart](docs/iroh.md#public-lookup-during-resumable-delivery)
   on one host observed a killed sender, refused counter reuse and three stale
   attempts stopped after resolution, authentication and size negotiation.
@@ -133,6 +141,10 @@ associativity violation and a trace showing distinct outer operands.
   outstanding lookups, withdrawal and a 30-day outage at seed 43. Coag
   sampled 16 plans with seed 42. This is separate from the two-writer proof.
 * [Iroh loopback](docs/iroh.md#resuming-across-endpoint-restarts) carried two pieces over direct and private relay paths after endpoint restart.
+* [Public I2P](docs/i2p.md#public-i2p-trial) had one failed lookup and one
+  successful recovery on two routers on one host. The latter checked
+  4,096 bytes before EOF and all 65,536 bytes on a new stream.
+  Direction and warm-up changed together. No typical rate or anonymity claim.
 * [Private I2P](docs/i2p.md#two-hop-recovery) detected EOF at 4,096 bytes
   on four streams and verified eight full 65,536-byte transfers across
   both directions. Fresh streams restart at zero. The isolated routers

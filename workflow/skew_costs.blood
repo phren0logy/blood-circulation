@@ -19,12 +19,7 @@ priv fn skew_pair(ticks: u64, scenario: SkewCase) -> (circulation.Replica, circu
 
 priv fn skew_benchmark(mut b: std.perf.Bencher, scenario: SkewCase) -> u64 {
     let (prior, peer) = skew_pair(32, scenario) ?? { assert false; return 0 }
-    let total: u64 = 0
-    while b.step() {
-        let cost = measure_audit(prior, peer) ?? { assert false; return 0 }
-        total += cost.sent + cost.received + cost.selected.len()
-    }
-    total
+    time_audit(mut b, prior, peer)
 }
 
 pub fn bench_audit_skew_equal(mut b: std.perf.Bencher) -> u64 { skew_benchmark(mut b, .Equal) }

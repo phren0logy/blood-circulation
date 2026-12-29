@@ -161,8 +161,10 @@ as consent. A named regression follows one withdrawn write that lands,
 the refused next piece and the renewed attempt that finishes.
 
 The proof, Unix socket test and [child process drill](chunks.md#sender-death-during-delivery)
-share the same [sender gate](../link_lab/piece_sender.blood). No Iroh adapter
-uses it yet. The proof assumes one serialized owner on each side, attempt
+share the same [sender gate](../link_lab/piece_sender.blood). In the
+[live Iroh trial](iroh.md#withdrawal-during-a-live-write) the Blood caller
+owns that gate and the adapter transports bytes. The proof assumes one
+serialized owner on each side, attempt
 numbers that never repeat, a withdrawal recorded before the next check,
 an independently retained review and fault-free storage. One short length
 stands for every partial or lost arrival. Closing the current write slot

@@ -1,0 +1,278 @@
+namespace workflow
+
+// Two real worker processes joined only by pipes. The driver relays whole
+// frames and injects one fault per attempt. It never repairs a message.
+@derive(Copy, Eq)
+priv enum Break {
+    // Forward all but the last byte, then SIGKILL the process that wrote it.
+    Torn
+    // Withhold the frame and SIGKILL the process that was to read it.
+    Lost
+}
+
+@derive(Copy)
+priv struct BreakAt { frame: u64, how: Break }
+
+@derive(Copy)
+priv struct Trace {
+    // Replies from the receiver, one per application turn.
+    turns: u64 = 0
+    frames: u64 = 0
+    bytes: u64 = 0
+    batches: u64 = 0
+    repair: bool = false
+    exact: bool = false
+}
+
+priv struct Desk {
+    root: Worker
+    records: Vec<Record>
+    // Entries of any other writer, or peer-only ones, before the exchange.
+    before: Vec<Record>
+}
+
+priv const PATIENCE: u64 = 30000000000
+
+priv fn exchange_child(root: Worker, role: str) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(root.exe)
+    cmd.args = ["--pipe", "exchange-$role"]
+    cmd.cwd = std.path.join(root.dir, role)
+    cmd.timeout_ns = 120000000000
+    let opts = std.sys.SpawnOptions.piped()
+    opts.stderr = .Inherit
+    std.sys.spawn_io(cmd, opts)?
+}
+
+priv fn next_output(mut child: std.sys.IoChild, mut b: Inbox) -> Option<Vec<u8>> fails { Failed, std.sys.IoError } {
+    loop {
+        if next_wire(mut b)? is .Some(wire) { return .Some(move wire) }
+        if child.read_stdout_within(mut b.bytes, PATIENCE)? == 0 {
+            if b.bytes.len() != 0 { fail Failed { reason: "exchange output ended inside a frame" } }
+            return .None
+        }
+    }
+}
+
+// The survivor sees its pipes close. It may still be writing a repair.
+priv fn abandoned(mut child: std.sys.IoChild, code: u8) needs { std.sys.Process } fails { Failed, std.sys.IoError } {
+    child.close_stdin()
+    let rest = std.bytes.Bytes.new()
+    while child.read_stdout_within(mut rest, PATIENCE)? != 0 { rest.clear() }
+    if child.wait_within(PATIENCE)? != .Some(.Code { code }) { fail Failed { reason: "expected exit $code after a cut link" } }
+}
+
+// Both kinds of break kill one process. The other sees its pipes close.
+priv fn cut_link(mut sender: std.sys.IoChild, mut receiver: std.sys.IoChild, at: BreakAt, wire: [u8], reply: bool) needs { std.sys.Process } fails { Failed, std.sys.IoError } {
+    let torn = at.how == .Torn
+    if torn {
+        let part = wire[0..wire.len() - 1]
+        if reply { sender.write_all(part)? } else { receiver.write_all(part)? }
+    }
+    if reply == torn {
+        terminate(mut receiver, "exchange receiver", "frame ${at.frame}")?
+        abandoned(mut sender, DISCONNECTED)?
+    } else {
+        terminate(mut sender, "exchange sender", "frame ${at.frame}")?
+        abandoned(mut receiver, if torn { DISCONNECTED } else { 0 })?
+    }
+}
+
+// A repair has one reply for the whole sequence. The exact marker has none.
+priv fn expects_reply(mut t: Trace, mut owed: u64, text: str) -> bool fails { Failed } {
+    if owed > 0 {
+        if text.len() > owed { fail Failed { reason: "repair exceeds announced size" } }
+        owed -= text.len()
+        return owed == 0
+    }
+    if text.starts_with("{\"op\":\"repair\"") {
+        t.repair = true
+        owed = (try { std.json.Cursor.new(std.bytes.of_str(text)).field("size")?.as_u64()? } catch {
+            std.json.Bad { .. } => { fail Failed { reason: "invalid repair header" } }
+        })
+        return false
+    }
+    if text.starts_with("{\"op\":\"exact\"") { t.exact = true; return false }
+    if text.starts_with("{\"op\":\"batch\"") { t.batches += 1 }
+    true
+}
+
+// edited replaces the receiver file just before frame edit_at is
+// forwarded, under the receiver's lock.
+priv fn run_exchange(d: Desk, fault: Option<BreakAt>, edit_at: Option<u64> = .None, edited: str = "", code: u8 = 0) -> Trace needs { std.sys.Process, std.sys.Fs } fails { Failed, std.sys.IoError } {
+    let sender = exchange_child(d.root, "sender")?
+    defer std.sys.IoChild.abort(move sender)
+    let receiver = exchange_child(d.root, "receiver")?
+    defer std.sys.IoChild.abort(move receiver)
+    let from_sender = new_inbox()
+    let from_receiver = new_inbox()
+    let t = Trace {}
+    // Bytes of the current repair still to come before the receiver replies.
+    let owed: u64 = 0
+    let reply = false
+    loop {
+        let next = if reply { next_output(mut receiver, mut from_receiver)? } else { next_output(mut sender, mut from_sender)? }
+        let .Some(wire) = next else {
+            if reply { fail Failed { reason: "receiver ended without a reply" } }
+            break
+        }
+        if edit_at == .Some(t.frames) {
+            let owner = storage.acquire(std.path.join(d.root.dir, "receiver/state"))?
+            defer owner.release()
+            std.sys.write_text(std.path.join(d.root.dir, "receiver/receiver"), edited)?
+        }
+        if fault is .Some(at) && at.frame == t.frames {
+            cut_link(mut sender, mut receiver, at, wire, reply)?
+            return t
+        }
+        t.frames += 1
+        t.bytes += wire.len()
+        if reply {
+            t.turns += 1
+            sender.write_all(wire)?
+            reply = false
+            continue
+        }
+        receiver.write_all(wire)?
+        let text = unframe(wire)? ?? { fail Failed { reason: "incomplete exchange frame" } }
+        reply = expects_reply(mut t, mut owed, text)?
+    }
+    if fault.is_some() { fail Failed { reason: "exchange ended before fault injection" } }
+    exited(mut sender, code)?
+    receiver.close_stdin()
+    exited(mut receiver, 0)?
+    t
+}
+
+// Expected files come from positions in the invented history. No merge or
+// encoder from the library computes them.
+priv fn Desk.expected(d: Desk, extra: Vec<Record>) -> str {
+    let all: Vec<Record> = []
+    for r in d.before { all.push(r.clone()) }
+    for r in extra { all.push(r.clone()) }
+    all.sort_by { a, b => if a.tick < b.tick || (a.tick == b.tick && a.writer < b.writer) { .Less } else { .Greater } }
+    let clock = if all.is_empty() { 0 } else { all[all.len() - 1].tick }
+    ledger(2, clock, all)
+}
+
+priv fn Desk.check(d: Desk, label: str, received: str) needs { std.sys.Fs } fails { Failed, std.sys.IoError } {
+    let last = d.records[d.records.len() - 1].tick
+    if read_data(std.path.join(d.root.dir, "sender/sender"))? != ledger(1, last, d.records) {
+        fail Failed { reason: "$label changed the sender log" }
+    }
+    if read_data(std.path.join(d.root.dir, "receiver/receiver"))? != received {
+        fail Failed { reason: "$label left the wrong receiver log" }
+    }
+}
+
+priv fn open_desk(exe: str, dir: str, move records: Vec<Record>, move before: Vec<Record>) -> Desk needs { std.sys.Fs } fails { std.sys.IoError } {
+    let d = Desk { root: Worker { exe: exe.clone(), dir: dir.clone() }, records: move records, before: move before }
+    for role in ["sender", "receiver"] { std.sys.Fs.make_dir_all(std.path.join(dir, role))? }
+    let last = d.records[d.records.len() - 1].tick
+    std.sys.write_text(std.path.join(dir, "sender/sender"), ledger(1, last, d.records))?
+    std.sys.write_text(std.path.join(dir, "receiver/receiver"), d.expected([]))?
+    d
+}
+
+priv fn records(count: u64, text: str) -> Vec<Record> {
+    [Record { writer: 1, tick: i + 1, document: "doc", text: "$text $i" } for i in 0..count]
+}
+
+priv fn demand(ok: bool, reason: str) fails { Failed } {
+    if !ok { fail Failed { reason: reason.clone() } }
+}
+
+// 20,000 entries with every fourth missing, plus the peer's own edits. The
+// frames are offer, answer, header, pieces and acknowledgement.
+priv fn cut_repairs(exe: str, dir: str) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Failed, std.sys.IoError } {
+    let all = records(20000, "edit")
+    let missing = [all[i].clone() for i in 0..all.len() if i % 4 == 1]
+    let before = [all[i].clone() for i in 0..all.len() if i % 4 != 1]
+    for i in 0..10 { before.push(Record { writer: 2, tick: i + 1, document: "doc", text: "peer $i" }) }
+    let d = open_desk(exe, dir, move all, move before)?
+    let old = d.expected([])
+    let union = d.expected(missing)
+    // Measure one clean run, then restore the receiver and break every kind
+    // of frame both ways.
+    let clean = run_exchange(d, .None)?
+    d.check("clean repair", union)?
+    demand(clean.repair && !clean.exact && clean.turns == 2, "expected a two-turn repair")?
+    std.sys.Stdio.eprintln("exchange: 20000 entries, 5000 missing, ${clean.turns} turns, ${clean.frames} frames, ${clean.bytes} bytes")
+    let ack = clean.frames - 1
+    for at in [0u64, 1, 2, 3, ack - 1, ack] {
+        for how in [Break.Torn, Break.Lost] {
+            std.sys.write_text(std.path.join(dir, "receiver/receiver"), old)?
+            let _ = run_exchange(d, .Some(BreakAt { frame: at, how }))?
+            // Only a cut acknowledgement comes after the save.
+            d.check("cut at frame $at", if at == ack { union } else { old })?
+            let again = run_exchange(d, .None)?
+            d.check("restart after frame $at", union)?
+            demand(!again.exact && again.turns == (if at == ack { 1 } else { 2 }), "wrong restart after frame $at")?
+        }
+    }
+    std.sys.Stdio.eprintln("exchange: 12 SIGKILL cuts recovered from saved files")
+}
+
+// The missing tail is over the 4 MiB repair limit, so the planner takes over.
+// After a cut among its batches, the smaller rest fits a repair again.
+priv fn oversized(exe: str, dir: str) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Failed, std.sys.IoError } {
+    let all = records(6000, "x".repeat(1000))
+    let before = all.slice(0, 1000)
+    let missing = all.slice(1000, 6000)
+    let d = open_desk(exe, dir, move all, move before)?
+    let old = d.expected([])
+    let clean = run_exchange(d, .None)?
+    d.check("oversized fallback", d.expected(missing))?
+    demand(!clean.repair && clean.exact && clean.batches > 40, "expected a planner fallback")?
+    std.sys.Stdio.eprintln("exchange: 6000 entries, 5000 missing, fallback took ${clean.turns} turns, ${clean.batches} batches, ${clean.bytes} bytes")
+    for how in [Break.Torn, Break.Lost] {
+        std.sys.write_text(std.path.join(dir, "receiver/receiver"), old)?
+        // Frames end question, answer, ... batch, stored. Break the reply to
+        // the 41st batch, after its save.
+        let at = clean.frames - 2 * (clean.batches - 40) + 1
+        let _ = run_exchange(d, .Some(BreakAt { frame: at, how }))?
+        let saved = reopen(std.path.join(dir, "receiver/receiver"))?.entry_count()
+        demand(saved > 1000 && saved < 6000, "expected a partly delivered fallback")?
+        d.check("cut fallback", d.expected(missing.slice(0, saved - 1000)))?
+        let again = run_exchange(d, .None)?
+        d.check("fallback restart", d.expected(missing))?
+        demand(again.repair && !again.exact && again.turns == 2, "expected the rest to fit a repair")?
+        std.sys.Stdio.eprintln("exchange: restart kept ${saved - 1000} delivered entries and repaired the rest in ${again.turns} turns")
+    }
+}
+
+// The peer imports a key the sender lacks after answering the offer. The
+// planned repair is stale, so the same session finishes with the planner.
+priv fn stale_repair(exe: str, dir: str) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Failed, std.sys.IoError } {
+    let all = records(400, "edit")
+    let late = all.remove(200) ?? { fail Failed { reason: "missing late record" } }
+    let before = [r.clone() for r in all if r.tick % 4 != 1]
+    let missing = [r.clone() for r in all if r.tick % 4 == 1]
+    let d = open_desk(exe, dir, move all, move before)?
+    let edited = d.expected([late.clone()])
+    let expected = missing.clone()
+    expected.push(move late)
+    let t = run_exchange(d, .None, .Some(2), edited)?
+    d.check("stale repair", d.expected(expected))?
+    demand(t.repair && t.exact, "expected a refused repair and a fallback")?
+    std.sys.Stdio.eprintln("exchange: concurrent import refused the repair, planner finished in ${t.turns} turns")
+}
+
+priv fn conflicting(exe: str, dir: str) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Failed, std.sys.IoError } {
+    let all = records(400, "edit")
+    let before = [r.clone() for r in all if r.tick % 4 != 1]
+    before[100].text = "different"
+    let d = open_desk(exe, dir, move all, move before)?
+    let t = run_exchange(d, .None, .None, "", CONFLICT)?
+    d.check("conflict", d.expected([]))?
+    demand(t.exact && t.batches == 0, "expected a conflict before any delivery")?
+    std.sys.Stdio.eprintln("exchange: conflicting entry refused with the receiver unchanged")
+}
+
+priv fn exchange_drill(exe: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Failed, std.sys.IoError } {
+    let tmp = std.r#test.TempDir.with_prefix("circulation-exchange")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    cut_repairs(exe, tmp.join("cuts")?)?
+    oversized(exe, tmp.join("oversized")?)?
+    stale_repair(exe, tmp.join("stale")?)?
+    conflicting(exe, tmp.join("conflict")?)?
+}

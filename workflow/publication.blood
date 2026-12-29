@@ -41,6 +41,20 @@ priv fn retry_release(trial: Publication, path: str, receiver: str, code: u8, pr
     exited(mut child, code)?
 }
 
+priv fn refuse_sibling_link(trial: Publication, dir: str, path: str, sibling: str, staged: str) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Failed, std.sys.IoError } {
+    // A content-only retry would confirm this unpublished sibling.
+    // Only this disposable pre-link directory gets a synthetic link.
+    std.sys.Fs.symlink(sibling, path)?
+    if read_data(path)? != PAIR { fail Failed { reason: "fixture link did not resolve to reviewed bytes" } }
+    retry_release(trial, path, "target", 1)?
+    if std.sys.Fs.read_link(path)? != sibling || read_data(path)? != PAIR ||
+        read_data(trial.pending)? != staged || std.sys.Fs.list(dir)?.len() != 2 {
+        fail Failed { reason: "refused retry disturbed the link, sibling or pending envelope" }
+    }
+    std.sys.Fs.remove(path)?
+    std.sys.Stdio.eprintln("pre-link retry refused a symbolic link to the exact abandoned export")
+}
+
 priv fn publication_cut(trial: Publication, dir: str, marker: str) needs { std.sys.Process, std.sys.Fs, std.sys.Stdio } fails { Failed, std.sys.IoError } {
     std.sys.Fs.create_dir_mode(dir, 448)?
     let path = std.path.join(dir, "released.json")
@@ -55,17 +69,7 @@ priv fn publication_cut(trial: Publication, dir: str, marker: str) needs { std.s
         fail Failed { reason: "expected one complete abandoned sibling at $marker" }
     }
     if !linked {
-        // A content-only retry would confirm this unpublished sibling.
-        // Only this disposable pre-link directory gets a synthetic link.
-        std.sys.Fs.symlink(leftovers[0], path)?
-        if read_data(path)? != PAIR { fail Failed { reason: "fixture link did not resolve to reviewed bytes" } }
-        retry_release(trial, path, "target", 1)?
-        if std.sys.Fs.read_link(path)? != leftovers[0] || read_data(path)? != PAIR ||
-            read_data(trial.pending)? != staged || std.sys.Fs.list(dir)?.len() != 2 {
-            fail Failed { reason: "refused retry disturbed the link, sibling or pending envelope" }
-        }
-        std.sys.Fs.remove(path)?
-        std.sys.Stdio.eprintln("pre-link retry refused a symbolic link to the exact abandoned export")
+        refuse_sibling_link(trial, dir, path, leftovers[0], staged)?
     }
     // Even a matching destination cannot substitute for the original envelope.
     let sibling = std.path.join(dir, leftovers[0])

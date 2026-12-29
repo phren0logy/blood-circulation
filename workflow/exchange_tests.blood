@@ -1,0 +1,101 @@
+namespace workflow
+
+priv fn exchange_pair(count: u64, held: u64) -> (circulation.Replica, circulation.Replica) fails { circulation.InvalidSnapshot } {
+    let all = records(count, "edit")
+    (circulation.Replica.restore(ledger(1, count, all))?, circulation.Replica.restore(ledger(2, held, all.slice(0, held)))?)
+}
+
+test "adjacent and split frames leave the inbox one at a time" {
+    let wire = std.bytes.Bytes.new()
+    for text in ["a", "λ", "last"] { wire.push_bytes(frame(text)?.view_of()) }
+    let whole = new_inbox()
+    whole.bytes.push_bytes(wire.view_of())
+    let split = new_inbox()
+    let seen: Vec<str> = []
+    for i in 0..wire.len() {
+        split.bytes.push_bytes(wire.view_of()[i..i + 1])
+        if next_wire(mut split)? is .Some(one) { seen.push(unframe(one)? ?? "") }
+    }
+    assert seen == ["a", "λ", "last"]
+    for text in seen { assert unframe(next_wire(mut whole)? ?? [])? == .Some(text.clone()) }
+    assert next_wire(mut whole)?.is_none() && next_wire(mut split)?.is_none()
+    assert whole.bytes.is_empty() && split.bytes.is_empty()
+    let empty = new_inbox()
+    empty.bytes.push_bytes([0u8, 0, 0, 0])
+    assert (try next_wire(mut empty)).is_err()
+}
+
+test "any unusable repair reply starts the planner and never ends the exchange" {
+    let (log, peer) = exchange_pair(8, 3)?
+    let later = new_sending(log, 50, false)?
+    let r = new_receiving(peer)?
+    let .Reply { text: stale } = take_request(mut r, open_turn(mut later)?[0])? else { assert false; return }
+    for reply in [stale, "", "{", control("refused", 0), control("exact", 1), control("conflict", 1)] {
+        let s = new_sending(log, 1, false)?
+        let _ = open_turn(mut s)?
+        let turn = next_turn(mut s, reply)?
+        assert turn.len() == 2 && turn[0] == control("exact", 1)
+        assert s.ending == .Open
+    }
+}
+
+test "planner replies must answer the last question of this attempt" {
+    let (log, peer) = exchange_pair(8, 3)?
+    let r = new_receiving(peer)?
+    let old = new_sending(log, 1, true)?
+    let first = open_turn(mut old)?
+    assert take_request(mut r, first[0])? is .Quiet
+    let .Reply { text: stale } = take_request(mut r, first[1])? else { assert false; return }
+    for reply in [stale, control("conflict", 1), control("refused", 0), "{"] {
+        let s = new_sending(log, 100, true)?
+        let _ = open_turn(mut s)?
+        let turn: Option<Vec<str>> = try next_turn(mut s, reply)
+        assert turn.is_none()
+        assert s.ending == .Open
+    }
+}
+
+test "invalid batches fail without changing the replica" {
+    let (log, peer) = exchange_pair(4, 1)?
+    let before = peer.snapshot()
+    let good = Ticket { sender: 1, peer: 2, serial: 9, payload: log.snapshot() }
+    for (ticket, taken) in [
+        (Ticket { sender: 3, peer: 2, serial: 9, payload: log.snapshot() }, false),
+        (Ticket { sender: 1, peer: 3, serial: 9, payload: log.snapshot() }, false),
+        (Ticket { sender: 1, peer: 2, serial: 0, payload: log.snapshot() }, false),
+        (Ticket { sender: 1, peer: 2, serial: 9, payload: "{" }, true),
+        (Ticket { sender: 1, peer: 2, serial: 9, payload: before.clone() }, true)
+    ] {
+        let r = new_receiving(peer)?
+        assert take_request(mut r, control("exact", 1))? is .Quiet
+        let text = encode_probe("batch", ticket)
+        if !taken { assert (try take_request(mut r, text)).is_err(); continue }
+        assert take_request(mut r, text)? is .Commit
+        assert (try commit_request(mut r, mut peer)).is_err()
+        assert peer.snapshot() == before
+    }
+    let r = new_receiving(peer)?
+    let _ = take_request(mut r, control("exact", 1))?
+    assert take_request(mut r, encode_probe("batch", good))? is .Commit
+    let done = commit_request(mut r, mut peer)?
+    assert done.save && done.text == stored_batch(good)
+    assert peer.lines("doc") == log.lines("doc")
+}
+
+test "batches fill frames and an oversized entry stops before delivery" {
+    let all = records(300, "x".repeat(1000))
+    let log = circulation.Replica.restore(ledger(1, 300, all))?
+    let batches = pack(log, Vec.filled(300, false), 7, PARCEL_ENTRIES)?
+    let next: u64 = 0
+    for n in 0..batches.len() {
+        assert batches[n].serial == 7 + n
+        assert encode_probe("batch", batches[n]).len() <= 65536
+        let part = circulation.Replica.restore(batches[n].payload)?
+        assert part.snapshot() == ledger(1, next + part.entry_count(), all.slice(next, next + part.entry_count()))
+        next += part.entry_count()
+    }
+    assert next == 300
+    let huge = circulation.Replica.restore(ledger(1, 1, [Record { writer: 1, tick: 1, document: "doc", text: "x".repeat(65536) }]))?
+    let packed: Option<Vec<Ticket>> = try pack(huge, [false], 1, PARCEL_ENTRIES)
+    assert packed.is_none()
+}

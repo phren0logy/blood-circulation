@@ -16,12 +16,18 @@ labs passed separately. Dependency revisions remain locked.
 
 ## Current experiments
 
+At base `2bdb1d4`, the [live Iroh drill](docs/iroh.md#withdrawal-during-a-live-write)
+withdrew permission and separately killed a sender between writes after
+the receiver observed 4,096 bytes. Both direct loopback and a public relay
+on one host preserved the saved tail. A reply held after saving crossed
+the next attempt and failed to confirm it. The Blood caller owns the gate.
+Acceptance stays separate. Physical power loss remains open by request.
+
 Starting from `7ef33a0`, the [process drill](docs/chunks.md#sender-death-during-delivery)
 kills a sender after the relay forwards one byte of the tail. The parent
 retains the suffix and finishes delivery after an approved replacement
 starts. The old completion cannot confirm the retry. The gate is shared
-with the proof and socket tests. Live Iroh mid-write termination and
-physical power loss remain open.
+with the proof and socket tests.
 
 At base `036f7e3`, the [local withdrawal drill](docs/discovery.md#local-socket-completion-after-renewal)
 reopened a sender counter during partial receipt and rejected a late
@@ -32,15 +38,32 @@ adapter participated. The receiver still owns the release decision.
 Follow-up to `f849c94`, Blood 0.0.26. The [shared frame codec](framing/codec.blood)
 now serves the workflow and reconciliation tests. [Unix socket tests](reconcile/slow_link_socket_tests.blood)
 exercise fragmentation, several frames in one write and retry after EOF.
-One process drives both ends. The next integration question is how two
-independent workers retry or fall back to the exact planner after a cut.
+One process drives both ends of that test. The new [exchange drill](workflow/exchange_drill.blood)
+runs independent workers against separate stores. An unusable repair
+starts an exact audit before batch delivery. A restart reserves fresh IDs
+and tries the fast path again. The workers reconcile invented histories
+selected in full. Never point them at a mixed private application store.
+The [20,000-entry drill](docs/slow-link.md#independent-processes) repaired
+5,000 gaps in two turns. The oversized case needed 10,168 turns.
+The next performance question is whether batching exact questions can
+reduce that cost while preserving the full audit before delivery.
+
+Bandage 0.2.3 flagged three required capability declarations. In a clean
+`2bdb1d4` copy, deleting any of `bsqlite`, `coag.fit` or `coag.report`
+broke package resolution. Moving them to workspace grants exceeded the
+library’s `caps: []` even with `.Fs` in `test_caps`. Retain the declarations
+in the lab and workflow. Recheck on compiler upgrades. We removed the
+unused direct `cicatrix.obs` edge, shared the audit timing loop and moved
+the remaining test-only repair helpers into the test suite.
 
 The [withdrawal model](docs/discovery.md#withdrawal-after-a-write-starts)
 allows an in-flight piece to land and blocks the stale attempt’s next
 write. [SAM reset tests](docs/i2p.md)
 show why a sender can remain uncertain even after the receiver has replied.
-No new public trials ran. Public I2P performance and physical power loss
-remain open.
+The later [public I2P trial](docs/i2p.md#public-i2p-trial) failed its first
+lookup. With fresh destinations and reversed roles on the same two routers,
+the receiver checked 4,096 bytes before EOF and a full 64 KiB replay.
+One host and one successful trial leave typical performance unknown.
 
 Three experiments based on `2718cbe` leave the consumer contract unchanged.
 
@@ -402,9 +425,10 @@ loss remains unverified. Keep the guest, SimDisk and hardware claims separate.
 
 ### Iroh investigation
 
-[Discovery and retry](docs/discovery.md) now covers candidate filtering and
-a 25-writer SimNet exercise. The next integration step is a live resolver
-for explicitly authorized endpoint IDs. No public lookup runs by default.
+[Discovery and retry](docs/discovery.md) covers candidate filtering and
+a 25-writer SimNet exercise. The [live resolver](docs/iroh.md#live-public-discovery)
+ran only in the disposable external adapter with explicitly authorized
+endpoint IDs. No public lookup runs by default.
 
 The [pairing protocol](docs/bloodchat.md#package-boundaries) is now an
 independent Blood package with no host capabilities. Run its tests with

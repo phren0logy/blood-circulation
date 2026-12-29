@@ -1,0 +1,54 @@
+namespace reconcile
+
+// The two-turn repair for callers outside this package. These wrappers hold
+// no files or pipes. None, Fallback and a failed take all mean the caller
+// must use the exact planner. They are never evidence about any entry.
+pub struct RepairSender { priv inner: SlowSender }
+
+pub enum RepairStep {
+    // The peer verified the full digest over the whole log.
+    Done
+    Fallback
+    // Send every frame without waiting, then expect one reply.
+    Send { frames: Vec<str> }
+}
+
+pub fn RepairSender.new(move log: circulation.Replica, to: u64, id: u64) -> Option<RepairSender> {
+    let inner = freeze_sender(move log, to, id, Shape {}) ?? { return .None }
+    .Some(RepairSender { inner: move inner })
+}
+
+pub fn RepairSender.offer(s: RepairSender) -> str { std.json.encode(s.inner.offer) }
+
+pub fn RepairSender.answer(s: RepairSender, data: str) -> RepairStep {
+    let frames = plan_repair(s.inner, data) ?? { return .Fallback }
+    if frames is .Some(all) { .Send { frames: all.clone() } } else { .Done }
+}
+
+pub fn RepairSender.is_stored(s: RepairSender, data: str) -> bool { is_stored(s.inner, data) }
+
+pub struct RepairReceiver {
+    priv opened: Opened
+    priv arrival: Arrival
+}
+
+pub fn RepairReceiver.open(data: str, from: u64, local: circulation.Replica) -> Option<RepairReceiver> {
+    let opened = open_offer(data, from, local, Shape {}) ?? { return .None }
+    .Some(RepairReceiver { opened: move opened, arrival: Arrival {} })
+}
+
+pub fn RepairReceiver.reply(r: RepairReceiver) -> str { r.opened.reply.clone() }
+
+// None refuses the frame. True means the last announced byte arrived.
+pub fn RepairReceiver.take(mut r: RepairReceiver, data: str) -> Option<bool> {
+    take_frame(mut r.arrival, r.opened, data) ?? { return .None }
+    let .Some(head) = r.arrival.repair else { return .Some(false) }
+    .Some(r.arrival.entries.len() == head.size)
+}
+
+// Merge into the latest saved replica. Save it before sending the returned
+// acknowledgement. None leaves it unchanged.
+pub fn RepairReceiver.commit(r: RepairReceiver, mut local: circulation.Replica) -> Option<str> {
+    let ack = commit_repair(r.opened, r.arrival, mut local) ?? { return .None }
+    .Some(move ack)
+}

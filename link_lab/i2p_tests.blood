@@ -60,12 +60,15 @@ test "SAM session uses the public lookup, never the private status token" {
 
 test "two-hop trial requires explicit publication and distinct valid ports before connecting" {
     let publish = "--publish-in-isolated-lab"
+    let public = "--publish-on-public-i2p"
     let recover = "--two-hop-recovery"
     assert trial_args([]).is_none()
     for bad in [
         "0", "65536", "1 $recover", "1 $publish", "1 $publish 0",
         "1 $publish 65536", "1 $publish 1 $recover", "1 $publish 2 --other",
         "1 --publish 2 $recover", "1 $publish 2 $recover extra",
+        "1 $public 2", "1 $public 1 $recover", "1 $public 2 --other",
+        "0 $public 2 $recover", "1 $public 65536 $recover", "1 $public 2 $recover extra",
     ] {
         assert trial_args(bad.split(" ")).is_none()
     }
@@ -73,8 +76,10 @@ test "two-hop trial requires explicit publication and distinct valid ports befor
     assert !local.publish && !local.recovery && local.target == 1
     let .Some(pair) = trial_args(["1", publish.clone(), "65535"]) else { assert false; return }
     assert pair.publish && !pair.recovery
-    let .Some(drill) = trial_args(["1", publish, "65535", recover]) else { assert false; return }
+    let .Some(drill) = trial_args(["1", publish, "65535", recover.clone()]) else { assert false; return }
     assert drill.publish && drill.recovery && drill.port == 1 && drill.target == 65535
+    let .Some(live) = trial_args(["65535", public, "1", recover]) else { assert false; return }
+    assert live.publish && live.recovery && live.port == 65535 && live.target == 1
 }
 
 test "SAM requests two hops both ways and only the receiver publishes" {

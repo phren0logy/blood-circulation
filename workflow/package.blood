@@ -6,6 +6,7 @@ Package {
         Dep { name: "verify", source: .Blood }
         Dep { name: "coag.campaign", caps: [.Fs, .Clock, .Env, .Scheduler], source: .Git { url: "https://github.com/elcoosp/coag.git", rev: "de60d4c096b4d5224091556265917881773c158a", path: "campaign" } }
         Dep { name: "coag.corpus", caps: [.Fs], source: .Git { url: "https://github.com/elcoosp/coag.git", rev: "de60d4c096b4d5224091556265917881773c158a", path: "corpus" } }
+        // coag.campaign requires both Fs edges. Workspace grants exceed circulation’s caps: [].
         Dep { name: "coag.fit", caps: [.Fs], source: .Git { url: "https://github.com/elcoosp/coag.git", rev: "de60d4c096b4d5224091556265917881773c158a", path: "fit" } }
         Dep { name: "coag.report", caps: [.Fs], source: .Git { url: "https://github.com/elcoosp/coag.git", rev: "de60d4c096b4d5224091556265917881773c158a", path: "report" } }
     ]
