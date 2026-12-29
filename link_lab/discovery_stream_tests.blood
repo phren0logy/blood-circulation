@@ -1,0 +1,110 @@
+namespace link_lab
+
+// Each socket carries one piece. The local callback keeps the number it
+// started with. Neither the wire nor a later approval can supply that number.
+priv struct PendingPiece { number: u64, socket: i32, digest: str }
+
+priv fn approve_stream(counter: str, number: u64, approved: bool) -> Option<PieceSender>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !approved || !reserve_lookup(counter, number)? { return .None }
+    .Some(PieceSender { number })
+}
+
+priv fn send_tail(mut active: Option<PieceSender>, number: u64, tx: std.os.Fd, packet: [u8], cut: bool)
+    -> Option<PendingPiece> needs { std.sys.Net } fails { std.sys.IoError } {
+    if !begin_piece(mut active, number, .Intact) { return .None }
+    let end = if cut { packet.len() - 1 } else { packet.len() }
+    std.sys.Net.send(tx, packet[0..end])?
+    std.sys.Net.shutdown_write(tx)?
+    .Some(PendingPiece { number, socket: tx.borrow().raw_fd(), digest: chunk_hash(packet) })
+}
+
+priv fn complete_tail(mut active: Option<PieceSender>, pending: PendingPiece, tx: std.os.Fd)
+    -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    // Both owners remain open until the callbacks finish. Never persist fd numbers.
+    if tx.borrow().raw_fd() != pending.socket { return false }
+    let reply = pair_read(tx, 64)?
+    let current = finish_piece(mut active, pending.number, .Intact)
+    current && reply == .Some(pending.digest.clone())
+}
+
+// Finish reading after a pause. The receiver has its own review and no
+// access to the sender's permission. Only a saved piece earns a reply.
+priv fn land_tail(rx: std.os.Fd, mut bytes: std.bytes.Bytes, store: str, plan: ChunkManifest, pin: str)
+    -> bool needs { std.sys.Net, std.sys.Fs } fails { std.sys.IoError } {
+    while bytes.len() <= 69 {
+        if std.sys.Net.recv_upto(rx, mut bytes, 1)? == 0 { break }
+    }
+    let raw = bytes.view_of()
+    let saved = raw.len() >= 65 && raw.len() <= 69 && raw[0..64] == std.bytes.of_str(pin).view_of() &&
+        raw[64] == 1 && save_chunk(store, plan, 1, raw[65..raw.len()])?
+    if saved { std.sys.Net.send(rx, std.bytes.of_str(chunk_hash(raw)).view_of())? }
+    std.sys.Net.shutdown_write(rx)?
+    saved
+}
+
+@timeout(ms: 30000)
+test "late socket completion after withdrawal cannot confirm the restarted sender" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Stdio.Capture } {
+        for cut in [true, false] {
+            let tmp = std.r#test.TempDir.with_prefix("piece-restart")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let counter = tmp.join("counter")?
+            let store = tmp.join("parts")?
+            let path = tmp.join("released")?
+            std.sys.Fs.write(counter, Vec.filled(8, 0))?
+            let plan = write_plan()
+            assert start_chunks(store, plan)?
+            assert save_chunk(store, plan, 0, std.bytes.of_str(write_piece(0)).view_of())?
+            let pin = payload_digest(std.sys.Fs.read_text("$store/manifest")?)
+            let packet = std.bytes.Bytes.new()
+            packet.push_str(pin)
+            packet.push_byte(1)
+            packet.push_str("tail")
+
+            let (old, incoming) = std.sys.Unix.pair()?
+            defer std.sys.Net.close_quiet(move old)
+            defer std.sys.Net.close_quiet(move incoming)
+            let active = approve_stream(counter, 1, true)?
+            let late = send_tail(mut active, 1, old, packet.view_of(), cut)? ?? { fail NotFound {} }
+            let prefix = std.bytes.Bytes.new()
+            while prefix.len() < 67 {
+                let room = 67 - prefix.len()
+                assert std.sys.Net.recv_upto(incoming, mut prefix, room)? > 0
+            }
+            assert prefix.view_of()[65..67] == std.bytes.of_str("ta").view_of()
+            active = .None
+            assert !begin_piece(mut active, 1, .Intact)
+            assert missing_chunks(store, plan)? == .Some([1u64])
+
+            // Restart the owner with only its file. The transport retains
+            // the old callback and queued bytes, never the old permission.
+            assert approve_stream(counter, 1, true)?.is_none()
+            assert approve_stream(counter, 2, false)?.is_none()
+            let renewed = approve_stream(counter, 2, true)?
+            let (fresh, retry) = std.sys.Unix.pair()?
+            defer std.sys.Net.close_quiet(move fresh)
+            defer std.sys.Net.close_quiet(move retry)
+            let current = send_tail(mut renewed, 2, fresh, packet.view_of(), false)? ?? { fail NotFound {} }
+            assert current.digest == late.digest
+            let busy = renewed
+            assert !complete_tail(mut renewed, current, old)?
+            assert renewed == busy
+            assert land_tail(incoming, mut prefix, store, plan, pin)? == !cut
+            assert std.sys.Net.readable(old)? == (if cut { 0 } else { 64 })
+            assert !complete_tail(mut renewed, late, old)?
+            assert renewed == busy && !begin_piece(mut renewed, 2, .Intact)
+            assert std.sys.Fs.exists("$store/1")? == !cut
+            assert !release_chunks(store, plan, path, { => .None })?
+            assert !std.sys.Fs.exists(path)?
+
+            let body = std.bytes.Bytes.new()
+            assert land_tail(retry, mut body, store, plan, pin)?
+            assert complete_tail(mut renewed, current, fresh)?
+            assert !finish_piece(mut renewed, 2, .Intact)
+            assert !std.sys.Fs.exists(path)?
+            assert release_chunks(store, plan, path, { => .Some(plan.review.clone()) })?
+            assert std.sys.Fs.read_text(path)? == write_body()
+        }
+    }
+}

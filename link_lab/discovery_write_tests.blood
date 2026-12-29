@@ -15,7 +15,7 @@ namespace link_lab
 priv struct PieceSender { number: u64, writing: bool = false }
 
 @derive(Copy, Eq, Hash, Show)
-priv enum WriteMutant { Intact, KeepStarted, FreeAny, AssumeConsent }
+priv enum WriteMutant { Intact, KeepStarted, FreeAny, AcceptStale, AssumeConsent }
 
 // Taking the slot is the last local decision before bytes leave.
 priv fn begin_piece(mut active: Option<PieceSender>, number: u64, mutant: WriteMutant) -> bool {
@@ -28,11 +28,14 @@ priv fn begin_piece(mut active: Option<PieceSender>, number: u64, mutant: WriteM
     true
 }
 
-priv fn finish_piece(mut active: Option<PieceSender>, number: u64, mutant: WriteMutant) {
-    let .Some(current) = active else { return }
-    if current.number == number || mutant == .FreeAny {
-        active = .Some(PieceSender { number: current.number })
-    }
+// True only when this call completes the current attempt's outstanding write.
+// Stale, withdrawn and idle completions are false and change nothing. FreeAny
+// frees the slot but reports honestly. AcceptStale only reports falsely.
+priv fn finish_piece(mut active: Option<PieceSender>, number: u64, mutant: WriteMutant) -> bool {
+    let .Some(current) = active else { return mutant == .AcceptStale }
+    let completed = current.number == number && current.writing
+    if completed || mutant == .FreeAny { active = .Some(PieceSender { number: current.number }) }
+    completed || mutant == .AcceptStale && current.number != number
 }
 
 // renewed, permitted and the two wires record what the environment did.
@@ -47,6 +50,7 @@ priv struct WriteState {
     first: bool = false
     tail: bool = false
     broken: bool = false
+    misreported: bool = false
 }
 
 priv fn latest(s: WriteState) -> u64 { if s.renewed { 2 } else { 1 } }
@@ -108,7 +112,9 @@ priv fn arrive_step(s: WriteState, number: u64, index: u64, whole: bool, mutant:
     next.broken = code != (if whole { 0 } else { REFUSED }) ||
         missing_chunks("parts", write_plan())? != .Some(missing) || std.sys.Fs.exists("out")?
     if number == 1 { next.old_wire = .None } else { next.new_wire = .None }
-    finish_piece(mut next.sender, number, mutant)
+    // These bytes were out, so the attempt is busy exactly while permitted.
+    let expected = s.permitted && number == latest(s)
+    next.misreported = finish_piece(mut next.sender, number, mutant) != expected
     next
 }
 
@@ -132,7 +138,7 @@ priv struct WriteRace { mutant: WriteMutant = .Intact }
 impl verify.Model<WriteState, WriteAction> for WriteRace {
     fn init(_m: WriteRace, mut out: Vec<WriteState>) { out.push(WriteState {}) }
     fn actions(_m: WriteRace, s: WriteState, mut out: Vec<WriteAction>) {
-        if s.broken { return }
+        if s.broken || s.misreported { return }
         if s.permitted { out.push(.Withdraw) } else if !s.renewed { out.push(.Renew) }
         for number in [1u64, 2] {
             for index in [0u64, 1] { out.push(.Write { number, index }) }
@@ -176,6 +182,7 @@ impl verify.Model<WriteState, WriteAction> for WriteRace {
             .Some(PieceSender { number: latest(s), writing: wire.is_some() })
         } else { .None }
         if s.broken { broken.push(verify.FailureId.invariant("write race", .Custom("only current permission starts a write"))) }
+        else if s.misreported { broken.push(verify.FailureId.invariant("write race", .Custom("only a current busy write completes"))) }
         else if s.sender != sender { broken.push(verify.FailureId.invariant("write race", .Custom("only its own write frees a slot"))) }
         provide { std.sys.MemFs, std.sys.Stdio.Capture } {
             if !(release_guarded(s, m.mutant) ?? false) {
@@ -195,10 +202,11 @@ test "withdrawal after a write starts stops every later write and release by tha
     assert proof.space.generated_edges() == 668
 }
 
-test "write race proof catches a stale write, a stolen slot and assumed consent" {
+test "write race proof catches a stale write, a stolen slot, a stale completion and assumed consent" {
     for (mutant, reason) in [
         (WriteMutant.KeepStarted, "only current permission starts a write"),
         (WriteMutant.FreeAny, "only its own write frees a slot"),
+        (WriteMutant.AcceptStale, "only a current busy write completes"),
         (WriteMutant.AssumeConsent, "arrival never releases"),
     ] {
         let drift = verify.spec<WriteRace, WriteState, WriteAction>(WriteRace { mutant }).try_explore(verify.ExploreOptions {})
@@ -225,4 +233,49 @@ test "a withdrawn write still lands but only fresh permission sends the next pie
         s = next
     }
     assert s == WriteState { sender: .Some(PieceSender { number: 2 }), renewed: true, first: true, tail: true }
+}
+
+test "only the current busy write reports completion" {
+    let active: Option<PieceSender> = .Some(PieceSender { number: 1 })
+    assert !finish_piece(mut active, 1, .Intact)
+    assert active == .Some(PieceSender { number: 1 })
+    assert begin_piece(mut active, 1, .Intact)
+    assert finish_piece(mut active, 1, .Intact)
+    assert active == .Some(PieceSender { number: 1 })
+    // A repeated completion finds the slot idle.
+    assert !finish_piece(mut active, 1, .Intact)
+    assert active == .Some(PieceSender { number: 1 })
+
+    // Withdrawn, with attempt 1's bytes still out.
+    active = .None
+    assert !finish_piece(mut active, 1, .Intact)
+    assert active.is_none()
+
+    // Renewed and busy: the late completion leaves attempt 2's write alone.
+    active = .Some(PieceSender { number: 2 })
+    assert begin_piece(mut active, 2, .Intact)
+    assert !finish_piece(mut active, 1, .Intact)
+    assert active == .Some(PieceSender { number: 2, writing: true })
+    assert finish_piece(mut active, 2, .Intact)
+    assert active == .Some(PieceSender { number: 2 })
+}
+
+// Exploration stops at the shorter withdrawn trace, so pin the renewed one.
+test "a late completion is not mistaken for the renewed attempt's write" {
+    for mutant in [WriteMutant.Intact, .AcceptStale] {
+        let m = WriteRace { mutant }
+        let s = WriteState {}
+        let actions: Vec<WriteAction> = [
+            .Write { number: 1, index: 0 }, .Withdraw, .Renew,
+            .Write { number: 2, index: 1 }, .Arrive { number: 1, whole: true }
+        ]
+        for a in actions {
+            let .Some(next) = m.step(s, a) else { assert false; return }
+            s = next
+        }
+        assert s == WriteState {
+            sender: .Some(PieceSender { number: 2, writing: true }), renewed: true,
+            new_wire: .Some(1), first: true, misreported: mutant == .AcceptStale
+        }
+    }
 }

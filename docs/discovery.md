@@ -153,9 +153,10 @@ a checkpoint in MemFs. An arrival missing its last byte must be refused
 and leave the checkpoint unchanged. In every state the proof tries to
 release without a decision, then with one.
 
-Blood 0.0.26 exhausted 96 states and 668 edges. Three mutations each broke
+Blood 0.0.26 exhausted 96 states and 668 edges. Four mutations each broke
 the intended invariant. They let the first attempt rely on its original
-permission, let any completion free the slot, or treated complete pieces
+permission, let any completion free the slot, reported a stale completion
+as current without freeing the slot, or treated complete pieces
 as consent. A named regression follows one withdrawn write that lands,
 the refused next piece and the renewed attempt that finishes.
 
@@ -163,11 +164,35 @@ The sender's permission check is a model inside the test. No Iroh adapter
 uses it yet. The proof assumes one serialized owner on each side, attempt
 numbers that never repeat, a withdrawal recorded before the next check,
 an independently retained review and fault-free storage. One short length
-stands for every partial or lost arrival. Stream resets, transport buffering,
-restart during a write and a live network race remain untested.
+stands for every partial or lost arrival. Closing the current write slot
+does not by itself confirm delivery. The sender also needs a matching receipt.
+
+### Local socket completion after renewal
+
+The [host drill](../link_lab/discovery_stream_tests.blood) at base
+`036f7e3` uses two unnamed Unix socket pairs and disposable host files.
+The first 65,536 bytes are already saved. After the receiver reads the
+manifest digest, piece index and first two bytes of the four-byte tail,
+the sender withdraws. The remaining bytes are already in the kernel.
+One run omits the last byte. The other queues the whole tail.
+
+The driver discards the sender state, reopens the durable counter and
+checks that neither a reused number nor missing approval allows a retry.
+It starts a separately approved write of the same bytes on a new socket
+before the old transfer finishes. A short tail earns no receipt. A whole
+tail can still complete the checkpoint. Its receipt is identical to the
+expected new receipt. The old callback cannot confirm the new attempt or
+free its slot. Only the new socket's matching reply confirms the retry.
+The receiver still needs an independent decision to release the file.
+
+The socket owners remain open until both callbacks finish. The driver
+restarts the sender state inside one process. This does not test descriptor
+reuse, process death, cancelling a blocked syscall or a live Iroh race.
+Removing the current-attempt check in a disposable copy failed the stale
+receipt assertion.
 
 ```sh
-BLOOD_NO_VERDICT_CACHE=1 blood test link_lab/discovery_write_tests.blood --engine native
+BLOOD_NO_VERDICT_CACHE=1 blood test link_lab/discovery_write_tests.blood link_lab/discovery_stream_tests.blood --engine native
 ```
 
 ### Simulated delivery

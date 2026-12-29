@@ -10,7 +10,7 @@ reviewing the associated claim. A partial exploration fails the proof tests.
 
 | Claim | Domain and executable evidence |
 | --- | --- |
-| After withdrawal, a write already in flight may land. The stale attempt cannot send another piece, clear its successor’s slot or release the export. | [Write race](link_lab/discovery_write_tests.blood) exhausts 96 states and 668 edges for two attempts and two pieces. Three mutations caught. Serialized owners, unique attempt numbers, independent receiver review, fault-free MemFs and one short arrival per piece size representing incomplete delivery. The permission check is modeled. No live Iroh cancellation guarantee. |
+| After withdrawal, a write already in flight may land. The stale attempt cannot send another piece, clear its successor’s slot or release the export. | [Write race](link_lab/discovery_write_tests.blood) exhausts 96 states and 668 edges for two attempts and two pieces. Four mutations caught, including a false completion result. Serialized owners, unique attempt numbers, independent receiver review, fault-free MemFs and one short arrival per piece size representing incomplete delivery. The permission check is modeled. No live Iroh cancellation guarantee. |
 | A fresh fixed-size SAM stream returns a reply only for a complete matching body. A lost reply cannot confirm either stream. | [SAM proof](link_lab/i2p_tests.blood) exhausts 64 pairs and 384 bit flips for two ordered simulated streams, all cuts of a four-byte body and three corruptions. Eight pairs also reset the first stream after its successful reply write. Fixed framing, reliable writes, otherwise clean EOF. Excludes tunnel creation and anonymity. |
 | A stale lookup or withdrawn dial cannot emit the selected job after sender restart. | [Sender model](link_lab/discovery_restart_tests.blood) exhausts 128 cases and 896 edges with delayed replies, renewed approval, peer and path mismatch and receiver occupancy. One serialized owner, intact durable counter, truthful adapter and fault-free MemFs. [Flush faults](docs/discovery.md#sender-restart-and-withdrawal-after-dialing) sampled separately. No live cancellation claim. |
 | Two ordered turns suffice for exact union or unchanged refusal in the small model. | [Slow-link proofs](reconcile/slow_link_proof_tests.blood) each exhaust 1,296 states and 5,184 edges for two writers with two ticks each, widths 1 and 2, normal or always-matching hints. Frozen honest sender and distinct full digests. [Larger histories](docs/slow-link.md) are observations. |
@@ -92,6 +92,8 @@ first. With three independent operands the verifier must return an
 associativity violation and a trace showing distinct outer operands.
 
 ## Other executable evidence
+
+* [Withdrawal on Unix sockets](link_lab/discovery_stream_tests.blood) observed two local attempts on separate live sockets with identical tail bytes. A truncated old write produced no receipt. A complete old reply could neither acknowledge the renewed attempt nor free its busy slot. A separate acceptance released the exact export. [Bounds and negative control](docs/discovery.md#local-socket-completion-after-renewal) cover one process and a reopened host counter.
 
 * [Socket repair](reconcile/slow_link_socket_tests.blood) at base `f849c94`
   uses the [shared codec](framing/codec.blood) over unnamed Unix sockets.

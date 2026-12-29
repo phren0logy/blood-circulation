@@ -16,6 +16,12 @@ labs passed separately. Dependency revisions remain locked.
 
 ## Current experiments
 
+At base `036f7e3`, the [local withdrawal drill](docs/discovery.md#local-socket-completion-after-renewal)
+reopened a sender counter during partial receipt and rejected a late
+completion while a renewed write was busy. Both sockets stayed open.
+The owner restarted in one process. No external endpoint or live Iroh
+adapter participated. The receiver still owns the release decision.
+
 Follow-up to `f849c94`, Blood 0.0.26. The [shared frame codec](framing/codec.blood)
 now serves the workflow and reconciliation tests. [Unix socket tests](reconcile/slow_link_socket_tests.blood)
 exercise fragmentation, several frames in one write and retry after EOF.
