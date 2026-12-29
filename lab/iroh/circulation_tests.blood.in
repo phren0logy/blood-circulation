@@ -1,0 +1,77 @@
+namespace iroh_check
+
+// Optional overlay for the external loopback fixture described in docs/iroh.md.
+// The fixture adds one job line. Only the exact bytes after it go to accept.
+priv fn link_command(args: Vec<str>, input: str) -> Done needs { std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+    let cmd = std.sys.command("../target/debug/link")
+    cmd.args = args.clone()
+    cmd.timeout_ns = 30000000000
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+    {
+        errdefer std.sys.IoChild.abort(move child)
+        child.write_all(input)?
+        child.close_stdin()
+    }
+    finish(move child)?
+}
+
+@timeout(ms: 120000)
+test "circulation requires fresh acceptance after direct and forced relay delivery" {
+    provide { std.sys.Host } {
+        let data = std.text.repeat("\"x\"\n", 1048576)
+        let digest = std.enc.hex_32(std.hash.blake3(std.bytes.of_str(data).view_of()))
+        let staged = link_command(["stage","iroh-001","source","target",digest.clone()], data)?
+        assert staged.code == 0
+        let envelope = staged.out.to_str()?
+        let request = "trial\n$envelope"
+        for forced in [false, true] {
+            let t = std.r#test.TempDir.with_prefix("iroh")?
+            defer std.r#test.TempDir.close_quiet(move t)
+            let l = lab(t.path())?
+            let r = relay(l,[])?
+            defer std.sys.IoChild.abort(move r)
+            let url = counters(l)?.relay
+            let sender: Vec<str> = []
+            let receiver: Vec<str> = []
+            if forced {
+                sender = ["--relay",url.clone()]
+                receiver = ["--relay",url.clone(),"--relay-only"]
+            }
+            let a = node(l,"a",sender,false)?
+            defer std.sys.IoChild.abort(move a)
+            let b = node(l,"b",receiver,true)?
+            defer std.sys.IoChild.abort(move b)
+            if forced { online(l.dir,"b")? }
+            let addr = if forced { "" } else { card(l,"b")?.addrs[0].clone() }
+            let route = if forced { "relay" } else { "direct" }
+            let report = expect_reply(cli(sending(l,addr,"30"),request)?,request,l,route)?
+            if forced {
+                assert report.direct_bytes == 0 && report.relay_bytes > data.len()
+                assert counters(l)?.bytes_in > data.len()
+            } else { assert report.relay_bytes == 0 && report.direct_bytes > data.len() }
+            assert accepted(l) == ["trial ${l.a} $route"]
+            // The archived handler returns the first response for a repeated
+            // job key, even if the caller submits different reviewed bytes.
+            let other = "different"
+            let changed = std.enc.hex_32(std.hash.blake3(std.bytes.of_str(other).view_of()))
+            let newer = link_command(["stage","iroh-001","source","target",changed.clone()],other)?
+            assert newer.code == 0
+            let replay = cli(sending(l,addr,"30"),"trial\n${newer.out.to_str()?}")?
+            assert replay.code == 0 && replay.out.to_str()? == request
+            assert accepted(l).len() == 1
+            let received = std.sys.Fs.read_text("${l.dir}/store/job-trial")?.strip_prefix("trial\n")?
+            assert received == envelope
+            let path = "${l.dir}/released"
+            assert !std.sys.Fs.exists(path)?
+            assert link_command(["accept","iroh-001","source","target",changed.clone(),path.clone()],received)?.code == 3
+            assert link_command(["accept","iroh-001","source","other",digest.clone(),path.clone()],received)?.code == 3
+            assert !std.sys.Fs.exists(path)?
+            let args: Vec<str> = ["accept","iroh-001","source","target",digest.clone(),path.clone()]
+            assert link_command(args,received)?.code == 0
+            assert std.sys.Fs.read_text(path)? == data
+            std.sys.write_text(path,"local edit")?
+            assert link_command(args,received)?.code == 3
+            assert std.sys.Fs.read_text(path)? == "local edit"
+        }
+    }
+}
