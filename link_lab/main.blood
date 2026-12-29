@@ -197,7 +197,7 @@ priv fn digest_export(id: str) -> u8 needs { std.sys.Stdio } {
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         let args = std.os.args()
-        if !args.is_empty() && (args[0] == "stage" || args[0] == "accept") {
+        if !args.is_empty() && (args[0] == "stage" || args[0] == "accept" || args[0] == "--cut") {
             let ok = offline(args) catch { std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("$path ${kind.message()}"); return 1 } }
             if ok { return 0 }
             std.sys.Stdio.eprintln("offline handoff refused: stage RUN FROM TO DIGEST | accept RUN FROM TO DIGEST OUTPUT")

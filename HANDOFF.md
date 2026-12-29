@@ -293,6 +293,8 @@ power loss.
 The [offline handoff](docs/paired-link.md#offline-handoff) adds explicit
 receiver acceptance to the disposable lab. Marrow `77427cf` and Fibril
 `b6873cf` checked the same released pair after retry. Keep the transport
-opaque and decisions local. The next useful fault drill is process
-termination immediately before and after linking the release file,
-followed by fresh acceptance and inspection of temporary files.
+opaque and decisions local. Both consumers repeated their checks on the
+same post-link [SIGKILL recovery](docs/paired-link.md#interrupted-publication).
+Run `blood run workflow.main -- publication` for both cuts. Discard the
+whole disposable directory after use because a temporary hard link may
+survive. Power loss and a separately approved device handoff remain open.

@@ -1,7 +1,7 @@
 namespace link_lab
 
 test "offline release requires current consent even after a lost result and preserves local edits" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Stdio.Capture } {
         let tmp = std.r#test.TempDir.with_prefix("offline-release")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = tmp.join("released")?

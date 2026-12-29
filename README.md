@@ -80,6 +80,8 @@ requires its own local grants. The lab treats the export as opaque bytes.
 For a disconnected handoff, [stage the reviewed export](docs/paired-link.md#offline-handoff)
 and supply the receiver's decision again at release. A retry confirms an
 identical file and refuses to replace a local edit.
+The [publication drill](docs/paired-link.md#interrupted-publication)
+kills the receiver on either side of the hard link and tests fresh acceptance.
 
 ## Interrupted delivery
 

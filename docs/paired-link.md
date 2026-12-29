@@ -97,6 +97,31 @@ revoked the first note's grant. Reopening and replay preserved its local
 tag and revision 4 without restoring access or preview. No later edits
 or permissions crossed the handoff.
 
+### Interrupted publication
+
+Run `blood run workflow.main -- publication` to reproduce the
+[process drill](../workflow/publication.blood). It also runs during
+`verify`. To retain the post-link result for a consumer, append a new
+directory path under a private disposable parent. The drill creates the
+directory exclusively. Pass only its `released.json` to the consumer.
+
+The child writes the complete temporary file and blocks at a pipe barrier
+immediately before or after the hard link. The parent confirms SIGKILL
+and checks the directory before starting another process. On Linux the
+first cut left the destination absent and the second left the exact 296
+bytes. Both left one complete temporary sibling. After linking, both
+names referred to the same inode. A write through either name changes
+both. Treat the whole directory as private and discard it after use.
+Retry creates no additional leftovers. It never promotes an abandoned
+file or sweeps other writers' files.
+
+An empty or wrong receiver failed without changing the destination.
+Two fresh matching accepts succeeded. A later local edit blocked replay.
+Marrow and Fibril repeated their checks above on the same post-link
+file at the same revisions. Both confirmed unchanged bytes. The drill
+covers process death on one host. Power loss and storage reordering
+remain untested.
+
 ## Send a reviewed export
 
 Use two paired endpoints and one disposable file selected by the application.

@@ -1,7 +1,7 @@
 namespace workflow
 
 priv const RECOVERY_SUITE: str = "circulation-recovery-v2"
-priv const USAGE: str = "usage: blood run workflow.main -- [verify|drill|recovery [bt1_TOKEN]]"
+priv const USAGE: str = "usage: blood run workflow.main -- [verify|drill|publication [NEW_DIR]|recovery [bt1_TOKEN]]"
 
 priv fn recovery_token(token: str) -> bool {
     let replay = std.tape.decode_token(token) ?? { return false }
@@ -46,9 +46,10 @@ pub fn main() -> u8 {
         if args.len() == 4 && args[0] == "--worker" && (args[1] == "sender" || args[1] == "receiver" || args[1] == "race") {
             return worker()
         }
+        let publish = !args.is_empty() && args[0] == "publication"
         let campaign = !args.is_empty() && args[0] == "recovery"
         if args == ["--help"] || args == ["recovery", "--help"] {
-            let help = "$USAGE\n  verify    Run all checks and build the demo (default).\n  drill     Exercise interrupted delivery and restart.\n  recovery  Persist a Coag campaign in .coag/$RECOVERY_SUITE/.\n            Supply a $RECOVERY_SUITE token to replay once in a temporary directory.\n"
+            let help = "$USAGE\n  verify    Run all checks and build the demo (default).\n  drill     Exercise interrupted delivery and restart.\n  publication [NEW_DIR]    Kill the publisher before and after linking. Optionally retain the post-link directory.\n  recovery  Persist a Coag campaign in .coag/$RECOVERY_SUITE/.\n            Supply a $RECOVERY_SUITE token to replay once in a temporary directory.\n"
             std.sys.Stdio.write_out(std.bytes.of_str(help).view_of()) ?? { return 1 }
             return 0
         }
@@ -56,12 +57,16 @@ pub fn main() -> u8 {
             std.sys.Stdio.eprintln("Expected a valid $RECOVERY_SUITE replay token. See recovery --help.")
             return 2
         }
-        if (campaign && args.len() > 2) ||
-            (!campaign && (args.len() > 1 || (!args.is_empty() && args[0] != "verify" && args[0] != "drill"))) {
+        if ((campaign || publish) && args.len() > 2) ||
+            (!campaign && !publish && (args.len() > 1 || (!args.is_empty() && args[0] != "verify" && args[0] != "drill"))) {
             std.sys.Stdio.eprintln(USAGE)
             return 2
         }
         try {
+            if publish {
+                publication(if args.len() == 2 { args[1] } else { "" })?
+                return 0
+            }
             if campaign {
                 let mode = if args.len() == 2 { args[1].clone() } else { "persist" }
                 run(["test","--engine","native","-k","Coag recovery campaign","--show-output"], mode)?
@@ -73,6 +78,7 @@ pub fn main() -> u8 {
             run(["test","--engine","vm","--tag","schedule","--seeds","0:64"])?
             mutations()?
             drill()?
+            publication()?
             run(["run", "lease_lab.main"])?
             run(["lint"])?
             run(["build","demo.main","-o","circulation-demo"])?

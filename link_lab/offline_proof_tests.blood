@@ -8,7 +8,8 @@ namespace link_lab
 // different prior file is never replaced, and a refusal changes nothing.
 //
 // Assumptions: each step is atomic. The envelope and destination survive a
-// restart, while the decision does not and must be supplied again. The desk
+// restart, while the decision does not and must be supplied again. A kill
+// on either side of the atomic link loses the result. The desk
 // models create-or-confirm publication. Files, links, torn writes, who decides
 // and BLAKE3 collisions are outside the model.
 //
@@ -41,6 +42,7 @@ priv enum OfflineStep {
     Decide { kind: OfflineGrant }
     Seed,
     Publish,
+    Interrupted { linked: bool }
     Restart,
 }
 
@@ -67,6 +69,10 @@ impl verify.Model<OfflineState, OfflineStep> for OfflinePolicy {
         for kind in offline_grants() { out.push(.Decide { kind }) }
         out.push(.Publish)
         out.push(.Restart)
+        if s.target == .Absent && s.stage == .Exact && s.grant == .Exact {
+            out.push(.Interrupted { linked: false })
+            out.push(.Interrupted { linked: true })
+        }
         if s.target == .Absent { out.push(.Seed) }
     }
 
@@ -85,6 +91,10 @@ impl verify.Model<OfflineState, OfflineStep> for OfflinePolicy {
                     next.target = .Published
                     next.outcome = .Released
                 } else { next.outcome = .Refused }
+            },
+            .Interrupted { linked } => {
+                if linked { next.target = .Published }
+                next.grant = .Absent
             },
             .Restart => next.grant = .Absent,
         }
@@ -189,6 +199,11 @@ impl verify.Sut<OfflineState, OfflineStep> for OfflineDesk {
                     }
                 }
             },
+            .Interrupted { linked } => {
+                let bytes = desk.release()
+                if linked { desk.target = move bytes }
+                desk.grant = .Absent
+            },
             .Restart => if desk.defect != .KeepsDecision { desk.grant = .Absent },
         }
     }
@@ -212,7 +227,8 @@ test "every bounded offline schedule publishes only currently accepted exact byt
     // prior file refuses the exact pair too.
     // Each state has 9 + 7 + 2 steps, plus a seed from 63 + 62 absent states.
     assert graph.states_len() == 377
-    assert graph.generated_edges() == 6911
+    // Two interrupt edges from the one accepted pair with no destination.
+    assert graph.generated_edges() == 6913
     for item in inbox_cases() {
         let desk = OfflineDesk { item: item.clone() }
         spec.try_conform(graph, mut desk, verify.ConformOptions {}).assert_proved()

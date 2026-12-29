@@ -1,0 +1,77 @@
+namespace workflow
+
+// Frozen invented Marrow export. The digest was reviewed independently of
+// the staged file. The harness treats the export as a single UTF-8 string.
+priv const PAIR: str = r#"[{"destination":"lab-peer","account":"00000000000000000000000000000001","id":1,"revision":0,"note":{"text":"pond","tags":["lake"],"flagged":true}},{"destination":"lab-peer","account":"00000000000000000000000000000001","id":3,"revision":0,"note":{"text":"willow","tags":["tree"],"flagged":false}}]"#
+priv const REVIEW: str = "d9085cb279e70c267f5a9ed6377b740698546d3d0880849228f63dc8fe584d71"
+
+priv fn publication_child(exe: str, move args: Vec<str>) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(exe)
+    cmd.args = move args
+    cmd.timeout_ns = 10000000000
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+}
+
+priv struct Publication { exe: str, pending: str }
+
+priv fn retry_release(trial: Publication, path: str, receiver: str, code: u8) needs { std.sys.Process, std.sys.Fs } fails { Failed, std.sys.IoError } {
+    let child = publication_child(trial.exe, ["accept","offline-01","source",receiver.clone(),REVIEW,path.clone()])?
+    defer std.sys.IoChild.abort(move child)
+    child.write_all(read_data(trial.pending)?)?
+    child.close_stdin()
+    exited(mut child, code)?
+}
+
+priv fn publication_cut(trial: Publication, dir: str, marker: str) needs { std.sys.Process, std.sys.Fs, std.sys.Stdio } fails { Failed, std.sys.IoError } {
+    std.sys.Fs.create_dir_mode(dir, 448)?
+    let path = std.path.join(dir, "released.json")
+    let staged = read_data(trial.pending)?
+    let child = publication_child(trial.exe, ["--cut","offline-01","source","target",REVIEW,path.clone(),marker.clone(),trial.pending.clone()])?
+    defer std.sys.IoChild.abort(move child)
+    expect(mut child, marker)?
+    terminate(mut child, "publisher", marker)?
+    let linked = marker == "A"
+    let leftovers = [entry.name.clone() for entry in std.sys.Fs.list(dir)? if entry.name != "released.json"]
+    if leftovers.len() != 1 || read_data(std.path.join(dir, leftovers[0]))? != PAIR {
+        fail Failed { reason: "expected one complete abandoned sibling at $marker" }
+    }
+    for attempt in 0..3 {
+        if std.sys.Fs.exists(path)? != linked || (linked && read_data(path)? != PAIR) {
+            fail Failed { reason: "wrong release after cut $marker or refusal" }
+        }
+        if attempt == 0 { retry_release(trial, path, "", 2)? }
+        if attempt == 1 { retry_release(trial, path, "wrong", 2)? }
+    }
+    for _ in 0..2 {
+        retry_release(trial, path, "target", 0)?
+        if read_data(path)? != PAIR || read_data(trial.pending)? != staged || std.sys.Fs.list(dir)?.len() != 2 {
+            fail Failed { reason: "retry changed the export or leaked another sibling at $marker" }
+        }
+    }
+    std.sys.Stdio.eprintln("SIGKILL $marker: one abandoned sibling, wrong receiver refused, exact retry confirmed $path")
+    if !linked {
+        std.sys.write_text(path, "local edit")?
+        retry_release(trial, path, "target", 2)?
+        if read_data(path)? != "local edit" { fail Failed { reason: "retry overwrote local edit" } }
+    }
+}
+
+priv fn publication(output: str = "") needs { std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Fs } fails { Failed, std.sys.IoError } {
+    let tmp = std.r#test.TempDir.with_prefix("publication")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let exe = tmp.join("link")?
+    run(["build","link_lab.main","-o",exe.clone()])?
+    let child = publication_child(exe, ["stage","offline-01","source","target",REVIEW])?
+    defer std.sys.IoChild.abort(move child)
+    child.write_all(PAIR)?
+    child.close_stdin()
+    let bytes = std.bytes.Bytes.new()
+    while child.read_stdout_within(mut bytes, 3000000000)? != 0 {}
+    exited(mut child, 0)?
+    let pending = tmp.join("pending")?
+    std.sys.Fs.write_durable(pending, bytes.view_of(), .Stable)?
+    let trial = Publication { exe, pending }
+    publication_cut(trial, tmp.join("before")?, "B")?
+    let after = if output.is_empty() { tmp.join("after")? } else { output.clone() }
+    publication_cut(trial, after, "A")?
+}
