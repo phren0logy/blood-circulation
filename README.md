@@ -22,13 +22,35 @@ permission to open anything else.**
 
 ## Quick start
 
-Use the latest official Blood release, including prereleases, and Clang 16 or later. Install
-Blood from its [releases](https://github.com/anomalyco/blood/releases). From the
-root of this repository, do the [package setup](#package-setup) once. Then run
+This runs a demo in memory, with no devices or network to set up. You need Blood
+to build anything that uses Circulation, and Clang 16 or later. Follow Blood's
+[setup steps](https://github.com/anomalyco/blood#get-started) and check
+`blood --version`. Use the newest [release](https://github.com/anomalyco/blood/releases),
+including prereleases.
 
 ```sh
-blood --version
-blood pkg fetch --offline --frozen
+git clone https://github.com/phren0logy/blood-circulation.git
+cd blood-circulation
+```
+
+### Package setup
+
+Blood keeps downloaded packages outside this folder. Run this once with
+network access, from a checkout without local changes. Stop if
+[package.lock](package.lock) changes.
+
+```sh
+blood pkg fetch &&
+git diff --exit-code HEAD -- package.lock &&
+blood pkg fetch --frozen
+```
+
+To test setup in isolation, set `BLOOD_PKG_CACHE` to a new empty directory
+outside the checkout for the entire sequence.
+
+### Run the demo
+
+```sh
 blood run demo.main
 ```
 
@@ -44,28 +66,19 @@ Laptop  Milk, Bread, Eggs
 Phone  Milk, Bread, Eggs
 ```
 
+The demo worked if the last three lists match. “Milk” was in the lost delivery,
+and no item appears twice.
+
 The three “devices” are variables in one program. The demo opens no network
 connection and discards the lists on exit. It shares **every document** in each
-copy. The next example shares only part of one.
-
-### Package setup
-
-Blood keeps downloaded packages outside this folder. Run this once with
-network access, from a checkout without local changes. Stop if
-[package.lock](package.lock) changes. To test setup in isolation, set
-`BLOOD_PKG_CACHE` to a new empty directory outside the checkout for the entire
-sequence.
-
-```sh
-blood pkg fetch &&
-git diff --exit-code HEAD -- package.lock &&
-blood pkg fetch --frozen
-```
+copy. A document here is a named list, such as `shopping`. Each entry in it is
+one **record**. The next example shares only some records.
 
 ## Use it in your own program
 
-Start in a disposable directory outside this repository. The last command
-downloads a published version of the library.
+You do not need a copy of this repository for this. Start in a disposable
+directory outside it. The last command downloads a published version of the
+library.
 
 ```sh
 blood new sync_demo
@@ -142,8 +155,10 @@ are three separate events. Report only those you have checked.
 
 ## Optional delivery experiments
 
-The library does not send anything. These labs show ways to do it. Use invented
-data only.
+The library does not send anything. These labs show ways to do it. You need none
+of them to use the library. Start with the first, which needs no network. The
+later ones record research and assume networking experience. Use invented data
+only.
 
 - **[By file](docs/paired-link.md#offline-handoff).** The sender prepares a
   reviewed UTF-8 text file of up to 4 MiB. The receiver must approve those exact
@@ -163,11 +178,14 @@ data only.
 - [Resuming over Iroh](docs/iroh.md#withdrawal-during-a-live-write) survived
   a sender kill mid-piece on loopback and through a public relay. A delayed
   receipt for identical bytes could not confirm the new attempt.
-- [Public I2P via SAM](docs/i2p.md#public-i2p-trial) failed its first
+- [Public I2P via SAM](docs/i2p.md#public-i2p-trial) tried I2P, a network
+  designed to hide who is talking to whom, through SAM, its interface for
+  programs. The trial failed its first
   lookup. With fresh destinations in the reverse direction, it detected
   EOF at 4,096 bytes and verified a new 64 KiB stream from byte zero.
   Both routers ran on one host. Anonymity was not tested.
-- [Slow-link reconciliation](docs/slow-link.md) runs two workers with
+- [Slow-link reconciliation](docs/slow-link.md) looks for missing records with
+  fewer back-and-forth messages. It runs two workers with
   separate stores. When a repair is too large or a concurrent edit makes
   it stale, the sender checks the history in smaller ranges before sending
   batches. [Grouping the questions](docs/slow-link.md#batching-exact-questions)

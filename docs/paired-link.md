@@ -26,11 +26,15 @@ After [package setup](../README.md#package-setup), use the current Blood release
 a private disposable checkout. These commands open no sockets.
 
 ```sh
-LINK="$PWD/circulation-link"
-blood build link_lab.main -o "$LINK"
-"$LINK" --help
+LAB=$(mktemp -d) &&
+LINK="$LAB/circulation-link" &&
+blood build link_lab.main --opt 1 -o "$LINK" &&
+"$LINK" --help &&
 blood test link_lab/offline_tests.blood link_lab/inbox_tests.blood
 ```
+
+The last line should include `passed=15 failed=0`. `LAB` is a new
+private folder outside the checkout. `--opt 1` avoids Blood’s Clang 23.1.5 miscompilation warning.
 
 In each new shell, set `LINK` to the absolute path of that host's binary.
 To check usage handling, run `"$LINK" digest` without a run ID. Expect
@@ -94,6 +98,35 @@ and arbitrary packet loss remain outside that evidence. Even the final
 completion datagrams can all be lost.
 
 ## Offline handoff
+
+### Try both sides on one computer
+
+This plays the sender and the receiver with an invented list, in the shell and
+`LAB` folder from [the build](#build-and-check-locally). Nothing is sent.
+
+```sh
+cd "${LAB:?}" &&
+umask 077 &&
+printf '["Bread","Milk"]' > pair.json &&
+REVIEW=$("$LINK" offline-digest offline-01 < pair.json) &&
+"$LINK" stage offline-01 source target "$REVIEW" < pair.json > pending &&
+"$LINK" accept offline-01 source target "$REVIEW" released.json < pending &&
+  cmp pair.json released.json && echo "same bytes"
+```
+
+Expect `same bytes`. Now change the receiver's label.
+
+```sh
+"$LINK" accept offline-01 source other-device "$REVIEW" refused.json < pending
+```
+
+This prints `offline handoff refused`, exits 3 and creates no file. The
+**digest** in `REVIEW` is a fingerprint of the exact bytes. Here one person
+plays both sides, so one digest serves for both. In a real handoff, the
+receiver must get it separately from the file, as described next. Return to the checkout with `cd -` before deleting the
+`LAB` folder when you finish.
+
+### Hand off between two people
 
 Use a fresh private directory with one owner on a filesystem that supports
 hard links. Review one invented UTF-8 export of 1–4,194,304 bytes in
