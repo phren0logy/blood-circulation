@@ -277,3 +277,11 @@ covers the first three within its stated bounds except for socket replies,
 which have [separate tests](link_lab/reply_tests.blood). A failed hub write
 must block consumption even when the peer has finished. Check both exits.
 The grant is local to the application. The lab cannot recall a delivered copy.
+
+The [two-note trial](docs/paired-link.md#two-selected-notes) passed on
+Circulation `79f2896`, Marrow `f01d4bd` and Fibril `35ed9d6`. Both
+consumers verified the same 296-byte recovered file. The approved pair
+fit in one datagram. No chunking or application schema was needed.
+Before considering non-disposable use, exercise a receiver interruption
+between local submissions with Marrow. Transport replay alone cannot
+show that a partially imported pair is recoverable.

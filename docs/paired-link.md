@@ -105,6 +105,53 @@ umask 077
   received data. Applications recheck local permissions and versions.
   Only use disposable invented data on explicitly trusted routes.
 
+### Two selected notes
+
+The live `selected-two-01` run used Blood 0.0.26, Circulation `79f2896`
+and [Marrow at f01d4bd](https://github.com/phren0logy/blood-marrow/tree/f01d4bdffe7721efdb132951644cdc41b6343dfe).
+The sender exported saved drafts 1 and 3 (`pond` and `willow`) from a
+fresh store. Draft 2, the pad and the stash stayed local. A separate
+review of the same invented selection established the expected bytes
+before either socket opened. Supplying the earlier single-note export
+under this review failed with empty stdout.
+
+Both Linux hosts exited zero over Tailscale. The sender rejected the
+stale reply, applied the duplicate without change and retained its
+private edit. The hub closed without acknowledging the first offer.
+Its new worker reopened the log and emitted a byte-for-byte match for
+the independent review. Sender and receiver reported 296 bytes.
+
+| Evidence | Value |
+| --- | --- |
+| Reviewed BLAKE3 | `d9085cb279e70c267f5a9ed6377b740698546d3d0880849228f63dc8fe584d71` |
+| Observed SHA-256 on both hosts | `8ce26c7cd58ac9f97cf0379c28cfdafa733860ccda8a30726c4a643e06f1277e` |
+
+To reproduce, build `blood build cli.transfer.main -o /tmp/marrow-transfer`
+from Marrow. In a fresh sender directory, run
+`/tmp/marrow-transfer export "$PWD/selected.json"`. Review the file and
+use the paired commands above with a fresh run ID. Pass the same absolute
+path to the original hub output to both receiving applications. Use
+[Fibril at 35ed9d6](https://github.com/phren0logy/blood-fibril/tree/35ed9d645d054ee3cea1e693b228f80424004544)
+for the local retrieval check.
+
+```sh
+received="$PWD/received.json"
+/tmp/marrow-transfer receive "$received"
+# From the Fibril root, keeping the same received variable
+blood build cli.main -o blood-fibril
+blood run workflow.main -- received "$received"
+```
+
+[Marrow’s receiving evidence](https://github.com/phren0logy/blood-marrow/blob/c135f31b4d0658267534f1531fb6793ed3b7a4c5/CLAIMS.md#L454-L464)
+records unchanged replay after a local edit and refusal of a competing
+stale edit. The receiver used a fresh disposable profile. The two local
+submissions do not establish atomic import across a crash.
+
+[Fibril’s receiving evidence](https://github.com/phren0logy/blood-fibril/blob/8ded0d58d8eb64b48a7d5dadcd95dd6cf804dde5/CLAIMS.md#L376-L382)
+records that only `pond` became searchable after local approval. The
+second delivered note and a local decoy stayed out of results. Revoking
+the grant invalidated the preview. This run used lexical search only.
+
 ### Live Inbox result
 
 The earlier fixed exercise used Circulation `31f368d`, Marrow `8bd5dc6`
