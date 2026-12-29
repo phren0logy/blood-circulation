@@ -1,10 +1,14 @@
 # Restarting a selected transfer
 
-**Keep the application’s decision and rebuild the work.** The same two
-logs can represent approval of tick 1 or tick 3, even when both entries
-have identical text. The [counterexample](../sender_retry_tests.blood)
-shows why comparing the logs alone cannot choose between those outcomes.
-Unrestricted reconciliation also sends the private edit at tick 2.
+**Recheck both decisions before replay.** Retain the sender's review and
+obtain current, independent receiver acceptance for the entire selection.
+If either is missing, stop. In the [counterexample](../sender_retry_tests.blood),
+ticks 1 and 3 have identical text. Comparing logs cannot tell which one
+the sender approved. Full reconciliation also exposes private tick 2.
+
+This guide covers a test of journal entries. For a staged file, follow
+[offline release recovery](paired-link.md#inspect-an-interrupted-release).
+Neither procedure approves an application import or restores access.
 
 ## What to retain
 
@@ -44,7 +48,9 @@ review can use it directly. Do not write a second Circulation approval.
    records the peer holds. A divergent approved key raises `Collision`
    at the receiver on replay or during filtering. A private conflict
    outside the selection cannot widen the transfer.
-4. Deliver under the receiver lock. If a reply is lost, reopen and repeat.
+4. Deliver under the receiver lock. After a lost reply, have the receiver
+   check its own state. Restart at step 1. Stop if a repeated operation could
+   duplicate an unresolved application change.
    An empty plan describes current membership only. It cannot confirm an
    earlier directory flush or rule out subsequent rollback. The
    [duplicate delivery example](../selected_exchange_tests.blood) retries

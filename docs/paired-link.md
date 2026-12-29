@@ -1,47 +1,68 @@
-# Paired selected replication exercise
+# Paired replication lab
 
-The [link lab](../link_lab/main.blood) runs a two- or three-process star
-with disposable records. The hub is writer 1. Each peer contributes one
-shared edit and keeps a second edit private. The fixture approves exactly
-those first entries for every participant. Use invented data only.
+Use invented data in private, disposable directories. The [link lab](../link_lab/main.blood)
+offers three exercises. Choose one before starting.
+
+| Exercise | What success establishes |
+| --- | --- |
+| [Offline handoff](#offline-handoff) | `stage` writes a local envelope. With independent receiver approval, `accept` creates or confirms one exact file. Neither command opens a socket. |
+| [Reviewed UDP export](#send-a-reviewed-export) | Two paired processes exercise replay on one approved route. Check both exits and compare the recovered bytes with the frozen review. |
+| [Synthetic UDP run](#run-locally) | Two or three processes exchange fixed test entries. Never use this mode for application data. |
+
+Follow the [selection rules](weftbook.md). Agree on the recipient, purpose,
+route, run and exact bytes before sending. Without authorization keep the
+draft unsent. A prior run or receipt grants no permission to repeat it.
+Report application import, conflict review and access decisions separately.
+
+## Build and check locally
+
+After [package setup](../README.md#package-setup), use Blood 0.0.26 in
+a private disposable checkout. These commands open no sockets.
+
+```sh
+LINK="$PWD/circulation-link"
+blood build link_lab.main -o "$LINK"
+"$LINK" --help
+blood test link_lab/offline_tests.blood link_lab/inbox_tests.blood
+```
+
+In each new shell, set `LINK` to the absolute path of that host's binary.
+To check usage handling, run `"$LINK" digest` without a run ID. Expect
+exit 2, usage on stderr and empty stdout.
 
 ## Exit status
 
-Run `link_lab --help` using the name of your built binary. Exit 0 means
-the requested local step succeeded. Read diagnostics on stderr.
+Check each process separately. Keep stderr private and withhold partial
+stdout on failure. These codes apply to the link lab only.
 
 | Exit | Action |
 | --- | --- |
+| 0 | The local step succeeded. Verify its result before continuing. |
 | 1 | I/O failed or exchange incomplete. Check the destination before retrying. |
 | 2 | Usage error. Correct the command or missing operands. |
 | 3 | Local review refused. Check the decision, payload limits and destination. Preserve conflicting files. |
 
-A timeout cannot establish a remote refusal. Discard partial stdout on
-failure. A successful send alone cannot establish application import.
+A timeout leaves the remote outcome unknown. A symbolic link at the
+offline destination can cause exit 1. [Inspect before retrying](#inspect-an-interrupted-release).
 
 ## Run locally
 
-Use Blood 0.0.26 and the [package setup](../README.md#package-setup).
-Build once, then run one command per terminal with the same fresh run ID
-and ordered list of endpoints. For two processes omit the last address
-from both commands and skip the third process.
+This synthetic exercise opens UDP sockets. The hub is writer 1. Every
+participant shares its first edit and keeps its second private. Run one
+command per terminal with a fresh run ID and matching endpoint order.
+For two processes omit the last address and skip the third command.
 
 ```sh
-blood build link_lab.main -o /tmp/circulation-link
-/tmp/circulation-link hub sample-run-01 127.0.0.1:45741 127.0.0.1:45742 127.0.0.1:45743
-/tmp/circulation-link 2 sample-run-01 127.0.0.1:45741 127.0.0.1:45742 127.0.0.1:45743
-/tmp/circulation-link 3 sample-run-01 127.0.0.1:45741 127.0.0.1:45742 127.0.0.1:45743
+"$LINK" hub sample-run-01 127.0.0.1:45741 127.0.0.1:45742 127.0.0.1:45743
+"$LINK" 2 sample-run-01 127.0.0.1:45741 127.0.0.1:45742 127.0.0.1:45743
+"$LINK" 3 sample-run-01 127.0.0.1:45741 127.0.0.1:45742 127.0.0.1:45743
 ```
 
-For an existing Tailscale pairing, verify each device and its current
-Tailscale IPv4 address beforehand. Build the same revision on each machine.
-Substitute the verified addresses and agreed ports in the same order on
-every machine. Use a different run ID for each exercise. No discovery,
-automatic pairing, public binding, ACL edits or background service is needed.
-The lab accepts only loopback or addresses in the shared IPv4 range
-100.64.0.0/10. That range alone cannot attest to Tailscale membership.
-Peer addresses and the run ID filter packets. They do not authenticate
-users or authorize access. Only use invented data on trusted routes.
+Use distinct endpoints, all on `127.0.0.1` or all in `100.64.0.0/10`.
+For an authorized Tailscale run, independently verify the paired devices
+and their current IPv4 addresses. Build the same revision on each host
+and use the agreed address and port order. Addresses and run IDs filter
+packets. They cannot authenticate users or establish Tailscale membership.
 
 ## What runs
 
@@ -60,35 +81,36 @@ users or authorize access. Only use invented data on trusted routes.
    on exit. The initial exchange and peers time out after three minutes,
    the restarted worker after one minute.
 
-The [proof](../CLAIMS.md) covers the hub’s bounded acceptance and restart
-model. The socket runs observe datagram delivery under controlled faults.
-They do not establish power-loss durability, reliable completion under
-arbitrary packet loss, authenticated pairing or application integration.
-The final completion datagrams can all be lost. Treat a timeout as
-inconclusive. The hub starts a new worker after closing its socket. This
-does not simulate a machine reboot or disconnect the Tailscale service.
-
-Circulation transports selected immutable entries. Fibril owns local
-retrieval, bindings and grants. Marrow owns draft ancestry and conflict
-decisions. The synthetic exercise above exchanges no application records.
+The [proof](../link_lab/protocol_tests.blood) covers bounded hub acceptance
+and restart. The [observed runs](../CLAIMS.md#other-executable-evidence)
+exercise a worker restart on specific routes. A machine reboot, power loss
+and arbitrary packet loss remain outside that evidence. Even the final
+completion datagrams can all be lost.
 
 ## Offline handoff
 
-Follow [the selection and handoff rules](weftbook.md). Use a fresh
-private directory on a filesystem with hard links. After
-building the lab, review an invented UTF-8 export in `pair.json`. Agree
+Use a fresh private directory with one owner on a filesystem that supports
+hard links. Review an invented UTF-8 export of 1–384 bytes in `pair.json`. Agree
 on the run and distinct sender and receiver labels independently. Use
 1–48 ASCII letters, digits, underscores or hyphens, with at least eight
 characters for the run. The receiver must supply the trusted review digest
-and labels independently of the pending file.
+and labels independently of the pending file. Set `SENDER_REVIEW` from
+the sender's approved snapshot. Treat the pending envelope as plaintext.
 
 ```sh
 # Sender only. Compare the printed digest with the frozen review.
-/tmp/circulation-link digest offline-01 < pair.json
+"$LINK" digest offline-01 < pair.json
+```
+
+Stop on failure or a mismatch. The digest covers the payload only.
+`digest` checks the UDP packet budget for the run. `stage` separately
+checks the offline envelope, including labels, against 1,200 bytes.
+
+```sh
 (
   umask 077
   set -C
-  /tmp/circulation-link stage offline-01 source target "${SENDER_REVIEW:?}" < pair.json > pending
+  "$LINK" stage offline-01 source target "${SENDER_REVIEW:?}" < pair.json > pending
 )
 ```
 
@@ -99,19 +121,19 @@ start a separate receiver shell in the private directory. Set
 run and endpoints. Withhold release if any detail is missing or disputed.
 
 ```sh
-/tmp/circulation-link accept offline-01 source target "${RECEIVER_REVIEW:?}" released.json < pending &&
+"$LINK" accept offline-01 source target "${RECEIVER_REVIEW:?}" released.json < pending &&
   cmp pair.json released.json
 ```
 
-Repeat the same accept command after a lost result. Check the exit status
-before consuming the file. An exact retry succeeds. A different existing
-file stays untouched. The [lab](../link_lab/offline.blood) checks the
-canonical envelope against the supplied decision and payload digest,
-then links a complete temporary file into place without replacing a name.
-Use a trusted directory with one owner. The export is 1–384 bytes and
-the encoded envelope is at most 1,200 bytes. The pending file is readable
-plaintext. The digest covers only the payload. Labels do not authenticate
-peers. Publication provides no power-loss guarantee or application grant.
+Require both acceptance and byte comparison to succeed. The [offline code](../link_lab/offline.blood)
+checks the canonical envelope against the receiver's decision, then links
+a complete file into place or confirms identical existing bytes. It leaves
+a conflicting file untouched. Labels cannot authenticate a peer.
+
+After a lost result, [inspect the destination](#inspect-an-interrupted-release)
+before repeating `accept`. Supply the receiver's current approval again,
+even if the file already matches. Publication establishes neither power-loss
+durability nor application acceptance.
 
 On 2026-12-28, separate local processes staged the frozen 296-byte pair
 (IDs 1 and 3, withholding 2), refused a wrong receiver with no output
@@ -171,7 +193,8 @@ check assumes a trusted parent directory.
   If it is missing, obtain a newly reviewed export.
 - **Destination present.** Matching file identities mean two names share
   the same data. Never edit or truncate either name. Compare the destination
-  with the reviewed bytes and repeat acceptance to confirm the result.
+  with the reviewed bytes. To confirm an exact match, repeat acceptance
+  with the original envelope and fresh receiver approval.
   On disagreement preserve both versions and refer the conflict to the
   application. A different identity alone says nothing about ownership.
 
@@ -183,20 +206,18 @@ layouts with an unrelated file present.
 
 ## Send a reviewed export
 
-Use two paired endpoints and one disposable file selected by the application.
-Circulation treats the entire file as one immutable UTF-8 value. A new
-selection, reordering, whitespace change or conflict resolution needs a
-fresh review. The sender and receiver must independently agree on the
-destination, the run ID and the BLAKE3 digest of the reviewed bytes.
-Keep that decision separate from the candidate input. Computing a fresh
-digest over whatever arrives would defeat this check.
+Use two [paired endpoints](#run-locally) and one disposable UTF-8 file.
+The application must exclude everything outside the selection before
+export. Circulation treats the entire file as opaque. Even a whitespace
+change needs fresh review. Both parties independently approve the route,
+run ID and BLAKE3 digest. Never derive approval from incoming bytes.
 
 After reviewing the invented export, check it locally before starting
 either socket. Use the planned run ID (8–48 bytes). Its JSON escaping
 affects the packet size. The digest itself covers only the export.
 
 ```sh
-/tmp/circulation-link digest reviewed-run-01 < selected.json
+"$LINK" digest reviewed-run-01 < selected.json
 ```
 
 Stop on a nonzero exit. Oversize input or encoded packet overflow emits
@@ -209,10 +230,10 @@ exists, stop. Files in that directory belong to an earlier attempt.
 # Hub
 umask 077
 mkdir reviewed-run-01 &&
-  /tmp/circulation-link hub reviewed-run-01 127.0.0.1:45861 127.0.0.1:45862 "${REVIEW:?}" > reviewed-run-01/received.partial &&
+  "$LINK" hub reviewed-run-01 127.0.0.1:45861 127.0.0.1:45862 "${REVIEW:?}" > reviewed-run-01/received.partial &&
   mv reviewed-run-01/received.partial reviewed-run-01/received.json
 # Sender, in a separate terminal
-/tmp/circulation-link 2 reviewed-run-01 127.0.0.1:45861 127.0.0.1:45862 "${REVIEW:?}" < selected.json
+"$LINK" 2 reviewed-run-01 127.0.0.1:45861 127.0.0.1:45862 "${REVIEW:?}" < selected.json
 ```
 
 * The digest replaces the optional third address. Selected and synthetic
@@ -224,22 +245,17 @@ mkdir reviewed-run-01 &&
 * The hub checks the digest and the entire one-entry offer, then rechecks
   the digest and expected log in the new worker. Only the recovered
   export goes to stdout. The other edits stay in the disposable lab.
-* **Require hub exit zero before using the received file.** This confirms
-  that the hub recovered the reviewed bytes and wrote them to stdout.
-  It tells you nothing about application import. Marrow records its own
-  submission receipts during local import.
-* Check the sender’s exit separately. It confirms protocol replay only.
-  In a Linux check with stdout directed to
-  `/dev/full`, the peer exited zero and the hub exited one on the refused
-  write. Never import `received.partial`. Discard failed output.
+* **Check both exits, the rename and the recovered bytes.** With hub
+  stdout directed to `/dev/full` on Linux, the sender exited 0 after replay
+  while the hub exited 1. Never import `received.partial`. Compare the
+  final file with the independent review. Marrow records its own import
+  receipts and checks draft conflicts. Fibril rechecks local grants.
 * On timeout, compare the ordered endpoints, run ID and approved digest
   on both hosts. The hub silently ignores mismatched offers. Before retrying,
   recheck authorization and rerun `digest` with the new run ID. A different
   ID can push the same export over the encoded limit.
-* An approval is frozen for one invocation. Cancel the run to stop it.
-  The digest neither authenticates a sender nor grants access to the
-  received data. Applications recheck local permissions and versions.
-  Only use disposable invented data on explicitly trusted routes.
+* Approval covers one invocation. Cancel the run to stop it. The digest
+  cannot authenticate the sender or grant access.
 
 ### Two selected notes
 
@@ -263,9 +279,10 @@ the independent review. Sender and receiver reported 296 bytes.
 | Reviewed BLAKE3 | `d9085cb279e70c267f5a9ed6377b740698546d3d0880849228f63dc8fe584d71` |
 | Observed SHA-256 on both hosts | `8ce26c7cd58ac9f97cf0379c28cfdafa733860ccda8a30726c4a643e06f1277e` |
 
-To reproduce, build `blood build cli.transfer.main -o /tmp/marrow-transfer`
-from Marrow. In a fresh sender directory, run
-`/tmp/marrow-transfer export "$PWD/selected.json"`. Review the file and
+For a new approved trial, build in a private disposable Marrow checkout
+on each host. Set `MARROW="$PWD/marrow-transfer"` at that checkout's root
+and run `blood build cli.transfer.main -o "$MARROW"`. In a fresh private
+sender directory, run `"$MARROW" export "$PWD/selected.json"`. Review the file and
 use the paired commands above with a fresh run ID. After both processes
 exit zero, pass the same absolute path to the received file to both
 applications. Check each application’s exit independently. Use
@@ -274,7 +291,7 @@ for the local retrieval check.
 
 ```sh
 received="$PWD/reviewed-run-01/received.json"
-/tmp/marrow-transfer receive "$received"
+"${MARROW:?}" receive "$received"
 # From the Fibril root, keeping the same received variable
 blood build cli.main -o blood-fibril
 blood run workflow.main -- received "$received"
@@ -296,6 +313,44 @@ not interrupt the storage engine during commit or simulate power loss.
 records that only `pond` became searchable after local approval. The
 second delivered note and a local decoy stayed out of results. Revoking
 the grant invalidated the preview. This run used lexical search only.
+
+### Interrupted two-device delivery
+
+Observed on 2026-12-29 in `cut-strix-1229-01`, using Blood 0.0.26
+(`9278c48e`) on Linux. The recorded run and digest are evidence only.
+Any new transfer needs a new run and explicit approval.
+
+| Component | Tested revision |
+| --- | --- |
+| Circulation sender and hub | `444a66e0b72fe9e258153f76b6613b10dd7567e9` |
+| Marrow export and receive | `a507205327d8747996253240dfdda8d3e6ac47c0` |
+| Fibril received workflow | `0d8de63fd2d0fcbcaa41994810af4426c14b024e` |
+
+1. Marrow exported invented drafts 1 and 3. One paired exchange used an
+   existing private Tailscale route. The hub persisted the offer, dropped
+   the first acknowledgement and reopened in a new worker. Both endpoints
+   exited 0. The receiver staged the actual hub output. Its 296 bytes
+   matched SHA-256 `8ce26c7cd58ac9f97cf0379c28cfdafa733860ccda8a30726c4a643e06f1277e`
+   and BLAKE3 `d9085cb279e70c267f5a9ed6377b740698546d3d0880849228f63dc8fe584d71`.
+2. A disposable Blood helper observed barrier `A` after the hard link
+   and confirmed signal 9 before the publisher returned. The temporary
+   sibling and release shared one inode. The wrong receiver exited 3.
+   After inspection, a separate explicit acceptance exited 0.
+3. Each consumer ran once on the released file and exited 0. In disposable
+   journals, Marrow preserved both independent edits on replay and left
+   draft 1 for review. Fibril could read `pond` only after a local grant
+   and lost access on revocation. Neither `willow` nor the withheld decoy
+   appeared in search. After reopening its disposable catalogue, Fibril
+   added a tag. Local replay in a fresh folder preserved the tag without
+   restoring grants or previews. This required no second acceptance.
+   The hub output, pending envelope and both publication names retained
+   their hashes and file identities through refusal, acceptance and both
+   consumer checks.
+
+This tested process interruption after network delivery. It did not test
+power loss, independent networks, atomic cross-application import or a
+second transfer. The [local drill](#interrupted-publication) exercises
+publication separately and cannot reproduce the network observation.
 
 ### Live Inbox result
 

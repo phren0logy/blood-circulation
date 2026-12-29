@@ -41,8 +41,10 @@ and application import are different outcomes. Report only observed steps.
 Delivery cannot authorize access or settle a disagreement.
 
 With no authorized route, keep the draft unsent. After interruption inspect
-the receipt or destination before retrying. Stop if the outcome is unknown
-and repetition could duplicate effects. For a handoff, identify the request,
+the receipt or destination before retrying. For [offline release](paired-link.md#inspect-an-interrupted-release),
+require the original staged envelope and fresh receiver approval even
+when the file already matches. Stop if the outcome is unknown and repetition
+could duplicate effects. For a handoff, identify the request,
 authorized snapshot, verified outcome, remaining decisions and return
 destination. Recheck scope and source revision on return.
 
@@ -71,10 +73,10 @@ The [link lab](../link_lab/main.blood) uses positional arguments. Its
 `stage` emits a pending envelope. Neither authorizes sending. Exit 2
 means a usage error. Exit 3 means local review refusal. Exit 1 means
 an I/O error or incomplete exchange. A symbolic link at the release
-destination can cause exit 1. Stop and inspect the path before any retry.
-On any failure, inspect stderr
-privately and withhold partial output. Check the destination before retrying. Never infer from
-one process's exit that the other party imported the record.
+destination can cause exit 1.
+On failure, inspect stderr privately and withhold partial output. Check
+the destination before retrying. Neither party's exit establishes that
+the receiving application imported the record.
 
 For new commands, check package names and namespaces before using Blood's
 `@derive(cli.Command)` and `cli.run`. Neither `cli` nor `mcp` is a project
@@ -100,7 +102,9 @@ unchanged state on every route.
 
 Use invented data to test changed content, wrong recipient, unchanged
 destination and exact replay. Run from the workspace
-after [package setup](../README.md#package-setup).
+after [package setup](../README.md#package-setup). The focused tests
+use no sockets. The publication drill kills disposable child processes.
+Full verification also runs [loopback UDP tests](../link_lab/socket_tests.blood).
 
 ```sh
 blood test link_lab/offline_tests.blood link_lab/inbox_tests.blood

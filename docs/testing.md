@@ -14,8 +14,10 @@ rejects a wrong length but cannot recognize a stale mask of the same length.
 Selection copies the whole document and text. Fibril decides what enters
 its dedicated export log and must keep grants, locators and search data local.
 
-The [sender restart exercise](sender-retry.md) drops the in-memory batch
-and rebuilds only the outstanding part of a trusted approval.
+The [sender restart exercise](sender-retry.md) drops the in-memory batch.
+After checking the full review and current receiver acceptance, it can
+replay the entire selection. Filtering to missing entries requires fresh
+evidence of what the receiver holds.
 
 ### Direct predecessor and related application designs
 
@@ -117,7 +119,10 @@ Use only Blood code for the harness, models, fixtures, generators, process contr
 - Put schedule exploration in a test with `(seed: u64, mut t: std.Tape)` and `@tag("schedule")`. Draw choices with `t.pick`. Run in the VM for replay and shrinking. Keep process I/O outside that test. Use virtual time for retry deadlines, never wall-clock sleeps as evidence of progress.
 - Convert unexpected typed failures into failed assertions with event context so the VM can shrink them. Retain compiler version, commit, seed, quoted replay token, failing invariant, event index and expected versus actual records. Log resolved actions with stable message IDs, endpoints and frozen tuples. A smaller tape can select different messages. Replay the reduction and retain the original trace if the invariant changes. Capture the schedule in a named Blood regression before fixing the bug.
 
-Use these commands for exploration. The repository workflow runs fixed cases and a deterministic schedule sweep on every verification. Separate VM-only and native-only cases explicitly as the suite grows.
+The native suite below, `blood test --skip-tag desktop` and the full
+verification workflow all include [loopback UDP tests](../link_lab/socket_tests.blood).
+For a check without sockets, use the [focused tests](../README.md#verification).
+The workflow runs fixed cases and a deterministic schedule sweep.
 
 ```sh
 blood test --engine native --skip-tag schedule

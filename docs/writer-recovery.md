@@ -19,14 +19,15 @@ without warning. Successful reconciliation cannot establish exclusive use.
    Otherwise reserve a previously unused writer ID across the full replication
    group, including disconnected devices. The largest visible ID plus one
    cannot establish freshness. Stay read-only if allocation is uncertain.
-2. Read the backup with `Replica.restore`. Create `Replica.new(fresh)` and
-   call `replacement.receive(restored)`. Check the imported keys and payloads.
+2. For a replacement writer, read the backup with `Replica.restore`.
+   Create `Replica.new(fresh)` and call `replacement.receive(restored)`.
+   Check the imported keys and payloads.
    Historical entries retain their original writers. The next append uses
    the fresh writer and advances past the largest imported tick, assuming
    clock space remains.
 3. Persist the replacement separately and reopen it. Check its writer and
-   history before allowing edits. Reconcile with intact peers to recover
-   missing records. A tail lost from every copy cannot be reconstructed.
+   history before allowing edits. Reconcile only authorized records with
+   intact peers. A tail lost from every copy cannot be reconstructed.
 4. If incompatible branches already exist, keep both for application review.
    A fresh ID protects future edits only. Never silently relabel old keys or
    discard a branch. Equal writes already collapsed need independent evidence
@@ -36,8 +37,11 @@ without warning. Successful reconciliation cannot establish exclusive use.
 
 Circulation compares immutable entries. The application owns ID allocation,
 profile activation and endpoint authorization. Revalidate grants, delivery
-progress and local bindings separately. Fibril's offline writer also supplies
-an operation prefix. A draft locator is local and cannot establish that the
+progress and local bindings separately. A new writer ID cannot authorize
+[replay of a previous selection](sender-retry.md).
+
+Fibril's offline writer also supplies an operation prefix. A draft
+locator is local and cannot establish that the
 prefix is unused. In Fibril, two decoded copies bound different private
 drafts to operation `7:2`. Identical shared metadata made delivery a no-op.
 Use selected delivery to a fresh catalogue for a distinct peer. The tested

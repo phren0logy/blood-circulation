@@ -306,4 +306,7 @@ Run `blood run workflow.main -- publication` for both cuts. Follow the
 before retrying. A temporary file may alias the destination or belong to
 another writer. The drill now also checks that a symbolic link to the
 complete pre-link leftover cannot confirm publication, even with fresh
-acceptance. Power loss and a separately approved device handoff remain open.
+acceptance. The [interrupted two-device trial](docs/paired-link.md#interrupted-two-device-delivery)
+passed on one existing private route. Marrow preserved conflicting edits
+and Fibril kept revoked access closed. Power loss and delivery across
+independent networks remain open. Prior approval covered that run only.
