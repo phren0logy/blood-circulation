@@ -422,3 +422,43 @@ requires a separate compatible loopback harness with its own endpoint,
 relay, process helpers and test handler. The public checkout alone cannot
 repeat those transport observations. Report the comparison as unavailable
 when the harness is absent. Keep its results separate from local proofs.
+
+## Resuming across endpoint restarts
+
+The [optional Blood overlay](../lab/iroh/parts.blood.in) passed on
+2026-12-29 with Blood 0.0.26 and Iroh 1.7.0. Both direct and forced
+private-relay trials ran on loopback with fresh identities per trial.
+The two pieces split a UTF-8 character. The receiver already had the
+reviewed manifest, sender ID and allowed path. A request containing
+the 64-byte plan digest asks for missing indices. Appending one index
+byte and raw bytes requests a checked put. The receiver returns a
+digest of the frame on success. This acknowledges a piece only.
+
+The sender sent the tail first. Repeating it retained file identity.
+Early acceptance failed. Both processes restarted with their original
+keys. The receiver reported only index 0 missing over Iroh. A different
+plan digest was refused before and after restart without changing the
+missing set. After the final piece the output stayed absent until an
+explicit local accept reproduced all 65,541 bytes.
+
+The fixture serializes requests and trusts the local adapter to supply
+the authenticated peer and path. It has no network release operation.
+The test controls both machines' roles and knows the expected holes.
+It does not implement automated retry, revoke a running handler, test
+public routing or establish freshness for public discovery. The
+[sender restart proof](discovery.md#sender-restart-and-withdrawal-after-dialing)
+models delayed discovery separately.
+
+To reproduce with the external blood-language-experiments fixture at `b7b5165d94f1f06d4082f36fe88ee29b73c68f28`,
+use a disposable copy of its lab/iroh directory. Remove the old toolchain
+entry from check/package.blood. Build with `cargo build --locked` and
+build this project's `link_lab.main` into that fixture's target/debug/link.
+In check, rename node_tests.blood to node.blood so the handler can use
+the process helpers. Copy [the comparison](../lab/iroh/circulation_tests.blood.in)
+as circulation.blood and the parts overlay as handler.blood in place of
+the sample. Run only the matching test in this copy.
+
+```sh
+blood build -o ../target/debug/parts-handler
+BLOOD_NO_VERDICT_CACHE=1 blood test -k 'resumable Iroh' --engine native
+```

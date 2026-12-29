@@ -16,6 +16,15 @@ labs passed separately. Dependency revisions remain locked.
 
 ## Current experiments
 
+The follow-up on `ff323d6` added [Iroh piece recovery](docs/iroh.md#resuming-across-endpoint-restarts)
+with two local endpoint restarts and a separate [sender proof](docs/discovery.md#sender-restart-and-withdrawal-after-dialing).
+[Private I2P](docs/i2p.md) exchanged fixed lines in both directions after
+adding separate routers and private floodfills. No public I2P traffic or
+anonymity claim. [Slow-link reconciliation](docs/slow-link.md) repaired
+1,000 gaps in two in-memory turns. Next test splitting the repair into
+frames within one turn and reopening between turns. Keep sender consent
+checks separate from transport and require fresh local acceptance.
+
 Work based on `941beba` kept the library and consumer formats unchanged.
 Codex integrated [resumable offline transfers](docs/chunks.md), the
 [live lookup renewal](docs/iroh.md#live-renewal-before-a-delayed-answer)
@@ -53,7 +62,7 @@ blood run workflow.main -- verify
 The workflow bypasses verdict caching. It runs native cases, then the VM
 schedule and range tests over seeds 0 through 63, checks nine mutations, runs the
 restart and lease drills, lints and builds. The 2026-12-29 baseline is
-240 tests (237 native and three VM), with zero lint findings.
+257 tests (254 native and three VM), with zero lint findings.
 On this host Blood warns about a Clang 23.1.5 loop-vectorization issue at
 `-O2` and `-O3`. Use a corrected compiler before release benchmarking.
 

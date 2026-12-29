@@ -160,6 +160,9 @@ data only.
   [trial between two networks](docs/iroh.md#automatic-path-selection), the
   connection started through a relay server and switched to a direct path. Allow
   automatic switching only if the user approves both routes.
+- [Resuming over Iroh](docs/iroh.md#resuming-across-endpoint-restarts) tests two pieces and a restart on loopback.
+- [I2P via SAM](docs/i2p.md) exchanges two invented lines on a private test network. It offers no anonymity in this setup.
+- [Slow-link reconciliation](docs/slow-link.md) repairs 1,000 missing entries in two application turns in memory.
 - [Finding a device's address](docs/discovery.md) covers optional checks on
   an address reply. In the [live renewal trial](docs/iroh.md#live-renewal-before-a-delayed-answer),
   an old answer was refused even after permission was granted again.
@@ -234,6 +237,7 @@ range reconciliation and package boundaries. Only the
 
 - [BloodChat](https://bloodchat.github.io/) inspired the [separation of
   route permissions from the path a connection actually used](docs/bloodchat.md).
+- [I2P](https://i2p.net/en/docs/api/samv3/) defines SAM. [i2pd](https://github.com/PurpleI2P/i2pd) supplied the isolated routers.
 - [Iroh](https://github.com/n0-computer/iroh) supplied the encrypted
   connections and signed address lookup in our [live trials](docs/iroh.md#live-public-discovery).
   Its public services help one device find another by ID. Finding a device

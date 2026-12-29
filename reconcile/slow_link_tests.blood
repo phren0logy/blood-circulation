@@ -1,0 +1,294 @@
+namespace reconcile
+
+@derive(Copy)
+priv enum Gaps { None, Tail, Burst, Quarter, Pairs, All }
+
+priv const SLOW_ENTRIES: u64 = 4000
+
+// Written out by position so the count of 1,000 missing entries does not
+// depend on the code under test.
+priv fn lost(gaps: Gaps, i: u64) -> bool {
+    match gaps {
+        .None => false,
+        .Tail => i >= 3000,
+        .Burst => i >= 1500 && i < 2500,
+        .Quarter => i % 4 == 1,
+        .Pairs => i % 8 == 3 || i % 8 == 4,
+        .All => true
+    }
+}
+
+// writers authors contribute equally. Edits by peer 9 interleave with them.
+priv fn slow_pair(writers: u64, count: u64, gaps: Gaps, extras: u64) -> (circulation.Replica, circulation.Replica) fails { NotFound, circulation.Collision } {
+    let source = circulation.Replica.new(1)
+    for writer in 1..=writers {
+        let author = circulation.Replica.new(writer)
+        for i in 0..count / writers { author.append("doc", "writer $writer edit $i") }
+        let _ = source.receive(author)?
+    }
+    let kept = [!lost(gaps, i) for i in 0..count]
+    let peer = circulation.Replica.new(9)
+    for _ in 0..extras { peer.append("doc", "peer") }
+    let _ = peer.apply(source.selected(kept)?)?
+    (move source, move peer)
+}
+
+priv fn copy_of(source: circulation.Replica, id: u64) -> circulation.Replica fails { circulation.Collision } {
+    let copy = circulation.Replica.new(id)
+    let _ = copy.receive(source)?
+    copy
+}
+
+// Direct union through the library's merge, never through the exchange.
+priv fn union_of(source: circulation.Replica, peer: circulation.Replica) -> str fails { circulation.Collision } {
+    let union = copy_of(peer, peer.writer_id())?
+    let _ = union.receive(source)?
+    union.snapshot()
+}
+
+priv struct Baseline {
+    queries: u64 = 0
+    levels: u64 = 0
+    range_bytes: u64 = 0
+    kept: Vec<bool>
+}
+
+// The shipped planner, one question at a time. Exact probes live in the
+// workflow package, so count them here without their bytes.
+priv fn sequential(source: circulation.Replica, peer: circulation.Replica) -> Baseline fails { NotFound, circulation.Collision } {
+    let index = circulation.WriterIndex.new(source)
+    let witness = circulation.WriterIndex.new(peer)
+    let plan = Plan.indexed(index)
+    let cost = Baseline { kept: [] }
+    while plan.current() is .Some(w) {
+        cost.queries += 1
+        if w.end == w.start + 1 {
+            plan.answer(holds(source, peer, plan.original(w.start)?)?)?
+        } else {
+            let query = Summary.indexed(source, index, 9, cost.queries, w)?
+            let request = query.request()
+            let reply = respond(request, 1, peer, witness) ?? { fail NotFound {} }
+            cost.range_bytes += request.len() + reply.len()
+            plan.answer(query.result(reply) ?? { fail NotFound {} })?
+        }
+    }
+    cost.kept = Plan.finish(move plan) ?? { fail NotFound {} }
+    cost
+}
+
+priv fn holds(source: circulation.Replica, peer: circulation.Replica, i: u64) -> bool fails { NotFound, circulation.Collision } {
+    let one = circulation.Replica.new(1)
+    let _ = one.apply(source.entry_batch(i)?)?
+    one.shared_entries(peer)?.len() == 1
+}
+
+// The same questions, but a whole level of the tree travels in one turn.
+priv fn by_level(source: circulation.Replica, peer: circulation.Replica) -> Baseline fails { NotFound, circulation.Collision } {
+    let index = circulation.WriterIndex.new(source)
+    let witness = circulation.WriterIndex.new(peer)
+    let order = index.order()
+    let cost = Baseline { kept: Vec.filled(source.entry_count(), false) }
+    let level: Vec<Window> = []
+    let start: u64 = 0
+    for width in index.widths() {
+        level.push(Window { start, end: start + width, by_writer: true })
+        start += width
+    }
+    if level.len() > 1 { level = [Window { start: 0, end: start }] }
+    while !level.is_empty() {
+        cost.levels += 1
+        let below: Vec<Window> = []
+        for w in level {
+            cost.queries += 1
+            let equal = if w.end == w.start + 1 {
+                holds(source, peer, order[w.start])?
+            } else {
+                let query = Summary.indexed(source, index, 9, cost.queries, w)?
+                let request = query.request()
+                let reply = respond(request, 1, peer, witness) ?? { fail NotFound {} }
+                cost.range_bytes += request.len() + reply.len()
+                query.result(reply) ?? { fail NotFound {} }
+            }
+            if equal {
+                for i in w.start..w.end { cost.kept[order[i]] = true }
+            } else if !w.by_writer {
+                let at: u64 = 0
+                for width in index.widths() {
+                    below.push(Window { start: at, end: at + width, by_writer: true })
+                    at += width
+                }
+            } else if w.end - w.start > 1 {
+                let mid = w.start + (w.end - w.start) / 2
+                below.push(Window { start: w.start, end: mid, by_writer: true })
+                below.push(Window { start: mid, end: w.end, by_writer: true })
+            }
+        }
+        level = move below
+    }
+    cost
+}
+
+test "a thousand missed events arrive and verify within two round trips" {
+    for (label, writers, gaps, extras, missing, rounds) in [
+        ("equal", 1u64, Gaps.None, 0u64, 0u64, 1u64),
+        ("tail", 1, .Tail, 0, 1000, 2),
+        ("burst", 1, .Burst, 0, 1000, 2),
+        ("every fourth", 1, .Quarter, 0, 1000, 2),
+        ("pairs", 1, .Pairs, 0, 1000, 2),
+        ("every fourth, peer edits", 1, .Quarter, 4000, 1000, 2),
+        ("pairs, 4 writers, peer edits", 4, .Pairs, 1000, 1000, 2)
+    ] {
+        let (source, peer) = slow_pair(writers, SLOW_ENTRIES, gaps, extras)?
+        let kept = [!lost(gaps, i) for i in 0..SLOW_ENTRIES]
+        let expected = union_of(source, peer)?
+        let before = peer.entry_count()
+        assert before == SLOW_ENTRIES - missing + extras
+        let old = sequential(source, peer)?
+        let batched = by_level(source, peer)?
+        assert old.kept == kept
+        assert batched.kept == kept
+        assert batched.queries == old.queries
+        let sender = freeze_sender(copy_of(source, 1)?, 9, 1, BLOCK_ENTRIES, HINT_CHARS)?
+        let heap = std.perf.heap_bytes()
+        let cost = slow_exchange(sender, mut peer)
+        let allocated = std.perf.heap_bytes() - heap
+        assert cost.end == .Done
+        assert cost.rounds == rounds
+        assert peer.entry_count() == before + missing
+        assert peer.snapshot() == expected
+        let total: u64 = 0
+        for size in cost.sizes { total += size }
+        let _ = dbg("$label: rounds=${cost.rounds} control=${total - cost.entries} entries=${cost.entries} sizes=${cost.sizes} heap=$allocated | sequential rounds=${old.queries} range_bytes=${old.range_bytes} | by level rounds=${batched.levels} range_bytes=${batched.range_bytes}")
+    }
+}
+
+test "an empty peer receives a thousand entries in two round trips" {
+    let (source, peer) = slow_pair(1, 1000, .All, 0)?
+    assert peer.entry_count() == 0
+    let cost = slow_exchange(freeze_sender(copy_of(source, 1)?, 9, 1, BLOCK_ENTRIES, HINT_CHARS)?, mut peer)
+    assert cost.end == .Done && cost.rounds == 2
+    assert peer.lines("doc") == source.lines("doc")
+}
+
+test "forced false hints never complete an exchange or change the peer" {
+    // An empty hint agrees with everything, so the gap goes unreported.
+    let (source, peer) = slow_pair(1, 64, .Quarter, 0)?
+    let before = peer.snapshot()
+    let cost = slow_exchange(freeze_sender(copy_of(source, 1)?, 9, 1, 8, 0)?, mut peer)
+    assert cost.end == .Fallback && cost.rounds == 2
+    assert peer.snapshot() == before
+    // The same hints are harmless when the full digest really does agree.
+    let same = copy_of(source, 9)?
+    let equal = slow_exchange(freeze_sender(copy_of(source, 1)?, 9, 1, 8, 0)?, mut same)
+    assert equal.end == .Done && equal.rounds == 1
+}
+
+test "a high tick does not hide an earlier gap" {
+    let source = history(1000)
+    let peer = circulation.Replica.new(9)
+    let _ = peer.apply(source.entry_batch(999)?)?
+    let cost = slow_exchange(freeze_sender(copy_of(source, 1)?, 9, 1, BLOCK_ENTRIES, HINT_CHARS)?, mut peer)
+    assert cost.end == .Done && cost.rounds == 2
+    assert peer.entry_count() == 1000
+}
+
+test "different contents under a held key are refused without a partial import" {
+    let source = history(40)
+    let other = circulation.Replica.new(1)
+    for _ in 0..3 { other.append("doc", "different") }
+    let peer = circulation.Replica.new(9)
+    let _ = peer.receive(other)?
+    let before = peer.snapshot()
+    let cost = slow_exchange(freeze_sender(copy_of(source, 1)?, 9, 1, 8, HINT_CHARS)?, mut peer)
+    assert cost.end == .Fallback
+    assert peer.snapshot() == before
+}
+
+test "a peer that knows more from the same writer keeps its extra entries" {
+    let full = history(40)
+    let source = circulation.Replica.new(1)
+    let peer = circulation.Replica.new(9)
+    let sent = [i % 3 != 1 for i in 0..40]
+    let seen = [i % 5 != 0 for i in 0..40]
+    let _ = source.apply(full.selected(sent)?)?
+    let _ = peer.apply(full.selected(seen)?)?
+    let expected = union_of(source, peer)?
+    let cost = slow_exchange(freeze_sender(copy_of(source, 1)?, 9, 1, 8, HINT_CHARS)?, mut peer)
+    assert cost.end == .Done && cost.rounds == 2
+    assert peer.snapshot() == expected
+}
+
+test "messages are bound to their route, id and offer" {
+    let (source, peer) = slow_pair(1, 32, .Quarter, 0)?
+    let before = peer.snapshot()
+    let sender = freeze_sender(copy_of(source, 1)?, 9, 1, 8, HINT_CHARS)?
+    let later = freeze_sender(copy_of(source, 1)?, 9, 2, 8, HINT_CHARS)?
+    let request = std.json.encode(sender.offer)
+    assert (try open_offer(request, 3, peer)).is_err()
+    assert (try open_offer(request, 1, source)).is_err()
+    assert (try open_offer(" $request", 1, peer)).is_err()
+    let opened = open_offer(request, 1, peer)?
+    let newer = open_offer(std.json.encode(later.offer), 1, peer)?
+    assert (try plan_repair(later, opened.reply)).is_err()
+    assert (try plan_repair(sender, request)).is_err()
+    let .Some(shipment) = plan_repair(sender, opened.reply)? else { assert false; return }
+    let good = shipment.entries.clone()
+    assert (try commit_repair(newer, shipment, mut peer)).is_err()
+    assert (try commit_repair(opened, Shipment { head: "${shipment.head} ", entries: good.clone() }, mut peer)).is_err()
+    // Drop the delivered entries but keep the claim.
+    shipment.entries = circulation.Replica.new(1).snapshot()
+    assert (try commit_repair(opened, shipment, mut peer)).is_err()
+    // An entry outside the offer is not covered by its digest.
+    let extended = copy_of(source, 1)?
+    extended.append("doc", "unoffered")
+    shipment.entries = extended.snapshot()
+    assert (try commit_repair(opened, shipment, mut peer)).is_err()
+    assert peer.snapshot() == before
+    shipment.entries = move good
+    let ack = commit_repair(opened, shipment, mut peer)?
+    assert is_stored(sender, ack)
+    assert !is_stored(later, ack)
+    assert !is_stored(sender, opened.reply)
+    let after = peer.snapshot()
+    assert after == union_of(source, peer)?
+    assert commit_repair(opened, shipment, mut peer)? == ack
+    assert peer.snapshot() == after
+}
+
+test "tick runs refuse malformed and out of range input" {
+    let block = Block { w: 1, a: 5, b: 9, h: "" }
+    assert encode_ticks(5, [5, 6, 9]) == [0, 2, 2, 1]
+    let whole = decode_ticks(block, [0, 5])?
+    assert whole.len() == 5 && whole.contains(5) && whole.contains(9)
+    assert decode_ticks(block, [])?.is_empty()
+    let malformed: Vec<Vec<u64>> = [[0], [0, 0], [0, 6], [5, 1], [0, 1, 0, 1], [0, 5, 1, 1], [std.u64.MAX, 1], [1, std.u64.MAX]]
+    for runs in malformed {
+        assert (try decode_ticks(block, runs)).is_err()
+    }
+}
+
+// Real clocks jump past edits from other writers. With step 2 the writer's
+// ticks are all odd, so no two held ticks share a run.
+test "block width changes the bytes but not the result or the turns" {
+    for step in 1..=2 {
+        let full = history(SLOW_ENTRIES * step)
+        let source = circulation.Replica.new(1)
+        let _ = source.apply(full.selected([i % step == 0 for i in 0..SLOW_ENTRIES * step])?)?
+        for (label, missing) in [("equal", 0u64), ("one gap", 1), ("every fourth", 1000)] {
+            let kept = [!(if missing == 1 { i == 2000 } else { missing > 0 && i % 4 == 1 }) for i in 0..SLOW_ENTRIES]
+            for width in [32u64, 128, SLOW_ENTRIES] {
+                let peer = circulation.Replica.new(9)
+                let _ = peer.apply(source.selected(kept)?)?
+                assert peer.entry_count() == SLOW_ENTRIES - missing
+                let cost = slow_exchange(freeze_sender(copy_of(source, 1)?, 9, 1, width, HINT_CHARS)?, mut peer)
+                assert cost.end == .Done
+                assert cost.rounds == (if missing == 0 { 1 } else { 2 })
+                assert peer.lines("doc") == source.lines("doc")
+                assert peer.entry_count() == SLOW_ENTRIES
+                let total: u64 = 0
+                for size in cost.sizes { total += size }
+                let _ = dbg("tick step $step, $label, width $width: control=${total - cost.entries} sizes=${cost.sizes}")
+            }
+        }
+    }
+}

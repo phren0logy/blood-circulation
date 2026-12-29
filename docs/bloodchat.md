@@ -78,7 +78,8 @@ sender before it connected to the other device.
    Use Coag replay tokens. Check convergence only for still-authorized
    deliveries after healing. Preserve conflicts and local-only records.
 3. **Slow-link reconciliation.** [Task T013](https://github.com/bloodchat/core/blob/aa8fcf3/specs/004-rooms-directory-files/tasks.md)
-   targets a thousand missed events in two round trips. Compare batched
+   targets a thousand missed events in two round trips. The [experiment](slow-link.md)
+   met that target in memory. Compare batched
    range queries first against our [per-writer baseline](reconciliation-costs.md).
    Measure sequential rounds separately from query count, bytes, CPU and
    allocation. Evaluate Merkle prefixes and Bloom hints only if needed.
@@ -86,9 +87,10 @@ sender before it connected to the other device.
    completion. A high sequence number alone cannot close a gap.
 4. **Resumable transfers.** The [offline lab](chunks.md) now freezes
    a manifest and requests only missing pieces within the existing
-   4 MiB limit. Keep larger budgets and live framing separate until
+   4 MiB limit. [Iroh loopback](iroh.md#resuming-across-endpoint-restarts) carried
+   two pieces across restarts. Keep larger budgets and public trials separate until
    a caller needs them.
-5. **Other transports.** Consider I2P separately if a caller needs it.
+5. **Other transports.** [Private I2P](i2p.md) exchanged invented lines via SAM.
    Measure setup, latency and operating costs. Do not infer anonymity
    from relay selection. Keep Iroh experimental.
 

@@ -8,7 +8,8 @@ answer is only a hint. It does not prove who is there or permit sending anything
 
 The optional [discovery package](../discovery/lookup.blood) decides whether
 a caller may use a returned socket address as a candidate. It has no host
-capabilities. The current caller is the [SimNet exercise](../link_lab/mesh_tests.blood).
+capabilities. Callers include the [SimNet exercise](../link_lab/mesh_tests.blood)
+and the [private sender fixture](#sender-restart-and-withdrawal-after-dialing).
 SimNet contacts no public service. A separate [live Iroh trial](iroh.md#live-public-discovery)
 resolved a known ID to a signed relay route. That external endpoint
 consumed a relay URL outside this socket address API.
@@ -30,10 +31,13 @@ lookup with fresh consent led to a staging receipt.
    deadline. The peer, declared mode and sampled path must agree with the
    approved scope. A zero port is refused.
 4. Apply the caller's address restrictions and recheck authorization
-   before dialing. Authenticate the actual endpoint before sending any
-   selected bytes. A hint cannot authorize a connection, stage a job or
-   grant access. After a lost receipt inspect receiver state and obtain
-   fresh permission before retrying.
+   before dialing. Keep the request ID with the dial. After connecting,
+   check the authenticated peer, path and current permission for that
+   exact attempt and frozen job immediately before sending any bytes.
+   Discard the dial on withdrawal, even if the next attempt uses the same
+   address. A hint cannot authorize a connection, stage a job or grant
+   access. After a lost receipt inspect receiver state and obtain fresh
+   permission before retrying.
 
 The module cannot establish uniqueness of caller IDs, the provenance
 of a reply, routability or freshness of data held by a resolver. A live
@@ -80,6 +84,46 @@ a receiver restart. Both live trials used relay URLs.
 
 ```sh
 blood test link_lab/iroh_job_tests.blood --engine native -k 'renewed consent'
+```
+
+### Sender restart and withdrawal after dialing
+
+The [private sender](../link_lab/discovery_restart_tests.blood) saves
+the highest request number in a preprovisioned eight-byte file before
+returning a lookup to its caller. It rejects equal or lower numbers.
+Only a new disposable sender starts at zero. Missing or short files,
+exhaustion and failed writes stop the lookup. Restart discards permission,
+the job and any pending dial.
+
+The proof drops sender memory with lookup 1 outstanding. It tries to
+reuse 1, then starts 2 with fresh permission. The old address arrives
+before or after the current one. Once 2 dials, the sender keeps permission,
+withdraws it, restarts, or withdraws and restarts with a new dial 3 to
+the same address. A delayed completion for 2 must leave 3 usable.
+
+Blood 0.0.26 exhausted 128 cases and 896 bit flips in MemFs. The proof
+varies the authenticated peer, sampled path, receiver approval and prior
+occupancy. It checks the bytes offered for sending separately from the
+staging receipt and receiver files. Only a current direct dial can emit
+the frozen job once. The receiver still decides whether to stage it.
+No file is released. Three changes in disposable copies each broke the
+proof. They allowed reuse of the last number, kept a withdrawn attempt
+active, or accepted a dial by address alone after renewal.
+
+The proof assumes one serialized owner, a private counter without rollback
+or corruption, truthful transport observations and fault-free storage.
+The test calls Blood's lookup and staging functions. It models the dial
+and restart locally. It covers neither a running Iroh endpoint nor a
+withdrawal racing a write already in progress.
+
+Separate tests reopen a disposable host file and inject file and directory
+flush failures in SimFs. With crash seeds 0 through 63, the last issued
+number stayed reserved. An unsuccessful directory flush can leave the
+new number visible even though no lookup was returned. These samples
+provide no physical power-loss guarantee.
+
+```sh
+BLOOD_NO_VERDICT_CACHE=1 blood test link_lab/discovery_restart_tests.blood --engine native
 ```
 
 ### Simulated delivery

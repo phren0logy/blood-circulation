@@ -2,7 +2,7 @@ namespace iroh_check
 
 // Optional overlay for the external loopback fixture described in docs/iroh.md.
 // The fixture adds one job line. Only the exact bytes after it go to accept.
-priv fn link_command(args: Vec<str>, input: str) -> Done needs { std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+priv fn link_command(args: Vec<str>, input: [u8]) -> Done needs { std.sys.Process } fails { std.sys.IoError, std.Malformed } {
     let cmd = std.sys.command("../target/debug/link")
     cmd.args = args.clone()
     cmd.timeout_ns = 30000000000

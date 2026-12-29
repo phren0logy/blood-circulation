@@ -1,0 +1,59 @@
+namespace link_lab.i2p
+
+test "SAM accepts one opaque lookup token and rejects errors and extra fields" {
+    let prefix = "NAMING REPLY RESULT=OK NAME=ME VALUE="
+    assert sam_token("NAMING REPLY RESULT=OK NAME=ME VALUE=ab-~01==", prefix) == .Some("ab-~01==")
+    for line in [
+        "NAMING REPLY RESULT=KEY_NOT_FOUND NAME=ME VALUE=abc",
+        "NAMING REPLY RESULT=OK NAME=ME VALUE=",
+        "NAMING REPLY RESULT=OK NAME=ME VALUE=abc SILENT=true",
+        "NAMING REPLY RESULT=OK NAME=ME VALUE=abc\r",
+        "SESSION STATUS RESULT=OK DESTINATION=private",
+    ] {
+        assert sam_token(line, prefix).is_none()
+    }
+}
+
+test "SAM preserves coalesced lines and refuses a wrong peer, truncation and oversized input" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let addr = std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?)
+        let client = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move client)
+        let server = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move server)
+        std.sys.Net.set_nonblocking(client, true)?
+        std.sys.Net.send(server, "STREAM STATUS RESULT=OK\nstranger\ninvented plum\n")?
+        sam_expect(client, "accept", "STREAM STATUS RESULT=OK")?
+        assert (try sam_expect(client, "peer", "invited")) is .Err(_)
+        assert sam_line(client, "payload")? == "invented plum"
+        let full = std.text.repeat("x", 4095)
+        sam_write(server, full)?
+        assert sam_line(client, "limit")? == full
+        std.sys.Net.send(server, std.text.repeat("x", 4096))?
+        std.sys.Net.send(server, "unfinished")?
+        std.sys.Net.shutdown_write(server)?
+        assert (try sam_line(client, "oversize")) is .Err(_)
+        assert (try sam_line(client, "eof")) is .Err(_)
+    }
+}
+
+test "SAM session uses the public lookup, never the private status token" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let addr = std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?)
+        let client = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move client)
+        let server = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move server)
+        std.sys.Net.set_nonblocking(client, true)?
+        std.sys.Net.send(server, "SESSION STATUS RESULT=OK DESTINATION=private\nNAMING REPLY RESULT=OK NAME=ME VALUE=public\n")?
+        assert sam_session(client, "fixture")? == "public"
+        std.sys.Net.shutdown_write(client)?
+        assert sam_line(server, "create")? == "SESSION CREATE STYLE=STREAM ID=fixture DESTINATION=TRANSIENT SIGNATURE_TYPE=7 i2cp.dontPublishLeaseSet=true inbound.length=0 outbound.length=0"
+        assert sam_line(server, "lookup")? == "NAMING LOOKUP NAME=ME"
+        assert std.sys.Net.readable(server)? == 0
+    }
+}

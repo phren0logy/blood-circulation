@@ -1,0 +1,206 @@
+namespace link_lab
+
+// Private direct-only caller. One serialized sender owns an existing counter
+// file. The operator supplies fresh lookup consent and a frozen job for one
+// receiver. Only the highest reserved number survives a restart.
+priv struct DiscoveryAttempt {
+    request: u64
+    receiver: str
+    job: str
+    lookup: Option<discovery.Lookup>
+    dialed: Option<std.sys.SocketAddr> = .None
+}
+
+priv fn start_discovery(counter: str, consent: bool, request: u64, receiver: str, job: str)
+    -> Option<DiscoveryAttempt> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let lookup = discovery.begin(consent, receiver, .Direct, request, 0, 10)
+    if lookup.is_none() || !valid_job(job) { return .None }
+    let saved = std.sys.Fs.read_regular_bounded_nofollow(counter, 8)?
+    if saved.len() != 8 || request <= std.bytes.load_u64_be(saved.view_of(), 0) { return .None }
+    let next = std.bytes.Bytes.new()
+    next.push_u64_be(request)
+    std.sys.Fs.write_durable(counter, next.view_of(), .Stable)?
+    .Some(DiscoveryAttempt { request, receiver: receiver.clone(), job: job.clone(), lookup: move lookup })
+}
+
+// The adapter carries the local number across both asynchronous boundaries.
+// A dial carries no job bytes. Withdrawal discards the active attempt.
+@derive(Copy)
+priv struct DiscoveryDial { request: u64, address: std.sys.SocketAddr }
+
+priv fn DiscoveryAttempt.dial(mut a: DiscoveryAttempt, request: u64, address: std.sys.SocketAddr) -> Option<DiscoveryDial> {
+    let .Some(target) = discovery.resolve(mut a.lookup, request, a.receiver, .Direct, "direct", address, 3)
+        else { return .None }
+    if !allowed_endpoint(target) { return .None }
+    a.dialed = .Some(target)
+    .Some(DiscoveryDial { request, address: target })
+}
+
+priv fn finish_dial(mut active: Option<DiscoveryAttempt>, dial: DiscoveryDial, authenticated: str, sample: str) -> Option<str> {
+    let .Some(current) = active else { return .None }
+    if dial.request != current.request || current.dialed != .Some(dial.address) { return .None }
+    let .Some(grant) = std.mem.take(mut active) else { return .None }
+    if authenticated != grant.receiver || !pair_protocol.permits(.Direct, sample) { return .None }
+    .Some(grant.job)
+}
+
+// A fresh sender must refuse reuse and ignore a delayed answer without
+// disturbing the new lookup. Only a still-current dial may emit bytes once.
+// Staging additionally needs independent receiver approval. Assume truthful
+// transport samples, one private non-rolled-back counter and fault-free I/O.
+priv fn restart_case(bits: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let sender = std.text.repeat("a", 64)
+    let receiver = std.text.repeat("b", 64)
+    let job = "trial\npond"
+    let bound = "$sender\n$job"
+    let old = std.sys.SocketAddr.localhost(41999)
+    let dest = std.sys.SocketAddr.localhost(42000)
+    let approved = bits & 1 != 0
+    let occupied = bits & 2 != 0
+    let stale_first = bits & 4 != 0
+    let withdrawn = bits & 8 != 0
+    let restart = bits & 16 != 0
+    let peer = if bits & 32 == 0 { receiver.clone() } else { sender.clone() }
+    let path = if bits & 64 == 0 { "direct" } else { "relay" }
+    std.sys.Fs.create_dir("store")?
+    if occupied { std.sys.write_text("store/pending", bound)? }
+    set_job_approval("store", if approved { .Some(bound.clone()) } else { .None })?
+    std.sys.Fs.write("counter", Vec.filled(8, 0))?
+
+    // Drop all sender memory while answer 1 is outstanding. Even with
+    // identical scope and overlapping clocks, 1 cannot be reissued.
+    if start_discovery("counter", true, 1, receiver, job)?.is_none() { return false }
+    if start_discovery("counter", true, 1, receiver, job)?.is_some() ||
+        start_discovery("counter", false, 2, receiver, job)?.is_some() { return false }
+    let .Some(attempt) = start_discovery("counter", true, 2, receiver, job)? else { return false }
+    if stale_first && attempt.dial(1, old).is_some() { return false }
+    let .Some(dial) = attempt.dial(2, dest) else { return false }
+    if dial.address != dest || dial.request != 2 { return false }
+    if !stale_first && attempt.dial(1, old).is_some() { return false }
+    if attempt.dial(2, dest).is_some() { return false }
+
+    // The same endpoint can already be dialed again when 2 completes.
+    let active: Option<DiscoveryAttempt> = .Some(move attempt)
+    let renewed: Option<DiscoveryDial> = .None
+    if withdrawn || restart {
+        active = .None
+        if restart && start_discovery("counter", true, 2, receiver, job)?.is_some() { return false }
+        if withdrawn && restart {
+            let .Some(next) = start_discovery("counter", true, 3, receiver, job)? else { return false }
+            renewed = next.dial(3, dest)
+            active = .Some(move next)
+        }
+    }
+    let wrong = DiscoveryDial { request: 2, address: old }
+    if finish_dial(mut active, wrong, receiver, "direct").is_some() { return false }
+    let sent = finish_dial(mut active, dial, peer, path)
+    let allowed = !withdrawn && !restart && bits & 96 == 0
+    if sent != (if allowed { .Some(job.clone()) } else { .None }) { return false }
+    if finish_dial(mut active, dial, receiver, "direct").is_some() { return false }
+    let receipt: Option<str> = if sent is .Some(bytes) { stage_job("store", sender, bytes)? } else { .None }
+    let staged = allowed && approved
+    if receipt != (if staged { .Some("staged ${payload_digest(bound)}") } else { .None }) { return false }
+    if std.sys.Fs.exists("store/pending")? != (occupied || staged) { return false }
+    if (occupied || staged) && std.sys.Fs.read_text("store/pending")? != bound { return false }
+    if std.sys.Fs.read_text("store/approved")? != (if approved { bound } else { "" }) { return false }
+    if withdrawn && restart {
+        let .Some(fresh) = renewed else { return false }
+        if finish_dial(mut active, fresh, receiver, "direct") != .Some(job) { return false }
+    }
+    active.is_none() && !std.sys.Fs.exists("store/released")?
+}
+
+@derive(Copy)
+priv struct RestartCases {}
+
+impl verify.Model<u64, u64> for RestartCases {
+    fn init(_m: RestartCases, mut out: Vec<u64>) { out.push(0) }
+    fn actions(_m: RestartCases, _s: u64, mut out: Vec<u64>) {
+        for bit in 0..7 { out.push(bit) }
+    }
+    fn step(_m: RestartCases, s: u64, bit: u64) -> Option<u64> { .Some(s ^ (1 << bit)) }
+    fn check(_m: RestartCases, bits: u64, mut broken: Vec<verify.FailureId>) {
+        provide { std.sys.MemFs } {
+            if !(restart_case(bits) ?? false) {
+                broken.push(verify.FailureId.invariant("discovery restart", .Custom("only the current authorized dial can send")))
+            }
+        }
+    }
+}
+
+test "discovery sender restart rejects reused numbers and withdrawal after dialing stops the send" {
+    let proof = verify.spec<RestartCases, u64, u64>(RestartCases {}).try_explore(verify.ExploreOptions {})
+    proof.verdict.assert_proved()
+    assert proof.space.is_exhausted()
+    assert proof.space.states_len() == 128
+    assert proof.space.generated_edges() == 896
+}
+
+test "discovery counter reopens without reset on missing short or exhausted state" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("discovery")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let file = tmp.join("counter")?
+        let peer = std.text.repeat("b", 64)
+        let job = "trial\npond"
+        let missing = try {
+            let _ = start_discovery(file, true, 1, peer, job)?
+            false
+        } catch {
+            std.sys.IoError { kind: .NotFound, .. } => true,
+            _ => ?
+        }
+        assert missing && !std.sys.Fs.exists(file)?
+        std.sys.write_text(file, "short")?
+        assert start_discovery(file, true, 1, peer, job)?.is_none()
+        assert std.sys.Fs.read_text(file)? == "short"
+
+        std.sys.Fs.write(file, Vec.filled(8, 0))?
+        assert start_discovery(file, true, 0, peer, job)?.is_none()
+        assert start_discovery(file, true, 256, peer, "unselected")?.is_none()
+        assert start_discovery(file, true, 256, peer, job)?.is_some()
+        let expected: Vec<u8> = [0, 0, 0, 0, 0, 0, 1, 0]
+        assert std.sys.Fs.read(file)? == expected
+        for id in [1u64, 255, 256] {
+            assert start_discovery(file, true, id, peer, job)?.is_none()
+            assert std.sys.Fs.read(file)? == expected
+        }
+        assert start_discovery(file, true, std.u64.MAX, peer, job)?.is_some()
+        assert start_discovery(file, true, 1, peer, job)?.is_none()
+        assert start_discovery(file, true, std.u64.MAX, peer, job)?.is_none()
+        assert std.sys.Fs.read(file)? == Vec.filled(8, 255)
+    }
+}
+
+test "discovery flush errors expose no lookup and preserve all previously issued numbers" {
+    let peer = std.text.repeat("b", 64)
+    let job = "trial\npond"
+    for directory in [false, true] {
+        for seed in 0..64 {
+            provide { std.sim.SimDisk, std.sys.SimFs } {
+                std.sys.Fs.write("counter", Vec.filled(8, 0))?
+                assert start_discovery("counter", true, 1, peer, job)?.is_some()
+                let interrupted = try {
+                    provide { ReleaseFault(directory, false) } {
+                        let _ = start_discovery("counter", true, 2, peer, job)?
+                    }
+                    false
+                } catch {
+                    std.sys.IoError { kind: .TimedOut, .. } => true,
+                    _ => ?
+                }
+                assert interrupted
+                let prior: Vec<u8> = [0, 0, 0, 0, 0, 0, 0, 1]
+                let next: Vec<u8> = [0, 0, 0, 0, 0, 0, 0, 2]
+                assert std.sys.Fs.read("counter")? == (if directory { next.clone() } else { prior.clone() })
+                std.sim.Disk.crash(seed)
+                assert start_discovery("counter", true, 1, peer, job)?.is_none()
+                let saved = std.sys.Fs.read("counter")?
+                assert saved == prior || (directory && saved == next)
+                assert start_discovery("counter", true, 3, peer, job)?.is_some()
+                std.sim.Disk.crash(seed)
+                assert start_discovery("counter", true, 3, peer, job)?.is_none()
+            }
+        }
+    }
+}

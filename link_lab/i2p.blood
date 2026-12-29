@@ -1,0 +1,115 @@
+namespace link_lab.i2p
+
+// Never read ahead across the switch to application bytes or log a router reply.
+priv fn sam_line(fd: std.os.Fd, stage: str) -> str
+    needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let timer = std.time.Timer.start()
+    let buf = std.bytes.Bytes.with_capacity(4096)
+    while buf.len() < 4096 {
+        if timer.elapsed_ms() >= 90000 { fail std.sys.io_of(std.os.ETIMEDOUT, stage) }
+        match try std.sys.Net.recv_upto(fd, mut buf, 1) {
+            .Ok(0) => fail std.sys.io_of(std.os.EIO, stage)
+            .Ok(_) => {
+                if buf.view_of()[buf.len() - 1] == 10 {
+                    buf.truncate(buf.len() - 1)
+                    return buf.to_str() ?? { fail std.sys.io_of(std.os.EINVAL, stage) }
+                }
+            }
+            .Err(e) => {
+                if e.kind == .WouldBlock { std.time.sleep(std.time.millis(2)) }
+                else if !e.is_interrupted() { fail e.clone() }
+            }
+        }
+    }
+    fail std.sys.io_of(std.os.EMSGSIZE, stage)
+}
+
+priv fn sam_write(fd: std.os.Fd, line: str) needs { std.sys.Net } fails { std.sys.IoError } {
+    let bytes = std.bytes.of_str("$line\n")
+    std.sys.Net.send(fd, bytes.view_of())?
+}
+
+priv fn sam_expect(fd: std.os.Fd, stage: str, expected: str)
+    needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    if sam_line(fd, stage)? != expected { fail std.sys.io_of(std.os.EINVAL, stage) }
+}
+
+priv fn sam_open(port: u16) -> std.os.Fd
+    needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), std.sys.poll_timespec(.Some(2000000000)))?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    sam_write(fd, "HELLO VERSION MIN=3.1 MAX=3.1")?
+    sam_expect(fd, "hello", "HELLO REPLY RESULT=OK VERSION=3.1")?
+    move fd
+}
+
+// Narrow i2pd reply grammar. Treat destinations as opaque single tokens.
+priv fn sam_token(line: str, prefix: str) -> Option<str> {
+    let token = line.strip_prefix(prefix) ?? { return .None }
+    if token.is_empty() { return .None }
+    let bytes = std.bytes.of_str(token)
+    for b in bytes.view_of() {
+        if !std.text.is_ascii_alnum(b) && b != 45 && b != 126 && b != 61 { return .None }
+    }
+    .Some(move token)
+}
+
+priv fn sam_session(fd: std.os.Fd, id: str, publish: bool = false) -> str
+    needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let hidden = if publish { "false" } else { "true" }
+    sam_write(fd, "SESSION CREATE STYLE=STREAM ID=$id DESTINATION=TRANSIENT SIGNATURE_TYPE=7 i2cp.dontPublishLeaseSet=$hidden inbound.length=0 outbound.length=0")?
+    // SESSION STATUS carries private material. Use only NAME=ME to address peers.
+    if sam_token(sam_line(fd, "create $id")?, "SESSION STATUS RESULT=OK DESTINATION=") is .None {
+        fail std.sys.io_of(std.os.EINVAL, "create $id")
+    }
+    sam_write(fd, "NAMING LOOKUP NAME=ME")?
+    let reply = sam_line(fd, "lookup $id")?
+    let .Some(dest) = sam_token(reply, "NAMING REPLY RESULT=OK NAME=ME VALUE=") else {
+        fail std.sys.io_of(std.os.EINVAL, "lookup $id")
+    }
+    move dest
+}
+
+priv fn sam_trial(port: u16, target: u16, publish: bool) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let b = sam_open(target)?
+    defer std.sys.Net.close_quiet(move b)
+    let receiver = sam_session(b, "circulationB", publish)?
+    let a = sam_open(port)?
+    defer std.sys.Net.close_quiet(move a)
+    let sender = sam_session(a, "circulationA")?
+    if sender == receiver { fail std.sys.io_of(std.os.EINVAL, "duplicate destination") }
+    let incoming = sam_open(target)?
+    defer std.sys.Net.close_quiet(move incoming)
+    sam_write(incoming, "STREAM ACCEPT ID=circulationB SILENT=false")?
+    sam_expect(incoming, "accept", "STREAM STATUS RESULT=OK")?
+    let outgoing = sam_open(port)?
+    defer std.sys.Net.close_quiet(move outgoing)
+    sam_write(outgoing, "STREAM CONNECT ID=circulationA DESTINATION=$receiver SILENT=false")?
+    let status = sam_line(outgoing, "connect")?
+    if status.starts_with("STREAM STATUS RESULT=CANT_REACH_PEER ") {
+        fail std.sys.io_of(std.os.EIO, "connect CANT_REACH_PEER")
+    }
+    if status != "STREAM STATUS RESULT=OK" { fail std.sys.io_of(std.os.EINVAL, "connect") }
+    sam_expect(incoming, "peer", sender)?
+    sam_write(outgoing, "invented plum")?
+    sam_expect(incoming, "request", "invented plum")?
+    sam_write(incoming, "invented pear")?
+    sam_expect(outgoing, "reply", "invented pear")?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let publish = args.len() == 3 && args[1] == "--publish-in-isolated-lab"
+        if args.len() != 1 && !publish { return 2 }
+        let port = std.num.parse_u16(args[0]) ?? { return 2 }
+        let target = if publish { std.num.parse_u16(args[2]) ?? { return 2 } } else { port }
+        if port == 0 || target == 0 { return 2 }
+        sam_trial(port, target, publish) catch {
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("SAM $path ${kind.message()}"); return 1 }
+        }
+        std.sys.Stdio.eprintln("SAM transient stream round trip passed")
+        0
+    }
+}

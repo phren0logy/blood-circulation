@@ -1,0 +1,94 @@
+namespace iroh_check
+
+// Standalone loopback fixture entry in place of the sample job handler.
+// One serialized receiver, locally fixed plan, peer and route. The frame
+// contains only a 64-byte plan digest, one index byte and the raw piece.
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed } {
+    provide { std.sys.Host } {
+        let a = std.os.args()
+        if a.len() != 6 || a[1].len() != 64 || a[2] != a[4] || a[3] != a[5] { return 1 }
+        let frame = std.sys.Stdio.read_all_bytes(65601)?
+        let bytes = frame.view_of()
+        if bytes.len() < 64 || bytes[0..64] != std.bytes.of_str(a[1]).view_of() { return 1 }
+        if bytes.len() == 64 {
+            let holes = link_command(["parts","missing",a[1].clone(),a[0].clone()],"")?
+            if holes.code != 0 { return 1 }
+            std.sys.Stdio.write_out(holes.out.view_of())?
+            return 0
+        }
+        if bytes.len() == 65 { return 1 }
+        let result = link_command(["parts","put",a[1].clone(),a[0].clone(),"${bytes[64]}"],bytes[65..bytes.len()])?
+        if result.code != 0 { return 1 }
+        std.sys.Stdio.write_out(std.enc.hex_32(std.hash.blake3(bytes)))?
+        0
+    }
+}
+
+@timeout(ms: 120000)
+test "resumable Iroh parts survive both endpoint restarts" {
+    provide { std.sys.Host } {
+        let data = "${std.text.repeat("a",65535)}øtail"
+        let digest = std.enc.hex_32(std.hash.blake3(std.bytes.of_str(data)))
+        let plan = link_command(["parts","plan","resume-01","source","target",digest.clone()],data)?
+        assert plan.code == 0
+        let pin = std.enc.hex_32(std.hash.blake3(plan.out.view_of()))
+        for forced in [false,true] {
+            let t = std.r#test.TempDir.with_prefix("iroh-parts")?
+            defer std.r#test.TempDir.close_quiet(move t)
+            let l = lab(t.path())?
+            let dir = l.dir.clone()
+            let store = "$dir/pieces"
+            let path = "$dir/released"
+            let missing: Vec<str> = ["parts","missing",pin.clone(),store.clone()]
+            let accept: Vec<str> = ["parts","accept",pin.clone(),store.clone(),path.clone()]
+            assert link_command(["parts","start",pin.clone(),store.clone()],plan.out.view_of())?.code == 0
+            let r = relay(l,[])?
+            defer std.sys.IoChild.abort(move r)
+            let url = counters(l)?.relay
+            let route = if forced { "relay" } else { "direct" }
+            let extra: Vec<str> = if forced { ["--relay",url.clone(),"--relay-only"] } else { [] }
+            for index in [1u8,0u8] {
+                let args: Vec<str> = ["serve","--key","$dir/b.key","--peers","$dir/b.peers","--socket","$dir/b.sock"]
+                for arg in extra { args.push(arg.clone()) }
+                for arg in ["--handler","../target/debug/parts-handler",store.clone(),pin.clone(),l.a.clone(),route.clone()] { args.push(arg.clone()) }
+                let b = launch(args,move .Null)?
+                defer std.sys.IoChild.abort(move b)
+                ready(dir,"b")?
+                let a = node(l,"a",extra.clone(),false)?
+                defer std.sys.IoChild.abort(move a)
+                if forced { online(dir,"b")? }
+                let addr = if forced { "" } else { card(l,"b")?.addrs[0].clone() }
+                let send = sending(l,addr,"15")
+                let holes = if index == 1 { "[0,1]" } else { "[0]" }
+                let _ = expect_reply(cli(send,pin)?,holes,l,route)?
+                let part = link_command(["parts","send","resume-01","source","target",digest.clone(),pin.clone(),"$index"],data)?
+                assert part.code == 0
+                let frame = std.bytes.Bytes.new()
+                frame.push_str(pin)
+                frame.push_byte(index)
+                frame.push_bytes(part.out.view_of())
+                let ack = std.enc.hex_32(std.hash.blake3(frame.view_of()))
+                // A different plan must lose even with a valid index and bytes.
+                let stale = std.bytes.Bytes.new()
+                stale.push_str(digest)
+                stale.push_byte(index)
+                stale.push_bytes(part.out.view_of())
+                let refused = cli(send,stale.view_of())?
+                assert refused.code == 4 && refused.out.len() == 0
+                let _ = expect_reply(cli(send,pin)?,holes,l,route)?
+                let report = expect_reply(cli(send,frame.view_of())?,ack,l,route)?
+                assert if forced { report.direct_bytes == 0 && report.relay_bytes > 0 } else { report.relay_bytes == 0 && report.direct_bytes > 0 }
+                if index == 1 {
+                    assert link_command(accept,"")?.code == 3
+                    let id = std.sys.Fs.stat("$store/1")?.file_id()
+                    assert id.is_some()
+                    let _ = expect_reply(cli(send,frame.view_of())?,ack,l,route)?
+                    assert std.sys.Fs.stat("$store/1")?.file_id() == id
+                }
+                assert !std.sys.Fs.exists(path)?
+            }
+            assert link_command(missing,"")?.out.to_str()? == "[]"
+            assert link_command(accept,"")?.code == 0 && std.sys.Fs.read_text(path)? == data
+        }
+    }
+}

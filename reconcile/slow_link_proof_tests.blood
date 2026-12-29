@@ -1,0 +1,81 @@
+namespace reconcile
+
+// Frozen honest sender, a peer that may hold a different entry under a
+// shared key, reliable in-order turns and collision-free full digests.
+// Two writers with two ticks each give four slots. Each slot is absent (0),
+// peer only (1), sender only (2), equal (3) or a conflict where the peer (4)
+// or the sender (5) has the other text. A state is a base-6 number.
+// Done must leave the direct union in the peer. Fallback must leave the
+// peer unchanged. Without conflicts, full-strength hints must reach Done.
+@derive(Copy)
+priv struct SlowModel { hint: u64 }
+
+priv const SLOTS: u64 = 4
+priv const STATES: u64 = 1296
+
+priv fn slow_case(state: u64, hint: u64, width: u64) -> bool fails { NotFound, circulation.Collision, Refused } {
+    let source = circulation.Replica.new(1)
+    let peer = circulation.Replica.new(3)
+    let union = circulation.Replica.new(3)
+    let conflict = false
+    let complete = true
+    let rest = state
+    for slot in 0..SLOTS {
+        let kind = rest % 6
+        rest /= 6
+        // Build the entry under this key in each of two versions.
+        let first = circulation.Replica.new(1 + slot % 2)
+        let second = circulation.Replica.new(1 + slot % 2)
+        for _ in 0..=slot / 2 {
+            first.append("doc", "a")
+            second.append("doc", "b")
+        }
+        let a = first.entry_batch(slot / 2)?
+        let b = second.entry_batch(slot / 2)?
+        let sent = kind >= 2
+        let held = kind == 1 || kind >= 3
+        if sent { let _ = source.apply(if kind == 5 { b } else { a })? }
+        if held { let _ = peer.apply(if kind == 4 { b } else { a })? }
+        if kind >= 4 { conflict = true }
+        if sent && !held { complete = false }
+        if kind > 0 && kind < 4 { let _ = union.apply(a)? }
+    }
+    if source.entry_count() == 0 { return true }
+    let before = peer.snapshot()
+    let cost = slow_exchange(freeze_sender(move source, 3, 1, width, hint)?, mut peer)
+    if cost.rounds > 2 { return false }
+    if cost.end == .Fallback { return peer.snapshot() == before && (conflict || hint == 0) }
+    !conflict && peer.snapshot() == union.snapshot() && (cost.rounds == 2 || complete)
+}
+
+impl verify.Model<u64, u64> for SlowModel {
+    fn init(_m: SlowModel, mut out: Vec<u64>) { out.push(0) }
+    fn actions(_m: SlowModel, _state: u64, mut out: Vec<u64>) {
+        for slot in 0..SLOTS { out.push(slot) }
+    }
+    // Advance one slot to its next case.
+    fn step(_m: SlowModel, state: u64, slot: u64) -> Option<u64> {
+        let unit: u64 = 1
+        for _ in 0..slot { unit *= 6 }
+        let kind = state / unit % 6
+        .Some(if kind == 5 { state - 5 * unit } else { state + unit })
+    }
+    fn check(m: SlowModel, state: u64, mut broken: Vec<verify.FailureId>) {
+        for width in 1..=2 {
+            let ok = slow_case(state, m.hint, width) ?? false
+            if !ok { broken.push(verify.FailureId.invariant("slow link", .Custom("union, or unchanged fallback, within two turns"))) }
+        }
+    }
+}
+
+priv fn prove_slow(hint: u64) needs { std.r#test.Asserts } {
+    let result = verify.spec<SlowModel, u64, u64>(SlowModel { hint }).try_explore(verify.ExploreOptions {})
+    result.verdict.assert_proved()
+    assert result.space.is_exhausted()
+    assert result.space.states_len() == STATES
+    assert result.space.generated_edges() == STATES * SLOTS
+}
+
+test "every small history ends in the union or an unchanged peer" { prove_slow(HINT_CHARS) }
+
+test "hints that always agree still never cause a false completion" { prove_slow(0) }
