@@ -159,7 +159,8 @@ associativity violation and a trace showing distinct outer operands.
   consent. The CLI cannot detect replay of a valid accept command.
   The [two-piece host drill](workflow/parts_restart.blood) observes a
   post-link SIGKILL, refusal on a missing tail despite visible output,
-  identity-preserving confirmation after repair, no republication by
+  identity-preserving confirmation after a tail-only resend, refusal to
+  overwrite a changed tail in a separate checkpoint, no republication by
   delivery replay and refusal to replace an occupied path. This assumes
   private directories, a single checkpoint owner and a retained plan pin.
   No hardware power-loss or concurrent checkpoint ownership claim.

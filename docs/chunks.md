@@ -134,8 +134,13 @@ The same drill separately kills
 `parts accept` with SIGKILL after linking the output and before directory
 sync or success. The output is already visible. A missing operand or
 wrong plan digest fails. Even with matching output, removing the last
-piece causes refusal. Restoring it and explicitly accepting again confirms
-the original file identity. After removing the output, replaying the last
+piece causes refusal. For `[1]`, the drill runs `parts send` on the reviewed
+export for index 1, passes just those three bytes to `parts put`, then
+requires `[]` from `parts missing`. A separate `parts accept` confirms
+the original file identity. In a second checkpoint with a changed tail,
+even retrying the correct bytes is refused. Preserve that checkpoint and
+recheck the plan and source before using a fresh directory.
+After removing the output, replaying the last
 piece and listing missing pieces leave it absent. A subsequent accept
 preserves a different occupant and the abandoned staging link.
 This checks process restart on a running host. Power loss remains open.

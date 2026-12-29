@@ -46,28 +46,34 @@ priv fn parts_restart(exe: str, store: str, dir: str)
     let sibling = "$dir/${siblings[0]}"
     if publication_step(exe,missing.clone())? != "[]" { fail Failed { reason: "lost complete checkpoint" } }
     let _ = publication_step(exe,["parts","accept",pin.clone(),store.clone()],"",2)?
-    let _ = publication_step(exe,["parts","accept",digest,store.clone(),path.clone()],"",3)?
+    let _ = publication_step(exe,["parts","accept",digest.clone(),store.clone(),path.clone()],"",3)?
     // A matching output cannot substitute for a missing or changed piece.
     let refused = "parts accept refused. Check the plan, run parts missing and inspect the destination before retrying."
     std.sys.Fs.remove("$store/1")?
     let _ = publication_step(exe,accept.clone(),"",3,refused)?
     if publication_step(exe,missing.clone())? != "[1]" { fail Failed { reason: "expected only tail missing" } }
-    std.sys.write_text("$store/1","xyz")?
-    let _ = publication_step(exe,accept.clone(),"",3,refused)?
-    let _ = publication_step(exe,missing.clone(),"",3,"parts missing refused. Preserve the checkpoint. Verify the reviewed plan and source before starting in a new directory.")?
-    if read_data("$store/1")? != "xyz" || read_data("$store/manifest")? != plan ||
-        read_data(path)? != body || std.sys.Fs.stat(path)?.file_id() != .Some(id) {
-        fail Failed { reason: "refusal disturbed the changed checkpoint or visible release" }
-    }
-    // Undo only the injected fault in this disposable fixture.
-    std.sys.Fs.remove("$store/1")?
-    let _ = publication_step(exe,put.clone(),"abc")?
-    for step in [missing.clone(),accept.clone()] {
-        let _ = publication_step(exe,step.clone())?
+    let tail = publication_step(exe,["parts","send","restart-01","source","target",digest,pin.clone(),"1"],body)?
+    if tail != "abc" { fail Failed { reason: "sender did not return just the missing tail" } }
+    let _ = publication_step(exe,put.clone(),tail)?
+    if publication_step(exe,missing.clone())? != "[]" { fail Failed { reason: "tail retry left a gap" } }
+    for release in [false,true] {
+        if release { let _ = publication_step(exe,accept.clone())? }
         if std.sys.Fs.stat(path)?.file_id() != .Some(id) || std.sys.Fs.stat(sibling)?.file_id() != .Some(id) ||
             read_data(path)? != body || std.sys.Fs.list(dir)?.len() != 2 {
             fail Failed { reason: "parts retry disturbed linked export" }
         }
+    }
+    // A conflicting checkpoint is evidence. Leave it intact even when the correct tail is available.
+    let changed = "$store-changed"
+    let _ = publication_step(exe,["parts","start",pin.clone(),changed.clone()],plan)?
+    let _ = publication_step(exe,["parts","put",pin.clone(),changed.clone(),"0"],first)?
+    std.sys.write_text("$changed/1","xyz")?
+    let _ = publication_step(exe,["parts","accept",pin.clone(),changed.clone(),path.clone()],"",3,refused)?
+    let _ = publication_step(exe,["parts","missing",pin.clone(),changed.clone()],"",3,"parts missing refused. Preserve the checkpoint. Verify the reviewed plan and source before starting in a new directory.")?
+    let _ = publication_step(exe,["parts","put",pin.clone(),changed.clone(),"1"],tail,3)?
+    if read_data("$changed/1")? != "xyz" || read_data("$changed/0")? != first ||
+        read_data("$changed/manifest")? != plan || read_data(path)? != body || std.sys.Fs.stat(path)?.file_id() != .Some(id) {
+        fail Failed { reason: "refusal disturbed the changed checkpoint or visible release" }
     }
     std.sys.Fs.remove(path)?
     // Replaying delivery after the output disappears cannot republish it.
