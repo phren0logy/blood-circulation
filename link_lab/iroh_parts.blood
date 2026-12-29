@@ -1,0 +1,22 @@
+namespace link_lab
+
+// The fixture supplies the observed endpoint and path separately from the
+// untrusted frame. Local arguments fix one serialized receiver's review.
+priv fn iroh_parts(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if args.len() != 7 { return 2 }
+    let peer = args[3]
+    let route = args[4]
+    if !pair_protocol.valid_peer(peer) || peer != args[5] ||
+        (route != "direct" && route != "relay") || route != args[6] { return REFUSED }
+    let frame = std.sys.Stdio.read_all_bytes(CHUNK_BYTES + 65)?
+    let bytes = frame.view_of()
+    let pin = args[2]
+    if pin.len() != 64 || bytes.len() < 64 || bytes[0..64] != std.bytes.of_str(pin).view_of() { return REFUSED }
+    let store = args[1]
+    if bytes.len() == 64 { return receive_parts(["parts","missing",pin.clone(),store.clone()],"")? }
+    if bytes.len() == 65 { return REFUSED }
+    let plan = checkpoint_plan(store,pin)? ?? { return REFUSED }
+    if !save_chunk(store,plan,bytes[64].to_u64(),bytes[65..bytes.len()])? { return REFUSED }
+    std.sys.Stdio.write_out(chunk_hash(bytes))?
+    0
+}

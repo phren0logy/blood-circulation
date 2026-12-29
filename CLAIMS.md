@@ -143,6 +143,12 @@ associativity violation and a trace showing distinct outer operands.
 * [Fleet simulation](docs/mesh.md) observed 25 simulated devices, 600
   outstanding lookups, withdrawal and a 30-day outage at seed 43. Coag
   sampled 16 plans with seed 42. This is separate from the two-writer proof.
+* **Proved** for the [Iroh piece handler](link_lab/iroh_parts_tests.blood).
+  Only a matching peer, route, plan pin and piece earn a receipt. The
+  32 configurations and 160 edges vary those four checks and prior save
+  for one three-byte piece. Assume trusted adapter metadata, serialized
+  access, fault-free MemFs and collision-free digests. The model excludes
+  network authentication, cancellation and storage failures.
 * [Iroh loopback](docs/iroh.md#resuming-across-endpoint-restarts) carried two pieces over direct and private relay paths after endpoint restart.
 * [Public I2P](docs/i2p.md#public-i2p-trial) had one failed lookup and one
   successful recovery on two routers on one host. The latter checked

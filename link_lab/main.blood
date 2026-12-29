@@ -228,6 +228,7 @@ priv fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.
         "--cut" if args.len() == 6 && args[1] == "parts" && args[2] == "accept" => parts_command(args.slice(1, 6), "A")?,
         "pair" => provide { std.sys.Unix.Live } { pair_session(args)? },
         "--pair-offer" => provide { std.sys.Unix.Live } { pair_offer(args)? },
+        "--iroh-parts-test" => iroh_parts(args)?,
         "--iroh-test" => iroh_handler(args)?,
         "--iroh-approve-test" | "--iroh-withdraw-test" => local_job_decision(args)?,
         "--help" if args.len() == 1 => { std.sys.Stdio.write_out(HELP)?; 0 }

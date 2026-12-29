@@ -1,5 +1,15 @@
 namespace link_lab.i2p
 
+test "SAM lookup failures distinguish an unopened stream without echoing router details" {
+    check_connect("STREAM STATUS RESULT=OK")?
+    for suffix in ["", " MESSAGE=private"] {
+        let failure = try check_connect("STREAM STATUS RESULT=CANT_REACH_PEER$suffix")
+        assert failure is .Err(e) && e.path == "connect CANT_REACH_PEER (no payload sent on this stream)"
+    }
+    let bad = try check_connect("STREAM STATUS RESULT=OK MESSAGE=private")
+    assert bad is .Err(e) && e.path == "connect (no payload sent on this stream)"
+}
+
 test "SAM accepts one opaque lookup token and rejects errors and extra fields" {
     let prefix = "NAMING REPLY RESULT=OK NAME=ME VALUE="
     assert sam_token("NAMING REPLY RESULT=OK NAME=ME VALUE=ab-~01==", prefix) == .Some("ab-~01==")
@@ -140,6 +150,7 @@ test "SAM reset after a checked body fails the transfer and a fresh trial needs 
             defer std.sys.Net.close_quiet(move server)
             let result = try transfer(client, server, false)
             assert result is .Err(e) && e.kind == std.sys.io_of(std.os.ECONNRESET, "").kind
+            assert result is .Err(e) && e.path == "body outcome unknown. Do not retry automatically"
         }
         assert std.sim.NetCtrl.open_socket_count() == 0
         // Only the test driver chooses to repeat this disposable fixture.
@@ -209,4 +220,23 @@ test "SAM fresh stream replies exclude prefixes and changed bytes after any prio
     assert proof.space.is_exhausted()
     assert proof.space.states_len() == 64
     assert proof.space.generated_edges() == 384
+}
+
+test "SAM transfer on fresh loopback sockets checks the cut and full retry separately" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let addr = std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?)
+        for cut in [false,true,false] {
+            let client = std.sys.Net.connect(addr,.None)?
+            defer std.sys.Net.close_quiet(move client)
+            let server = std.sys.Net.accept(listener)?
+            defer std.sys.Net.close_quiet(move server)
+            std.sys.Net.set_nonblocking(client,true)?
+            std.sys.Net.set_nonblocking(server,true)?
+            let report = transfer(client,server,cut)?
+            if cut { assert report == "interrupted_bytes=4096 eof=true" }
+            else { assert report.starts_with("bytes=65536 transfer_us=") }
+        }
+    }
 }

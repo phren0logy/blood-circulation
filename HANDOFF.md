@@ -16,6 +16,15 @@ labs passed separately. Dependency revisions remain locked.
 
 ## Current experiments
 
+Transport follow-up from `734d62e`, Blood 0.0.26. The [Iroh piece
+receiver](link_lab/iroh_parts.blood) now runs in normal verification.
+Direct loopback and a private relay passed the external restart check,
+including an empty remote missing list before local acceptance.
+[SAM](docs/i2p.md) distinguishes a refused connect from an uncertain
+bulk write. Fresh loopback sockets and simulated reply loss passed.
+Keep Iroh as the candidate for paired delivery and I2P as a stream
+experiment. Neither grants import permission. No new public trials.
+
 At base `2bdb1d4`, the [live Iroh drill](docs/iroh.md#withdrawal-during-a-live-write)
 withdrew permission and separately killed a sender between writes after
 the receiver observed 4,096 bytes. Both direct loopback and a public relay
@@ -77,8 +86,9 @@ Three experiments based on `2718cbe` leave the consumer contract unchanged.
 - [Public Iroh discovery](docs/iroh.md#public-lookup-during-resumable-delivery)
   on one Linux host resumed two pieces after killing the sender. A durable
   counter blocked reuse and three superseded attempts stopped before writing
-  the body. A fresh local decision released the export. Withdrawal during
-  the write remains open.
+  the body. A fresh local decision released the export. The later
+  [write drill](docs/iroh.md#withdrawal-during-a-live-write) covered
+  withdrawal between writes on loopback and a public relay.
 - [Private I2P](docs/i2p.md#two-hop-recovery) used 14 isolated i2pd routers.
   Four streams ended at 4 KiB. Each retry started at zero and verified all
   64 KiB. No public I2P or anonymity claim.

@@ -414,7 +414,7 @@ Run the receiver and staging tests from the Circulation root with the
 current Blood toolchain. They require no external endpoint or live peer.
 
 ```sh
-blood test pair_protocol/offer_tests.blood link_lab/pair_session_tests.blood link_lab/iroh_job_tests.blood --engine native
+blood test pair_protocol/offer_tests.blood link_lab/pair_session_tests.blood link_lab/iroh_job_tests.blood link_lab/iroh_parts_tests.blood --engine native
 ```
 
 The optional [transport probe](../lab/iroh/circulation_tests.blood.in)
@@ -424,6 +424,17 @@ repeat those transport observations. Report the comparison as unavailable
 when the harness is absent. Keep its results separate from local proofs.
 
 ## Resuming across endpoint restarts
+
+The [Blood receiver](../link_lab/iroh_parts.blood) now checks the frame
+inside the normal link lab. The external fixture forwards the authenticated
+peer and observed path separately. Only a locally pinned peer, path and
+manifest may query or save pieces. The handler has no release command.
+The [bounded proof](../link_lab/iroh_parts_tests.blood) runs without Iroh.
+
+On Linux with Blood 0.0.26 and the locked Iroh 1.7.0 fixture, the direct
+and private relay restart checks passed again with this receiver. The
+last remote query returned exactly `[]` before acceptance. Local operator
+guidance stayed off the wire. No public service was used for this rerun.
 
 The [optional Blood overlay](../lab/iroh/parts.blood.in) passed on
 2026-12-29 with Blood 0.0.26 and Iroh 1.7.0. Both direct and forced

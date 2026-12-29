@@ -6,22 +6,15 @@ namespace iroh_check
 pub fn main() -> u8 fails { std.sys.IoError, std.Malformed } {
     provide { std.sys.Host } {
         let a = std.os.args()
-        if a.len() != 6 || a[1].len() != 64 || a[2] != a[4] || a[3] != a[5] { return 1 }
+        if a.len() != 6 { return 1 }
         let frame = std.sys.Stdio.read_all_bytes(65601)?
-        let bytes = frame.view_of()
-        if bytes.len() < 64 || bytes[0..64] != std.bytes.of_str(a[1]).view_of() { return 1 }
-        if bytes.len() == 64 {
-            let holes = link_command(["parts","missing",a[1].clone(),a[0].clone()],"")?
-            if holes.code != 0 { return 1 }
-            std.sys.Stdio.write_out(holes.out.view_of())?
-            return 0
-        }
-        if bytes.len() == 65 { return 1 }
-        let result = link_command(["parts","put",a[1].clone(),a[0].clone(),"${bytes[64]}"],bytes[65..bytes.len()])?
+        let args: Vec<str> = ["--iroh-parts-test"]
+        for arg in a { args.push(arg.clone()) }
+        let result = link_command(args,frame.view_of())?
         if result.code != 0 { return 1 }
         // The optional observer can delay a real receipt after the save.
         let hold = "${a[0]}.hold"
-        if std.sys.Fs.exists(hold)? {
+        if frame.len() > 64 && std.sys.Fs.exists(hold)? {
             std.sys.write_text("${a[0]}.saved","saved")?
             for _ in 0..1000 {
                 if !std.sys.Fs.exists(hold)? { break }
@@ -29,7 +22,7 @@ pub fn main() -> u8 fails { std.sys.IoError, std.Malformed } {
             }
             if std.sys.Fs.exists(hold)? { return 1 }
         }
-        std.sys.Stdio.write_out(std.enc.hex_32(std.hash.blake3(bytes)))?
+        std.sys.Stdio.write_out(result.out.view_of())?
         0
     }
 }
@@ -94,6 +87,9 @@ test "resumable Iroh parts survive both endpoint restarts" {
                     assert id.is_some()
                     let _ = expect_reply(cli(send,frame.view_of())?,ack,l,route)?
                     assert std.sys.Fs.stat("$store/1")?.file_id() == id
+                } else {
+                    // Local guidance on stderr must never cross the transport.
+                    let _ = expect_reply(cli(send,pin)?,"[]",l,route)?
                 }
                 assert !std.sys.Fs.exists(path)?
             }

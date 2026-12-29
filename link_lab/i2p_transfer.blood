@@ -42,6 +42,14 @@ priv fn send_body(fd: std.os.Fd, body: std.bytes.Bytes, timer: std.time.Timer)
 
 priv fn transfer(outgoing: std.os.Fd, incoming: std.os.Fd, interrupt: bool) -> str
     needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    // After attempting a write even a lost reply can hide a complete delivery.
+    transfer_body(outgoing,incoming,interrupt) catch {
+        std.sys.IoError { kind, .. } => fail std.sys.IoError { kind, path: "body outcome unknown. Do not retry automatically" },
+    }
+}
+
+priv fn transfer_body(outgoing: std.os.Fd, incoming: std.os.Fd, interrupt: bool) -> str
+    needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
     let expected = fixture()
     let body = fixture()
     if interrupt { body.truncate(4096) }

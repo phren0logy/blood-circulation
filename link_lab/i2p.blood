@@ -111,10 +111,7 @@ priv fn sam_stream(trial: Trial, sender: str, receiver: str, exchange: Exchange)
     defer std.sys.Net.close_quiet(move outgoing)
     sam_write(outgoing, "STREAM CONNECT ID=circulationA DESTINATION=$receiver SILENT=false")?
     let status = sam_line(outgoing, "connect")?
-    if status.starts_with("STREAM STATUS RESULT=CANT_REACH_PEER ") {
-        fail std.sys.io_of(std.os.EIO, "connect CANT_REACH_PEER")
-    }
-    if status != "STREAM STATUS RESULT=OK" { fail std.sys.io_of(std.os.EINVAL, "connect") }
+    check_connect(status)?
     sam_expect(incoming, "peer", sender)?
     let open_ms = timer.elapsed_ms()
     if exchange is .Interrupt {
@@ -129,6 +126,17 @@ priv fn sam_stream(trial: Trial, sender: str, receiver: str, exchange: Exchange)
     if exchange is .Lines { return "SAM transient stream round trip passed" }
     let bulk = transfer(outgoing, incoming, false)?
     "open_ms=$open_ms rtt_us=$rtt_us $bulk"
+}
+
+// A status may contain router-provided details. Only report fixed labels.
+priv fn check_connect(status: str) fails { std.sys.IoError } {
+    let miss = "STREAM STATUS RESULT=CANT_REACH_PEER"
+    if status == miss || status.starts_with("$miss ") {
+        fail std.sys.io_of(std.os.EIO, "connect CANT_REACH_PEER (no payload sent on this stream)")
+    }
+    if status != "STREAM STATUS RESULT=OK" {
+        fail std.sys.io_of(std.os.EINVAL, "connect (no payload sent on this stream)")
+    }
 }
 
 priv fn sam_trial(trial: Trial) needs { std.sys.Net, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {

@@ -1,0 +1,89 @@
+namespace link_lab
+
+// One reviewed piece, serialized access, trusted adapter metadata. Vary
+// observed peer, path, pin, body and prior save independently. No network
+// operation may release a file, even on an exact retry.
+priv fn iroh_piece_case(bits: u64) -> bool
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Stdio.CaptureControl } fails { std.sys.IoError, std.Malformed } {
+    let peer = std.text.repeat("a",64)
+    let other = std.text.repeat("b",64)
+    let pin = "f369f3e49d4afb76c995bca30747a529006d6562434ff63422c6399ad369c913"
+    let review = Decision { run: "parts-01", sender: "source", receiver: "target", digest: payload_digest("abc") }
+    let plan = freeze_chunks(review,"abc") ?? { return false }
+    if !start_chunks("store",plan)? { return false }
+    let saved = bits & 16 != 0
+    if saved { std.sys.write_text("store/0","abc")? }
+    let seen = if bits & 1 == 0 { peer.clone() } else { other.clone() }
+    let route = if bits & 2 == 0 { "relay" } else { "direct" }
+    let args: Vec<str> = ["--iroh-parts-test","store",pin.clone(),peer,"relay",seen,route]
+    let frame = std.bytes.Bytes.new()
+    frame.push_str(if bits & 4 == 0 { pin.clone() } else { other })
+    frame.push_byte(0)
+    frame.push_str(if bits & 8 == 0 { "abc" } else { "xyz" })
+    std.sys.Stdio.Capture.feed(frame.view_of())
+    let ok = bits & 15 == 0
+    let code = iroh_parts(args)?
+    let expected = if ok { std.enc.hex_32(std.hash.blake3(frame.view_of())) } else { "" }
+    if code != (if ok { 0 } else { REFUSED }) || std.sys.Stdio.Capture.stdout_text()? != expected { return false }
+    if std.sys.Fs.list(".")?.len() != 1 || payload_digest(std.sys.Fs.read_text("store/manifest")?) != pin { return false }
+    if saved || ok { return std.sys.Fs.read_text("store/0")? == "abc" }
+    !std.sys.Fs.exists("store/0")?
+}
+
+@derive(Copy)
+priv struct IrohPieceCases {}
+
+impl verify.Model<u64,u64> for IrohPieceCases {
+    fn init(_m: IrohPieceCases, mut out: Vec<u64>) { out.push(0) }
+    fn actions(_m: IrohPieceCases, _s: u64, mut out: Vec<u64>) {
+        for bit in 0..5 { out.push(bit) }
+    }
+    fn step(_m: IrohPieceCases, s: u64, bit: u64) -> Option<u64> { .Some(s ^ (1 << bit)) }
+    fn check(_m: IrohPieceCases, bits: u64, mut broken: Vec<verify.FailureId>) {
+        provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+            if !(iroh_piece_case(bits) ?? false) {
+                broken.push(verify.FailureId.invariant("Iroh", .Custom("only matching pieces earn a receipt")))
+            }
+        }
+    }
+}
+
+test "Iroh pieces require the approved peer path plan and bytes before a receipt" {
+    let proof = verify.spec<IrohPieceCases,u64,u64>(IrohPieceCases {}).try_explore(verify.ExploreOptions {})
+    proof.verdict.assert_proved()
+    assert proof.space.is_exhausted()
+    assert proof.space.states_len() == 32
+    assert proof.space.generated_edges() == 160
+}
+
+test "Iroh queries and truncated puts never publish or claim acceptance" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let peer = std.text.repeat("a",64)
+        let pin = "f369f3e49d4afb76c995bca30747a529006d6562434ff63422c6399ad369c913"
+        let args: Vec<str> = ["--iroh-parts-test","store",pin.clone(),peer.clone(),"direct",peer,"direct"]
+        let review = Decision { run: "parts-01", sender: "source", receiver: "target", digest: payload_digest("abc") }
+        let .Some(plan) = freeze_chunks(review,"abc") else { assert false; return }
+        assert start_chunks("store",plan)?
+        let frame = std.bytes.Bytes.new()
+        frame.push_str(pin)
+        frame.push_byte(0)
+        frame.push_str("abc")
+        for n in [63u64,65,66,67] {
+            std.sys.Stdio.Capture.feed(frame.view_of()[0..n])
+            assert iroh_parts(args)? == REFUSED
+            assert std.sys.Stdio.Capture.stdout_text()? == ""
+            assert !std.sys.Fs.exists("store/0")?
+        }
+        std.sys.Stdio.Capture.feed_text(pin)
+        assert iroh_parts(args)? == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "[0]"
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.feed(frame.view_of())
+        assert iroh_parts(args)? == 0
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.feed_text(pin)
+        assert iroh_parts(args)? == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "[]"
+        assert std.sys.Fs.list(".")?.len() == 1
+    }
+}

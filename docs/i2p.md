@@ -1,5 +1,22 @@
 # I2P stream feasibility
 
+**Decision.** Keep SAM as an opt-in stream experiment. A checked reply
+confirms the invented frame only. There is no durable receiver checkpoint,
+application import or automatic retry in this client.
+
+For a refused connect, the client reports that this stream sent no payload.
+It recognizes `CANT_REACH_PEER` with or without router details and keeps
+those details private. Once the bulk write starts, a failure reports
+`body outcome unknown`. The receiver may already have checked the entire
+body. Stop and reconcile with the receiver before considering a new run.
+Neither result changes the outcome of earlier streams.
+
+Run the [SAM tests](../link_lab/i2p_tests.blood) locally with
+`blood test link_lab/i2p_tests.blood --engine native`. Fresh loopback
+sockets exercise a full 64 KiB transfer, a 4 KiB cut and a full retry.
+SimNet separately resets the connection after the reply is queued.
+These checks require no router and give no new public routing evidence.
+
 **Observed on public I2P.** One of two attempts completed the two-hop
 drill. The first failed during destination lookup. The reverse run checked
 64 KiB before and after the cut at 16.20 and 12.95 KiB/s respectively.
