@@ -1,5 +1,36 @@
 namespace link_lab
 
+test "bounded stdin preserves exact bytes and never accepts a truncated prefix" {
+    provide { std.sys.Stdio.Capture } {
+        let exact = std.text.repeat("ø", 192)
+        std.sys.Stdio.Capture.feed_text(exact)
+        assert read_export()? == exact
+        let invalid: Vec<u8> = [97, 255]
+        std.sys.Stdio.Capture.feed(invalid)
+        assert read_export()?.is_empty()
+        std.sys.Stdio.Capture.feed_text("$exact\n")
+        assert (try read_export()) is .Err(_)
+        assert std.sys.Stdio.Capture.stdout_bytes().is_empty()
+    }
+}
+
+test "a one byte change crosses the encoded completion packet limit" {
+    let run = "selected/boundary-run"
+    // Count actual encoded bytes, including both layers of JSON escaping.
+    let quotes = std.text.repeat("\"", 200)
+    let sample = Review { payload: .Some(quotes.clone()) }
+    let body = group_payload(sample, expected_hub(sample, 2), 2)
+    let used = message(run, 2, 2, "done", body).len()
+    assert used <= 1200 && used + 183 >= 1200
+    let suffix = std.text.repeat("x", 1200 - used)
+    let data = "$quotes$suffix"
+    let exact = Review { payload: .Some(data.clone()) }
+    let over = Review { payload: .Some("${data}x") }
+    assert message(run, 2, 2, "done", group_payload(exact, expected_hub(exact, 2), 2)).len() == 1200
+    assert fits_exchange(exact, run)
+    assert !fits_exchange(over, run)
+}
+
 test "only two hosts can pair with a caller supplied digest" {
     let a = "127.0.0.1:45001"
     let b = "127.0.0.1:45002"
