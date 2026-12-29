@@ -1,0 +1,109 @@
+namespace iroh_check
+
+priv fn wait_for_pause(dir: str, point: str)
+    needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    for _ in 0..1000 {
+        if std.sys.Fs.exists("$dir/a.paused")? && std.sys.Fs.read_text("$dir/a.paused")? == point { return }
+        std.sys.Clock.sleep(std.time.millis(25))
+    }
+    fail std.sys.io_of(std.os.ETIMEDOUT,"pause $point")
+}
+
+// Optional public network trial. Requires the disposable gate instrumentation
+// described in docs/iroh.md. Never install in the default verification suite.
+@timeout(ms: 180000)
+test "public lookup resumes approved pieces after a sender restart" {
+    provide { std.sys.Host } {
+        assert std.sys.Env.var("CIRC_PUBLIC_PARTS") == .Some("approved")
+        let t = std.r#test.TempDir.with_prefix("pub-parts")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let l = lab(t.path())?
+        let dir = l.dir.clone()
+        let counter = "$dir/a.counter"
+        std.sys.Fs.write(counter, Vec.filled(8,0))?
+        let data = "${std.text.repeat("a",65535)}øtail"
+        let digest = std.enc.hex_32(std.hash.blake3(std.bytes.of_str(data)))
+        let plan = link_command(["parts","plan","public-01","source","target",digest.clone()],data)?
+        assert plan.code == 0
+        let pin = std.enc.hex_32(std.hash.blake3(plan.out.view_of()))
+        let store = "$dir/pieces"
+        let path = "$dir/export"
+        assert link_command(["parts","start",pin.clone(),store.clone()],plan.out.view_of())?.code == 0
+        let b = launch(["serve","--key","$dir/b.key","--peers","$dir/b.peers","--socket","$dir/b.sock",
+            "--relay","https://use1-1.relay.n0.iroh.link/","--relay-only",
+            "--handler","../target/debug/parts-handler",store.clone(),pin.clone(),l.a.clone(),"relay"],move .Null)?
+        defer std.sys.IoChild.abort(move b)
+        ready(dir,"b")?
+        online(dir,"b")?
+        let send = sending(l,"","25")
+        let id: Option<std.sys.FileId> = .None
+        for index in [1u8,0u8] {
+            let a = node(l,"a",["--relay","https://usw1-1.relay.n0.iroh.link/","--relay-only"],false)?
+            defer std.sys.IoChild.abort(move a)
+            online(dir,"a")?
+            let first = index == 1
+            let holes = if first { "[0,1]" } else { "[0]" }
+            if !first {
+                assert !reserve_lookup(counter,3)?
+                assert std.sys.Fs.stat("$store/1")?.file_id() == id
+            }
+            assert reserve_lookup(counter,if first { 1 } else { 4 })?
+            let query = cli(send,pin)?
+            if query.code != 0 { std.sys.Stdio.eprintln(query.err) }
+            let _ = expect_reply(query,holes,l,"relay")?
+            let piece = link_command(["parts","send","public-01","source","target",digest.clone(),pin.clone(),"$index"],data)?
+            assert piece.code == 0
+            let frame = std.bytes.Bytes.new()
+            frame.push_str(pin)
+            frame.push_byte(index)
+            frame.push_bytes(piece.out.view_of())
+            if !first {
+                let n: u64 = 5
+                for point in ["lookup","dial","body"] {
+                    assert reserve_lookup(counter,n)?
+                    let stop = "$dir/a.$point"
+                    std.sys.write_text(stop,"hold")?
+                    let child = begin(send,frame.view_of())?
+                    {
+                        errdefer std.sys.IoChild.abort(move child)
+                        wait_for_pause(dir,point)?
+                        assert reserve_lookup(counter,n+1)?
+                        std.sys.Fs.remove(stop)?
+                    }
+                    let stale = finish(move child)?
+                    assert stale.code == 5 && stale.out.len() == 0 && stale.err.contains("stale at $point")
+                    std.sys.Fs.remove("$dir/a.paused")?
+                    assert !std.sys.Fs.exists("$store/0")? && std.sys.Fs.stat("$store/1")?.file_id() == id
+                    assert !std.sys.Fs.exists(path)?
+                    n += 2
+                }
+            }
+            assert reserve_lookup(counter,if first { 2 } else { 11 })?
+            let ack = std.enc.hex_32(std.hash.blake3(frame.view_of()))
+            let report = expect_reply(cli(send,frame.view_of())?,ack,l,"relay")?
+            assert report.direct_bytes == 0 && report.relay_bytes > 0
+            std.sys.Stdio.eprintln("index $index relay bytes ${report.relay_bytes}")
+            if first {
+                id = std.sys.Fs.stat("$store/1")?.file_id()
+                assert id.is_some()
+                // Interrupt the next signed lookup before it can dial.
+                assert reserve_lookup(counter,3)?
+                std.sys.write_text("$dir/a.lookup","hold")?
+                let pending = begin(send,pin)?
+                {
+                    errdefer std.sys.IoChild.abort(move pending)
+                    wait_for_pause(dir,"lookup")?
+                    std.sys.Process.kill(a.pid().to_u64(),std.sys.SIGKILL)?
+                    assert a.wait_within(3000000000)? == .Some(.Signal { number: 9 })
+                }
+                let lost = finish(move pending)?
+                assert lost.code == 6 && lost.out.len() == 0
+                std.sys.Fs.remove("$dir/a.lookup")?
+                std.sys.Fs.remove("$dir/a.paused")?
+            }
+        }
+        assert !std.sys.Fs.exists(path)?
+        assert link_command(["parts","accept",pin,store,path.clone()],"")?.code == 0
+        assert std.sys.Fs.read_text(path)? == data
+    }
+}

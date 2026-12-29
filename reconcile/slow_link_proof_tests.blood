@@ -6,43 +6,55 @@ namespace reconcile
 // peer only (1), sender only (2), equal (3) or a conflict where the peer (4)
 // or the sender (5) has the other text. A state is a base-6 number.
 // Done must leave the direct union in the peer. Fallback must leave the
-// peer unchanged. Without conflicts, full-strength hints must reach Done.
+// peer unchanged. Pieces of 48 bytes make deliveries span several frames. Without conflicts, full-strength hints must reach Done.
 @derive(Copy)
 priv struct SlowModel { hint: u64 }
 
 priv const SLOTS: u64 = 4
 priv const STATES: u64 = 1296
 
-priv fn slow_case(state: u64, hint: u64, width: u64) -> bool fails { NotFound, circulation.Collision, Refused } {
-    let source = circulation.Replica.new(1)
-    let peer = circulation.Replica.new(3)
-    let union = circulation.Replica.new(3)
-    let conflict = false
-    let complete = true
+priv struct Case {
+    source: circulation.Replica
+    peer: circulation.Replica
+    union: circulation.Replica
+    conflict: bool = false
+    // The peer already holds everything the sender has.
+    complete: bool = true
+}
+
+// Slots cycle through the writers and then move to the next tick.
+// The union comes from applying single entries, never from the exchange.
+priv fn build_case(state: u64, slots: u64, writers: u64) -> Case fails { NotFound, circulation.Collision } {
+    let c = Case { source: circulation.Replica.new(1), peer: circulation.Replica.new(3), union: circulation.Replica.new(3) }
     let rest = state
-    for slot in 0..SLOTS {
+    for slot in 0..slots {
         let kind = rest % 6
         rest /= 6
         // Build the entry under this key in each of two versions.
-        let first = circulation.Replica.new(1 + slot % 2)
-        let second = circulation.Replica.new(1 + slot % 2)
-        for _ in 0..=slot / 2 {
+        let first = circulation.Replica.new(1 + slot % writers)
+        let second = circulation.Replica.new(1 + slot % writers)
+        for _ in 0..=slot / writers {
             first.append("doc", "a")
             second.append("doc", "b")
         }
-        let a = first.entry_batch(slot / 2)?
-        let b = second.entry_batch(slot / 2)?
+        let a = first.entry_batch(slot / writers)?
+        let b = second.entry_batch(slot / writers)?
         let sent = kind >= 2
         let held = kind == 1 || kind >= 3
-        if sent { let _ = source.apply(if kind == 5 { b } else { a })? }
-        if held { let _ = peer.apply(if kind == 4 { b } else { a })? }
-        if kind >= 4 { conflict = true }
-        if sent && !held { complete = false }
-        if kind > 0 && kind < 4 { let _ = union.apply(a)? }
+        if sent { let _ = c.source.apply(if kind == 5 { b } else { a })? }
+        if held { let _ = c.peer.apply(if kind == 4 { b } else { a })? }
+        if kind >= 4 { c.conflict = true }
+        if sent && !held { c.complete = false }
+        if kind > 0 && kind < 4 { let _ = c.union.apply(a)? }
     }
+    c
+}
+
+priv fn slow_case(state: u64, hint: u64, width: u64) -> bool fails { NotFound, circulation.Collision, Refused } {
+    let Case { source, peer, union, conflict, complete } = build_case(state, SLOTS, 2)?
     if source.entry_count() == 0 { return true }
     let before = peer.snapshot()
-    let cost = slow_exchange(freeze_sender(move source, 3, 1, width, hint)?, mut peer)
+    let cost = slow_exchange(freeze_sender(move source, 3, 1, Shape { width, hint, piece: 48 })?, mut peer)
     if cost.rounds > 2 { return false }
     if cost.end == .Fallback { return peer.snapshot() == before && (conflict || hint == 0) }
     !conflict && peer.snapshot() == union.snapshot() && (cost.rounds == 2 || complete)
@@ -76,6 +88,6 @@ priv fn prove_slow(hint: u64) needs { std.r#test.Asserts } {
     assert result.space.generated_edges() == STATES * SLOTS
 }
 
-test "every small history ends in the union or an unchanged peer" { prove_slow(HINT_CHARS) }
+test "every small history ends in the union or an unchanged peer" { prove_slow(16) }
 
 test "hints that always agree still never cause a false completion" { prove_slow(0) }

@@ -5,8 +5,23 @@ namespace reconcile
 // peer holds in unequal blocks. The second delivers every missing entry with
 // what the peer needs to check one full digest over the whole sender log.
 // Hints only choose what to send. They never establish completion.
-priv const BLOCK_ENTRIES: u64 = 128
-priv const HINT_CHARS: u64 = 16
+//
+// Each message is the text of one frame, as in the workflow package: 1 to
+// 65,536 bytes of UTF-8 behind a four-byte length. The offer, the answer and
+// the repair header must each fit one frame. Entries may span many.
+priv const FRAME_BYTES: u64 = 65536
+priv const DELIVERY_BYTES: u64 = 4194304
+
+// Tests shorten hints to force false matches and pieces to force many frames.
+@derive(Copy)
+priv struct Shape {
+    width: u64 = 128
+    hint: u64 = 16
+    piece: u64 = FRAME_BYTES
+    delivery: u64 = DELIVERY_BYTES
+    // Peer ticks one message may list. A short run can claim a huge range.
+    ticks: u64 = 262144
+}
 
 // One writer's consecutive sender entries, between two inclusive ticks.
 @derive(std.Json)
@@ -49,15 +64,10 @@ priv struct Repair {
     from: u64
     to: u64
     id: u64
+    // Bytes of entries in the frames that follow.
+    size: u64
     // Peer ticks inside unequal blocks that the sender does not have.
     skip: Vec<Ticks>
-}
-
-// Two messages in one turn. Nesting the snapshot inside the header would
-// escape every quote in it.
-priv struct Shipment {
-    head: str
-    entries: str
 }
 
 @derive(Copy)
@@ -122,18 +132,20 @@ priv fn encode_ticks(first: u64, ticks: [u64]) -> Vec<u64> {
     runs
 }
 
-// Refuse runs that are not canonical or leave the block. Compare against
-// remaining room so untrusted numbers cannot overflow.
-priv fn decode_ticks(block: Block, runs: [u64]) -> Set<u64> fails { Refused } {
+// Refuse runs that are not canonical, leave the block or exceed what is
+// left of the message's tick allowance. Compare against remaining room so
+// untrusted numbers cannot overflow.
+priv fn decode_ticks(block: Block, runs: [u64], mut left: u64) -> Set<u64> fails { Refused } {
     let ticks: Set<u64> = Set.new()
     if runs.len() % 2 != 0 { fail Refused {} }
     let next = block.a
     for i in 0..runs.len() / 2 {
         let gap = runs[2 * i]
         let length = runs[2 * i + 1]
-        if length == 0 || (i > 0 && gap == 0) || next > block.b { fail Refused {} }
+        if length == 0 || length > left || (i > 0 && gap == 0) || next > block.b { fail Refused {} }
         let room = block.b - next + 1
         if gap >= room || length > room - gap { fail Refused {} }
+        left -= length
         next += gap
         for _ in 0..length {
             let _ = ticks.insert(next)
@@ -143,17 +155,33 @@ priv fn decode_ticks(block: Block, runs: [u64]) -> Set<u64> fails { Refused } {
     ticks
 }
 
+// Cut at character boundaries, because every frame must be valid UTF-8. A
+// piece is at most three bytes short of the limit, except the last.
+priv fn pieces(text: str, limit: u64) -> Vec<str> fails { Refused } {
+    if limit < 4 || limit > FRAME_BYTES { fail Refused {} }
+    let out: Vec<str> = []
+    let start: u64 = 0
+    while start < text.len() {
+        let end = text.floor_char_boundary(std.num.min(start + limit, text.len()))
+        out.push(text[start..end].clone())
+        start = end
+    }
+    out
+}
+
 priv struct SlowSender {
     log: circulation.Replica
     keys: Keys
     offer: Offer
     // Where each block starts and ends in keys.
     ranges: Vec<(u64, u64)>
+    shape: Shape
 }
 
-// Freeze a nonempty log. Tests shorten hints to force false matches.
-priv fn freeze_sender(move log: circulation.Replica, to: u64, id: u64, width: u64, hint: u64) -> SlowSender fails { Refused } {
-    if width == 0 || hint > 64 || id == 0 { fail Refused {} }
+// Freeze a nonempty log. Refuse one whose offer does not fit a frame. To
+// survive a restart, save this log and the encoded offer before sending it.
+priv fn freeze_sender(move log: circulation.Replica, to: u64, id: u64, shape: Shape) -> SlowSender fails { Refused } {
+    if shape.width == 0 || shape.hint > 64 || id == 0 { fail Refused {} }
     let whole = log.span(0, log.entry_count()) ?? { fail Refused {} }
     let keys = Keys.new(log)?
     let blocks: Vec<Block> = []
@@ -162,30 +190,43 @@ priv fn freeze_sender(move log: circulation.Replica, to: u64, id: u64, width: u6
     for group in keys.index.widths() {
         let stop = start + group
         while start < stop {
-            let end = std.num.min(start + width, stop)
+            let end = std.num.min(start + shape.width, stop)
             let span = keys.index.span(log, start, end) ?? { fail Refused {} }
-            blocks.push(Block { w: span.first_writer, a: span.first_tick, b: span.last_tick, h: span.digest[0..hint].clone() })
+            blocks.push(Block { w: span.first_writer, a: span.first_tick, b: span.last_tick, h: span.digest[0..shape.hint].clone() })
             ranges.push((start, end))
             start = end
         }
     }
     let offer = Offer { op: "offer", from: log.writer_id(), to, id, whole: move whole, blocks: move blocks }
-    SlowSender { log: move log, keys: move keys, offer: move offer, ranges: move ranges }
+    if std.json.encode(offer).len() > FRAME_BYTES { fail Refused {} }
+    SlowSender { log: move log, keys: move keys, offer: move offer, ranges: move ranges, shape }
 }
 
-// None means the peer already verified the whole digest.
-priv fn plan_repair(s: SlowSender, data: str) -> Option<Shipment> fails { Refused } {
+// Reopen after a restart. The log must still produce the saved offer.
+priv fn resume_sender(move log: circulation.Replica, request: str, shape: Shape) -> SlowSender fails { Refused } {
+    if request.len() > FRAME_BYTES { fail Refused {} }
+    let offer = std.json.decode<Offer>(request) ?? { fail Refused {} }
+    let sender = freeze_sender(move log, offer.to, offer.id, shape)?
+    if std.json.encode(sender.offer) != request { fail Refused {} }
+    sender
+}
+
+// All frames of the second turn, header first. The sender does not wait
+// between them. None means the peer already verified the whole digest.
+priv fn plan_repair(s: SlowSender, data: str) -> Option<Vec<str>> fails { Refused } {
+    if data.len() > FRAME_BYTES { fail Refused {} }
     let answer = std.json.decode<Answer>(data) ?? { fail Refused {} }
     if std.json.encode(answer) != data || !routed(s.offer, answer.from, answer.to, answer.id) { fail Refused {} }
     if answer.op == "done" && answer.held.is_empty() { return .None }
     if answer.op != "held" { fail Refused {} }
     let missing = Vec.filled(s.log.entry_count(), false)
     let skip: Vec<Ticks> = []
+    let left = s.shape.ticks
     for n in 0..answer.held.len() {
         let part = answer.held[n]
         if part.i >= s.offer.blocks.len() || (n > 0 && part.i <= answer.held[n - 1].i) { fail Refused {} }
         let block = s.offer.blocks[part.i]
-        let held = decode_ticks(block, part.r)?
+        let held = decode_ticks(block, part.r, mut left)?
         let (start, end) = s.ranges[part.i]
         for k in start..end {
             if !held.remove(s.keys.at[k].tick) { missing[s.keys.order[k]] = true }
@@ -199,8 +240,13 @@ priv fn plan_repair(s: SlowSender, data: str) -> Option<Shipment> fails { Refuse
     let delivery = circulation.Replica.new(s.log.writer_id())
     let batch = s.log.selected(missing) ?? { fail Refused {} }
     let _ = delivery.apply(batch) ?? { fail Refused {} }
-    let head = std.json.encode(Repair { op: "repair", from: s.offer.from, to: s.offer.to, id: s.offer.id, skip: move skip })
-    .Some(Shipment { head: move head, entries: delivery.snapshot() })
+    let entries = delivery.snapshot()
+    if entries.len() > s.shape.delivery { fail Refused {} }
+    let head = std.json.encode(Repair { op: "repair", from: s.offer.from, to: s.offer.to, id: s.offer.id, size: entries.len(), skip: move skip })
+    if head.len() > FRAME_BYTES { fail Refused {} }
+    let frames: Vec<str> = [move head]
+    for piece in pieces(entries, s.shape.piece)? { frames.push(piece.clone()) }
+    .Some(move frames)
 }
 
 // Only the exact acknowledgement of this offer completes the exchange.
@@ -215,13 +261,16 @@ priv fn routed(offer: Offer, from: u64, to: u64, id: u64) -> bool {
 }
 
 // The receiver keeps an offer only between the two turns. Losing it, or
-// refusing a repair, costs a retry and leaves the replica unchanged.
+// refusing a repair, costs a retry and leaves the replica unchanged. After a
+// restart, open the saved request again and send the new reply.
 priv struct Opened {
     offer: Offer
     reply: str
+    shape: Shape
 }
 
-priv fn open_offer(data: str, from: u64, local: circulation.Replica) -> Opened fails { Refused } {
+priv fn open_offer(data: str, from: u64, local: circulation.Replica, shape: Shape) -> Opened fails { Refused } {
+    if data.len() > FRAME_BYTES { fail Refused {} }
     let offer = std.json.decode<Offer>(data) ?? { fail Refused {} }
     if std.json.encode(offer) != data || offer.op != "offer" || offer.id == 0 ||
         !routed(offer, from, local.writer_id(), offer.id) { fail Refused {} }
@@ -244,38 +293,66 @@ priv fn open_offer(data: str, from: u64, local: circulation.Replica) -> Opened f
         held.push(Ticks { i: n, r: encode_ticks(block.a, ticks) })
     }
     // Agreeing hints finish early only if the full digest agrees too.
-    let done = held.is_empty() && (attests(offer, [], local, circulation.Replica.new(from)) catch { Refused { .. } => false })
+    let done = held.is_empty() && (attests(offer, [], shape.ticks, local, circulation.Replica.new(from)) catch { Refused { .. } => false })
     let op = if done { "done" } else { "held" }
     let reply = std.json.encode(Answer { op, from: offer.from, to: offer.to, id: offer.id, held: move held })
-    Opened { offer: move offer, reply: move reply }
+    if reply.len() > FRAME_BYTES { fail Refused {} }
+    Opened { offer: move offer, reply: move reply, shape }
+}
+
+// Frames of one repair taken so far, in memory only. A refused frame ends
+// the turn. A restart begins the turn again.
+priv struct Arrival {
+    repair: Option<Repair> = .None
+    entries: str = ""
+}
+
+// The header binds the route and announces the size. Pieces carry no id, so
+// a stray one is caught by its size here or by the digest on commit.
+priv fn take_frame(mut a: Arrival, opened: Opened, data: str) fails { Refused } {
+    let size = if a.repair is .Some(head) { head.size } else {
+        if data.len() > FRAME_BYTES { fail Refused {} }
+        let repair = std.json.decode<Repair>(data) ?? { fail Refused {} }
+        if std.json.encode(repair) != data || repair.op != "repair" ||
+            repair.size == 0 || repair.size > opened.shape.delivery ||
+            !routed(opened.offer, repair.from, repair.to, repair.id) { fail Refused {} }
+        a.repair = .Some(move repair)
+        return
+    }
+    let room = size - a.entries.len()
+    // Only the last piece may be short, which bounds the number of frames.
+    if data.is_empty() || data.len() > room || data.len() > opened.shape.piece ||
+        (data.len() < room && data.len() + 3 < opened.shape.piece) { fail Refused {} }
+    a.entries.push(data)
 }
 
 // Merge into a trial copy first and commit only what the digest covers.
-priv fn commit_repair(opened: Opened, shipment: Shipment, mut local: circulation.Replica) -> str fails { Refused } {
-    let repair = std.json.decode<Repair>(shipment.head) ?? { fail Refused {} }
-    if std.json.encode(repair) != shipment.head || repair.op != "repair" ||
-        !routed(opened.offer, repair.from, repair.to, repair.id) { fail Refused {} }
-    let delivery = circulation.Replica.restore(shipment.entries) ?? { fail Refused {} }
+// Save the replica before sending the acknowledgement this returns.
+priv fn commit_repair(opened: Opened, arrival: Arrival, mut local: circulation.Replica) -> str fails { Refused } {
+    let .Some(repair) = arrival.repair else { fail Refused {} }
+    if arrival.entries.len() != repair.size { fail Refused {} }
+    let delivery = circulation.Replica.restore(arrival.entries) ?? { fail Refused {} }
     if delivery.writer_id() != opened.offer.from { fail Refused {} }
     let trial = circulation.Replica.new(local.writer_id())
     let _ = trial.receive(local) ?? { fail Refused {} }
     let _ = trial.receive(delivery) ?? { fail Refused {} }
-    if !attests(opened.offer, repair.skip, trial, delivery)? { fail Refused {} }
+    if !attests(opened.offer, repair.skip, opened.shape.ticks, trial, delivery)? { fail Refused {} }
     let _ = local.receive(delivery) ?? { fail Refused {} }
     encode_stored(opened.offer)
 }
 
 // Rebuild the sender's log from local entries inside its blocks, leaving
 // out the skipped ticks. Its full span must match and contain the delivery.
-priv fn attests(offer: Offer, skip: [Ticks], local: circulation.Replica, delivery: circulation.Replica) -> bool fails { Refused } {
+priv fn attests(offer: Offer, skip: [Ticks], ticks: u64, local: circulation.Replica, delivery: circulation.Replica) -> bool fails { Refused } {
     let keys = Keys.new(local)?
     let kept = Vec.filled(local.entry_count(), false)
+    let left = ticks
     let next: u64 = 0
     for n in 0..offer.blocks.len() {
         let block = offer.blocks[n]
         let skipped: Set<u64> = Set.new()
         if next < skip.len() && skip[next].i == n {
-            skipped = decode_ticks(block, skip[next].r)?
+            skipped = decode_ticks(block, skip[next].r, mut left)?
             next += 1
         }
         let (start, end) = keys.range(block)
@@ -298,7 +375,7 @@ priv enum SlowEnd { Done, Fallback }
 priv struct SlowCost {
     end: SlowEnd = .Fallback
     rounds: u64 = 0
-    // Bytes of each message in order, without transport framing.
+    // Bytes of each frame in order, without its four-byte length.
     sizes: Vec<u64> = []
     // The part of the repair that is entries, not reconciliation.
     entries: u64 = 0
@@ -311,18 +388,21 @@ priv fn slow_exchange(sender: SlowSender, mut local: circulation.Replica) -> Slo
     let request = std.json.encode(sender.offer)
     cost.rounds += 1
     cost.sizes.push(request.len())
-    let opened = open_offer(request, sender.log.writer_id(), local) ?? { return cost }
+    let opened = open_offer(request, sender.log.writer_id(), local, sender.shape) ?? { return cost }
     cost.sizes.push(opened.reply.len())
     let next = plan_repair(sender, opened.reply) ?? { return cost }
-    let .Some(shipment) = next else {
+    let .Some(frames) = next else {
         cost.end = .Done
         return cost
     }
     cost.rounds += 1
-    cost.sizes.push(shipment.head.len())
-    cost.sizes.push(shipment.entries.len())
-    cost.entries = shipment.entries.len()
-    let ack = commit_repair(opened, shipment, mut local) ?? { return cost }
+    for n in 0..frames.len() {
+        cost.sizes.push(frames[n].len())
+        if n > 0 { cost.entries += frames[n].len() }
+    }
+    let arrival = Arrival {}
+    for data in frames { take_frame(mut arrival, opened, data) ?? { return cost } }
+    let ack = commit_repair(opened, arrival, mut local) ?? { return cost }
     cost.sizes.push(ack.len())
     if is_stored(sender, ack) { cost.end = .Done }
     cost

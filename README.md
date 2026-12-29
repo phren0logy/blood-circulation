@@ -161,11 +161,17 @@ data only.
   connection started through a relay server and switched to a direct path. Allow
   automatic switching only if the user approves both routes.
 - [Resuming over Iroh](docs/iroh.md#resuming-across-endpoint-restarts) tests two pieces and a restart on loopback.
-- [I2P via SAM](docs/i2p.md) exchanges two invented lines on a private test network. It offers no anonymity in this setup.
-- [Slow-link reconciliation](docs/slow-link.md) repairs 1,000 missing entries in two application turns in memory.
+- [I2P via SAM](docs/i2p.md#two-hop-recovery) detected four interrupted
+  transfers on a private network. Each fresh stream carried the full 64 KiB
+  from byte zero. This setup offers no anonymity.
+- [Slow-link reconciliation](docs/slow-link.md) repaired 1,000 missing
+  entries in two uninterrupted application turns. Separate restart tests
+  confirmed a partial repair leaves the saved replica unchanged.
 - [Finding a device's address](docs/discovery.md) covers optional checks on
   an address reply. In the [live renewal trial](docs/iroh.md#live-renewal-before-a-delayed-answer),
   an old answer was refused even after permission was granted again.
+  A [public relay trial](docs/iroh.md#public-lookup-during-resumable-delivery)
+  also resumed a transfer after the sender stopped during lookup.
 - [Many devices at once](docs/mesh.md) simulates 25 devices, a withdrawal
   while messages are in flight and a 30-day outage.
 
@@ -235,7 +241,8 @@ inspired the claims ledger, merge laws, differential and mutation tests,
 range reconciliation and package boundaries. Only the
 [comparison tests](comparison/differential_tests.blood) use its pinned OR-Set.
 
-- [BloodChat](https://bloodchat.github.io/) inspired the [separation of
+- The [BloodChat whitepaper](https://github.com/bloodchat/core/blob/aa8fcf3/WHITEPAPER.md)
+  inspired the [separation of
   route permissions from the path a connection actually used](docs/bloodchat.md).
 - [I2P](https://i2p.net/en/docs/api/samv3/) defines SAM. [i2pd](https://github.com/PurpleI2P/i2pd) supplied the isolated routers.
 - [Iroh](https://github.com/n0-computer/iroh) supplied the encrypted

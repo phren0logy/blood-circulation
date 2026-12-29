@@ -1,0 +1,56 @@
+namespace link_lab.i2p
+
+// 4096 distinct 16-byte records. No input path, store or caller data.
+priv fn fixture() -> std.bytes.Bytes {
+    let buf = std.bytes.Bytes.with_capacity(65536)
+    for i in 0..4096 {
+        buf.push_str("invented fig")
+        buf.push_u32_be(i.to_u32())
+    }
+    move buf
+}
+
+// A short count requires a matching prefix followed by EOF. Only a complete
+// fixed-size frame earns the reply, even when a previous stream was good.
+priv fn receive_body(fd: std.os.Fd, expected: [u8], timer: std.time.Timer) -> u64
+    needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let buf = std.bytes.Bytes.with_capacity(expected.len())
+    while buf.len() < expected.len() {
+        let room = expected.len() - buf.len()
+        if sam_read(fd, mut buf, room, timer, "body")? == 0 { break }
+    }
+    if buf.view_of() != expected[0..buf.len()] { fail std.sys.io_of(std.os.EINVAL, "wrong body") }
+    if buf.len() == expected.len() { sam_write(fd, "checked fig")? }
+    buf.len()
+}
+
+priv fn send_body(fd: std.os.Fd, body: std.bytes.Bytes, timer: std.time.Timer)
+    needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let sent: u64 = 0
+    while sent < body.len() {
+        if timer.elapsed_ms() >= 90000 { fail std.sys.io_of(std.os.ETIMEDOUT, "send") }
+        match try std.sys.Net.send_from(fd, body, sent) {
+            .Ok(0) => fail std.sys.io_of(std.os.EIO, "send")
+            .Ok(n) => { sent += n }
+            .Err(e) => {
+                if e.kind == .WouldBlock { std.time.sleep(std.time.millis(2)) }
+                else if !e.is_interrupted() { fail e.clone() }
+            }
+        }
+    }
+}
+
+priv fn transfer(outgoing: std.os.Fd, incoming: std.os.Fd, interrupt: bool) -> str
+    needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let expected = fixture()
+    let body = fixture()
+    if interrupt { body.truncate(4096) }
+    let timer = std.time.Timer.start()
+    send_body(outgoing, body, timer)?
+    if interrupt { std.sys.Net.shutdown_write(outgoing)? }
+    let n = receive_body(incoming, expected.view_of(), timer)?
+    if n != body.len() { fail std.sys.io_of(std.os.EIO, "unexpected length") }
+    if interrupt { return "interrupted_bytes=$n eof=true" }
+    sam_expect(outgoing, "checked", "checked fig")?
+    "bytes=$n transfer_us=${timer.elapsed_ns() / 1000}"
+}

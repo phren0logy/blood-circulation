@@ -110,6 +110,11 @@ No file is released. Three changes in disposable copies each broke the
 proof. They allowed reuse of the last number, kept a withdrawn attempt
 active, or accepted a dial by address alone after renewal.
 
+The [public parts trial](iroh.md#public-lookup-during-resumable-delivery)
+used the same counter reservation. It killed a sender after resolution
+and observed three superseded attempts over real relays. That trial
+checked signed relay records separately from this direct-address model.
+
 The proof assumes one serialized owner, a private counter without rollback
 or corruption, truthful transport observations and fault-free storage.
 The test calls Blood's lookup and staging functions. It models the dial

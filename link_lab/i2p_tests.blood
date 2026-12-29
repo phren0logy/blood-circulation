@@ -57,3 +57,108 @@ test "SAM session uses the public lookup, never the private status token" {
         assert std.sys.Net.readable(server)? == 0
     }
 }
+
+test "two-hop trial requires explicit publication and distinct valid ports before connecting" {
+    let publish = "--publish-in-isolated-lab"
+    let recover = "--two-hop-recovery"
+    assert trial_args([]).is_none()
+    for bad in [
+        "0", "65536", "1 $recover", "1 $publish", "1 $publish 0",
+        "1 $publish 65536", "1 $publish 1 $recover", "1 $publish 2 --other",
+        "1 --publish 2 $recover", "1 $publish 2 $recover extra",
+    ] {
+        assert trial_args(bad.split(" ")).is_none()
+    }
+    let .Some(local) = trial_args(["1"]) else { assert false; return }
+    assert !local.publish && !local.recovery && local.target == 1
+    let .Some(pair) = trial_args(["1", publish.clone(), "65535"]) else { assert false; return }
+    assert pair.publish && !pair.recovery
+    let .Some(drill) = trial_args(["1", publish, "65535", recover]) else { assert false; return }
+    assert drill.publish && drill.recovery && drill.port == 1 && drill.target == 65535
+}
+
+test "SAM requests two hops both ways and only the receiver publishes" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live } {
+        for publish in [false, true] {
+            let (client, server) = std.sim.SimNet.pair()?
+            defer std.sys.Net.close_quiet(move client)
+            defer std.sys.Net.close_quiet(move server)
+            std.sys.Net.send(server, "SESSION STATUS RESULT=OK DESTINATION=private\nNAMING REPLY RESULT=OK NAME=ME VALUE=public\n")?
+            assert sam_session(client, "fixture", publish, 2)? == "public"
+            let create = sam_line(server, "create")?
+            if publish { assert create.ends_with(" i2cp.dontPublishLeaseSet=false inbound.length=2 outbound.length=2") }
+            else { assert create.ends_with(" i2cp.dontPublishLeaseSet=true inbound.length=2 outbound.length=2") }
+        }
+    }
+}
+
+test "SAM full-size fixture, cut and fresh stream use distinct indexed bytes" {
+    let body = fixture()
+    assert body.len() == 65536
+    assert body.view_of()[0..12] == std.bytes.of_str("invented fig").view_of()
+    assert body.view_of()[4095] == 255
+    assert body.view_of()[4110] == 1 && body.view_of()[4111] == 0
+    assert body.view_of()[65534] == 15 && body.view_of()[65535] == 255
+    provide { std.sys.Net.Live, std.sys.Clock.Live } {
+        for cut in [true, false] {
+            let (client, server) = std.sim.SimNet.pair()?
+            defer std.sys.Net.close_quiet(move client)
+            defer std.sys.Net.close_quiet(move server)
+            std.sys.Net.set_nonblocking(client, true)?
+            std.sys.Net.set_nonblocking(server, true)?
+            let report = transfer(client, server, cut)?
+            if cut { assert report == "interrupted_bytes=4096 eof=true" }
+            else { assert report.starts_with("bytes=65536 transfer_us=") }
+        }
+    }
+}
+
+// On each of two fresh, ordered simulated streams only a full matching frame
+// earns the reply. A matching prefix must report its length at clean EOF.
+// Enumerate all cuts in a four-byte frame and three corruptions per stream.
+priv fn frame_case(index: u64) -> bool needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let (client, server) = std.sim.SimNet.pair()?
+    defer std.sys.Net.close_quiet(move client)
+    defer std.sys.Net.close_quiet(move server)
+    let inputs = ["", "a", "ab", "abc", "abcd", "ax", "Abcd", "abcX"]
+    std.sys.Net.send(client, std.bytes.of_str(inputs[index]).view_of())?
+    std.sys.Net.shutdown_write(client)?
+    let result = try receive_body(server, "abcd", std.time.Timer.start())
+    std.sys.Net.shutdown_write(server)?
+    if index == 4 {
+        return result is .Ok(4) && sam_line(client, "reply")? == "checked fig"
+    }
+    let reply = std.bytes.Bytes.new()
+    if std.sys.Net.recv_upto(client, mut reply, 1)? != 0 { return false }
+    if index < 4 { return result is .Ok(n) && n == index }
+    result is .Err(e) && e.path == "wrong body"
+}
+
+@derive(Copy)
+priv struct FrameCases {}
+
+impl verify.Model<u64, u64> for FrameCases {
+    fn init(_m: FrameCases, mut out: Vec<u64>) { out.push(0) }
+    fn actions(_m: FrameCases, _s: u64, mut out: Vec<u64>) {
+        for bit in 0..6 { out.push(bit) }
+    }
+    fn step(_m: FrameCases, s: u64, bit: u64) -> Option<u64> { .Some(s ^ (1 << bit)) }
+    fn check(_m: FrameCases, bits: u64, mut broken: Vec<verify.FailureId>) {
+        provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv } {
+            std.sim.Env.seed(0)
+            for index in [bits & 7, bits >> 3] {
+                if !(frame_case(index) ?? false) {
+                    broken.push(verify.FailureId.invariant("SAM", .Custom("reply only to current complete frame")))
+                }
+            }
+        }
+    }
+}
+
+test "SAM fresh stream replies exclude prefixes and changed bytes after any prior frame" {
+    let proof = verify.spec<FrameCases, u64, u64>(FrameCases {}).try_explore(verify.ExploreOptions {})
+    proof.verdict.assert_proved()
+    assert proof.space.is_exhausted()
+    assert proof.space.states_len() == 64
+    assert proof.space.generated_edges() == 384
+}

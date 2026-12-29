@@ -1,0 +1,221 @@
+namespace reconcile
+
+// The second turn, one frame at a time, with any number of restarts and one
+// stream fault per attempt. Three slots with the cases of the other proof,
+// all from one writer, so a tick only the peer holds can sit in a block.
+// Every edge rebuilds both sides from what they save: the frozen log and
+// offer, and the peer replica and offer. Assumes honest endpoints, atomic
+// saves, distinct full digests and a caller that ends the turn on the first
+// refusal.
+priv const DELIVERY_SLOTS: u64 = 3
+priv const HISTORIES: u64 = 216
+priv const PIECE: u64 = 48
+
+// Before and Union are the only replicas a peer may ever save.
+@derive(Copy, Eq, Hash)
+priv enum Held { Before, Union, Other }
+
+@derive(Copy, Eq, Hash)
+priv enum Phase {
+    // Frames taken in memory. The offer is saved and answered.
+    Taking { count: u64 }
+    // The replica is saved. The acknowledgement is not sent yet.
+    Saved
+    Done
+    Refused { clean: bool }
+}
+
+@derive(Copy, Eq, Hash)
+priv struct Turn { history: u64, held: Held, phase: Phase }
+
+@derive(Copy, Eq)
+priv enum Move { Next, Restart, Drop, Repeat, Swap, Cut, Stale, Resume, Unskip }
+
+@derive(Copy)
+priv struct DeliveryModel { ack_first: bool = false }
+
+priv struct Desk {
+    case: Case
+    sender: SlowSender
+    opened: Opened
+    // None when the reply already says done.
+    frames: Option<Vec<str>>
+    local: circulation.Replica
+}
+
+// Reopen everything from saved text.
+priv fn reopen(history: u64, held: Held, id: u64) -> Desk fails { NotFound, circulation.Collision, circulation.InvalidSnapshot, Refused } {
+    let case = build_case(history, DELIVERY_SLOTS, 1)?
+    let shape = Shape { width: 2, piece: PIECE }
+    let request = std.json.encode(freeze_sender(case.source.clone(), 3, id, shape)?.offer)
+    let sender = resume_sender(circulation.Replica.restore(case.source.snapshot())?, request, shape)?
+    let local = circulation.Replica.restore(if held == .Union { case.union.snapshot() } else { case.peer.snapshot() })?
+    let opened = open_offer(request, 1, local, shape)?
+    let frames = plan_repair(sender, opened.reply)?
+    Desk { case: move case, sender: move sender, opened: move opened, frames: move frames, local: move local }
+}
+
+// Which saved replica this is. When both are equal, call it the union.
+priv fn classify(case: Case, local: circulation.Replica) -> Held {
+    let now = local.snapshot()
+    if !case.conflict && now == case.union.snapshot() { return .Union }
+    if now == case.peer.snapshot() { .Before } else { .Other }
+}
+
+priv fn begin(history: u64, held: Held) -> Turn fails { NotFound, circulation.Collision, circulation.InvalidSnapshot, Refused } {
+    let desk = reopen(history, held, 1)?
+    let phase = if desk.frames.is_none() { Phase.Done } else { Phase.Taking { count: 0 } }
+    Turn { history, held: classify(desk.case, desk.local), phase }
+}
+
+// The frames this move leaves on the wire, or None when it changes nothing.
+priv fn stream(desk: Desk, turn: Turn, count: u64, go: Move) -> Option<Vec<str>> fails { NotFound, circulation.Collision, circulation.InvalidSnapshot, Refused } {
+    let .Some(frames) = desk.frames.clone() else { return .None }
+    let n = frames.len()
+    match go {
+        .Next => {},
+        .Restart => { return .None },
+        .Drop => {
+            if count == n { return .None }
+            let _ = frames.remove(count) ?? { return .None }
+        },
+        .Repeat => {
+            if count == 0 { return .None }
+            frames.insert(count, frames[count - 1].clone())?
+        },
+        .Swap => {
+            if count + 1 >= n || frames[count] == frames[count + 1] { return .None }
+            let first = frames[count].clone()
+            frames[count] = frames[count + 1].clone()
+            frames[count + 1] = move first
+        },
+        .Cut => {
+            if count == n { return .None }
+            frames = frames.slice(0, count)
+        },
+        .Resume => {
+            // Reopen, then carry on where the lost attempt stopped.
+            if count == 0 { return .None }
+            frames = frames.slice(count, n)
+        },
+        .Unskip => {
+            // Hide the ticks only the peer holds. These entries still merge
+            // to the exact union, so only the digest can refuse them.
+            if count != 0 { return .None }
+            let head = std.json.decode<Repair>(frames[0]) ?? { fail Refused {} }
+            if head.skip.is_empty() { return .None }
+            head.skip = []
+            frames[0] = std.json.encode(head)
+        },
+        .Stale => {
+            // The same repair, planned for another offer id.
+            if count != 0 { return .None }
+            let .Some(other) = reopen(turn.history, turn.held, 2)?.frames else { return .None }
+            frames[0] = other[0].clone()
+        },
+    }
+    .Some(move frames)
+}
+
+priv fn deliver(turn: Turn, count: u64, go: Move, ack_first: bool) -> Option<Turn> fails { NotFound, circulation.Collision, circulation.InvalidSnapshot, Refused } {
+    let desk = reopen(turn.history, turn.held, 1)?
+    let .Some(frames) = stream(desk, turn, count, go)? else { return .None }
+    let clean = go == .Next
+    let arrival = Arrival {}
+    let stop = if clean { std.num.min(count + 1, frames.len()) } else { frames.len() }
+    let refused = Turn { history: turn.history, held: turn.held, phase: .Refused { clean } }
+    for i in 0..stop {
+        take_frame(mut arrival, desk.opened, frames[i]) catch { Refused { .. } => { return .Some(refused) } }
+    }
+    if clean && count < frames.len() {
+        return .Some(Turn { history: turn.history, held: turn.held, phase: .Taking { count: count + 1 } })
+    }
+    let local = desk.local.clone()
+    let ack = try commit_repair(desk.opened, arrival, mut local)
+    let phase = if ack is .Ok(text) {
+        if !is_stored(desk.sender, text) { Phase.Refused { clean } } else if ack_first { Phase.Done } else { Phase.Saved }
+    } else { Phase.Refused { clean } }
+    // A refusal must keep this exact replica. Even the right union would be
+    // a change nobody saved or acknowledged. The negative control
+    // acknowledges without saving.
+    let held = if phase is .Refused { .. } {
+        if local.snapshot() == desk.local.snapshot() { turn.held } else { Held.Other }
+    } else if ack_first { turn.held } else { classify(desk.case, local) }
+    .Some(Turn { history: turn.history, held, phase })
+}
+
+impl verify.Model<Turn, Move> for DeliveryModel {
+    fn init(_m: DeliveryModel, mut out: Vec<Turn>) {
+        for history in 0..HISTORIES {
+            // No offer exists for an empty sender log.
+            if history % 6 < 2 && history / 6 % 6 < 2 && history / 36 < 2 { continue }
+            out.push(begin(history, .Before) ?? Turn { history, held: .Other, phase: .Done })
+        }
+    }
+    fn actions(_m: DeliveryModel, turn: Turn, mut out: Vec<Move>) {
+        if turn.phase == .Done { return }
+        for go in [Move.Next, Move.Restart, Move.Drop, Move.Repeat, Move.Swap, Move.Cut, Move.Stale, Move.Resume, Move.Unskip] { out.push(go) }
+    }
+    fn step(m: DeliveryModel, turn: Turn, go: Move) -> Option<Turn> {
+        let broken = Turn { history: turn.history, held: .Other, phase: turn.phase }
+        if go == .Restart { return .Some(begin(turn.history, turn.held) ?? broken) }
+        match turn.phase {
+            .Taking { count } => deliver(turn, count, go, m.ack_first) ?? .Some(broken),
+            .Saved => if go == .Next { .Some(Turn { history: turn.history, held: turn.held, phase: .Done }) } else { .None },
+            _ => .None,
+        }
+    }
+    fn check(_m: DeliveryModel, turn: Turn, mut broken: Vec<verify.FailureId>) {
+        let kinds = [turn.history % 6, turn.history / 6 % 6, turn.history / 36]
+        let conflict = kinds[0] >= 4 || kinds[1] >= 4 || kinds[2] >= 4
+        let ok = match turn.phase {
+            _ if turn.held == .Other => false,
+            // Only the union is acknowledged, and never over a conflict.
+            .Saved | .Done => turn.held == .Union && !conflict,
+            // Without a fault only a conflict refuses.
+            .Refused { clean } => !clean || conflict,
+            .Taking { .. } => true,
+        }
+        if !ok { broken.push(verify.FailureId.invariant("slow delivery", .Custom("acknowledged union or unchanged peer"))) }
+    }
+}
+
+test "restarts and damaged streams end in the saved union or an unchanged peer" {
+    let result = verify.spec<DeliveryModel, Turn, Move>(DeliveryModel {}).try_explore(verify.ExploreOptions {})
+    result.verdict.assert_proved()
+    assert result.space.is_exhausted()
+    let starts: u64 = 0
+    let saved: u64 = 0
+    let done: u64 = 0
+    let again: u64 = 0
+    let longest: u64 = 0
+    for i in 0..result.space.states_len() {
+        let .Some(turn) = result.space.get_cloned(i) else { assert false; return }
+        match turn.phase {
+            .Saved => { saved += 1 },
+            .Done => { done += 1 },
+            .Taking { count } => {
+                if count == 0 { starts += 1 }
+                if count > 0 && turn.held == .Union { again += 1 }
+                longest = std.num.max(longest, count)
+            },
+            _ => {},
+        }
+    }
+    // By hand: 208 histories have an offer and 56 of those have no conflict.
+    // 18 are already complete with nothing extra inside a block, so they are
+    // done at the offer. In 3 a peer-only tick 2 sits between two sent ticks,
+    // so a peer that lost its acknowledgement takes the repair again.
+    assert starts == 208 - 18 + 3
+    assert saved == 56 - 18
+    assert done == 56
+    assert again == 8 && longest == 5
+    // Totals depend on the frame count of each repair. Review any change.
+    assert result.space.states_len() == 1126
+    assert result.space.generated_edges() == 4284
+}
+
+test "acknowledging before saving is caught" {
+    let result = verify.spec<DeliveryModel, Turn, Move>(DeliveryModel { ack_first: true }).try_explore(verify.ExploreOptions {})
+    verify.breaks("ack before save", result.verdict, verify.BreakOptions {}).assert_caught()
+}

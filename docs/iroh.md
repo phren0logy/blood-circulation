@@ -462,3 +462,57 @@ the sample. Run only the matching test in this copy.
 blood build -o ../target/debug/parts-handler
 BLOOD_NO_VERDICT_CACHE=1 blood test -k 'resumable Iroh' --engine native
 ```
+
+## Public lookup during resumable delivery
+
+**Observed on 2026-12-29.** The [public trial](../lab/iroh/public_parts_tests.blood.in)
+ran with Blood 0.0.26, base `2718cbe` and the external Iroh 1.7.0
+fixture described above. Two processes on one Linux host used public
+services. The receiver published a signed relay record on n0's pkarr
+service. The sender used US West as its home relay, resolved the receiver
+by ID and required exactly one signed US East relay address. Neither
+endpoint enabled direct transport. The trial used fresh keys, a disposable
+checkpoint and invented bytes only.
+
+The receiver started with an independently retained plan digest and
+paired sender. The [counter reservation](../link_lab/lookup_counter.blood)
+is the same Blood function used in the [restart proof](discovery.md#sender-restart-and-withdrawal-after-dialing).
+The experimental sender records its current number before starting each
+lookup. The serialized driver advances it to invalidate a previous attempt.
+Numbers alone convey no permission.
+
+| Local number | Observed result |
+| --- | --- |
+| 1, 2 | Receiver reported both pieces missing. The sender delivered the five-byte tail first. |
+| 3 | After signed resolution, the driver killed the sender with SIGKILL before dialing. The local client returned 6 with no reply. |
+| 4 | The restarted sender retained its key, refused to reserve 3 again and found only piece 0 missing. The tail retained its file identity. |
+| 5, 7, 9 | The driver superseded each attempt at a different pause. Each returned 5 with no reply and left piece 0 absent. |
+| 11 | A fresh attempt delivered piece 0. Only the separate local accept released all 65,541 bytes, including the split UTF-8 character. |
+
+The three pauses were after signed resolution, after authentication and
+after the receiver accepted the size but before the body write. In the
+last two cases the peer may have observed a connection. The last case
+also disclosed the length. The successful piece requests reported
+15,930 and 87,915 relay bytes respectively, including overhead, and zero
+direct bytes. A query already issued cannot be recalled. This exercise
+does not cover withdrawal racing the write itself, rollback of the
+counter, simultaneous senders or a public network outage.
+
+### Fixture requirements
+
+This is a separate opt-in observation. The base adapter alone cannot run
+it. Use the [disposable fixture rules](../lab/REPLACEMENTS.md) and the
+parts handler from the previous section. The receiver uses
+`PkarrPublisher::n0_dns()` and the sender uses `PkarrResolver::n0_dns()`.
+Require the expected endpoint ID and pkarr provenance. Build the dial
+target from the verified answer only.
+
+The adapter snapshots the eight bytes of `a.counter` at lookup start.
+At each pause, if the corresponding file `a.lookup`, `a.dial` or
+`a.body` exists, it writes that label to `a.paused` and waits at most
+ten seconds for the driver to remove the stop file. Recheck pairing
+and the saved number at each boundary. Stop on mismatch or timeout and
+report the failed boundary. The overlay uses a copy of the counter helper’s
+Blood source with only its namespace changed to `iroh_check`. It requires
+`CIRC_PUBLIC_PARTS=approved` in addition to operator authorization for
+public discovery and relay use. Remove fixture builds and keys afterward.

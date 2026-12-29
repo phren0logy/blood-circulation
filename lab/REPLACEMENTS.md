@@ -37,3 +37,11 @@ For renewal, tag each pending signed lookup with its local request ID.
 Hold two lookups independently so the old answer can arrive after
 renewal. Compare the saved ID with current consent before dialing.
 Keep request IDs local and discard the fixture after the trial.
+
+For the resumable public trial, the same disposable endpoint can pause
+after signed resolution, after authentication and after size negotiation.
+Expose only the pause position to the Blood driver. Recheck the local
+generation at all three boundaries before proceeding.
+Keep the counter reservation and all chunk checks in Blood. Remove this
+instrumentation with the fixture after testing and require all three stale
+cases to fail before replacing it. No external adapter ships in the repo.

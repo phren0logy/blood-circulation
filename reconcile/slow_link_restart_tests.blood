@@ -1,0 +1,164 @@
+namespace reconcile
+
+// The caller around the exchange: what each side saves, and when.
+// Files are disposable and every step starts from disk, never from memory.
+priv const SENDER_LOG: str = "sender-log"
+priv const SENDER_OFFER: str = "sender-offer"
+priv const PEER_LOG: str = "peer-log"
+priv const PEER_OFFER: str = "peer-offer"
+
+// Save the frozen log and offer, then the peer's copy of the offer.
+priv fn first_turn(source: circulation.Replica, peer: circulation.Replica) needs { std.sys.Fs } fails { std.sys.IoError, circulation.Collision, Refused } {
+    storage.save_snapshot(SENDER_LOG, source)?
+    storage.save_snapshot(PEER_LOG, peer)?
+    let request = std.json.encode(freeze_sender(copy_of(source, 1)?, 9, 1, Shape {})?.offer)
+    std.sys.write_text(SENDER_OFFER, request)?
+    let _ = open_offer(request, 1, peer, Shape {})?
+    std.sys.write_text(PEER_OFFER, request)?
+}
+
+priv fn load_sender() -> SlowSender needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, storage.Error, Refused } {
+    resume_sender(storage.load_snapshot(SENDER_LOG)?, std.sys.Fs.read_text(SENDER_OFFER)?, Shape {})?
+}
+
+priv fn load_peer() -> Opened needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, storage.Error, Refused } {
+    open_offer(std.sys.Fs.read_text(PEER_OFFER)?, 1, storage.load_snapshot(PEER_LOG)?, Shape {})?
+}
+
+// Commit in memory, save, and only then release the acknowledgement.
+priv fn store(opened: Opened, frames: [str]) -> str needs { std.sys.Fs } fails { std.sys.IoError, storage.Error, Refused } {
+    let local = storage.load_snapshot(PEER_LOG)?
+    let ack = accept(opened, frames, mut local)?
+    storage.save_snapshot(PEER_LOG, local)?
+    ack
+}
+
+// A refusal by the exchange itself, not a missing or damaged file.
+priv fn refuses(frames: [str]) -> bool needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, storage.Error } {
+    let opened = load_peer() catch { Refused { .. } => { return false }, _ => ? }
+    try { let _ = store(opened, frames)?; false } catch { Refused { .. } => true, _ => ? }
+}
+
+test "a thousand events survive a crash between turns and before the acknowledgement" {
+    for seed in [17u64, 42] {
+        for gaps in [Gaps.Tail, .Burst, .Quarter, .Pairs] {
+            provide { std.sim.SimDisk, std.sys.SimFs } {
+                let (source, peer) = slow_pair(1, SLOW_ENTRIES, gaps, 10)?
+                let before = peer.snapshot()
+                let expected = union_of(source, peer)?
+                assert peer.entry_count() == SLOW_ENTRIES - 1000 + 10
+                first_turn(source, peer)?
+                std.sim.Disk.crash(seed)
+                // Only the files remain. The reply is computed again.
+                let opened = load_peer()?
+                let .Some(frames) = plan_repair(load_sender()?, opened.reply)? else { assert false; return }
+                assert frames.len() == 3
+                assert frames[1].len() == 65536
+                for data in frames { assert data.len() >= 1 && data.len() <= 65536 }
+                // Stop after a full piece. Nothing of it was saved.
+                let partial = Arrival {}
+                take_frame(mut partial, opened, frames[0])?
+                take_frame(mut partial, opened, frames[1])?
+                std.sim.Disk.crash(seed)
+                assert std.sys.Fs.read_text(PEER_LOG)? == before
+                // The rest of the lost attempt is refused after reopening.
+                assert refuses(frames.slice(2, 3))?
+                assert refuses(frames.slice(1, 3))?
+                assert refuses(frames.slice(0, 2))?
+                assert std.sys.Fs.read_text(PEER_LOG)? == before
+                // Commit, then lose the acknowledgement.
+                let ack = store(load_peer()?, frames)?
+                std.sim.Disk.crash(seed)
+                assert std.sys.Fs.read_text(PEER_LOG)? == expected
+                let sender = load_sender()?
+                assert is_stored(sender, ack)
+                // The peer answers done now, and a replay changes nothing.
+                assert plan_repair(sender, load_peer()?.reply)?.is_none()
+                assert store(load_peer()?, frames)? == ack
+                assert std.sys.Fs.read_text(PEER_LOG)? == expected
+            }
+        }
+    }
+}
+
+test "a failed save sends no acknowledgement and keeps the saved replica" {
+    for faults in [
+        // The first turn makes four writes, so the fifth is the commit.
+        std.sim.SimFsFaults { eio_at: 5, space: 0 },
+        std.sim.SimFsFaults { eio_at: 0, space: 1 }
+    ] {
+        provide { std.sim.SimDisk, std.sys.SimFs } {
+            let (source, peer) = slow_pair(1, SLOW_ENTRIES, .Quarter, 0)?
+            let before = peer.snapshot()
+            let expected = union_of(source, peer)?
+            first_turn(source, peer)?
+            let opened = load_peer()?
+            let .Some(frames) = plan_repair(load_sender()?, opened.reply)? else { assert false; return }
+            std.sim.Disk.faults(faults)
+            let failed = try { let _ = store(opened, frames)?; false } catch { std.sys.IoError { .. } => true, _ => ? }
+            assert failed
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+            assert std.sys.Fs.read_text(PEER_LOG)? == before
+            assert is_stored(load_sender()?, store(load_peer()?, frames)?)
+            assert std.sys.Fs.read_text(PEER_LOG)? == expected
+        }
+    }
+}
+
+test "a changed sender log or damaged saved offer cannot resume" {
+    let (source, peer) = slow_pair(1, 200, .Quarter, 0)?
+    let before = peer.snapshot()
+    let request = std.json.encode(freeze_sender(copy_of(source, 1)?, 9, 1, Shape {})?.offer)
+    let _ = resume_sender(copy_of(source, 1)?, request, Shape {})?
+    let grown = copy_of(source, 1)?
+    grown.append("doc", "later")
+    assert (try resume_sender(copy_of(grown, 1)?, request, Shape {})).is_err()
+    assert (try resume_sender(copy_of(source, 2)?, request, Shape {})).is_err()
+    assert (try resume_sender(copy_of(source, 1)?, request, Shape { width: 64 })).is_err()
+    let padding = " ".repeat(65537 - request.len())
+    for damaged in ["", "{", "$request ", request[0..request.len() - 1].clone(), "$request$padding"] {
+        assert (try resume_sender(copy_of(source, 1)?, damaged, Shape {})).is_err()
+        assert (try open_offer(damaged, 1, peer, Shape {})).is_err()
+    }
+    // A sender that froze a newer log under the old id is refused whole.
+    let opened = open_offer(request, 1, peer, Shape {})?
+    let newer = freeze_sender(move grown, 9, 1, Shape {})?
+    let .Some(frames) = plan_repair(newer, opened.reply)? else { assert false; return }
+    assert (try accept(opened, frames, mut peer)).is_err()
+    assert peer.snapshot() == before
+}
+
+test "edits made between turns survive and do not disturb the repair" {
+    let (source, peer) = slow_pair(1, 200, .Quarter, 0)?
+    let sender = freeze_sender(copy_of(source, 1)?, 9, 1, Shape {})?
+    let request = std.json.encode(sender.offer)
+    let opened = open_offer(request, 1, peer, Shape {})?
+    let .Some(frames) = plan_repair(sender, opened.reply)? else { assert false; return }
+    // The peer's own edits lie outside the sender's blocks.
+    let edited = copy_of(peer, 9)?
+    edited.append("doc", "between turns")
+    let expected = union_of(source, edited)?
+    assert is_stored(sender, accept(opened, frames, mut edited)?)
+    assert edited.snapshot() == expected
+}
+
+test "an entry imported between turns that the sender lacks makes the repair stale" {
+    let full = history(40)
+    let source = circulation.Replica.new(1)
+    let peer = circulation.Replica.new(9)
+    let _ = source.apply(full.selected([i != 5 for i in 0..40])?)?
+    let _ = peer.apply(full.selected([i % 2 == 0 for i in 0..40])?)?
+    let sender = freeze_sender(move source, 9, 1, Shape {})?
+    let request = std.json.encode(sender.offer)
+    let opened = open_offer(request, 1, peer, Shape {})?
+    let .Some(frames) = plan_repair(sender, opened.reply)? else { assert false; return }
+    let _ = peer.apply(full.entry_batch(5)?)?
+    let before = peer.snapshot()
+    assert (try accept(opened, frames, mut peer)).is_err()
+    assert peer.snapshot() == before
+    // Answering the same saved offer again lists the new entry.
+    let again = open_offer(request, 1, peer, Shape {})?
+    let .Some(fresh) = plan_repair(sender, again.reply)? else { assert false; return }
+    assert is_stored(sender, accept(again, fresh, mut peer)?)
+    assert peer.lines("doc") == full.lines("doc")
+}

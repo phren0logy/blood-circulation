@@ -39,6 +39,25 @@ priv fn copy_of(source: circulation.Replica, id: u64) -> circulation.Replica fai
     copy
 }
 
+priv fn accept(opened: Opened, frames: [str], mut local: circulation.Replica) -> str fails { Refused } {
+    let arrival = Arrival {}
+    for data in frames { take_frame(mut arrival, opened, data)? }
+    commit_repair(opened, arrival, mut local)?
+}
+
+priv fn join(frames: [str]) -> str {
+    let text = ""
+    for n in 1..frames.len() { text.push(frames[n]) }
+    text
+}
+
+// The same header announcing another size.
+priv fn resized(head: str, size: u64) -> str fails { std.json.Bad } {
+    let repair = std.json.decode<Repair>(head)?
+    repair.size = size
+    std.json.encode(repair)
+}
+
 // Direct union through the library's merge, never through the exchange.
 priv fn union_of(source: circulation.Replica, peer: circulation.Replica) -> str fails { circulation.Collision } {
     let union = copy_of(peer, peer.writer_id())?
@@ -148,7 +167,7 @@ test "a thousand missed events arrive and verify within two round trips" {
         assert old.kept == kept
         assert batched.kept == kept
         assert batched.queries == old.queries
-        let sender = freeze_sender(copy_of(source, 1)?, 9, 1, BLOCK_ENTRIES, HINT_CHARS)?
+        let sender = freeze_sender(copy_of(source, 1)?, 9, 1, Shape {})?
         let heap = std.perf.heap_bytes()
         let cost = slow_exchange(sender, mut peer)
         let allocated = std.perf.heap_bytes() - heap
@@ -165,7 +184,7 @@ test "a thousand missed events arrive and verify within two round trips" {
 test "an empty peer receives a thousand entries in two round trips" {
     let (source, peer) = slow_pair(1, 1000, .All, 0)?
     assert peer.entry_count() == 0
-    let cost = slow_exchange(freeze_sender(copy_of(source, 1)?, 9, 1, BLOCK_ENTRIES, HINT_CHARS)?, mut peer)
+    let cost = slow_exchange(freeze_sender(copy_of(source, 1)?, 9, 1, Shape {})?, mut peer)
     assert cost.end == .Done && cost.rounds == 2
     assert peer.lines("doc") == source.lines("doc")
 }
@@ -174,12 +193,12 @@ test "forced false hints never complete an exchange or change the peer" {
     // An empty hint agrees with everything, so the gap goes unreported.
     let (source, peer) = slow_pair(1, 64, .Quarter, 0)?
     let before = peer.snapshot()
-    let cost = slow_exchange(freeze_sender(copy_of(source, 1)?, 9, 1, 8, 0)?, mut peer)
+    let cost = slow_exchange(freeze_sender(copy_of(source, 1)?, 9, 1, Shape { width: 8, hint: 0 })?, mut peer)
     assert cost.end == .Fallback && cost.rounds == 2
     assert peer.snapshot() == before
     // The same hints are harmless when the full digest really does agree.
     let same = copy_of(source, 9)?
-    let equal = slow_exchange(freeze_sender(copy_of(source, 1)?, 9, 1, 8, 0)?, mut same)
+    let equal = slow_exchange(freeze_sender(copy_of(source, 1)?, 9, 1, Shape { width: 8, hint: 0 })?, mut same)
     assert equal.end == .Done && equal.rounds == 1
 }
 
@@ -187,7 +206,7 @@ test "a high tick does not hide an earlier gap" {
     let source = history(1000)
     let peer = circulation.Replica.new(9)
     let _ = peer.apply(source.entry_batch(999)?)?
-    let cost = slow_exchange(freeze_sender(copy_of(source, 1)?, 9, 1, BLOCK_ENTRIES, HINT_CHARS)?, mut peer)
+    let cost = slow_exchange(freeze_sender(copy_of(source, 1)?, 9, 1, Shape {})?, mut peer)
     assert cost.end == .Done && cost.rounds == 2
     assert peer.entry_count() == 1000
 }
@@ -199,7 +218,7 @@ test "different contents under a held key are refused without a partial import" 
     let peer = circulation.Replica.new(9)
     let _ = peer.receive(other)?
     let before = peer.snapshot()
-    let cost = slow_exchange(freeze_sender(copy_of(source, 1)?, 9, 1, 8, HINT_CHARS)?, mut peer)
+    let cost = slow_exchange(freeze_sender(copy_of(source, 1)?, 9, 1, Shape { width: 8 })?, mut peer)
     assert cost.end == .Fallback
     assert peer.snapshot() == before
 }
@@ -213,7 +232,7 @@ test "a peer that knows more from the same writer keeps its extra entries" {
     let _ = source.apply(full.selected(sent)?)?
     let _ = peer.apply(full.selected(seen)?)?
     let expected = union_of(source, peer)?
-    let cost = slow_exchange(freeze_sender(copy_of(source, 1)?, 9, 1, 8, HINT_CHARS)?, mut peer)
+    let cost = slow_exchange(freeze_sender(copy_of(source, 1)?, 9, 1, Shape { width: 8 })?, mut peer)
     assert cost.end == .Done && cost.rounds == 2
     assert peer.snapshot() == expected
 }
@@ -221,49 +240,53 @@ test "a peer that knows more from the same writer keeps its extra entries" {
 test "messages are bound to their route, id and offer" {
     let (source, peer) = slow_pair(1, 32, .Quarter, 0)?
     let before = peer.snapshot()
-    let sender = freeze_sender(copy_of(source, 1)?, 9, 1, 8, HINT_CHARS)?
-    let later = freeze_sender(copy_of(source, 1)?, 9, 2, 8, HINT_CHARS)?
+    let sender = freeze_sender(copy_of(source, 1)?, 9, 1, Shape { width: 8 })?
+    let later = freeze_sender(copy_of(source, 1)?, 9, 2, Shape { width: 8 })?
     let request = std.json.encode(sender.offer)
-    assert (try open_offer(request, 3, peer)).is_err()
-    assert (try open_offer(request, 1, source)).is_err()
-    assert (try open_offer(" $request", 1, peer)).is_err()
-    let opened = open_offer(request, 1, peer)?
-    let newer = open_offer(std.json.encode(later.offer), 1, peer)?
+    assert (try open_offer(request, 3, peer, Shape {})).is_err()
+    assert (try open_offer(request, 1, source, Shape {})).is_err()
+    assert (try open_offer(" $request", 1, peer, Shape {})).is_err()
+    let opened = open_offer(request, 1, peer, Shape {})?
+    let newer = open_offer(std.json.encode(later.offer), 1, peer, Shape {})?
     assert (try plan_repair(later, opened.reply)).is_err()
     assert (try plan_repair(sender, request)).is_err()
-    let .Some(shipment) = plan_repair(sender, opened.reply)? else { assert false; return }
-    let good = shipment.entries.clone()
-    assert (try commit_repair(newer, shipment, mut peer)).is_err()
-    assert (try commit_repair(opened, Shipment { head: "${shipment.head} ", entries: good.clone() }, mut peer)).is_err()
+    let .Some(frames) = plan_repair(sender, opened.reply)? else { assert false; return }
+    let head = frames[0]
+    let good = join(frames)
+    assert (try accept(newer, frames, mut peer)).is_err()
+    assert (try accept(opened, ["$head ", good.clone()], mut peer)).is_err()
     // Drop the delivered entries but keep the claim.
-    shipment.entries = circulation.Replica.new(1).snapshot()
-    assert (try commit_repair(opened, shipment, mut peer)).is_err()
+    let empty = circulation.Replica.new(1).snapshot()
+    assert (try accept(opened, [resized(head, empty.len())?, move empty], mut peer)).is_err()
     // An entry outside the offer is not covered by its digest.
     let extended = copy_of(source, 1)?
     extended.append("doc", "unoffered")
-    shipment.entries = extended.snapshot()
-    assert (try commit_repair(opened, shipment, mut peer)).is_err()
+    let extra = extended.snapshot()
+    assert (try accept(opened, [resized(head, extra.len())?, move extra], mut peer)).is_err()
     assert peer.snapshot() == before
-    shipment.entries = move good
-    let ack = commit_repair(opened, shipment, mut peer)?
+    let ack = accept(opened, frames, mut peer)?
     assert is_stored(sender, ack)
     assert !is_stored(later, ack)
     assert !is_stored(sender, opened.reply)
     let after = peer.snapshot()
     assert after == union_of(source, peer)?
-    assert commit_repair(opened, shipment, mut peer)? == ack
+    assert accept(opened, frames, mut peer)? == ack
     assert peer.snapshot() == after
 }
 
 test "tick runs refuse malformed and out of range input" {
     let block = Block { w: 1, a: 5, b: 9, h: "" }
     assert encode_ticks(5, [5, 6, 9]) == [0, 2, 2, 1]
-    let whole = decode_ticks(block, [0, 5])?
+    let left: u64 = 5
+    let whole = decode_ticks(block, [0, 5], mut left)?
     assert whole.len() == 5 && whole.contains(5) && whole.contains(9)
-    assert decode_ticks(block, [])?.is_empty()
+    assert left == 0
+    assert decode_ticks(block, [], mut left)?.is_empty()
+    assert (try decode_ticks(block, [0, 1], mut left)).is_err()
     let malformed: Vec<Vec<u64>> = [[0], [0, 0], [0, 6], [5, 1], [0, 1, 0, 1], [0, 5, 1, 1], [std.u64.MAX, 1], [1, std.u64.MAX]]
     for runs in malformed {
-        assert (try decode_ticks(block, runs)).is_err()
+        left = 100
+        assert (try decode_ticks(block, runs, mut left)).is_err()
     }
 }
 
@@ -280,7 +303,7 @@ test "block width changes the bytes but not the result or the turns" {
                 let peer = circulation.Replica.new(9)
                 let _ = peer.apply(source.selected(kept)?)?
                 assert peer.entry_count() == SLOW_ENTRIES - missing
-                let cost = slow_exchange(freeze_sender(copy_of(source, 1)?, 9, 1, width, HINT_CHARS)?, mut peer)
+                let cost = slow_exchange(freeze_sender(copy_of(source, 1)?, 9, 1, Shape { width })?, mut peer)
                 assert cost.end == .Done
                 assert cost.rounds == (if missing == 0 { 1 } else { 2 })
                 assert peer.lines("doc") == source.lines("doc")
@@ -291,4 +314,169 @@ test "block width changes the bytes but not the result or the turns" {
             }
         }
     }
+}
+
+test "a thousand large events cross in many full frames within the second turn" {
+    // Two-byte characters, so a cut at 65,536 can fall inside one.
+    let source = circulation.Replica.new(1)
+    for i in 0..1200 { source.append("doc", "$i ${"é".repeat(500)}") }
+    let peer = circulation.Replica.new(9)
+    let _ = peer.apply(source.selected([i % 6 == 0 for i in 0..1200])?)?
+    assert peer.entry_count() == 200
+    let expected = union_of(source, peer)?
+    let cost = slow_exchange(freeze_sender(move source, 9, 1, Shape {})?, mut peer)
+    assert cost.end == .Done && cost.rounds == 2
+    assert peer.entry_count() == 1200
+    assert peer.snapshot() == expected
+    for size in cost.sizes { assert size >= 1 && size <= 65536 }
+    // Offer, answer, header and acknowledgement are one frame each.
+    let count = cost.sizes.len() - 4
+    assert cost.entries > 1000000
+    assert count >= (cost.entries + 65535) / 65536 && count <= (cost.entries + 65532) / 65533
+    let _ = dbg("large events: frames=$count entries=${cost.entries} sizes=${cost.sizes}")
+}
+
+test "pieces fill frames, rejoin exactly and never split a character" {
+    for (length, count) in [(1u64, 1u64), (65535, 1), (65536, 1), (65537, 2), (131072, 2), (131073, 3)] {
+        let text = "a".repeat(length)
+        let cut = pieces(text, 65536)?
+        assert cut.len() == count
+        let whole = ""
+        for piece in cut {
+            assert piece.len() >= 1 && piece.len() <= 65536
+            whole.push(piece)
+        }
+        assert whole == text
+    }
+    for (character, first) in [("é", 65535u64), ("€", 65535), ("😀", 65533)] {
+        let pad = if character.len() == 4 { 65533 } else { 65535 }
+        let text = "${"a".repeat(pad)}${character}b"
+        let cut = pieces(text, 65536)?
+        assert cut.len() == 2 && cut[0].len() == first
+        assert "${cut[0]}${cut[1]}" == text
+    }
+    assert (try pieces("a", 3)).is_err()
+    assert (try pieces("a", 65537)).is_err()
+}
+
+test "malformed streams are refused before they reach the replica" {
+    let (source, peer) = slow_pair(1, 64, .Quarter, 0)?
+    let before = peer.snapshot()
+    let shape = Shape { width: 8, piece: 48 }
+    let sender = freeze_sender(copy_of(source, 1)?, 9, 1, shape)?
+    let opened = open_offer(std.json.encode(sender.offer), 1, peer, shape)?
+    let .Some(frames) = plan_repair(sender, opened.reply)? else { assert false; return }
+    let n = frames.len()
+    assert n > 4 && frames[n - 1].len() < 45
+    let size = join(frames).len()
+    let head = frames[0]
+    let last = frames[n - 1].clone()
+    let body = frames.slice(1, n)
+    // Nothing, no pieces, no header, two headers, then a bad piece, a cut
+    // stream and a bad announced size.
+    let streams: Vec<Vec<str>> = [
+        [],
+        [head.clone()],
+        body.clone(),
+        [head.clone(), head.clone()],
+        [head.clone(), ""],
+        [head.clone(), move last],
+        [head.clone(), join(frames)[0..49].clone()],
+        frames.slice(0, n - 1),
+        [resized(head, 0)?],
+        [resized(head, 4194305)?]
+    ]
+    for stream in streams {
+        assert (try accept(opened, stream, mut peer)).is_err()
+        assert peer.snapshot() == before
+    }
+    // Bad pieces are refused on arrival, before they use any memory.
+    let arrival = Arrival {}
+    for size in [0u64, 4194305] {
+        assert (try take_frame(mut arrival, opened, resized(head, size)?)).is_err()
+    }
+    take_frame(mut arrival, opened, head)?
+    for bad in ["", frames[n - 1].clone(), join(frames)[0..49].clone()] {
+        assert (try take_frame(mut arrival, opened, bad)).is_err()
+        assert arrival.entries.is_empty()
+    }
+    // A wrong size, a repeated last piece and swapped pieces.
+    for wrong in [size - 1, size + 1] {
+        let stream = frames.clone()
+        stream[0] = resized(head, wrong)?
+        assert (try accept(opened, stream, mut peer)).is_err()
+    }
+    let longer = frames.clone()
+    longer.push(frames[n - 1].clone())
+    assert (try accept(opened, longer, mut peer)).is_err()
+    let swapped = frames.clone()
+    swapped[1] = frames[2].clone()
+    swapped[2] = frames[1].clone()
+    assert (try accept(opened, swapped, mut peer)).is_err()
+    assert peer.snapshot() == before
+    assert is_stored(sender, accept(opened, frames, mut peer)?)
+}
+
+test "a stream that stops on a full piece still needs its announced size" {
+    let (source, peer) = slow_pair(1, 64, .Quarter, 0)?
+    let before = peer.snapshot()
+    let request = std.json.encode(freeze_sender(copy_of(source, 1)?, 9, 1, Shape {})?.offer)
+    let opened = open_offer(request, 1, peer, Shape {})?
+    let .Some(frames) = plan_repair(resume_sender(copy_of(source, 1)?, request, Shape {})?, opened.reply)? else { assert false; return }
+    assert frames.len() == 2
+    let size = frames[1].len()
+    let full = open_offer(request, 1, peer, Shape { piece: size })?
+    assert (try accept(full, [resized(frames[0], size + 1)?, frames[1].clone()], mut peer)).is_err()
+    assert peer.snapshot() == before
+    let _ = accept(full, frames, mut peer)?
+    assert peer.snapshot() == union_of(source, peer)?
+}
+
+test "messages beyond their limits fall back with the peer unchanged" {
+    // The delivery limit is exact.
+    let (source, peer) = slow_pair(1, 64, .Quarter, 0)?
+    let before = peer.snapshot()
+    let measured = copy_of(peer, 9)?
+    let size = slow_exchange(freeze_sender(copy_of(source, 1)?, 9, 1, Shape {})?, mut measured).entries
+    let small = slow_exchange(freeze_sender(copy_of(source, 1)?, 9, 1, Shape { delivery: size - 1 })?, mut peer)
+    assert small.end == .Fallback && peer.snapshot() == before
+    assert slow_exchange(freeze_sender(copy_of(source, 1)?, 9, 1, Shape { delivery: size })?, mut peer).end == .Done
+    // One hint per single-entry writer makes the offer too large.
+    let crowd = circulation.Replica.new(1)
+    for writer in 1..=2000 {
+        let author = circulation.Replica.new(writer)
+        author.append("doc", "a")
+        let _ = crowd.receive(author)?
+    }
+    assert (try freeze_sender(move crowd, 9, 1, Shape {})).is_err()
+    // Every other tick held in one block makes the answer too large.
+    let full = history(40000)
+    let sparse = circulation.Replica.new(1)
+    let _ = sparse.apply(full.selected([i % 2 == 0 for i in 0..40000])?)?
+    let holder = circulation.Replica.new(9)
+    let _ = holder.apply(sparse.selected([i != 7 for i in 0..20000])?)?
+    let held = holder.snapshot()
+    let sender = freeze_sender(move sparse, 9, 1, Shape { width: 20000 })?
+    let wide = slow_exchange(sender, mut holder)
+    assert wide.end == .Fallback && wide.rounds == 1
+    assert holder.snapshot() == held
+    // A dense peer answers in one run, but the repair header would need
+    // 19,999 separate skip runs of at least four bytes each.
+    let dense = copy_of(full, 9)?
+    let saved = dense.snapshot()
+    let opened = open_offer(std.json.encode(sender.offer), 1, dense, sender.shape)?
+    assert opened.reply.len() < 256
+    assert (try plan_repair(sender, opened.reply)).is_err()
+    assert dense.snapshot() == saved
+}
+
+test "a short answer cannot claim an enormous run" {
+    let source = circulation.Replica.new(1)
+    let far = circulation.Replica.new(1)
+    far.append("doc", "first")
+    let _ = source.receive(far)?
+    let sender = freeze_sender(move source, 9, 1, Shape {})?
+    sender.offer.blocks[0].b = 1000000000000
+    let reply = std.json.encode(Answer { op: "held", from: 1, to: 9, id: 1, held: [Ticks { i: 0, r: [0, 1000000000000] }] })
+    assert (try plan_repair(sender, reply)).is_err()
 }

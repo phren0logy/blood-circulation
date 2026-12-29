@@ -1,6 +1,11 @@
 # I2P stream feasibility
 
-**Observed on one isolated router.** Two transient destinations opened and
+**Observed on an isolated network.** Two i2pd routers using two-hop
+destination tunnels exchanged 64 KiB of invented data, detected a stream
+cut after 4 KiB and repeated the full transfer over a new stream.
+See the [measurements and reproduction steps](#two-hop-recovery).
+
+**Single-router control.** Two transient destinations opened and
 the receiver registered a stream accept. The sender's connect returned
 `CANT_REACH_PEER`. i2pd logged that it could not request the destination's
 LeaseSet because it had no floodfill peers. Neither payload crossed I2P.
@@ -44,8 +49,9 @@ Two more sockets negotiate accept and connect. Only after checking the
 incoming destination does the client send the fixed line `invented plum`
 and expect `invented pear` in return. Run one trial at a time because the
 session IDs are fixed. Each line has a 4096-byte limit including LF and
-a 90-second deadline. Exit 0 means both lines matched, 1 means an incomplete
-trial and 2 means invalid arguments. Discard the lab after use.
+a 90-second read deadline. Exit 0 means the selected trial passed, 1 means
+an incomplete trial and 2 means invalid arguments. Results go to stdout and
+diagnostics to stderr. Discard the lab after use.
 
 ## Evidence and limits
 
@@ -92,6 +98,101 @@ The following settings apply only inside that disposable namespace.
    inside the namespace with `17618 --publish-in-isolated-lab 17619`,
    then swap the ports. Stop all processes and discard the directories.
 
-The two client identities run under one Blood process. This tests
-stream interoperability. Multi-hop routing, anonymity, failure recovery,
-and transfer of reviewed exports remain untested.
+## Two-hop recovery
+
+Use a fresh namespace for this trial. The following setup used the Arch
+`i2pd` 3.0.0.1-2 package (binary reports 3.0.0) and `miniupnpc` 2.3.3-3.
+We checked both detached signatures against the Arch keyring and extracted
+the packages into a temporary directory. No installation is needed.
+Keep logs private and disposable. Debug output can include destinations.
+
+1. Inside a new user and network namespace, bring up only loopback.
+   Check `ip -br link` and `ip route` before starting routers. There
+   must be no external interface or route. Give loopback 14 addresses
+   `10.N.0.1/32`, one for each N from 1 through 14. Use the private
+   routing settings above with transport port 18000 + N, NetID 77 and
+   `--bandwidth=X --addressbook.enabled=0`. Keep exploratory lengths
+   at zero. Only the SAM destinations request two hops.
+2. Start routers 1–12 with `--floodfill --sam.enabled=0` and an absent
+   local reseed file. Once each has created its router.info, stop them.
+   ZIP only these twelve files under distinct names `routerInfo-N.dat`
+   at the root of the ZIP. Restart the floodfills in their same private
+   directories, replacing the absent file option with
+   `--reseed.zipfile="$SEED_ZIP"`.
+3. Start routers 13 and 14 with the same ZIP, no floodfill flag,
+   `--sam.enabled=1 --sam.singlethread=0 --loglevel=debug` and SAM
+   ports 17613 and 17614 on 127.0.0.1. Check the logs for accepted seed
+   records and tunnel creation. Build the client as above. From outside,
+   use the PID of a process in this namespace. Run one command at a time.
+
+```sh
+nsenter -t "$ROUTER_PID" -U -n --preserve-credentials -- \
+  timeout 300 "$CLIENT" 17613 --publish-in-isolated-lab 17614 --two-hop-recovery
+nsenter -t "$ROUTER_PID" -U -n --preserve-credentials -- \
+  timeout 300 "$CLIENT" 17614 --publish-in-isolated-lab 17613 --two-hop-recovery
+```
+
+Each invocation creates two transient sessions, waits 15 seconds for
+publication and opens three streams. The first and third check the peer,
+exchange the two lines and time a [fixed transfer](../link_lab/i2p_transfer.blood).
+The body consists of 4,096 copies of `invented fig`, each followed by its
+zero-based index as a big-endian 32-bit integer. The receiver compares all
+65,536 bytes before replying `checked fig`. On the middle stream the sender
+shuts down its write side after 4,096 bytes. The receiver must see exactly
+that prefix followed by EOF. A timeout, reset or different prefix fails
+the trial. A fresh stream starts from byte zero with the same sessions.
+No automatic retry follows an unknown outcome.
+
+An initial connection without the publication wait failed with
+`CANT_REACH_PEER`. The receiver logged pending publication while the sender
+could not find its destination. The delay gives publication time to finish
+but cannot guarantee readiness.
+
+### Observed on 2026-12-29
+
+Base `2718cbe1f2f2108d2e11952767ad529078321b2b` plus this probe,
+Blood 0.0.26 (`9278c48e`), one Linux host. Four consecutive trials
+alternated direction on the same running routers. Both client logs showed
+two-hop inbound and outbound destination settings, successful tunnel builds
+with two successful responses and three stream connections per trial.
+The logs do not independently trace every packet or establish path diversity.
+
+All times below are milliseconds. Each pair gives the value before the
+cut followed by the value after reconnecting. Sessions includes both
+handshakes and destination lookups, excluding the 15-second wait. Open
+includes SAM accept, connect and the peer check. RTT measures the plum
+and pear exchange. Transfer measures the first body write through the
+checked reply, including byte comparison. These wall times include
+scheduling and the probe's 2 ms polling interval.
+
+| Sender → receiver | Sessions | Open | RTT | 64 KiB transfer |
+| --- | ---: | ---: | ---: | ---: |
+| 13 → 14 | 15,015 | 43 / 43 | 605.635 / 4.161 | 68.131 / 59.929 |
+| 14 → 13 | 12,017 | 43 / 43 | 609.970 / 4.174 | 87.084 / 76.447 |
+| 13 → 14 | 24,017 | 43 / 43 | 610.638 / 4.176 | 71.097 / 74.394 |
+| 14 → 13 | 12,021 | 44 / 43 | 604.324 / 4.190 | 74.622 / 76.579 |
+
+All four cuts ended at exactly 4,096 bytes. The eight complete transfers
+yielded 0.72–1.04 MiB/s of application data including the reply, excluding
+setup and RTT. The first and subsequent streams used different warm-up
+conditions. These samples cannot isolate the effect of the interruption
+or predict public network performance. Stop every router and delete the
+namespace, directories, logs, ZIP and temporary binaries after the trial.
+
+### Proved for bounded frames
+
+The [SAM proof](../link_lab/i2p_tests.blood) runs the actual receiver on
+two fresh ordered SimNet streams with seed 0, reliable writes and clean
+EOF. Only a complete matching fixed-size frame may earn a reply on each
+stream. A matching prefix at EOF returns its length. Changed bytes fail.
+For a four-byte frame, each stream takes any of five cut positions
+(including complete) or three corruptions. The locked `verify` package
+proved all 64 ordered pairs over 384 edges with exhaustion. A disposable
+mutation allowing replies to prefixes violated the invariant on an empty
+frame. Run the focused native tests above to repeat the proof.
+
+The proof covers the frame check. Real routing and recovery are observations.
+One process controls both endpoints and checks one frame per stream.
+This drill says nothing about bytes beyond a full frame, router crashes,
+resuming from an offset, application delivery, authorization, reviewed
+exports, persistence or anonymity.

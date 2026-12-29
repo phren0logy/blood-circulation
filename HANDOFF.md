@@ -16,14 +16,20 @@ labs passed separately. Dependency revisions remain locked.
 
 ## Current experiments
 
-The follow-up on `ff323d6` added [Iroh piece recovery](docs/iroh.md#resuming-across-endpoint-restarts)
-with two local endpoint restarts and a separate [sender proof](docs/discovery.md#sender-restart-and-withdrawal-after-dialing).
-[Private I2P](docs/i2p.md) exchanged fixed lines in both directions after
-adding separate routers and private floodfills. No public I2P traffic or
-anonymity claim. [Slow-link reconciliation](docs/slow-link.md) repaired
-1,000 gaps in two in-memory turns. Next test splitting the repair into
-frames within one turn and reopening between turns. Keep sender consent
-checks separate from transport and require fresh local acceptance.
+Three experiments based on `2718cbe` leave the consumer contract unchanged.
+
+- [Public Iroh discovery](docs/iroh.md#public-lookup-during-resumable-delivery)
+  on one Linux host resumed two pieces after killing the sender. A durable
+  counter blocked reuse and three superseded attempts stopped before writing
+  the body. A fresh local decision released the export. Withdrawal during
+  the write remains open.
+- [Private I2P](docs/i2p.md#two-hop-recovery) used 14 isolated i2pd routers.
+  Four streams ended at 4 KiB. Each retry started at zero and verified all
+  64 KiB. No public I2P or anonymity claim.
+- [Slow-link reconciliation](docs/slow-link.md) reopened between turns and
+  repaired 1,000 gaps with a header and two data frames. The receiver
+  discards incomplete attempts and saves before acknowledging. Simulated
+  crashes and a host codec check leave physical power loss open.
 
 Work based on `941beba` kept the library and consumer formats unchanged.
 Codex integrated [resumable offline transfers](docs/chunks.md), the

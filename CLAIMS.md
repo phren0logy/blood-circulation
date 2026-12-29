@@ -2,7 +2,7 @@
 
 Run `blood run workflow.main -- verify` from the workspace root with the latest
 official Blood release, including prereleases. To run just the in-workspace proofs, use
-`blood test reconcile/slow_link_proof_tests.blood link_lab/discovery_restart_tests.blood link_lab/chunk_proof_tests.blood link_lab/mesh_proof_tests.blood discovery/lookup_tests.blood pair_protocol/offer_tests.blood link_lab/pair_session_tests.blood link_lab/iroh_job_tests.blood link_lab/publication_race_proof_tests.blood link_lab/publication_crash_tests.blood link_lab/offline_proof_tests.blood link_lab/protocol_tests.blood link_lab/inbox_proof_tests.blood workflow/reservation_tests.blood workflow/session_tests.blood sender_retry_tests.blood selected_exchange_tests.blood recovery_install_tests.blood writer_recovery_tests.blood durable_review_tests.blood revision_tests.blood selection_replay_tests.blood merge_laws_tests.blood conformance_tests.blood reconcile/split_proof_tests.blood storage/ownership_proof_tests.blood storage/recovery_proof_tests.blood workflow/interleaved_proof_tests.blood workflow/ack_proof_tests.blood workflow/recovery_model_tests.blood lease_lab/lease_proof_tests.blood --engine native`.
+`blood test link_lab/i2p_tests.blood reconcile/slow_link_delivery_proof_tests.blood reconcile/slow_link_proof_tests.blood link_lab/discovery_restart_tests.blood link_lab/chunk_proof_tests.blood link_lab/mesh_proof_tests.blood discovery/lookup_tests.blood pair_protocol/offer_tests.blood link_lab/pair_session_tests.blood link_lab/iroh_job_tests.blood link_lab/publication_race_proof_tests.blood link_lab/publication_crash_tests.blood link_lab/offline_proof_tests.blood link_lab/protocol_tests.blood link_lab/inbox_proof_tests.blood workflow/reservation_tests.blood workflow/session_tests.blood sender_retry_tests.blood selected_exchange_tests.blood recovery_install_tests.blood writer_recovery_tests.blood durable_review_tests.blood revision_tests.blood selection_replay_tests.blood merge_laws_tests.blood conformance_tests.blood reconcile/split_proof_tests.blood storage/ownership_proof_tests.blood storage/recovery_proof_tests.blood workflow/interleaved_proof_tests.blood workflow/ack_proof_tests.blood workflow/recovery_model_tests.blood lease_lab/lease_proof_tests.blood --engine native`.
 A change to the model, its bounds or its observation function requires
 reviewing the associated claim. A partial exploration fails the proof tests.
 
@@ -10,8 +10,10 @@ reviewing the associated claim. A partial exploration fails the proof tests.
 
 | Claim | Domain and executable evidence |
 | --- | --- |
+| A fresh fixed-size SAM stream returns a reply only for a complete matching body. | [SAM proof](link_lab/i2p_tests.blood) exhausts 64 pairs and 384 bit flips for two ordered simulated streams, all cuts of a four-byte body and three corruptions. It assumes clean EOF, fixed framing and reliable writes. It does not model tunnel creation or anonymity. |
 | A stale lookup or withdrawn dial cannot emit the selected job after sender restart. | [Sender model](link_lab/discovery_restart_tests.blood) exhausts 128 cases and 896 edges with delayed replies, renewed approval, peer and path mismatch and receiver occupancy. One serialized owner, intact durable counter, truthful adapter and fault-free MemFs. [Flush faults](docs/discovery.md#sender-restart-and-withdrawal-after-dialing) sampled separately. No live cancellation claim. |
-| Two ordered turns suffice for exact union or unchanged refusal in the small model. | [Slow-link proofs](reconcile/slow_link_proof_tests.blood) each exhaust 1,296 states and 5,184 edges for two writers with two ticks each, widths 1 and 2, normal or always-matching hints. Frozen honest sender and distinct full digests. [Larger histories](docs/slow-link.md) are observations, excluding framing, restart and network latency. |
+| Two ordered turns suffice for exact union or unchanged refusal in the small model. | [Slow-link proofs](reconcile/slow_link_proof_tests.blood) each exhaust 1,296 states and 5,184 edges for two writers with two ticks each, widths 1 and 2, normal or always-matching hints. Frozen honest sender and distinct full digests. [Larger histories](docs/slow-link.md) are observations. |
+| Acknowledgement requires the saved union. Refusal preserves the exact peer snapshot. | [Framed delivery](reconcile/slow_link_delivery_proof_tests.blood) explores 208 nonempty sender histories with one writer, three slots, 48-byte pieces, restarts and one stream fault per attempt. 1,126 states and 4,284 edges. Honest frozen endpoints, atomic saves and distinct full digests. The premature acknowledgement mutation must fail. [Simulated restart drills](reconcile/slow_link_restart_tests.blood) use seeds 17 and 42. No liveness guarantee. |
 | Release needs the complete reviewed export and a fresh decision. Missing or conflicting pieces cannot replace an existing file. | [Two-piece proof](link_lab/chunk_proof_tests.blood) exhausts 324 configurations and 1,944 edges. Varies each piece, destination, approval, run and whole digest. One trusted owner, distinct hashes, fault-free MemFs. A mutation that assumes approval is caught. |
 | Local withdrawal blocks new staging and application for that writer without changing another writer's permission. Saved edits survive restart. | [Mesh conformance](link_lab/mesh_proof_tests.blood) checks 130 states and 730 edges, one receiver, two authenticated writers, one edit each, atomic steps and surviving storage. Six mutations caught. No automatic propagation or eventual delivery claim. |
 | Competing releases preserve the first linked bytes and file identity. Only a matching offer with a fresh decision can confirm. | [Race conformance](link_lab/publication_race_proof_tests.blood) exhausts 46 states and 348 edges for identical payloads and 40 states and 300 edges for different payloads. Two frozen offers, one pending attempt per writer, atomic links, readable files and no external changes. A replacement mutation fails both models. Excludes host faults and abandoned siblings. |
@@ -90,6 +92,18 @@ associativity violation and a trace showing distinct outer operands.
 
 ## Other executable evidence
 
+* A disposable Blood integration used the [workflow codec](workflow/frame.blood)
+  for the offer, answer, repair frames and receipt. Host snapshots and the
+  saved offer reopened before the repair. One writer with every fourth entry
+  missing and four writers with paired gaps both recovered 1,000 entries.
+  A one-byte truncation of each repair frame remained incomplete. This
+  used a namespace-adjusted copy of the codec in a disposable test, without
+  process termination or real network timing.
+* [Public Iroh restart](docs/iroh.md#public-lookup-during-resumable-delivery)
+  on one host observed a killed sender, refused counter reuse and three stale
+  attempts stopped after resolution, authentication and size negotiation.
+  Only the renewed piece transfer completed the checkpoint. This does not
+  prove revocation after a write starts or hide discovery metadata.
 * [Live renewal](docs/iroh.md#live-renewal-before-a-delayed-answer) observed
   two denied stale replies and two matching staging receipts across two
   networks and a receiver restart. The external sender delayed consumption.
@@ -97,7 +111,11 @@ associativity violation and a trace showing distinct outer operands.
 * [Fleet simulation](docs/mesh.md) observed 25 simulated devices, 600
   outstanding lookups, withdrawal and a 30-day outage at seed 43. Coag
   sampled 16 plans with seed 42. This is separate from the two-writer proof.
-* [Iroh loopback](docs/iroh.md#resuming-across-endpoint-restarts) carried two pieces over direct and private relay paths after endpoint restart. [Private I2P](docs/i2p.md) exchanged fixed lines between distinct routers. Neither observation establishes public availability, privacy or application acceptance.
+* [Iroh loopback](docs/iroh.md#resuming-across-endpoint-restarts) carried two pieces over direct and private relay paths after endpoint restart.
+* [Private I2P](docs/i2p.md#two-hop-recovery) detected EOF at 4,096 bytes
+  on four streams and verified eight full 65,536-byte transfers across
+  both directions. Fresh streams restart at zero. The isolated routers
+  give no evidence of public performance, privacy or application acceptance.
 * [Partial transfers](docs/chunks.md) exercised a 50-piece host example,
   a 34-piece command-line transfer and SimFs crash seeds 17 and 42.
   The [command regression](link_lab/parts_tests.blood) reopens a complete
