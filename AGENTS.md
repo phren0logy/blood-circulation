@@ -1,6 +1,11 @@
 At the start of every task in this repository, load the Blood skill before
 planning, reviewing or editing. This applies to subagents too. Read the
-`toolchain` version from `workspace.blood` and open
+`toolchain` version from `workspace.blood`, check it against
+[`.version`](.agents/skills/blood/.version) and open the
+[repository Blood skill](.agents/skills/blood/SKILL.md). Remote reviewers
+without the compiler can use this copy for source review. Flag any mismatch.
+
+When the pinned compiler is installed, also open
 `~/.blood/toolchains/v<version>/share/skill/SKILL.md`. For a standalone
 installation, verify `blood --version` matches the workspace pin and open
 `share/skill/SKILL.md` under that installation's root. A skill listing alone
@@ -13,7 +18,8 @@ with `blood guide std`, `blood map --sig` and `blood show --docs`. Check
 `blood guide packages` for existing Blood packages too. Prefer provided
 tools wherever possible. Follow [the upgrade checklist](docs/upgrading.md)
 after each compiler release we adopt and look for local implementations
-the new release can replace. The installed Codex and Claude skills may
+the new release can replace. Refresh the entire repository skill and its
+upstream license with every pin change. The installed Codex and Claude skills may
 follow the machine default. Verify the workspace pin independently.
 
 When adopting or upgrading a third-party package, follow the

@@ -47,6 +47,27 @@ called `reject` or `assume`. `blood rewrite --list` shows individual passes.
 `blood toolchain use 0.0.26` changes the pin alone. A full `--to` rewrite
 normally updates it already. Check for deferred changes and bridge releases.
 
+## Refresh the repository skill
+
+Use the release matching the new `workspace.blood` pin. For a standalone
+installation, verify `blood --version` and use that installation's root.
+Replace the whole [repository skill](../.agents/skills/blood/SKILL.md)
+so files removed upstream disappear too. Check for local edits first.
+Copy the complete `share/skill` directory, including hidden `.version`,
+examples, references and both signature files. Add the release root's
+`LICENSE` inside the copy. Leave the project license alone.
+
+Check the result against the release before committing it with the pin.
+The recursive comparison below should print nothing.
+
+```sh
+release="$HOME/.blood/toolchains/v0.0.26"
+cat .agents/skills/blood/.version
+diff -r -x LICENSE "$release/share/skill" .agents/skills/blood
+cmp "$release/LICENSE" .agents/skills/blood/LICENSE
+git status --short -- .agents/skills/blood
+```
+
 ## Verify and switch the default
 
 For a cold cache, verify [package setup](../README.md#package-setup)
@@ -76,7 +97,7 @@ the exact version's skill first. Check [upstream](https://github.com/anomalyco/b
 separately for changes since the release. A fresh machine may need those
 skill links set up once.
 
-If migration fails, restore the previous manifest, lock and affected source
+If migration fails, restore the previous manifest, lock, repository skill and affected source
 changes together. Keep unrelated edits. Use `blood toolchain default`
 with the previous version if the machine default was switched. Start with
 new disposable stores and rerun verification.
