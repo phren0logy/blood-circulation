@@ -35,7 +35,7 @@ blood run workflow.main -- verify
 The workflow bypasses verdict caching. It runs native cases, then the VM
 schedule and range tests over seeds 0 through 63, checks nine mutations, runs the
 restart and lease drills, lints and builds. The 2026-12-29 baseline is
-221 tests (218 native and three VM), with zero lint findings.
+224 tests (221 native and three VM), with zero lint findings.
 On this host Blood warns about a Clang 23.1.5 loop-vectorization issue at
 `-O2` and `-O3`. Use a corrected compiler before release benchmarking.
 
@@ -342,6 +342,11 @@ drive with independent power control and bounded recovery. Physical power
 loss remains unverified. Keep the guest, SimDisk and hardware claims separate.
 
 ### Iroh investigation
+
+The [pairing protocol](docs/bloodchat.md#package-boundaries) is now an
+independent Blood package with no host capabilities. Run its tests with
+`blood test pair_protocol/offer_tests.blood --engine native`. Existing CLI
+arguments, framing and receipts are unchanged.
 
 The [BloodChat review](docs/bloodchat.md) motivates an explicit adapter mode.
 The local offer handler now requires the enabled mode before the appended

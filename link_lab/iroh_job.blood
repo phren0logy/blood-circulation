@@ -5,9 +5,12 @@ namespace link_lab
 // Approval is for staging only. Its contents are prepared independently.
 priv const JOB_LIMIT: u64 = ENVELOPE_LIMIT + 6
 
+priv fn valid_job(request: str) -> bool {
+    request.starts_with("trial\n") && request.len() > 6 && request.len() <= JOB_LIMIT
+}
+
 priv fn bound_job(peer: str, request: str) -> Option<str> {
-    if peer.len() != 64 || !std.enc.is_lower_hex(peer) ||
-        !request.starts_with("trial\n") || request.len() <= 6 || request.len() > JOB_LIMIT { return .None }
+    if !pair_protocol.valid_peer(peer) || !valid_job(request) { return .None }
     .Some("$peer\n$request")
 }
 

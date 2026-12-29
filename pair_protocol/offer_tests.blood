@@ -1,0 +1,74 @@
+namespace pair_protocol
+
+// A trusted adapter declares one of four modes. Review returns the exact
+// opaque job only for matching consent, peer and a permitted sample.
+// Construct the wire bytes independently so a missing encoder check or
+// an overly permissive decoder cannot mask the other.
+priv fn offer_case(bits: u64) -> bool {
+    let modes = ["offline","direct","relay","direct+relay"]
+    let samples = ["direct","relay","unknown","direct+relay"]
+    let consent = bits & 3
+    let declared = (bits >> 2) & 3
+    let path = (bits >> 4) & 3
+    let peer = std.text.repeat("a",64)
+    let actual = if bits & 64 == 0 { peer.clone() } else { std.text.repeat("b",64) }
+    let job = "trial\nrelay\nopaque π\n"
+    let packet = "${modes[declared]}\n${samples[path]}\n$actual\n$job"
+    let mode = parse(modes[declared]) ?? { return false }
+    let approved = parse(modes[consent]) ?? { return false }
+    let allowed = declared & (1 << path) != 0
+    let encoded = encode(mode,samples[path],actual,job)
+    if allowed {
+        if encoded != .Some(packet.clone()) { return false }
+    } else if encoded.is_some() { return false }
+    let result = review(approved,peer,packet)
+    if allowed && consent == declared && bits & 64 == 0 {
+        return result == .Some(job)
+    }
+    result.is_none()
+}
+
+@derive(Copy)
+priv struct Offers {}
+
+impl verify.Model<u64, u64> for Offers {
+    fn init(_m: Offers, mut out: Vec<u64>) { out.push(0) }
+    fn actions(_m: Offers, _s: u64, mut out: Vec<u64>) {
+        for bit in 0..7 { out.push(bit) }
+    }
+    fn step(_m: Offers, s: u64, bit: u64) -> Option<u64> { .Some(s ^ (1 << bit)) }
+    fn check(_m: Offers, bits: u64, mut broken: Vec<verify.FailureId>) {
+        if !offer_case(bits) {
+            broken.push(verify.FailureId.invariant("offer", .Custom("exact route and peer")))
+        }
+    }
+}
+
+test "offer framing and independent review exhaust the route and peer matrix" {
+    let proof = verify.spec<Offers,u64,u64>(Offers {}).try_explore(verify.ExploreOptions {})
+    proof.verdict.assert_proved()
+    assert proof.space.is_exhausted()
+    assert proof.space.states_len() == 128
+    assert proof.space.generated_edges() == 896
+}
+
+test "the pre-extraction CLI transcript keeps its exact staging receipt" {
+    let peer = std.text.repeat("a",64)
+    let job = "trial\n{\"run\":\"scope-01\",\"sender\":\"source\",\"receiver\":\"target\",\"digest\":\"6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85\"}\nabc"
+    let packet = encode(.DirectAndRelay,"relay",peer,job) ?? ""
+    assert receipt(packet) == "staged 2ff4d9e7ce1e39353b9c74a8f4f679186261095a19b9981950dcc7a04ea5c8b3"
+    let longest = encode(.DirectAndRelay,"direct",peer,job) ?? ""
+    assert longest.len() == MAX_HEADER + job.len()
+    assert review(.DirectAndRelay,peer,longest) == .Some(job)
+}
+
+test "unknown modes malformed identities and empty jobs are refused" {
+    for name in ["","auto","Direct","relay\n"] { assert parse(name).is_none() }
+    for peer in ["",std.text.repeat("a",63),std.text.repeat("F",64),std.text.repeat("a",65)] {
+        assert encode(.Direct,"direct",peer,"job").is_none()
+        assert review(.Direct,peer,"direct\ndirect\n$peer\njob").is_none()
+    }
+    let peer = std.text.repeat("a",64)
+    assert encode(.Direct,"direct",peer,"").is_none()
+    assert review(.Direct,peer,"direct\ndirect\n$peer\n").is_none()
+}

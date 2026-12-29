@@ -305,7 +305,7 @@ Run the receiver and staging tests from the Circulation root with the
 pinned Blood toolchain. They require no external endpoint or live peer.
 
 ```sh
-blood test link_lab/pair_session_tests.blood link_lab/iroh_job_tests.blood --engine native
+blood test pair_protocol/offer_tests.blood link_lab/pair_session_tests.blood link_lab/iroh_job_tests.blood --engine native
 ```
 
 The optional [transport probe](../lab/iroh/circulation_tests.blood.in)

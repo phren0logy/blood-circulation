@@ -1,0 +1,33 @@
+namespace pair_protocol
+
+// Exact adapter configuration for one session. Offline never permits ingress.
+@derive(Copy, Eq)
+pub enum Mode { Offline, Direct, Relay, DirectAndRelay }
+
+pub fn parse(text: str) -> Option<Mode> {
+    match text {
+        "offline" => .Some(.Offline),
+        "direct" => .Some(.Direct),
+        "relay" => .Some(.Relay),
+        "direct+relay" => .Some(.DirectAndRelay),
+        _ => .None,
+    }
+}
+
+pub fn label(mode: Mode) -> str {
+    match mode {
+        .Offline => "offline",
+        .Direct => "direct",
+        .Relay => "relay",
+        .DirectAndRelay => "direct+relay",
+    }
+}
+
+pub fn permits(mode: Mode, sample: str) -> bool {
+    match mode {
+        .Offline => false,
+        .Direct => sample == "direct",
+        .Relay => sample == "relay",
+        .DirectAndRelay => sample == "direct" || sample == "relay",
+    }
+}

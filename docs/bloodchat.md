@@ -30,6 +30,33 @@ An adapter must independently disable forbidden paths before lookup or
 connection and keep them disabled through retries. A local declaration
 cannot demonstrate what went over the network.
 
+## Package boundaries
+
+Circulation uses Blood workspace dependencies to select modules at build
+time. A replication caller can use the root library alone. An adapter can
+use the [pair_protocol package](../pair_protocol/package.blood) without
+linking replication, a database or an Iroh endpoint. Both packages declare
+empty capability lists. Only the link lab depends on both.
+
+| Owner | Responsibility |
+| --- | --- |
+| [Replication library](../replica.blood) | Apply selected operations and reconcile histories. |
+| [Route policy](../pair_protocol/route.blood) | Parse and format the four modes, reject disallowed samples. |
+| [Offer framing](../pair_protocol/offer.blood) | Bind the mode, sample and peer to an opaque job, check the frame and compute the expected receipt. |
+| [Link lab](../link_lab/pair_session.blood) | Bound reads, verify the reviewed envelope, prompt locally, save pending bytes and release the copy. |
+| External adapter | Enforce the allowed paths before network activity and authenticate the peer. |
+
+The adapter supplies a complete job to `encode`. The receiver supplies
+its independently approved mode and peer to `review`. A returned job
+still needs the application-specific checks. Compute `receipt` from the
+original packet and send it only after staging succeeds. The receipt is
+deterministic and does not authenticate its sender.
+
+New adapters should share this protocol. Keep discovery optional and
+outside the pure packages. A resolver can propose an address but cannot
+change the approved peer or route. Simulations can use the same packet
+functions as live adapters. No runtime registry is needed.
+
 ## Experiments in priority order
 
 1. **Discovery.** Keep lookup opt-in and separate from transport choice.

@@ -1,0 +1,31 @@
+namespace pair_protocol
+
+// The local adapter supplies all three fields. The job is opaque.
+// Longest mode, sample and peer, each followed by LF.
+pub const MAX_HEADER: u64 = 13 + 7 + 65
+
+pub fn valid_peer(peer: str) -> bool {
+    peer.len() == 64 && std.enc.is_lower_hex(peer)
+}
+
+pub fn encode(mode: Mode, sample: str, peer: str, job: str) -> Option<str> {
+    if !permits(mode,sample) || !valid_peer(peer) || job.is_empty() { return .None }
+    .Some("${label(mode)}\n$sample\n$peer\n$job")
+}
+
+// Require exact configured mode even when the sample fits a narrower one.
+pub fn review(approved: Mode, peer: str, packet: str) -> Option<str> {
+    if !valid_peer(peer) { return .None }
+    let rest = packet.strip_prefix("${label(approved)}\n") ?? { return .None }
+    let path = std.text.split_once(rest,"\n") ?? { return .None }
+    if !permits(approved,path.before) { return .None }
+    let job = path.after.strip_prefix("$peer\n") ?? { return .None }
+    if job.is_empty() { return .None }
+    .Some(move job)
+}
+
+// Only emit this after durable staging. It carries no release authority.
+pub fn receipt(packet: str) -> str {
+    let bytes = std.bytes.of_str(packet)
+    "staged ${std.enc.hex_32(std.hash.blake3(bytes.view_of()))}"
+}

@@ -1,7 +1,7 @@
 Package {
     name: "link_lab"
     entry: "link_lab.main"
-    deps: [Dep { name: "circulation" }]
+    deps: [Dep { name: "circulation" }, Dep { name: "pair_protocol" }]
     test_deps: [Dep { name: "verify", source: .Blood }]
     caps: [.Fs, .Env, .Stdio, .Net, .Clock, .Process]
 }

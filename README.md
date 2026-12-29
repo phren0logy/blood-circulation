@@ -89,6 +89,9 @@ and application import are separate outcomes. Marrow checks draft history.
 Fibril checks local grants. Delivery grants no access and settles no conflict.
 The [pairing lab](docs/iroh.md#receiver-controlled-pairing) uses separate local
 staging and release prompts for one export. It requires a trusted adapter.
+The optional [pair_protocol package](docs/bloodchat.md#package-boundaries)
+checks transport permissions and frames offers without opening sockets or
+files. Applications using only replication need no pairing dependency.
 
 ## Verification
 

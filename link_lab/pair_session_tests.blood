@@ -9,7 +9,7 @@ priv fn pair_case(bits: u64) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.
     let modes = ["offline","direct","relay","direct+relay"]
     let approved = (bits >> 6) & 3
     let enabled = (bits >> 8) & 3
-    let scope = PairScope { peer: peer.clone(), mode: modes[approved].clone(), dir: "store", decision: exact_decision(item.digest) }
+    let scope = PairScope { peer: peer.clone(), mode: pair_protocol.parse(modes[approved]) ?? { return false }, dir: "store", decision: exact_decision(item.digest) }
     let actual = if bits & 1 == 0 { peer } else { std.text.repeat("b",64) }
     let route = if bits & 2 == 0 { "direct" } else { "relay" }
     let envelope = stage_offline(scope.decision,item.data) ?? { return false }
@@ -69,7 +69,7 @@ test "receiver prompts reject empty partial or unexpected input without default 
     }
     provide { std.sys.Stdio.Capture, std.sys.MemFs } {
         let item = inbox_cases()[0]
-        let scope = PairScope { peer: std.text.repeat("b",64), mode: "relay", dir: "store", decision: exact_decision(item.digest) }
+        let scope = PairScope { peer: std.text.repeat("b",64), mode: .Relay, dir: "store", decision: exact_decision(item.digest) }
         let envelope = stage_offline(scope.decision,item.data) ?? ""
         std.sys.Fs.create_dir("store")?
         std.sys.Stdio.Capture.feed_text("stage\n")
@@ -83,7 +83,7 @@ test "receiver prompts reject empty partial or unexpected input without default 
 test "a final direct sample cannot conceal a dual transport declaration" {
     let item = inbox_cases()[0]
     let peer = std.text.repeat("a",64)
-    let scope = PairScope { peer: peer.clone(), mode: "direct", dir: "store", decision: exact_decision(item.digest) }
+    let scope = PairScope { peer: peer.clone(), mode: .Direct, dir: "store", decision: exact_decision(item.digest) }
     let body = stage_offline(scope.decision,item.data) ?? ""
     let job = "$peer\ntrial\n$body"
     assert pair_review(scope,"direct\ndirect\n$job") == .Some(body.clone())
