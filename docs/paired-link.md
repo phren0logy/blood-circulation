@@ -5,6 +5,20 @@ with disposable records. The hub is writer 1. Each peer contributes one
 shared edit and keeps a second edit private. The fixture approves exactly
 those first entries for every participant. Use invented data only.
 
+## Exit status
+
+Run `link_lab --help` using the name of your built binary. Exit 0 means
+the requested local step succeeded. Read diagnostics on stderr.
+
+| Exit | Action |
+| --- | --- |
+| 1 | I/O failed or exchange incomplete. Check the destination before retrying. |
+| 2 | Usage error. Correct the command or missing operands. |
+| 3 | Local review refused. Check the decision, payload limits and destination. Preserve conflicting files. |
+
+A timeout cannot establish a remote refusal. Discard partial stdout on
+failure. A successful send alone cannot establish application import.
+
 ## Run locally
 
 Use Blood 0.0.26 and the [package setup](../README.md#package-setup).

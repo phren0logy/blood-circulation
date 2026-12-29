@@ -14,6 +14,24 @@ priv fn publication_child(exe: str, move args: Vec<str>) -> std.sys.IoChild need
 
 priv struct Publication { exe: str, pending: str }
 
+priv fn publication_usage(exe: str, path: str) needs { std.sys.Process, std.sys.Fs } fails { Failed, std.sys.IoError } {
+    let cmd = std.sys.command(exe)
+    cmd.args = ["--help"]
+    cmd.timeout_ns = 10000000000
+    let help = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { .. } => { fail Failed { reason: "link help failed" } },
+        _ => ?
+    }
+    if !help.stderr.is_empty() || !help.stdout.contains("2 usage error") || !help.stdout.contains("3 review refused") {
+        fail Failed { reason: "link help missing status contract" }
+    }
+    // Omit the digest. Usage must fail before reading or writing anything.
+    let child = publication_child(exe, ["accept","offline-01","source","target",path.clone()])?
+    defer std.sys.IoChild.abort(move child)
+    exited(mut child, 2)?
+    if std.sys.Fs.exists(path)? { fail Failed { reason: "usage error created a release" } }
+}
+
 priv fn retry_release(trial: Publication, path: str, receiver: str, code: u8) needs { std.sys.Process, std.sys.Fs } fails { Failed, std.sys.IoError } {
     let child = publication_child(trial.exe, ["accept","offline-01","source",receiver.clone(),REVIEW,path.clone()])?
     defer std.sys.IoChild.abort(move child)
@@ -39,8 +57,8 @@ priv fn publication_cut(trial: Publication, dir: str, marker: str) needs { std.s
         if std.sys.Fs.exists(path)? != linked || (linked && read_data(path)? != PAIR) {
             fail Failed { reason: "wrong release after cut $marker or refusal" }
         }
-        if attempt == 0 { retry_release(trial, path, "", 2)? }
-        if attempt == 1 { retry_release(trial, path, "wrong", 2)? }
+        if attempt == 0 { retry_release(trial, path, "", 3)? }
+        if attempt == 1 { retry_release(trial, path, "wrong", 3)? }
     }
     for _ in 0..2 {
         retry_release(trial, path, "target", 0)?
@@ -51,7 +69,7 @@ priv fn publication_cut(trial: Publication, dir: str, marker: str) needs { std.s
     std.sys.Stdio.eprintln("SIGKILL $marker: one abandoned sibling, wrong receiver refused, exact retry confirmed $path")
     if !linked {
         std.sys.write_text(path, "local edit")?
-        retry_release(trial, path, "target", 2)?
+        retry_release(trial, path, "target", 3)?
         if read_data(path)? != "local edit" { fail Failed { reason: "retry overwrote local edit" } }
     }
 }
@@ -61,6 +79,7 @@ priv fn publication(output: str = "") needs { std.sys.Env, std.sys.Process, std.
     defer std.r#test.TempDir.close_quiet(move tmp)
     let exe = tmp.join("link")?
     run(["build","link_lab.main","-o",exe.clone()])?
+    publication_usage(exe, tmp.join("unused")?)?
     let child = publication_child(exe, ["stage","offline-01","source","target",REVIEW])?
     defer std.sys.IoChild.abort(move child)
     child.write_all(PAIR)?

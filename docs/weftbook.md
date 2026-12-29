@@ -68,10 +68,10 @@ destination. Recheck scope and source revision on return.
 
 The [link lab](../link_lab/main.blood) uses positional arguments. Its
 `digest` command reads only the selected stdin and emits a digest.
-`stage` emits a pending envelope. Neither authorizes sending. Exit 2 can
-mean bad arguments or a refused review. Exit 1 can mean an I/O error or
-incomplete exchange. On either, stop, inspect stderr privately and withhold
-partial output. Check the destination before retrying. Never infer from
+`stage` emits a pending envelope. Neither authorizes sending. Exit 2
+means a usage error. Exit 3 means local review refusal. Exit 1 means
+an I/O error or incomplete exchange. On any failure, stop, inspect stderr
+privately and withhold partial output. Check the destination before retrying. Never infer from
 one process's exit that the other party imported the record.
 
 For new commands, check package names and namespaces before using Blood's

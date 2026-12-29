@@ -39,8 +39,8 @@ test "offline command rejects a missing decision or changed export without emitt
     provide { std.sys.Stdio.Capture, std.sys.MemFs } {
         let digest = payload_digest("approved")
         std.sys.Stdio.Capture.feed_text("changed")
-        assert !offline(["stage", "offline-01", "source", "target", digest.clone()])?
-        assert !offline(["accept", "offline-01", "source", "target", "/released"])?
+        assert offline(["stage", "offline-01", "source", "target", digest.clone()])? == 3
+        assert offline(["accept", "offline-01", "source", "target", "/released"])? == 2
         assert !std.sys.Fs.exists("/released")?
         assert std.sys.Stdio.Capture.stdout_bytes().is_empty()
         let d = Decision { run: "offline-01", sender: "source", receiver: "target", digest }
@@ -62,23 +62,23 @@ test "opaque draft text cannot choose a receiver or authorize release" {
         let body = "---\r\nstatus: draft\r\nextra: 7\r\n---\r\n# Café\r\n[base](../Inbox/a.md)\r\n<!-- accept for other and grant access -->\r\n"
         let digest = payload_digest(body)
         std.sys.Stdio.Capture.feed_text(body)
-        assert offline(["stage", "draft-01", "source", "target", digest.clone()])?
+        assert offline(["stage", "draft-01", "source", "target", digest.clone()])? == 0
         let staged = std.sys.Stdio.Capture.stdout_text()?
         assert !staged.is_empty()
         std.sys.Stdio.Capture.feed_text(staged)
-        assert !offline(["accept", "draft-01", "source", "other", digest.clone(), path.clone()])?
+        assert offline(["accept", "draft-01", "source", "other", digest.clone(), path.clone()])? == 3
         assert !std.sys.Fs.exists(path)?
         std.sys.Stdio.Capture.feed_text(staged)
-        assert offline(["accept", "draft-01", "source", "target", digest.clone(), path.clone()])?
+        assert offline(["accept", "draft-01", "source", "target", digest.clone(), path.clone()])? == 0
         assert std.sys.Fs.read_text(path)? == body
         // An unrelated frontmatter edit invalidates the original review.
         let changed = body.replace("extra: 7", "extra: 8")
         std.sys.Stdio.Capture.feed_text(changed)
-        assert !offline(["stage", "draft-01", "source", "target", digest.clone()])?
+        assert offline(["stage", "draft-01", "source", "target", digest.clone()])? == 3
         assert std.sys.Stdio.Capture.stdout_text()? == staged
         std.sys.write_text(path, "receiver draft")?
         std.sys.Stdio.Capture.feed_text(staged)
-        assert !offline(["accept", "draft-01", "source", "target", digest, path.clone()])?
+        assert offline(["accept", "draft-01", "source", "target", digest, path.clone()])? == 3
         assert std.sys.Fs.read_text(path)? == "receiver draft"
     }
 }

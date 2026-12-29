@@ -54,26 +54,31 @@ priv fn release_offline(path: str, decision: Option<Decision>, staged: str, cut:
     true
 }
 
-priv fn offline(args: Vec<str>) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+priv fn offline(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     let sending = args[0] == "stage"
     let cutting = args[0] == "--cut"
-    if args.len() != (if sending { 5 } else if cutting { 8 } else { 6 }) { return false }
+    if args.len() != (if sending { 5 } else if cutting { 8 } else { 6 }) { std.sys.Stdio.eprintln(HELP); return 2 }
     let d = Decision { run: args[1].clone(), sender: args[2].clone(), receiver: args[3].clone(), digest: args[4].clone() }
     if sending {
-        let data = read_export() ?? { return false }
-        let staged = stage_offline(d, data) ?? { return false }
+        let data = read_export()? ?? { return REFUSED }
+        let staged = stage_offline(d, data) ?? { return REFUSED }
         std.sys.Stdio.write_out(staged)?
-        return true
+        return 0
     }
     if cutting {
-        if args[6] != "B" && args[6] != "A" { return false }
+        if args[6] != "B" && args[6] != "A" { std.sys.Stdio.eprintln(HELP); return 2 }
         let bytes = std.sys.Fs.read_regular_bounded_nofollow(args[7], PACKET_LIMIT)?
-        let staged = bytes.to_str() ?? { return false }
-        return release_offline(args[5], .Some(move d), staged, args[6])?
+        let staged = bytes.to_str() ?? { return REFUSED }
+        if release_offline(args[5], .Some(move d), staged, args[6])? { return 0 }
+        return REFUSED
     }
-    let input = std.sys.Stdio.read_all_bytes(PACKET_LIMIT)?
-    let staged = input.to_str() ?? { return false }
-    release_offline(args[5], .Some(move d), staged)?
+    let input = std.sys.Stdio.read_all_bytes(PACKET_LIMIT) catch {
+        std.sys.IoError { kind: .Invalid, .. } => { return REFUSED },
+        _ => ?
+    }
+    let staged = input.to_str() ?? { return REFUSED }
+    if release_offline(args[5], .Some(move d), staged)? { return 0 }
+    REFUSED
 }
 
 // Only the drill reads the staged file separately so stdin remains a barrier.

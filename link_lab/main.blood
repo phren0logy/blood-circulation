@@ -147,12 +147,12 @@ priv fn peer(p: Pairing, review: Review) -> bool needs { std.sys.Net, std.sys.Cl
     false
 }
 
-priv fn run(args: Vec<str>, p: Pairing) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Net } fails { std.sys.IoError } {
+priv fn run(args: Vec<str>, p: Pairing) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Net } fails { std.sys.IoError, ReviewRefused } {
     if p.id != 1 {
         if p.digest.is_empty() { return peer(p, Review {})? }
-        let .Some(data) = read_export() else { return false }
-        let .Some(review) = reviewed_input(p.digest, data) else { std.sys.Stdio.eprintln("export differs from review"); return false }
-        if !fits_exchange(review, p.run) { std.sys.Stdio.eprintln("encoded export exceeds packet limit"); return false }
+        let .Some(data) = read_export()? else { fail ReviewRefused {} }
+        let .Some(review) = reviewed_input(p.digest, data) else { std.sys.Stdio.eprintln("export differs from review"); fail ReviewRefused {} }
+        if !fits_exchange(review, p.run) { std.sys.Stdio.eprintln("encoded export exceeds packet limit"); fail ReviewRefused {} }
         return peer(p, review)?
     }
     if args[0] == "resume" { return resume(p)? }
@@ -173,39 +173,53 @@ priv fn run(args: Vec<str>, p: Pairing) -> bool needs { std.sys.Fs, std.sys.Env,
     true
 }
 
-priv fn read_export() -> Option<str> needs { std.sys.Stdio } {
+priv fn read_export() -> Option<str> needs { std.sys.Stdio } fails { std.sys.IoError } {
     let bytes = std.sys.Stdio.read_all_bytes(EXPORT_LIMIT) catch {
-        _ => { std.sys.Stdio.eprintln("cannot read export within $EXPORT_LIMIT bytes"); return .None }
+        std.sys.IoError { kind: .Invalid, .. } => { std.sys.Stdio.eprintln("cannot read export within $EXPORT_LIMIT bytes"); return .None },
+        _ => ?
     }
     let data = bytes.to_str() ?? ""
     if data.is_empty() { std.sys.Stdio.eprintln("expected nonempty UTF-8"); return .None }
     .Some(move data)
 }
 
-priv fn digest_export(id: str) -> u8 needs { std.sys.Stdio } {
+priv fn digest_export(id: str) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     let .Some(run) = wire_run(id, true) else { std.sys.Stdio.eprintln("expected an 8–48 byte run ID"); return 2 }
-    let .Some(data) = read_export() else { return 2 }
+    let .Some(data) = read_export()? else { return REFUSED }
     let digest = payload_digest(data)
     if !fits_exchange(Review { payload: .Some(move data) }, run) {
         std.sys.Stdio.eprintln("encoded export exceeds packet limit")
-        return 2
+        return REFUSED
     }
     std.sys.Stdio.write_out(digest) catch { _ => { std.sys.Stdio.eprintln("cannot write digest"); return 1 } }
     0
 }
 
+priv const REFUSED: u8 = 3
+@derive(Copy)
+priv struct ReviewRefused {}
+
+priv const HELP: str = "usage: link_lab digest RUN\n       link_lab stage RUN FROM TO DIGEST\n       link_lab accept RUN FROM TO DIGEST OUTPUT\n       link_lab hub|2|3 RUN HUB_IP:PORT SECOND_IP:PORT [THIRD_IP:PORT|BLAKE3]\nExit codes: 0 success, 1 I/O failure or incomplete exchange, 2 usage error, 3 review refused.\n"
+
+priv fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Net } fails { std.sys.IoError, ReviewRefused } {
+    if args == ["--help"] { std.sys.Stdio.write_out(HELP)?; return 0 }
+    if !args.is_empty() && (args[0] == "stage" || args[0] == "accept" || args[0] == "--cut") {
+        let code = offline(args)?
+        if code == REFUSED { std.sys.Stdio.eprintln("offline handoff refused") }
+        return code
+    }
+    if args.len() == 2 && args[0] == "digest" { return digest_export(args[1])? }
+    let .Some(p) = pairing(args) else { std.sys.Stdio.eprintln(HELP); return 2 }
+    if run(args, p)? { return 0 }
+    std.sys.Stdio.eprintln("incomplete link exercise")
+    1
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host } {
-        let args = std.os.args()
-        if !args.is_empty() && (args[0] == "stage" || args[0] == "accept" || args[0] == "--cut") {
-            let ok = offline(args) catch { std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("$path ${kind.message()}"); return 1 } }
-            if ok { return 0 }
-            std.sys.Stdio.eprintln("offline handoff refused: stage RUN FROM TO DIGEST | accept RUN FROM TO DIGEST OUTPUT")
-            return 2
+        dispatch(std.os.args()) catch {
+            ReviewRefused {} => REFUSED,
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("$path ${kind.message()}"); 1 }
         }
-        if args.len() == 2 && args[0] == "digest" { return digest_export(args[1]) }
-        let .Some(p) = pairing(args) else { std.sys.Stdio.eprintln("usage: link_lab digest RUN | hub|2|3 RUN HUB_IP:PORT SECOND_IP:PORT [THIRD_IP:PORT|BLAKE3]"); return 2 }
-        let ok = run(args, p) catch { std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("$path ${kind.message()}"); return 1 } }
-        if ok { 0 } else { std.sys.Stdio.eprintln("incomplete link exercise"); 1 }
     }
 }
