@@ -51,6 +51,36 @@ Changing the stale-ID branch to clear the slot violated the invariant
 after two steps. The restored implementation exhausted 512 cases and
 4,608 edges.
 
+### Renewing permission while an answer is outstanding
+
+The [offline renewal proof](../link_lab/iroh_job_tests.blood) starts a
+direct lookup, withdraws permission and starts another for the same device
+before either answer arrives. Both deadlines are still open. The old answer
+names a different address. We check both arrival orders and then send a
+valid reply for the second ID again. A wrong connection mode or path uses
+up that ID, so correcting the reply cannot revive it.
+
+Only the new direct address may reach the staging step. Even then, the
+receiver must separately approve the exact sender and request. After
+each reply the test checks the address, receipt, remaining lookup and
+contents of the approval and pending files. The pending file starts
+absent or already holding the same job. The test never releases a file.
+
+Blood 0.0.26 exhausted 32 cases and 160 edges. Three separate changes
+broke the intended invariant in a disposable copy. They ignored request
+IDs, cleared the new lookup on an old reply, or skipped the path check.
+The model calls the real lookup and staging functions with an in-memory
+filesystem. It assumes authenticated devices, a serialized caller, fresh
+IDs and no storage faults. The test connects those functions itself.
+The [public trial](iroh.md#withdrawal-during-cross-network-discovery)
+renewed permission only after refusal and used relay URLs.
+
+```sh
+blood test link_lab/iroh_job_tests.blood --engine native -k 'renewed consent'
+```
+
+### Simulated delivery
+
 The network test runs one receiving replica at a time. It reconstructs
 the same 25 initial writers for each receiver. Each writer selects only
 its first edit. Writer 25 withdraws from both directions. For the other

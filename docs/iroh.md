@@ -370,8 +370,8 @@ released. Both endpoints stopped and both temporary keys were removed.
 This tests discarding a late answer. It cannot show when the service
 first saw the query or undo any information already disclosed. It also
 does not cover withdrawal followed by renewed consent before the old
-answer arrives. Keep each new lookup tied to a fresh request ID as in
-the [Blood lookup model](discovery.md#caller-contract).
+answer arrives. The [offline renewal proof](discovery.md#renewing-permission-while-an-answer-is-outstanding)
+covers that order for socket addresses under the [caller contract](discovery.md#caller-contract).
 
 ## Reproduce locally
 

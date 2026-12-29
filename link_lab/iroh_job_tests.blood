@@ -1,5 +1,75 @@
 namespace link_lab
 
+// Two overlapping deadlines, one serialized sender and the same authenticated
+// endpoints. Renew before either reply. Only the new direct hint may reach
+// staging, which still requires the receiver's independent approval.
+priv fn renewal_case(bits: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let sender = std.text.repeat("a",64)
+    let receiver = std.text.repeat("b",64)
+    let dest = std.sys.SocketAddr.localhost(42000)
+    let job = "trial\npond"
+    let bound = "$sender\n$job"
+    let occupied = bits & 1 != 0
+    let approve = bits & 2 != 0
+    let approval = if approve { bound.clone() } else { "" }
+    std.sys.Fs.create_dir("store")?
+    if occupied { std.sys.write_text("store/pending",bound)? }
+    set_job_approval("store",if approve { .Some(bound.clone()) } else { .None })?
+
+    let pending = discovery.begin(true,receiver,.Direct,1,0,10)
+    if pending.is_none() { return false }
+    pending = .None
+    pending = discovery.begin(true,receiver,.Direct,2,2,12)
+    let order: Vec<u64> = if bits & 4 == 0 { [1,2,2] } else { [2,1,2] }
+    let staged = occupied
+    for i in 0..3 {
+        let id = order[i]
+        // The last answer retries the current ID with a valid path, even
+        // when its first answer was refused. It must never reopen the slot.
+        let current = id == 2 && i < 2
+        let mode: pair_protocol.Mode = if current && bits & 8 != 0 { .DirectAndRelay } else { .Direct }
+        let sample = if current && bits & 16 != 0 { "relay" } else { "direct" }
+        let address = if id == 1 { std.sys.SocketAddr.localhost(41999) } else { dest }
+        let hint = discovery.resolve(mut pending,id,receiver,mode,sample,address,3+i)
+        let receipt: Option<str> = if hint == .Some(dest) { stage_job("store",sender,job)? } else { .None }
+        let eligible = current && bits & 24 == 0
+        if hint != (if eligible { .Some(dest) } else { .None }) { return false }
+        if receipt != (if eligible && approve { .Some("staged ${payload_digest(bound)}") } else { .None }) { return false }
+        if pending.is_some() != (i == 0 && id == 1) { return false }
+        staged = staged || (eligible && approve)
+        if std.sys.Fs.exists("store/pending")? != staged { return false }
+        if staged && std.sys.Fs.read_text("store/pending")? != bound { return false }
+        if std.sys.Fs.read_text("store/approved")? != approval { return false }
+    }
+    !std.sys.Fs.exists("store/released")?
+}
+
+@derive(Copy)
+priv struct RenewalCases {}
+
+impl verify.Model<u64,u64> for RenewalCases {
+    fn init(_m: RenewalCases, mut out: Vec<u64>) { out.push(0) }
+    fn actions(_m: RenewalCases, _s: u64, mut out: Vec<u64>) {
+        for bit in 0..5 { out.push(bit) }
+    }
+    fn step(_m: RenewalCases, s: u64, bit: u64) -> Option<u64> { .Some(s ^ (1 << bit)) }
+    fn check(_m: RenewalCases, bits: u64, mut broken: Vec<verify.FailureId>) {
+        provide { std.sys.MemFs } {
+            if !(renewal_case(bits) ?? false) {
+                broken.push(verify.FailureId.invariant("renewal", .Custom("only fresh direct reply and receiver approval may stage")))
+            }
+        }
+    }
+}
+
+test "renewed consent before a late lookup answer preserves independent staging approval" {
+    let proof = verify.spec<RenewalCases,u64,u64>(RenewalCases {}).try_explore(verify.ExploreOptions {})
+    proof.verdict.assert_proved()
+    assert proof.space.is_exhausted()
+    assert proof.space.states_len() == 32
+    assert proof.space.generated_edges() == 160
+}
+
 // One private receiver, one fixed job and two authenticated peers. Start
 // empty or occupied. Vary peer, request and approval independently. Only
 // an approved first stage or exact approved retry may return a receipt.

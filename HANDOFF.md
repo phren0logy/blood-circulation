@@ -385,3 +385,10 @@ at `0eb9a4f` discarded a verified route after lookup consent ended.
 A fresh lookup with new permission produced a staging receipt.
 The service may already have seen the first query. Physical power loss
 stays open by request.
+
+The [offline renewal proof](docs/discovery.md#renewing-permission-while-an-answer-is-outstanding)
+extends baseline `841499a` on beefmarchy with Blood 0.0.26. Codex ran
+the proof and three negative controls. Claude Opus reviewed the caller
+assumptions independently. No consumer API changed. A live adapter
+still needs to associate replies with fresh IDs across restarts and
+recheck permission before dialing.
