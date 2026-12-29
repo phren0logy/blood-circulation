@@ -76,7 +76,7 @@ After reviewing the invented export, calculate its fingerprint locally.
 
 Set `REVIEW` on each host to the agreed 64 lowercase hex digits. Set a
 fresh run ID on each side and start the hub first. Use a fresh private
-directory for output. Never redirect over a previous receipt.
+directory for output. Never overwrite a previously received file.
 
 ```sh
 # Hub
@@ -95,8 +95,12 @@ umask 077
 * The hub checks the digest and the entire one-entry offer, then rechecks
   the digest and expected log in the new worker. Only the recovered
   export goes to stdout. The other edits stay in the disposable lab.
-* **Require hub exit zero before using the file.** The sender confirms
-  protocol replay only. In a Linux check with stdout directed to
+* **Require hub exit zero before using the received file.** This confirms
+  that the hub recovered the reviewed bytes and wrote them to stdout.
+  It tells you nothing about application import. Marrow records its own
+  submission receipts during local import.
+* Check the sender’s exit separately. It confirms protocol replay only.
+  In a Linux check with stdout directed to
   `/dev/full`, the peer exited zero and the hub exited one on the refused
   write. Discard failed output. Retry from the retained approved export
   under a fresh run ID after checking authorization again.
@@ -129,8 +133,9 @@ the independent review. Sender and receiver reported 296 bytes.
 To reproduce, build `blood build cli.transfer.main -o /tmp/marrow-transfer`
 from Marrow. In a fresh sender directory, run
 `/tmp/marrow-transfer export "$PWD/selected.json"`. Review the file and
-use the paired commands above with a fresh run ID. Pass the same absolute
-path to the original hub output to both receiving applications. Use
+use the paired commands above with a fresh run ID. After both processes
+exit zero, pass the same absolute path to the received file to both
+applications. Check each application’s exit independently. Use
 [Fibril at 35ed9d6](https://github.com/phren0logy/blood-fibril/tree/35ed9d645d054ee3cea1e693b228f80424004544)
 for the local retrieval check.
 
@@ -175,8 +180,8 @@ rejected the stale reply, retained its private entry and reported unchanged
 duplicate replay. Both processes exited zero. The Mac export and the
 Linux worker’s original stdout each contained 145 bytes with the same
 SHA-256 shown above. The run ID distinguishes these two deliveries of
-identical content. The Linux receipt was retained for a separate local
-retrieval check.
+identical content. The Linux host retained the received file for a
+separate local retrieval check.
 
 ## Observed on 2026-12-28
 
