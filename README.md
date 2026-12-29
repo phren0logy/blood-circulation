@@ -22,7 +22,7 @@ permission to open anything else.**
 
 ## Quick start
 
-You need Blood 0.0.26 and the Clang C compiler, version 16 or later. Install
+Use the latest official Blood release, including prereleases, and Clang 16 or later. Install
 Blood from its [releases](https://github.com/anomalyco/blood/releases). From the
 root of this repository, do the [package setup](#package-setup) once. Then run
 
@@ -148,6 +148,9 @@ data only.
 - **[By file](docs/paired-link.md#offline-handoff).** The sender prepares a
   reviewed UTF-8 text file of up to 4 MiB. The receiver must approve those exact
   bytes before it is released. No network connection is opened.
+- **[Resume a file transfer](docs/chunks.md).** Save checked pieces in
+  a private folder and request only the missing ones. The same 4 MiB
+  limit applies. A fresh receiver decision releases the complete file.
 - **[Between two paired computers](docs/paired-link.md#send-a-reviewed-export).** This sends a
   reviewed text of up to 384 bytes over Tailscale, a private network service. You
   can also try it on one computer.
@@ -157,8 +160,11 @@ data only.
   [trial between two networks](docs/iroh.md#automatic-path-selection), the
   connection started through a relay server and switched to a direct path. Allow
   automatic switching only if the user approves both routes.
-- [Finding a device's address](docs/discovery.md) covers optional checks on an
-  address reply and a simulated network of 25 writers.
+- [Finding a device's address](docs/discovery.md) covers optional checks on
+  an address reply. In the [live renewal trial](docs/iroh.md#live-renewal-before-a-delayed-answer),
+  an old answer was refused even after permission was granted again.
+- [Many devices at once](docs/mesh.md) simulates 25 devices, a withdrawal
+  while messages are in flight and a 30-day outage.
 
 The [pair_protocol package](docs/bloodchat.md#package-boundaries) checks which
 kinds of connection were approved. It opens no connections or files. Programs
@@ -186,9 +192,6 @@ See [how the five Blood projects fit together](docs/blood-ecosystem.md).
 
 These checks are for people changing the library.
 
-[Discovery and retry](docs/discovery.md) describes the optional address
-checks and the reproducible 25-writer network simulation.
-
 Check selection and refusal locally without opening sockets.
 
 ```sh
@@ -209,13 +212,13 @@ process restart cannot establish power-loss durability.
 
 Every new or changed replication, delivery, reconciliation or persistence
 guarantee requires an [executable proof](AGENTS.md#proof-requirements)
-using Blood’s pinned `verify` package. Check the implementation directly
+using Blood’s locked `verify` package. Check the implementation directly
 or against an independent model. Require `Proved` and exhaustion of the
 declared finite domain. Record assumptions and gaps in the claims ledger
 and include the proof in the uncached workflow.
 
-[Blood Oath 0.7.4](docs/ecosystem.md#blood-oath) separately checks that
-splitting a range always makes it smaller. This optional check runs
+[Blood Oath 0.7.4](docs/oath.md) separately checks range splitting,
+the last pending index and the decision to use an address hint. It runs
 outside the normal verification workflow.
 
 See the [roadmap](docs/ecosystem.md#blood-circulation-roadmap),

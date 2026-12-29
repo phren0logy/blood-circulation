@@ -219,7 +219,7 @@ with failures. It assumes trusted local files and a single coordinator.
 
 ### Concurrent storage ownership
 
-[Storage acquisition](../storage/ownership.blood) uses the pinned standard
+[Storage acquisition](../storage/ownership.blood) uses the current standard
 library's `Fs.try_lock_path("state")`. The stable sibling `.state.lock`
 survives atomic replacement of data files. Never delete or replace it during
 use. Every participant must refer to the same directory and follow the

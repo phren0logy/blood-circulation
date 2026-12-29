@@ -33,3 +33,7 @@ For the cross-network check, expose a pause after the signed lookup
 first returns pending. Let the operator withdraw lookup consent before
 the endpoint consumes the result. Check consent again before dialing.
 Keep this instrumentation in the disposable fixture only.
+For renewal, tag each pending signed lookup with its local request ID.
+Hold two lookups independently so the old answer can arrive after
+renewal. Compare the saved ID with current consent before dialing.
+Keep request IDs local and discard the fixture after the trial.

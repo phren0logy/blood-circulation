@@ -47,7 +47,7 @@ pub fn Plan.new(count: u64) -> Plan {
 pub fn Plan.current(p: Plan) -> Option<Window> {
     if p.whole { return .Some(Window { start: 0, end: p.kept.len() }) }
     if p.pending.is_empty() { return .None }
-    .Some(p.pending[p.pending.len() - 1])
+    .Some(p.pending[top_index(p.pending.len())])
 }
 
 pub fn Plan.answer(mut p: Plan, found: bool) fails { NotFound } {

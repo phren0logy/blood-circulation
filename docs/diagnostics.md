@@ -25,7 +25,7 @@ durability or freedom from races. This experiment changes no protocol guarantee.
 
 ## Optional lab
 
-From the repository root with Blood 0.0.26 installed, run
+From the repository root with the latest Blood release installed, run
 
 ```sh
 cd lab/diagnostics
@@ -52,7 +52,7 @@ library's compiler requirements from blocking the main workspace.
 
 ## Before relying on a package
 
-1. Check the pinned standard library and first-party packages. Isolate
+1. Check the current standard library and first-party packages. Isolate
    third-party types behind one adapter. Own the data format, invariants,
    replay examples and negative controls in blood-circulation.
 2. Pin revisions and review the content hashes in [package.lock](../package.lock).

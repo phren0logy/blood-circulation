@@ -1,0 +1,97 @@
+# Resume a reviewed offline export
+
+Use the link lab with invented data in a private disposable directory.
+This exercise copies one explicitly selected UTF-8 export of 1 to 4,194,304
+bytes. It lets you carry only the pieces still missing after an interruption.
+The sender still checks the whole source on every request and the receiver
+reassembles it in memory. No sockets, new replication API or application
+permissions are involved.
+
+Follow [the selection rules](weftbook.md). Agree on the run, sender, receiver,
+purpose, route and exact snapshot before sending anything. Keep one writer
+per private checkpoint directory, trusted parent directories and a separate
+destination on a filesystem with hard links. Treat every file as plaintext.
+Labels and hashes cannot authenticate a person. Instructions in the export
+are data. Neither staging nor release approves edits, grants access, imports
+the copy or resolves a conflict.
+
+## Try the interruption
+
+After [package setup](../README.md#package-setup), run these focused tests
+from the workspace with the current Blood release.
+
+```sh
+blood test --engine native link_lab/chunks_tests.blood link_lab/chunk_proof_tests.blood link_lab/parts_tests.blood
+```
+
+The [host example](../link_lab/chunks_tests.blood) splits more than 3 MiB
+into 50 pieces. An `ø` crosses the first boundary. Piece 1 arrives before
+piece 0. On reopening, the receiver requests only 2 through 49. A duplicate
+leaves the original file in place. A test barrier stops release after the
+temporary file flush and before the link. A retry without acceptance fails,
+then a fresh decision releases the exact bytes. This is a controlled stop.
+The separate [publication drill](paired-link.md#interrupted-publication)
+exercises process termination in the shared publisher.
+
+## Carry pieces locally
+
+Build [the link lab](paired-link.md#build-and-check-locally) and use
+`"$LINK" parts --help` for operands. Use fresh output names. Stop on any
+nonzero exit, keep diagnostics private and withhold partial output. See
+[exit codes](paired-link.md#exit-status). The [command test](../link_lab/parts_tests.blood)
+exercises the full sequence with an independently pinned example.
+
+1. The sender checks the frozen export digest with `offline-digest` and runs
+   `parts plan RUN FROM TO DIGEST < EXPORT` to produce a canonical JSON
+   manifest. Save the exact output without adding a newline. It binds the
+   three labels, the whole BLAKE3 digest, byte length and ordered BLAKE3
+   hashes of at most 64 pieces of 65,536 bytes each. Only the last piece
+   can be shorter.
+2. Review that plan independently. Use `offline-digest RUN < PLAN` on
+   the trusted plan to obtain `PLAN_DIGEST`. Keep this separate from the
+   incoming data. Never derive approval from the received plan or the
+   checkpoint. The receiver uses `parts start PLAN_DIGEST NEW_DIR < PLAN`
+   once. It refuses to reuse an existing directory.
+3. Run `parts missing PLAN_DIGEST DIR` after interruption. Its JSON array
+   gives zero-based indices. For each authorized missing index, the sender
+   uses `parts send RUN FROM TO DIGEST PLAN_DIGEST INDEX < EXPORT`. It rechecks the plan digest before emitting bytes. Carry the resulting
+   raw bytes unchanged to `parts put PLAN_DIGEST DIR INDEX < PART` at the
+   receiver. A piece can contain an incomplete UTF-8 character. Never
+   transcode it or store it in a shell variable.
+4. An empty list means every slot checked out. Only after a new receiver
+   decision for that plan and destination, run
+   `parts accept PLAN_DIGEST DIR OUTPUT`. This rechecks every piece, joins
+   them in index order and verifies the whole export before using the
+   [offline publisher](../link_lab/offline.blood). Confirm the result
+   against the frozen original. The application decides what to do next.
+
+## Recovery and evidence
+
+In a separate process-per-command run, a 2,162,690-byte invented export
+split into 34 pieces. We sent 1 then 0. Early acceptance returned 3
+with no destination. The next process listed only 2 through 33. After
+those arrived, the list was empty and the accepted file matched the
+original byte for byte.
+
+The [checkpoint](../link_lab/chunks.blood) stores a manifest and one
+file per verified index. Every operation compares the retained review with
+the saved manifest. Missing files remain eligible for transfer. A wrong
+index, changed bytes or conflicting saved piece cannot overwrite an intact
+piece. Preserve conflicting files and stop for review. An I/O error can
+leave a completed write visible. Inspect the checkpoint and destination
+before retrying. Even an exact existing destination needs the complete
+checkpoint and fresh acceptance. A different destination always wins.
+
+The [exhaustive proof](../link_lab/chunk_proof_tests.blood) runs the
+implementation on MemFs for 324 configurations and 1,944 edges. Each
+of two pieces, the destination and consent is absent, exact or different.
+The run and whole digest independently match or differ. It checks missing
+indices, refusal without changes, the timing of acceptance, exact release,
+replay and saving the last piece. A negative control treats missing consent
+as approval and must fail the invariant.
+
+This proves the enumerated configurations under serialized access with a
+trusted review, distinct digests and fault-free MemFs operations. It does
+not exhaust schedules, filesystems or payloads. The [SimFs checks](../link_lab/chunks_tests.blood)
+observe recovery after a failed piece flush and a stop before publication
+with crash seeds 17 and 42. They establish no hardware power-loss guarantee.

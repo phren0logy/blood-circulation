@@ -1,13 +1,29 @@
 # blood-circulation handoff
 
-The repository is `phren0logy/blood-circulation`, branch `main`. Use Blood
-0.0.26 from the workspace root. Read [AGENTS.md](AGENTS.md) first. All project
+The repository is `phren0logy/blood-circulation`, branch `main`. Use the latest
+official Blood release, including prereleases, from the workspace root. Read [AGENTS.md](AGENTS.md) first. All project
 code and automation use Blood. [package.lock](package.lock) pins Blood’s
 `verify`, Coag and Fibrine as test dependencies. No security exceptions were needed.
 See [the roadmap](docs/ecosystem.md#blood-circulation-roadmap), [Coag campaigns](docs/coag.md)
 and [upgrade checklist](docs/upgrading.md). [Blood Oath 0.7.4](docs/ecosystem.md#blood-oath)
 proved and replayed split progress on embedded Blood 0.0.26, BIR 32.
 The earlier left-half formulation remains inconclusive.
+
+All four workspaces follow the latest published Blood release, including
+prereleases. On 2026-12-29 the default was 0.0.26 (`9278c48e`). The
+release skill and license matched. The diagnostics, Cicatrix and Sera
+labs passed separately. Dependency revisions remain locked.
+
+## Current experiments
+
+Work based on `941beba` kept the library and consumer formats unchanged.
+Codex integrated [resumable offline transfers](docs/chunks.md), the
+[live lookup renewal](docs/iroh.md#live-renewal-before-a-delayed-answer)
+and [Oath checks](docs/oath.md). Claude Opus developed the
+[25-device simulation](docs/mesh.md). Verification ran on beefmarchy.
+The live receiver ran on Strix. Both endpoints stopped and temporary
+keys were removed. The simulation uses local permission decisions.
+The receiver application remains responsible for any import.
 
 The T3 project and checkout are now `blood-circulation`.
 Keep the Blood package and namespace
@@ -37,7 +53,7 @@ blood run workflow.main -- verify
 The workflow bypasses verdict caching. It runs native cases, then the VM
 schedule and range tests over seeds 0 through 63, checks nine mutations, runs the
 restart and lease drills, lints and builds. The 2026-12-29 baseline is
-228 tests (225 native and three VM), with zero lint findings.
+240 tests (237 native and three VM), with zero lint findings.
 On this host Blood warns about a Clang 23.1.5 loop-vectorization issue at
 `-O2` and `-O3`. Use a corrected compiler before release benchmarking.
 
@@ -107,7 +123,7 @@ contain spaces. A superseded run needs a clean rerun.
   in memory. See the [restart matrix](docs/testing.md#restart-evidence).
 - [Peer isolation](workflow/peers.blood) checks separate receipts for peers
   2 and 3 sharing one immutable sender. [Storage tests](workflow/storage_tests.blood)
-  use the pinned standard library's memory and simulated filesystems.
+  use the current standard library's memory and simulated filesystems.
 - [Pipe drill](workflow/pipe.blood) exchanges one framed delivery and reply
   per pair of local processes. Each role reads its own directory. The
   [outbox](workflow/outbox.blood) preserves the pending ticket across

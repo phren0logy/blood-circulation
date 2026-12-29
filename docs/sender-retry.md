@@ -82,7 +82,7 @@ for a different contract that accepts delayed acknowledgements without
 direct access to the receiver. This example does not remove that need.
 It introduces no production format, network protocol or durable grant service.
 
-Run the bounded proof and examples with Blood 0.0.26.
+Run the bounded proof and examples with the current Blood release.
 
 ```sh
 blood test sender_retry_tests.blood sender_disk_tests.blood sender_refusal_tests.blood --engine native

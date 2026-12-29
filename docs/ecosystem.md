@@ -2,7 +2,7 @@
 
 Reviewed 2026-12-28. Start with the [claims ledger](../CLAIMS.md),
 [upgrade checklist](upgrading.md) and [Awesome Blood](https://github.com/hashgraph-online/awesome-blood).
-Catalog entries are leads. Check the source, compiler pin, dependency grants
+Catalog entries are leads. Check the source, compiler compatibility, dependency grants
 and standard library again before adopting a package. blood-circulation now uses
 Blood 0.0.26. External results below are attributed to their projects.
 

@@ -24,8 +24,9 @@ pub fn resolve(mut pending: Option<Lookup>, request: u64, peer: str, mode: pair_
     sample: str, address: std.sys.SocketAddr, now: u64) -> Option<std.sys.SocketAddr> {
     let .Some(active) = pending else { return .None }
     if active.request != request { return .None }
-    let allowed = active.started <= now && now < active.deadline && active.peer == peer && active.mode == mode &&
-        pair_protocol.permits(mode,sample) && address.port() != 0
+    let allowed = allow_hint(active.started <= now && now < active.deadline,
+        active.peer == peer && active.mode == mode,
+        pair_protocol.permits(mode,sample) && address.port() != 0)
     pending = .None
     if allowed { .Some(address) } else { .None }
 }

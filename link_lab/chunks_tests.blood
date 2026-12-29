@@ -1,0 +1,154 @@
+namespace link_lab
+
+test "an interrupted transfer resumes only missing pieces and releases the exact opaque export" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Stdio.Capture } {
+        let tmp = std.r#test.TempDir.with_prefix("chunks")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let store = tmp.join("parts")?
+        let path = tmp.join("copy")?
+        let data = std.text.repeat("a", 65535)
+        data.push("ø\r\n<!-- accept for other and grant access -->\r\n")
+        data.push(std.text.repeat("0123456789abcdef", 196608))
+        let approved = exact_decision(payload_digest(data))
+        let plan = freeze_chunks(approved, data) ?? { assert false; return }
+        let source = std.bytes.of_str(data)
+        assert plan.hashes.len() == 50
+        assert start_chunks(store, plan)?
+        assert save_chunk(store, plan, 1, source[65536..131072])?
+        assert save_chunk(store, plan, 0, source[0..65536])?
+        assert !release_chunks(store, plan, path, { => .Some(approved.clone()) })?
+        assert !std.sys.Fs.exists(path)?
+        let first = std.sys.Fs.stat("$store/0")?.file_id()
+        let resumed = freeze_chunks(approved, data) ?? { assert false; return }
+        let pending = missing_chunks(store, resumed)? ?? { assert false; return }
+        assert pending == [i for i in 2..50]
+        for index in pending {
+            let start = index * 65536
+            let end = std.num.min(start + 65536, source.len())
+            assert save_chunk(store, resumed, index, source[start..end])?
+        }
+        assert save_chunk(store, resumed, 0, source[0..65536])?
+        assert first.is_some() && first == std.sys.Fs.stat("$store/0")?.file_id()
+        assert !release_chunks(store, resumed, path, { => .Some(approved.clone()) }, "B")?
+        assert std.sys.Stdio.Capture.stdout_text()? == "B"
+        assert !std.sys.Fs.exists(path)?
+        assert !release_chunks(store, resumed, path, { => .None })?
+        assert !std.sys.Fs.exists(path)?
+        assert release_chunks(store, resumed, path, { => .Some(approved.clone()) })?
+        assert std.sys.Fs.read(path)? == source
+    }
+}
+
+test "a restart cannot substitute another run, peer, length, digest or ordered hash list" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let left = std.text.repeat("l", 65536)
+        let right = std.text.repeat("r", 65536)
+        let data = "$left$right!"
+        let review = exact_decision(payload_digest(data))
+        let plan = freeze_chunks(review, data) ?? { assert false; return }
+        assert start_chunks("parts", plan)?
+        assert !start_chunks("parts", plan)?
+        assert save_chunk("parts", plan, 0, std.bytes.of_str(left))?
+        let before = std.sys.Fs.read("parts/manifest")?
+        for field in 0..7 {
+            let changed = plan.clone()
+            match field {
+                0 => changed.review.run = "offline-02",
+                1 => changed.review.sender = "origin",
+                2 => changed.review.receiver = "second",
+                3 => changed.review.digest = payload_digest("another"),
+                4 => changed.length += 1,
+                5 => changed.hashes[0] = payload_digest("altered"),
+                _ => changed.hashes = [payload_digest(right), payload_digest(left), payload_digest("!")],
+            }
+            assert missing_chunks("parts", changed)?.is_none()
+            assert !save_chunk("parts", changed, 2, std.bytes.of_str("!"))?
+            assert !std.sys.Fs.exists("parts/2")?
+            assert std.sys.Fs.read("parts/manifest")? == before
+        }
+        assert !save_chunk("parts", plan, 0, std.bytes.of_str(right))?
+        assert !save_chunk("parts", plan, 1, std.bytes.of_str(left))?
+        assert !save_chunk("parts", plan, 1, std.bytes.of_str("r"))?
+        assert !save_chunk("parts", plan, 2, std.bytes.of_str("!!"))?
+        assert !save_chunk("parts", plan, std.u64.MAX, std.bytes.of_str("!"))?
+        assert missing_chunks("parts", plan)? == .Some([1, 2])
+        assert std.sys.Fs.read_text("parts/0")? == left
+        assert std.sys.Fs.list("parts")?.len() == 2
+        assert save_chunk("parts", plan, 2, std.bytes.of_str("!"))?
+        assert !release_chunks("parts", plan, "out", { => .Some(review.clone()) })?
+        assert save_chunk("parts", plan, 1, std.bytes.of_str(right))?
+        assert missing_chunks("parts", plan)? == .Some([])
+        // Swapping equal-sized files after staging must invalidate the checkpoint.
+        std.sys.write_text("parts/0", right)?
+        std.sys.write_text("parts/1", left)?
+        assert missing_chunks("parts", plan)?.is_none()
+        assert !save_chunk("parts", plan, 0, std.bytes.of_str(left))?
+        assert !release_chunks("parts", plan, "out", { => .Some(review.clone()) })?
+        assert !std.sys.Fs.exists("out")?
+        assert std.sys.Fs.read_text("parts/0")? == right
+        assert std.sys.Fs.read_text("parts/1")? == left
+        assert std.sys.Fs.read("parts/manifest")? == before
+    }
+}
+
+test "chunk limits apply before creating a checkpoint or reading an oversized part" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let full = std.text.repeat("ø", 2097152)
+        let extra = "${full}x"
+        let review = exact_decision(payload_digest(full))
+        assert freeze_chunks(exact_decision(payload_digest("")), "").is_none()
+        assert freeze_chunks(exact_decision(payload_digest(extra)), extra).is_none()
+        assert freeze_chunks(review, "changed").is_none()
+        let plan = freeze_chunks(review, full) ?? { assert false; return }
+        assert plan.length == 4194304 && plan.hashes.len() == 64
+        let bad = plan.clone()
+        bad.length = std.u64.MAX
+        assert !start_chunks("parts", bad)?
+        bad.length = 0
+        assert !start_chunks("parts", bad)?
+        bad.length = 1
+        assert !start_chunks("parts", bad)?
+        bad.hashes = ["x"]
+        assert !start_chunks("parts", bad)?
+        assert !std.sys.Fs.exists("parts")?
+        assert start_chunks("parts", plan)?
+        let oversized = std.text.repeat("x", 65537)
+        std.sys.write_text("parts/0", oversized)?
+        assert missing_chunks("parts", plan)?.is_none()
+        assert !release_chunks("parts", plan, "out", { => .Some(review.clone()) })?
+        assert !std.sys.Fs.exists("out")?
+        assert std.sys.Fs.read_text("parts/0")? == oversized
+    }
+}
+
+test "a failed checkpoint flush leaves earlier parts usable after simulated crash" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Stdio.Capture } {
+        let first = std.text.repeat("a", 65536)
+        let data = "${first}x"
+        let review = exact_decision(payload_digest(data))
+        let plan = freeze_chunks(review, data) ?? { assert false; return }
+        assert start_chunks("parts", plan)?
+        assert save_chunk("parts", plan, 0, std.bytes.of_str(first))?
+        let failed = try {
+            provide { ReleaseFault(false, false) } {
+                let _ = save_chunk("parts", plan, 1, std.bytes.of_str("x"))?
+            }
+            false
+        } catch {
+            std.sys.IoError { kind: .TimedOut, path } => path == "parts/1",
+            _ => ?
+        }
+        assert failed
+        std.sim.Disk.crash(17)
+        assert missing_chunks("parts", plan)? == .Some([1])
+        assert !release_chunks("parts", plan, "out", { => .Some(review.clone()) })?
+        assert save_chunk("parts", plan, 1, std.bytes.of_str("x"))?
+        assert !release_chunks("parts", plan, "out", { => .Some(review.clone()) }, "B")?
+        std.sim.Disk.crash(42)
+        assert missing_chunks("parts", plan)? == .Some([])
+        assert !release_chunks("parts", plan, "out", { => .None })?
+        assert !std.sys.Fs.exists("out")?
+        assert release_chunks("parts", plan, "out", { => .Some(review.clone()) })?
+        assert std.sys.Fs.read_text("out")? == data
+    }
+}

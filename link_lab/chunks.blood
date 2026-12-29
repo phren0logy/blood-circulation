@@ -1,0 +1,117 @@
+namespace link_lab
+
+// One trusted, independently retained review per private, single-owner directory.
+// The checkpoint is evidence to compare with that review, never a source of consent.
+priv const CHUNK_BYTES: u64 = 65536
+
+@derive(std.Json)
+priv struct ChunkManifest {
+    review: Decision
+    length: u64
+    hashes: Vec<str>
+}
+
+priv fn chunk_hash(bytes: [u8]) -> str { std.enc.hex_32(std.hash.blake3(bytes)) }
+
+priv fn freeze_chunks(review: Decision, data: str) -> Option<ChunkManifest> {
+    if offline_header(review).is_none() || !approved_payload(review, data) { return .None }
+    let bytes = std.bytes.of_str(data)
+    let hashes: Vec<str> = []
+    let start: u64 = 0
+    while start < bytes.len() {
+        let end = std.num.min(start + CHUNK_BYTES, bytes.len())
+        hashes.push(chunk_hash(bytes[start..end]))
+        start = end
+    }
+    .Some(ChunkManifest { review: review.clone(), length: bytes.len(), hashes })
+}
+
+priv fn manifest_bytes(plan: ChunkManifest) -> Option<Vec<u8>> {
+    if offline_header(plan.review).is_none() || plan.length == 0 || plan.length > OFFLINE_LIMIT ||
+        plan.hashes.len() != 1 + (plan.length - 1) / CHUNK_BYTES { return .None }
+    for hash in plan.hashes {
+        if hash.len() != 64 || !std.enc.is_lower_hex(hash) { return .None }
+    }
+    .Some(std.bytes.of_str(std.json.encode(plan)))
+}
+
+priv fn start_chunks(store: str, plan: ChunkManifest) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let expected = manifest_bytes(plan) ?? { return false }
+    std.sys.Fs.create_dir_mode(store, 448) catch {
+        std.sys.IoError { kind: .Exists, .. } => { return false },
+        _ => ?
+    }
+    std.sys.Fs.write_durable("$store/manifest", expected, .Stable)?
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(std.path.parent(store) ?? "."))?
+    true
+}
+
+priv fn same_transfer(store: str, plan: ChunkManifest) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let expected = manifest_bytes(plan) ?? { return false }
+    let saved = std.sys.Fs.read_regular_bounded_nofollow("$store/manifest", expected.len()) catch {
+        std.sys.IoError { kind: .NotFound, .. } | std.sys.IoError { kind: .Invalid, .. } => { return false },
+        _ => ?
+    }
+    saved.view_of() == expected.view_of()
+}
+
+// Call only after validating the manifest and index.
+priv fn valid_chunk(plan: ChunkManifest, index: u64, bytes: [u8]) -> bool {
+    let size = std.num.min(CHUNK_BYTES, plan.length - index * CHUNK_BYTES)
+    bytes.len() == size && chunk_hash(bytes) == plan.hashes[index]
+}
+
+priv enum ChunkSlot { Missing, Conflict, Intact { data: std.bytes.Bytes } }
+
+priv fn read_chunk(store: str, plan: ChunkManifest, index: u64) -> ChunkSlot
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let data = std.sys.Fs.read_regular_bounded_nofollow("$store/$index", CHUNK_BYTES) catch {
+        std.sys.IoError { kind: .NotFound, .. } => { return .Missing },
+        std.sys.IoError { kind: .Invalid, .. } => { return .Conflict },
+        _ => ?
+    }
+    if !valid_chunk(plan, index, data.view_of()) { return .Conflict }
+    .Intact { data }
+}
+
+priv fn missing_chunks(store: str, plan: ChunkManifest) -> Option<Vec<u64>>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !same_transfer(store, plan)? { return .None }
+    let missing: Vec<u64> = []
+    for index in 0..plan.hashes.len() {
+        match read_chunk(store, plan, index)? {
+            .Missing => missing.push(index),
+            .Conflict => { return .None },
+            .Intact { .. } => (),
+        }
+    }
+    .Some(move missing)
+}
+
+priv fn save_chunk(store: str, plan: ChunkManifest, index: u64, bytes: [u8]) -> bool
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !same_transfer(store, plan)? || index >= plan.hashes.len() || !valid_chunk(plan, index, bytes) { return false }
+    match read_chunk(store, plan, index)? {
+        .Conflict => false,
+        .Intact { data } => data.view_of() == bytes,
+        .Missing => {
+            std.sys.Fs.write_durable("$store/$index", bytes, .Stable)?
+            true
+        },
+    }
+}
+
+// Rebuild in index order. Only the complete export needs to be UTF-8.
+// Ask again after verification, including on retries of a visible destination.
+priv fn release_chunks(store: str, plan: ChunkManifest, path: str, accept: () -> Option<Decision>, cut: str = "") -> bool
+    needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if !same_transfer(store, plan)? { return false }
+    let body = std.bytes.Bytes.with_capacity(plan.length)
+    for index in 0..plan.hashes.len() {
+        let .Intact { data } = read_chunk(store, plan, index)? else { return false }
+        body.push_bytes(data.view_of())
+    }
+    let text = std.bytes.Bytes.into_str(move body) ?? { return false }
+    let envelope = stage_offline(plan.review, text) ?? { return false }
+    release_offline(path, accept(), envelope, cut)?
+}

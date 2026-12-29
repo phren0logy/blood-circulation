@@ -72,10 +72,9 @@ sender before it connected to the other device.
    peer, withdrawal during lookup and restart without consent. Require no
    staging or receipt on rejection. BloodChat's public room directory
    solves a different problem from finding an already approved peer.
-2. **Network simulation.** Extend the [existing SimNet test](../link_lab/partition_tests.blood)
-   using Blood's simulated clock and network faults. Start with a bounded
-   proof of permission changes during retry, then sample 25 peers with
-   delayed acknowledgements, partitions, rejoin and receiver restarts.
+2. **Network simulation.** The [fleet exercise](mesh.md) combines a bounded
+   proof of permission changes with 25 simulated peers, delayed replies,
+   changing partitions and restart after a 30-day outage.
    Use Coag replay tokens. Check convergence only for still-authorized
    deliveries after healing. Preserve conflicts and local-only records.
 3. **Slow-link reconciliation.** [Task T013](https://github.com/bloodchat/core/blob/aa8fcf3/specs/004-rooms-directory-files/tasks.md)
@@ -85,11 +84,10 @@ sender before it connected to the other device.
    allocation. Evaluate Merkle prefixes and Bloom hints only if needed.
    Force false positives and require an exact check before declaring
    completion. A high sequence number alone cannot close a gap.
-4. **Resumable transfers.** Wait for a caller whose reviewed exports exceed
-   the whole-transfer budget. Freeze one manifest and checkpoint verified
-   chunks. Resume only the same transfer. Check the whole export and
-   obtain fresh acceptance before publishing. Test missing, reordered
-   and conflicting chunks and a crash just before publication.
+4. **Resumable transfers.** The [offline lab](chunks.md) now freezes
+   a manifest and requests only missing pieces within the existing
+   4 MiB limit. Keep larger budgets and live framing separate until
+   a caller needs them.
 5. **Other transports.** Consider I2P separately if a caller needs it.
    Measure setup, latency and operating costs. Do not infer anonymity
    from relay selection. Keep Iroh experimental.
@@ -106,5 +104,5 @@ until a concrete caller justifies them.
 Borrow the [task format](https://github.com/bloodchat/core/blob/aa8fcf3/specs/004-rooms-directory-files/tasks.md)
 for parallel work. Agree on an interface, dependencies, files each
 contributor owns and observable completion criteria. Revisit package
-adoption only with runnable source, a checked toolchain pin, independent
+adoption only with runnable source, verified compiler compatibility, independent
 tests and a replacement plan. No BloodChat dependency is required.

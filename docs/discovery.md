@@ -48,8 +48,9 @@ direct lookup and models a retry. It varies consent, withdrawal, two
 peers, declared and selected modes, two paths and the expiry boundary.
 It injects an old reply before the current reply and a duplicate after.
 Changing the stale-ID branch to clear the slot violated the invariant
-after two steps. The restored implementation exhausted 512 cases and
-4,608 edges.
+after two steps. The [expanded proof](oath.md#bounded-caller-proofs)
+also checks both sides of the start boundary and all retained fields.
+It exhausted 1,024 cases and 10,240 edges.
 
 ### Renewing permission while an answer is outstanding
 
@@ -73,13 +74,19 @@ The model calls the real lookup and staging functions with an in-memory
 filesystem. It assumes authenticated devices, a serialized caller, fresh
 IDs and no storage faults. The test connects those functions itself.
 The [public trial](iroh.md#withdrawal-during-cross-network-discovery)
-renewed permission only after refusal and used relay URLs.
+renewed permission only after refusal. A [later trial](iroh.md#live-renewal-before-a-delayed-answer)
+renewed it before the previous answer and repeated the test across
+a receiver restart. Both live trials used relay URLs.
 
 ```sh
 blood test link_lab/iroh_job_tests.blood --engine native -k 'renewed consent'
 ```
 
 ### Simulated delivery
+
+The [25-device exercise](mesh.md) opens all sockets together and
+withdraws permission during delivery. The earlier test below isolates
+one receiver at a time.
 
 The network test runs one receiving replica at a time. It reconstructs
 the same 25 initial writers for each receiver. Each writer selects only

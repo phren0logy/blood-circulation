@@ -5,7 +5,7 @@ and replay syntax. The CLI uses `std.tape.decode_token` to reject malformed,
 overflowing or wrong-suite tokens with exit status 2 before starting a
 worker. A valid token still needs a successful replay to rule out drift.
 
-Run from the workspace root with Blood 0.0.26. The first command adds a
+Run from the workspace root with the current Blood release. The first command adds a
 512-trial run. The second replays one known passing tape with all zero draws.
 
 ```sh
@@ -140,7 +140,7 @@ wire codec, digest calculation or real process timing.
 Copy the two source files above into an empty temporary directory outside
 the workspace. Save the two blocks below there. Run `blood pkg lock` and
 then `BLOOD_NO_VERDICT_CACHE=1 blood test --show-output` twice in that
-directory with Blood 0.0.26. Keep `corpus-data`, `ledger.jsonl`, the lock
+directory with the current Blood release. Keep `corpus-data`, `ledger.jsonl`, the lock
 and the exact source revision together for comparisons. Use a new directory
 when changing the model. For the negative control change only the disposable
 copy. The test replays the first failure before reporting it.

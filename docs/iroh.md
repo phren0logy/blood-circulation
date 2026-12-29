@@ -373,10 +373,45 @@ does not cover withdrawal followed by renewed consent before the old
 answer arrives. The [offline renewal proof](discovery.md#renewing-permission-while-an-answer-is-outstanding)
 covers that order for socket addresses under the [caller contract](discovery.md#caller-contract).
 
+## Live renewal before a delayed answer
+
+On 2026-12-29, run `renew-01` used the same two-network arrangement
+as `cross-01`, fresh device IDs, Iroh 1.7.0 and the Blood 0.0.26 staging
+handler from Circulation `941beba`. The sender used Wi-Fi and the receiver
+used Ethernet. Only relay connections were enabled. The receiver approved
+one invented export containing `abc` once. Staging permission stayed in
+place while the sender changed its own lookup permission.
+
+The disposable sender attached a different local number to each lookup.
+It paused each lookup after the first pending poll. We withdrew permission
+for lookup 1 and began lookup 2 before letting lookup 1 return. We repeated
+that order with 3 and 4, restarting the receiver with the original key and
+store while **both** lookups were pending. All four answers passed signed
+record verification and contained the same US East relay.
+
+| Lookup | Current permission when the answer returned | Observation |
+| --- | --- | --- |
+| 1 | 2 | Exit 5 before dialing, empty reply. Receiver still had no pending job. |
+| 2 | 2 | Exit 0, expected staging receipt. The receiver saved exactly 207 approved bytes. |
+| 3 | 4 | Exit 5 before dialing, empty reply after restart. |
+| 4 | 4 | Exit 0, byte-identical receipt. No replacement of the pending job. |
+
+The approval, lock and pending file retained their hashes, file identities
+and modification times from the first successful stage through restart,
+retry and shutdown. Neither endpoint released or imported content. Both
+stopped and the temporary keys were removed.
+
+This observed two deliberately delayed answer schedules. We controlled
+when the sender consumed each answer, not when the public service saw a
+query. The fixture checked the local number before dialing. It did not
+test sender restart, number reuse, withdrawal after that check or automatic
+revocation on another device. The [offline proof](discovery.md#renewing-permission-while-an-answer-is-outstanding)
+checks socket address candidates separately from these relay URLs.
+
 ## Reproduce locally
 
 Run the receiver and staging tests from the Circulation root with the
-pinned Blood toolchain. They require no external endpoint or live peer.
+current Blood toolchain. They require no external endpoint or live peer.
 
 ```sh
 blood test pair_protocol/offer_tests.blood link_lab/pair_session_tests.blood link_lab/iroh_job_tests.blood --engine native

@@ -19,11 +19,17 @@ priv fn lookup_case(bits: u64) -> bool {
     if pending.is_some() != (live && selected != 0) { return false }
     if bits & 64 != 0 { pending = .None }
     let actual = if bits & 128 == 0 { peer.clone() } else { std.text.repeat("b",64) }
-    let now: u64 = if bits & 256 == 0 { 19 } else { 20 }
+    let times: Vec<u64> = [9,10,19,20]
+    let now = times[bits >> 8]
     let sample = if path == 0 { "direct" } else { "relay" }
     if resolve(mut pending,1,actual,modes[declared],sample,addr,now).is_some() { return false }
+    if pending.is_some() != (live && selected != 0 && bits & 64 == 0) { return false }
+    if pending is .Some(active) {
+        if active.request != 2 || active.peer != peer || active.mode != modes[selected] ||
+            active.started != 10 || active.deadline != 20 { return false }
+    }
     let result = resolve(mut pending,2,actual,modes[declared],sample,addr,now)
-    let expected = live && bits & 64 == 0 && bits & 128 == 0 && now == 19 &&
+    let expected = live && bits & 64 == 0 && bits & 128 == 0 && (now == 10 || now == 19) &&
         selected == declared && selected & (1 << path) != 0
     if result != (if expected { .Some(addr) } else { .None }) { return false }
     pending.is_none() && resolve(mut pending,2,peer,modes[selected],sample,addr,now).is_none()
@@ -35,7 +41,7 @@ priv struct LookupCases {}
 impl verify.Model<u64,u64> for LookupCases {
     fn init(_m: LookupCases, mut out: Vec<u64>) { out.push(0) }
     fn actions(_m: LookupCases, _s: u64, mut out: Vec<u64>) {
-        for bit in 0..9 { out.push(bit) }
+        for bit in 0..10 { out.push(bit) }
     }
     fn step(_m: LookupCases, s: u64, bit: u64) -> Option<u64> { .Some(s ^ (1 << bit)) }
     fn check(_m: LookupCases, bits: u64, mut broken: Vec<verify.FailureId>) {
@@ -49,8 +55,8 @@ test "lookup refuses withdrawn stale expired or mismatched replies" {
     let proof = verify.spec<LookupCases,u64,u64>(LookupCases {}).try_explore(verify.ExploreOptions {})
     proof.verdict.assert_proved()
     assert proof.space.is_exhausted()
-    assert proof.space.states_len() == 512
-    assert proof.space.generated_edges() == 4608
+    assert proof.space.states_len() == 1024
+    assert proof.space.generated_edges() == 10240
 }
 
 test "invalid lookup boundaries never supply a candidate" {

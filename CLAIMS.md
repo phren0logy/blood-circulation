@@ -1,8 +1,8 @@
 # Correctness claims
 
-Run `blood run workflow.main -- verify` from the workspace root with Blood
-0.0.26. To run just the in-workspace proofs, use
-`blood test discovery/lookup_tests.blood pair_protocol/offer_tests.blood link_lab/pair_session_tests.blood link_lab/iroh_job_tests.blood link_lab/publication_race_proof_tests.blood link_lab/publication_crash_tests.blood link_lab/offline_proof_tests.blood link_lab/protocol_tests.blood link_lab/inbox_proof_tests.blood workflow/reservation_tests.blood workflow/session_tests.blood sender_retry_tests.blood selected_exchange_tests.blood recovery_install_tests.blood writer_recovery_tests.blood durable_review_tests.blood revision_tests.blood selection_replay_tests.blood merge_laws_tests.blood conformance_tests.blood reconcile/split_proof_tests.blood storage/ownership_proof_tests.blood storage/recovery_proof_tests.blood workflow/interleaved_proof_tests.blood workflow/ack_proof_tests.blood workflow/recovery_model_tests.blood lease_lab/lease_proof_tests.blood --engine native`.
+Run `blood run workflow.main -- verify` from the workspace root with the latest
+official Blood release, including prereleases. To run just the in-workspace proofs, use
+`blood test link_lab/chunk_proof_tests.blood link_lab/mesh_proof_tests.blood discovery/lookup_tests.blood pair_protocol/offer_tests.blood link_lab/pair_session_tests.blood link_lab/iroh_job_tests.blood link_lab/publication_race_proof_tests.blood link_lab/publication_crash_tests.blood link_lab/offline_proof_tests.blood link_lab/protocol_tests.blood link_lab/inbox_proof_tests.blood workflow/reservation_tests.blood workflow/session_tests.blood sender_retry_tests.blood selected_exchange_tests.blood recovery_install_tests.blood writer_recovery_tests.blood durable_review_tests.blood revision_tests.blood selection_replay_tests.blood merge_laws_tests.blood conformance_tests.blood reconcile/split_proof_tests.blood storage/ownership_proof_tests.blood storage/recovery_proof_tests.blood workflow/interleaved_proof_tests.blood workflow/ack_proof_tests.blood workflow/recovery_model_tests.blood lease_lab/lease_proof_tests.blood --engine native`.
 A change to the model, its bounds or its observation function requires
 reviewing the associated claim. A partial exploration fails the proof tests.
 
@@ -10,9 +10,11 @@ reviewing the associated claim. A partial exploration fails the proof tests.
 
 | Claim | Domain and executable evidence |
 | --- | --- |
+| Release needs the complete reviewed export and a fresh decision. Missing or conflicting pieces cannot replace an existing file. | [Two-piece proof](link_lab/chunk_proof_tests.blood) exhausts 324 configurations and 1,944 edges. Varies each piece, destination, approval, run and whole digest. One trusted owner, distinct hashes, fault-free MemFs. A mutation that assumes approval is caught. |
+| Local withdrawal blocks new staging and application for that writer without changing another writer's permission. Saved edits survive restart. | [Mesh conformance](link_lab/mesh_proof_tests.blood) checks 130 states and 730 edges, one receiver, two authenticated writers, one edit each, atomic steps and surviving storage. Six mutations caught. No automatic propagation or eventual delivery claim. |
 | Competing releases preserve the first linked bytes and file identity. Only a matching offer with a fresh decision can confirm. | [Race conformance](link_lab/publication_race_proof_tests.blood) exhausts 46 states and 348 edges for identical payloads and 40 states and 300 edges for different payloads. Two frozen offers, one pending attempt per writer, atomic links, readable files and no external changes. A replacement mutation fails both models. Excludes host faults and abandoned siblings. |
 | A failed flush prevents confirmation. Only a directory flush failure can leave a visible release in these cases. | [Flush proof](link_lab/publication_crash_tests.blood) exhausts four SimDisk fixtures and eight bit flips. Inject two consecutive failures before or after the file or directory flush, with missing consent between attempts and a final approved retry. One payload, private directory, no competing writers. Excludes hardware power loss. |
-| Only a current opted-in lookup can yield one address hint. A stale reply cannot cancel its successor. | [Lookup proof](discovery/lookup_tests.blood) exhausts 512 cases and 4,608 edges after an earlier direct lookup. Fresh request IDs, monotonic time and serialized withdrawal. No resolver authenticity or network claim. |
+| Only a current opted-in lookup can yield one address hint. A stale reply cannot cancel its successor. | [Lookup proof](discovery/lookup_tests.blood) exhausts 1,024 cases and 10,240 edges after an earlier direct lookup. Fresh IDs, serialized withdrawal, and four times including a clock regression. No resolver authenticity or network claim. |
 | After withdrawal and renewal before either answer, only the fresh direct address can lead to a receipt with separate staging approval. | [Renewal proof](link_lab/iroh_job_tests.blood) exhausts 32 cases and 160 edges in MemFs. Two reply orders, mode and path mismatches, approval and initial occupancy. Assumes distinct IDs, serialized lookup, authenticated endpoints and no I/O faults. [Offline test composition](docs/discovery.md#renewing-permission-while-an-answer-is-outstanding) only. No live cancellation, release or import claim. |
 | A pairing offer preserves the opaque job only for the exact approved mode, a permitted sample and the expected peer. | [Protocol proof](pair_protocol/offer_tests.blood) exhausts 128 states and 896 edges across four approved modes, four declarations, four sample labels and two peers. Fixed job and truthful adapter. The receipt regression uses a recorded CLI transcript, independent of the proof. No I/O or identity authentication claim. |
 | A one-shot receiver releases only the matching reviewed offer after both approvals and a pending-file recheck. | [Receiver proof](link_lab/pair_session_tests.blood) exhausts 1,024 fixtures and 10,240 bit flips over approved mode, declared mode, peer, sampled path, body, staging decision, release decision and pending drift. Exact mode match and permitted sample required. One truthful adapter, private directory and serial operator input on MemFs. [Joint loopback observations](docs/iroh.md#joint-regression) cover socket closure and post-session refusal separately. No ongoing device trust or live route claim. |
@@ -65,6 +67,10 @@ Oath 0.7.4's embedded Blood 0.0.26 (BIR 32). Fresh proof and replay
 passed for `right_width` at `bab2a76`. The false bound was refuted at
 width 2. The historical left-half formulation remains inconclusive.
 This check excludes native code generation and the caller.
+The [expanded Oath checks](docs/oath.md) also proved and replayed the
+last index calculation for every nonzero count and the address decision
+for eight Boolean combinations. Both implementation mutations were
+refuted. Timestamp arithmetic and the full midpoint remain unproved.
 
 For compatible logs, the intended merge is union of maps keyed by
 `(tick, writer)`. At each key the value is absent or uniquely determined,
@@ -81,6 +87,17 @@ first. With three independent operands the verifier must return an
 associativity violation and a trace showing distinct outer operands.
 
 ## Other executable evidence
+
+* [Live renewal](docs/iroh.md#live-renewal-before-a-delayed-answer) observed
+  two denied stale replies and two matching staging receipts across two
+  networks and a receiver restart. The external sender delayed consumption.
+  No sender restart, release or application import was tested.
+* [Fleet simulation](docs/mesh.md) observed 25 simulated devices, 600
+  outstanding lookups, withdrawal and a 30-day outage at seed 43. Coag
+  sampled 16 plans with seed 42. This is separate from the two-writer proof.
+* [Partial transfers](docs/chunks.md) exercised a 50-piece host example,
+  a 34-piece command-line transfer and SimFs crash seeds 17 and 42.
+  No hardware power-loss or concurrent checkpoint ownership claim.
 
 | Claim under test | Evidence and limits |
 | --- | --- |

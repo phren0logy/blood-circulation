@@ -11,7 +11,7 @@ its sharing decision. The approved payloads still come from the log.
 
 ## Reproduce
 
-From the workspace root on Blood 0.0.26, use disposable data only.
+From the workspace root on the current Blood release, use disposable data only.
 Complete [package setup](../README.md#package-setup) first on a cold cache.
 
 ```sh

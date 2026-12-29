@@ -1,0 +1,436 @@
+namespace link_lab
+
+// All 25 devices share one network and hold their sockets open together.
+// Each sends its frozen first edit to the other 24, so up to 600 lookups and
+// deliveries are outstanding at once. Source addresses stand in for the
+// identities an authenticated transport would supply.
+//
+// While the first packets are in flight the routes change, one device loses
+// power and every other device withdraws permission for a second one. The
+// withdrawn device keeps sending. The powered-off device misses 30 days, then
+// reopens its saved log and staged jobs before it reads the network again.
+//
+// The oracle records which packets each receiver read and whether that
+// receiver still allowed the sender. It never calls the code under test.
+priv const FLEET: u64 = 25
+priv const FLEET_DAY: u64 = 86400000000000
+priv const FLEET_LAG: u64 = 1000000000
+
+priv struct FleetFault { detail: str }
+
+@derive(Copy)
+priv struct FleetPlan { seed: u64, withdrawn: u64, sleeper: u64, split: u64 }
+
+@derive(Copy)
+priv struct FleetStats {
+    outstanding: u64 = 0
+    in_flight: u64 = 0
+    kept: u64 = 0
+    refused: u64 = 0
+    expired: u64 = 0
+    retried: u64 = 0
+    recovered: u64 = 0
+    blocked: u64 = 0
+}
+
+// Pair vectors use index sender * FLEET + receiver, counting from zero.
+priv struct Fleet {
+    plan: FleetPlan
+    stats: FleetStats = FleetStats {}
+    logs: Vec<circulation.Replica>
+    peers: Vec<str>
+    wires: Vec<str>
+    lookups: Vec<Option<discovery.Lookup>>
+    requests: Vec<u64>
+    sent: Vec<bool>
+    confirmed: Vec<bool>
+    consent: Vec<bool>
+    next_request: u64 = 1
+    asleep: bool = false
+    // Oracle.
+    open: Vec<bool>
+    staged: Vec<bool>
+    applied: Vec<bool>
+}
+
+priv fn fleet_check(ok: bool, detail: str) fails { FleetFault } {
+    if !ok { fail FleetFault { detail: detail.clone() } }
+}
+
+priv fn fleet_pair(s: u64, r: u64) -> u64 { s * FLEET + r }
+priv fn fleet_store(s: u64, r: u64) -> str { "d${r + 1}/from${s + 1}" }
+priv fn fleet_bound(f: Fleet, s: u64) -> str { "${f.peers[s]}\n${mesh_job(s + 1)}" }
+
+priv fn Fleet.new(plan: FleetPlan) -> Fleet {
+    let peers = [payload_digest("peer-$id") for id in 1..=FLEET]
+    let wires = [
+        pair_protocol.encode(.Direct, "direct", peers[s], "trial\n${offer(Review {}, s + 1)}") ?? "" for s in 0..FLEET
+    ]
+    let n = FLEET * FLEET
+    let lookups: Vec<Option<discovery.Lookup>> = []
+    for _ in 0..n { lookups.push(.None) }
+    Fleet {
+        plan, logs: [local_log(Review {}, id) for id in 1..=FLEET], peers: move peers, wires: move wires
+        lookups: move lookups, requests: Vec.filled(n, 0), sent: Vec.filled(n, false), confirmed: Vec.filled(n, false)
+        consent: Vec.filled(n, true), open: Vec.filled(n, true), staged: Vec.filled(n, false), applied: Vec.filled(n, false)
+    }
+}
+
+priv fn Fleet.save(f: Fleet, r: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.bytes.of_str(f.logs[r].snapshot())
+    std.sys.Fs.write_durable("d${r + 1}/log", bytes.view_of(), .Stable)?
+}
+
+priv fn Fleet.set_up(f: Fleet) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for r in 0..FLEET {
+        std.sys.Fs.create_dir("d${r + 1}")?
+        for s in 0..FLEET {
+            if s == r { continue }
+            std.sys.Fs.create_dir(fleet_store(s, r))?
+            set_job_approval(fleet_store(s, r), .Some(fleet_bound(f, s)))?
+        }
+        f.save(r)?
+    }
+    // Make the new directory names durable. The stores flush their own files.
+    for r in 0..FLEET { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str("d${r + 1}"))? }
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str("."))?
+}
+
+// Cut about a quarter of the directed routes, a different set each time.
+priv fn fleet_routes(plan: FleetPlan, phase: u64) needs { std.sim.NetCtrl } {
+    std.sim.Env.heal_all()
+    for s in 0..FLEET {
+        for r in 0..FLEET {
+            if s != r && (s * 7 + r * 3 + s * r + plan.seed + phase) % 4 == 0 {
+                std.sim.Env.partition(mesh_endpoint(s + 1), mesh_endpoint(r + 1))
+            }
+        }
+    }
+}
+
+// Every awake sender opens a lookup for each unconfirmed peer before any is
+// answered. A lookup left over from an earlier round gets its late answer first.
+priv fn Fleet.look_up(mut f: Fleet) needs { std.sim.ClockCtrl } fails { FleetFault } {
+    let now = std.sim.Env.now_ns()
+    let open: u64 = 0
+    for p in 0..FLEET * FLEET {
+        let s = p / FLEET
+        let r = p % FLEET
+        if s == r || f.confirmed[p] || (f.asleep && s == f.plan.sleeper) { continue }
+        if f.lookups[p].is_some() {
+            let late = discovery.resolve(mut f.lookups[p], f.requests[p], f.peers[r], .Direct, "direct", mesh_addr(r + 1), now)
+            fleet_check(late.is_none() && f.lookups[p].is_none(), "expired lookup ${s + 1} to ${r + 1}")?
+            f.stats.expired += 1
+        }
+        if !f.consent[p] { continue }
+        f.lookups[p] = discovery.begin(true, f.peers[r], .Direct, f.next_request, now, now + 5 * FLEET_LAG)
+        f.requests[p] = f.next_request
+        f.next_request += 1
+        fleet_check(f.lookups[p].is_some(), "lookup ${s + 1} to ${r + 1}")?
+        open += 1
+    }
+    f.stats.outstanding = std.num.max(f.stats.outstanding, open)
+}
+
+// Answer in a scattered order, offering an unrelated request ID first.
+priv fn Fleet.send_all(mut f: Fleet, socks: Vec<std.os.Fd>, first: bool) -> u64
+    needs { std.sys.Net, std.sim.ClockCtrl } fails { std.sys.IoError, FleetFault } {
+    let now = std.sim.Env.now_ns()
+    let count: u64 = 0
+    for k in 0..FLEET * FLEET {
+        let p = (k * 7 + f.plan.seed) % (FLEET * FLEET)
+        let s = p / FLEET
+        let r = p % FLEET
+        if f.lookups[p].is_none() { continue }
+        let stale = discovery.resolve(mut f.lookups[p], f.next_request, f.peers[r], .Direct, "direct", mesh_addr(r + 1), now)
+        fleet_check(stale.is_none() && f.lookups[p].is_some(), "unrelated answer ${s + 1} to ${r + 1}")?
+        // The first round leaves some answers outstanding across the outage.
+        if first && (s * 5 + r * 3 + f.plan.seed) % 10 == 0 { continue }
+        let hint = discovery.resolve(mut f.lookups[p], f.requests[p], f.peers[r], .Direct, "direct", mesh_addr(r + 1), now)
+        let .Some(target) = hint else { fail FleetFault { detail: "no route ${s + 1} to ${r + 1}" } }
+        fleet_check(target == mesh_addr(r + 1) && allowed_endpoint(target), "route ${s + 1} to ${r + 1}")?
+        send(socks.view_linear()[s], target, f.wires[s])?
+        if f.sent[p] { f.stats.retried += 1 }
+        f.sent[p] = true
+        count += 1
+    }
+    count
+}
+
+// Read everything that has arrived. A receipt follows staging and says
+// nothing about the log. Applying is a separate local step.
+priv fn Fleet.read_all(mut f: Fleet, socks: Vec<std.os.Fd>, me: u64, apply: bool)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, std.Malformed, FleetFault } {
+    let fresh: Vec<u64> = []
+    loop {
+        let .Some((from, data)) = receive_packet(socks.view_linear()[me], 0)? else { break }
+        let other = from.port().to_u64() - 45001
+        fleet_check(other < FLEET && other != me, "source ${from.port()}")?
+        if data.starts_with("staged ") {
+            let p = fleet_pair(me, other)
+            if !f.consent[p] { continue }
+            fleet_check(data == "staged ${payload_digest(fleet_bound(f, me))}" && f.staged[p], "receipt ${other + 1} to ${me + 1}")?
+            f.confirmed[p] = true
+            continue
+        }
+        let p = fleet_pair(other, me)
+        let receipt = mesh_take(fleet_store(other, me), f.peers[other], data)?
+        fleet_check(receipt.is_some() == f.open[p], "staging ${other + 1} at ${me + 1}")?
+        let .Some(ack) = receipt else { f.stats.refused += 1; continue }
+        f.staged[p] = true
+        fresh.push(other)
+        send(socks.view_linear()[me], from, ack)?
+    }
+    if !apply || fresh.is_empty() { return }
+    for s in fresh { f.apply_one(s, me)? }
+    f.save(me)?
+}
+
+priv fn Fleet.apply_one(mut f: Fleet, s: u64, r: u64) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, FleetFault } {
+    let p = fleet_pair(s, r)
+    let expected: Option<u64> = if !f.open[p] || !f.staged[p] { .None } else if f.applied[p] { .Some(0) } else { .Some(1) }
+    let added = mesh_apply(fleet_store(s, r), f.peers[s], mut f.logs[r])?
+    fleet_check(added == expected, "applying ${s + 1} at ${r + 1}")?
+    if expected.is_some() { f.applied[p] = true }
+}
+
+priv fn Fleet.read_awake(mut f: Fleet, socks: Vec<std.os.Fd>)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, std.Malformed, FleetFault } {
+    for me in 0..FLEET {
+        if !f.asleep || me != f.plan.sleeper { f.read_all(socks, me, true)? }
+    }
+}
+
+// Each owner withdraws its own store and stops its own sends. The powered-off
+// device's owner does so locally before that device reads the network again.
+priv fn Fleet.withdraw(mut f: Fleet) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bad = f.plan.withdrawn
+    for other in 0..FLEET {
+        if other == bad { continue }
+        set_job_approval(fleet_store(bad, other), .None)?
+        f.open[fleet_pair(bad, other)] = false
+        if f.staged[fleet_pair(bad, other)] { f.stats.kept += 1 }
+        f.consent[fleet_pair(other, bad)] = false
+        f.lookups[fleet_pair(other, bad)] = .None
+    }
+}
+
+// Close the socket and discard memory. Everything already reported as saved
+// was flushed, so a power loss on the shared simulated disk must keep all of it.
+priv fn Fleet.sleep(mut f: Fleet, mut socks: Vec<std.os.Fd>)
+    needs { std.sys.Net, std.sys.Fs, std.sim.Disk, std.sim.TapeCtrl } fails { std.sys.IoError, std.Malformed, FleetFault } {
+    let me = f.plan.sleeper
+    std.sim.Env.disk_crash()
+    f.audit()?
+    let parked = std.sys.bind_udp(mesh_addr(100))?
+    let old = std.mem.replace(mut socks[me], move parked)
+    std.sys.Net.close_quiet(move old)
+    f.logs[me] = circulation.Replica.new(me + 1)
+    for r in 0..FLEET { f.lookups[fleet_pair(me, r)] = .None }
+    f.asleep = true
+}
+
+priv fn Fleet.wake(mut f: Fleet, mut socks: Vec<std.os.Fd>)
+    needs { std.sys.Net, std.sys.Fs } fails { std.sys.IoError, std.Malformed, FleetFault } {
+    let me = f.plan.sleeper
+    f.logs[me] = circulation.Replica.restore(std.sys.Fs.read_text("d${me + 1}/log")?) ?? {
+        fail FleetFault { detail: "saved log ${me + 1}" }
+    }
+    for s in 0..FLEET {
+        let p = fleet_pair(s, me)
+        if s == me || !f.staged[p] { continue }
+        if !f.open[p] { f.stats.blocked += 1 } else if !f.applied[p] { f.stats.recovered += 1 }
+        f.apply_one(s, me)?
+    }
+    f.save(me)?
+    let fd = std.sys.bind_udp(mesh_addr(me + 1))?
+    let parked = std.mem.replace(mut socks[me], move fd)
+    std.sys.Net.close_quiet(move parked)
+    std.sys.Net.set_nonblocking(socks.view_linear()[me], true)?
+    f.asleep = false
+}
+
+// Compare each log and store with literal bytes built from the oracle.
+priv fn Fleet.audit(f: Fleet) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, FleetFault } {
+    for r in 0..FLEET {
+        let entries: Vec<str> = []
+        for s in 0..FLEET {
+            let p = fleet_pair(s, r)
+            if s == r || f.applied[p] { entries.push(wire_entry(s + 1, 1, "shared", "edit-${s + 1}")) }
+            if s == r { continue }
+            let pending = "${fleet_store(s, r)}/pending"
+            fleet_check(std.sys.Fs.exists(pending)? == f.staged[p], "staged ${s + 1} at ${r + 1}")?
+            if f.staged[p] { fleet_check(std.sys.Fs.read_text(pending)? == fleet_bound(f, s), "bytes ${s + 1} at ${r + 1}")? }
+        }
+        entries.push(wire_entry(r + 1, 2, "private", "local-${r + 1}"))
+        let expected = wire_log(r + 1, 2, entries)
+        fleet_check(f.logs[r].snapshot() == expected, "log ${r + 1}")?
+        fleet_check(std.sys.Fs.read_text("d${r + 1}/log")? == expected, "saved log ${r + 1}")?
+    }
+}
+
+priv fn fleet_run(plan: FleetPlan) -> FleetStats
+    needs { std.sys.Net, std.sys.Clock, std.sys.Fs, std.sim.Disk, std.sim.NetCtrl, std.sim.ClockCtrl, std.sim.TapeCtrl }
+    fails { std.sys.IoError, std.Malformed, FleetFault } {
+    let f = Fleet.new(plan)
+    f.set_up()?
+    let socks: Vec<std.os.Fd> = Vec.new_linear()
+    defer std.Vec.drain_with(move socks) { move fd => std.sys.Net.close_quiet(move fd) }
+    for id in 1..=FLEET {
+        socks.push_linear(std.sys.bind_udp(mesh_addr(id))?)
+        std.sys.Net.set_nonblocking(socks.view_linear()[id - 1], true)?
+    }
+    let rough = std.sim.NetFaults { base_delay_ns: FLEET_LAG, max_jitter_ns: FLEET_LAG, drop_one_in: 8 }
+
+    fleet_routes(plan, 0)
+    std.sim.Env.set_net_faults(rough)
+    f.look_up()?
+    f.stats.in_flight = f.send_all(socks, true)?
+    for me in 0..FLEET {
+        fleet_check(receive_packet(socks.view_linear()[me], 0)?.is_none(), "early packet at ${me + 1}")?
+    }
+    fleet_routes(plan, 1)
+    std.sim.Env.advance_ns(FLEET_LAG + FLEET_LAG / 10 * plan.split)
+    // The sleeper has staged what it read but loses power before applying it.
+    for me in 0..FLEET { f.read_all(socks, me, me != plan.sleeper)? }
+    f.sleep(mut socks)?
+    f.withdraw()?
+    let before = [f.staged[fleet_pair(plan.withdrawn, r)] for r in 0..FLEET]
+    for _ in 0..2 {
+        std.sim.Env.advance_ns(2 * FLEET_LAG)
+        f.read_awake(socks)?
+    }
+
+    for round in 1..=3 {
+        std.sim.Env.advance_ns(10 * FLEET_DAY)
+        fleet_routes(plan, 2 * round)
+        f.look_up()?
+        let _ = f.send_all(socks, false)?
+        fleet_routes(plan, 2 * round + 1)
+        for _ in 0..2 {
+            std.sim.Env.advance_ns(2 * FLEET_LAG)
+            f.read_awake(socks)?
+        }
+    }
+
+    f.wake(mut socks)?
+    std.sim.Env.heal_all()
+    std.sim.Env.set_net_faults(std.sim.NetFaults { base_delay_ns: FLEET_LAG })
+    f.look_up()?
+    let _ = f.send_all(socks, false)?
+    for _ in 0..2 {
+        std.sim.Env.advance_ns(2 * FLEET_LAG)
+        f.read_awake(socks)?
+    }
+    for s in 0..FLEET {
+        for r in 0..FLEET {
+            if s == r { continue }
+            let p = fleet_pair(s, r)
+            if s == plan.withdrawn { fleet_check(f.staged[p] == before[r], "withdrawn writer gained at ${r + 1}")? }
+            else if r != plan.withdrawn { fleet_check(f.applied[p] && f.confirmed[p], "missing ${s + 1} at ${r + 1}")? }
+        }
+    }
+    f.audit()?
+
+    // Replay every frozen packet, including the withdrawn writer's.
+    let logs = [log.snapshot() for log in f.logs]
+    for s in 0..FLEET {
+        for r in 0..FLEET { if s != r { send(socks.view_linear()[s], mesh_addr(r + 1), f.wires[s])? } }
+    }
+    std.sim.Env.advance_ns(2 * FLEET_LAG)
+    let refused = f.stats.refused
+    f.read_awake(socks)?
+    fleet_check(f.stats.refused == refused + FLEET - 1, "withdrawn replay")?
+    for r in 0..FLEET {
+        if r != plan.withdrawn { fleet_check(f.logs[r].snapshot() == logs[r], "replay changed ${r + 1}")? }
+    }
+    f.audit()?
+    f.stats
+}
+
+// Fresh simulated clock, network and disk for each plan.
+priv fn fleet_trial(plan: FleetPlan) -> Result<FleetStats, str> {
+    provide {
+        std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv, std.sim.SimDisk, std.sys.SimFs
+    } {
+        std.sim.Env.seed(plan.seed)
+        try { .Ok(fleet_run(plan)?) } catch {
+            FleetFault { detail } => .Err(detail),
+            std.sys.IoError { path, kind } => .Err("$path ${kind.message()}"),
+            std.Malformed { .. } => .Err("malformed text"),
+        }
+    }
+}
+
+@timeout(ms: 60000)
+test "25 concurrent mesh devices converge around a withdrawn device and a 30 day outage" {
+    match fleet_trial(FleetPlan { seed: 43, withdrawn: 24, sleeper: 6, split: 5 }) {
+        .Err(detail) => std.test.fail_msg(detail),
+        .Ok(stats) => {
+            assert stats.outstanding == 600
+            assert stats.in_flight > 500
+            // Some withdrawn-writer packets landed first, and later ones were refused.
+            assert stats.kept > 0 && stats.kept < 24
+            assert stats.refused > 0
+            assert stats.expired > 0 && stats.retried > 0
+            // The outage left jobs staged but unapplied, one from the withdrawn writer.
+            assert stats.recovered > 0 && stats.blocked == 1
+        },
+    }
+}
+
+// Vary the withdrawn device, the powered-off device, how much arrives before
+// both events, and the seed behind order, routes, jitter and drops.
+@derive(Copy)
+priv struct FleetTarget {}
+
+impl coag.campaign.Target for FleetTarget {
+    fn name() -> str { "circulation-fleet-v1" }
+    fn run(mut t: std.Tape, mut _ctx: coag.campaign.Ctx) -> coag.campaign.Coverage {
+        let withdrawn = t.pick(FLEET)
+        let sleeper = (withdrawn + 1 + t.pick(FLEET - 1)) % FLEET
+        let split = t.pick(11)
+        let seed = t.pick(1009)
+        if fleet_trial(FleetPlan { seed, withdrawn, sleeper, split }) is .Err(detail) {
+            return coag.campaign.Coverage.fail(verify.FailureId.in_suite("circulation", "fleet", .Custom("exchange")),
+                "withdrawn=${withdrawn + 1} sleeper=${sleeper + 1} split=$split seed=$seed $detail")
+        }
+        coag.campaign.Coverage.hit([
+            coag.corpus.EdgeBucket { slot: (1 + withdrawn).to_u32(), bucket: 1 },
+            coag.corpus.EdgeBucket { slot: (26 + sleeper).to_u32(), bucket: 1 },
+            coag.corpus.EdgeBucket { slot: (51 + split).to_u32(), bucket: 1 }
+        ])
+    }
+}
+
+priv fn fleet_options() -> coag.campaign.Options {
+    coag.campaign.Options {
+        name: "circulation-fleet-v1", seed: 42, workers: 4, max_execs: 16,
+        corpus: coag.corpus.Options { dir: "corpus" }, ledger: "ledger.jsonl"
+    }
+}
+
+@timeout(ms: 60000)
+test "Coag fleet replay" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemStdio, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let token = std.sys.Env.var("CIRCULATION_FLEET_REPLAY") ?? "bt1_20_circulation-fleet-v1_42_z4"
+        assert std.tape.decode_token(token)?.suite == fleet_options().name
+        let replay = coag.campaign.replay<FleetTarget>(fleet_options(), token)
+        if !replay.failures.is_empty() { std.sys.Stdio.eprintln(replay.failures[0].detail) }
+        assert replay.stats.drifts == 0
+        assert replay.proof is .Sampled { accepted: 1, rejected: 0, .. }
+    }
+}
+
+@timeout(ms: 120000)
+test "Coag fleet campaign" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemStdio, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let result = coag.campaign.run<FleetTarget>(fleet_options())?
+        if !result.failures.is_empty() {
+            let w = result.failures[0]
+            std.sys.Stdio.eprintln("${w.detail} replay ${w.token}")
+        }
+        assert result.stats.accepted == 16 && result.stats.drifts == 0
+        assert result.proof is .Sampled { .. }
+    }
+}

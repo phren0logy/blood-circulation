@@ -1,0 +1,136 @@
+namespace link_lab
+
+// Invariant: resume lists exactly the holes or refuses conflicting evidence.
+// Release asks for a decision only after all parts and the whole match. Only
+// current exact consent can create or confirm the export. Neither a refusal
+// nor a retry replaces existing bytes. Assumptions: one serialized owner,
+// a trusted retained review, distinct digests and fault-free MemFs operations.
+//
+// Exhaust configurations, not schedules. Each check runs the actual checkpoint,
+// resume, release and replay paths on a new disk. File states describe each of
+// two parts and the destination. The decision can be absent, exact or misdirected.
+@derive(Copy, Eq, Hash, Show)
+priv enum ChunkCaseValue { Absent, Exact, Other }
+
+@derive(Copy, Eq, Hash, Show)
+priv struct ChunkCase {
+    first: ChunkCaseValue = .Absent
+    last: ChunkCaseValue = .Absent
+    target: ChunkCaseValue = .Absent
+    consent: ChunkCaseValue = .Absent
+    different_run: bool = false
+    wrong_whole: bool = false
+}
+
+priv fn next_chunk_value(v: ChunkCaseValue) -> ChunkCaseValue {
+    match v { .Absent => .Exact, .Exact => .Other, .Other => .Absent }
+}
+
+priv fn seed_chunk_file(path: str, kind: ChunkCaseValue, exact: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    match kind {
+        .Absent => (),
+        .Exact => std.sys.write_text(path, exact)?,
+        .Other => std.sys.write_text(path, "!")?,
+    }
+}
+
+priv fn chunk_file_matches(path: str, kind: ChunkCaseValue, exact: str) -> bool
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    match kind {
+        .Absent => !std.sys.Fs.exists(path)?,
+        .Exact => std.sys.Fs.read_text(path)? == exact,
+        .Other => std.sys.Fs.read_text(path)? == "!",
+    }
+}
+
+priv fn check_chunks(s: ChunkCase, assume_consent: bool) -> bool
+    needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let first = std.text.repeat("a", 65536)
+    let body = "${first}z"
+    let review = exact_decision(payload_digest(if s.wrong_whole { "${first}y" } else { body }))
+    let plan = ChunkManifest {
+        review: review.clone(), length: 65537, hashes: [payload_digest(first), payload_digest("z")]
+    }
+    if !start_chunks("parts", plan)? { return false }
+    let original = std.sys.Fs.read("parts/manifest")?
+    seed_chunk_file("parts/0", s.first, first)?
+    seed_chunk_file("parts/1", s.last, "z")?
+    seed_chunk_file("out", s.target, body)?
+    if s.different_run { plan.review.run = "offline-02" }
+
+    let expected: Option<Vec<u64>> = if s.different_run || s.first == .Other || s.last == .Other {
+        .None
+    } else if s.first == .Absent {
+        if s.last == .Absent { .Some([0, 1]) } else { .Some([0]) }
+    } else if s.last == .Absent { .Some([1]) } else { .Some([]) }
+    if missing_chunks("parts", plan)? != expected { return false }
+
+    let ready = !s.different_run && !s.wrong_whole && s.first == .Exact && s.last == .Exact
+    let allowed = ready && s.consent == .Exact && s.target != .Other
+    let asked = false
+    let ok = release_chunks("parts", plan, "out", { =>
+        asked = true
+        let answer = plan.review.clone()
+        if s.consent == .Absent && !assume_consent { return .None }
+        if s.consent == .Other { answer.receiver = "other" }
+        .Some(move answer)
+    })?
+    if asked != ready || ok != allowed { return false }
+    if release_chunks("parts", plan, "out", { => .None })? { return false }
+    let target = if allowed { ChunkCaseValue.Exact } else { s.target }
+    if !chunk_file_matches("out", target, body)? || !chunk_file_matches("parts/0", s.first, first)? ||
+        !chunk_file_matches("parts/1", s.last, "z")? { return false }
+
+    // A bad candidate never writes. A valid last piece can fill its hole
+    // or confirm itself, even if a different slot still needs attention.
+    if save_chunk("parts", plan, 1, std.bytes.of_str("y"))? { return false }
+    if !chunk_file_matches("parts/1", s.last, "z")? { return false }
+    let saved = save_chunk("parts", plan, 1, std.bytes.of_str("z"))?
+    if saved != (!s.different_run && s.last != .Other) { return false }
+    let last = if saved { ChunkCaseValue.Exact } else { s.last }
+    chunk_file_matches("parts/1", last, "z")? && chunk_file_matches("parts/0", s.first, first)? &&
+        std.sys.Fs.read("parts/manifest")? == original && chunk_file_matches("out", target, body)?
+}
+
+@derive(Copy)
+priv struct ChunkCases { assume_consent: bool = false }
+
+impl verify.Model<ChunkCase, u64> for ChunkCases {
+    fn init(_m: ChunkCases, mut out: Vec<ChunkCase>) { out.push(ChunkCase {}) }
+    fn actions(_m: ChunkCases, _s: ChunkCase, mut out: Vec<u64>) {
+        for axis in 0..6 { out.push(axis) }
+    }
+    fn step(_m: ChunkCases, s: ChunkCase, axis: u64) -> Option<ChunkCase> {
+        let next = s
+        match axis {
+            0 => next.first = next_chunk_value(s.first),
+            1 => next.last = next_chunk_value(s.last),
+            2 => next.target = next_chunk_value(s.target),
+            3 => next.consent = next_chunk_value(s.consent),
+            4 => next.different_run = !s.different_run,
+            _ => next.wrong_whole = !s.wrong_whole,
+        }
+        .Some(next)
+    }
+    fn check(m: ChunkCases, s: ChunkCase, mut broken: Vec<verify.FailureId>) {
+        provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+            if !(check_chunks(s, m.assume_consent) ?? false) {
+                broken.push(verify.FailureId.invariant("chunks", .Custom("reviewed checkpoint and fresh acceptance")))
+            }
+        }
+    }
+}
+
+test "exhaust two-piece checkpoint, consent and destination cases" {
+    let proof = verify.spec<ChunkCases, ChunkCase, u64>(ChunkCases {}).try_explore(verify.ExploreOptions {})
+    proof.verdict.assert_proved()
+    assert proof.space.is_exhausted()
+    assert proof.space.states_len() == 324
+    assert proof.space.generated_edges() == 1944
+
+    let mutant = ChunkCases { assume_consent: true }
+    let drift = verify.spec<ChunkCases, ChunkCase, u64>(mutant).try_explore(verify.ExploreOptions {})
+    verify.breaks("checkpoint implies consent", drift.verdict, verify.BreakOptions {
+        op: .Some("chunks"), kind: .Some(.Custom("reviewed checkpoint and fresh acceptance"))
+    }).assert_caught()
+}

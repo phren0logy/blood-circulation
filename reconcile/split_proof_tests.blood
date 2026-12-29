@@ -46,6 +46,9 @@ test "full subdivision visits each entry once in order within the query budget" 
     assert result.space.is_exhausted()
     assert result.space.states_len() == 65
     assert result.space.generated_edges() == 64
+    for count in [std.u64.MAX, std.u64.MAX - 1, 2, 1] {
+        assert top_index(count) + 1 == count
+    }
     for width in [std.u64.MAX - 1, std.u64.MAX] {
         assert width - right_width(width) == width / 2
     }

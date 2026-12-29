@@ -93,7 +93,7 @@ and named errors so both routes reject the same requests for the same reasons.
 Circulation ships no project skill or MCP server. Leave the vendored
 compiler skill intact. A future skill must state its scope and approval
 steps, link this guide and show a verified refusal and recovery on the
-pinned build. It grants no access and must use the same command or tool.
+current release. It grants no access and must use the same command or tool.
 
 For a real MCP client, evaluate Blood's early `mcp` and `mcp.stdio`
 packages first. Enforce user-configured roots on the server. Separate

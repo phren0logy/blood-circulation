@@ -1,0 +1,38 @@
+namespace link_lab
+
+test "parts commands pin the reviewed plan across invocations and require explicit acceptance" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let digest = "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85"
+        let pin = "f369f3e49d4afb76c995bca30747a529006d6562434ff63422c6399ad369c913"
+        std.sys.Stdio.Capture.feed_text("abc")
+        assert parts_command(["parts","plan","parts-01","source","target",digest.clone()])? == 0
+        let plan = std.sys.Stdio.Capture.stdout_text()?
+        assert payload_digest(plan) == pin
+        std.sys.Stdio.Capture.feed_text(plan)
+        assert parts_command(["parts","start",digest.clone(),"store"])? == REFUSED
+        assert !std.sys.Fs.exists("store")?
+        std.sys.Stdio.Capture.feed_text(plan)
+        assert parts_command(["parts","start",pin.clone(),"store"])? == 0
+        assert parts_command(["parts","missing",pin.clone(),"store"])? == 0
+        assert parts_command(["parts","accept",pin.clone(),"store","out"])? == REFUSED
+        assert !std.sys.Fs.exists("out")?
+        std.sys.Stdio.Capture.feed_text("abc")
+        assert parts_command(["parts","send","parts-01","source","other",digest.clone(),pin.clone(),"0"])? == REFUSED
+        std.sys.Stdio.Capture.feed_text("bad")
+        assert parts_command(["parts","send","parts-01","source","target",digest.clone(),pin.clone(),"0"])? == REFUSED
+        std.sys.Stdio.Capture.feed_text("abc")
+        assert parts_command(["parts","send","parts-01","source","target",digest.clone(),pin.clone(),"0"])? == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "${plan}[0]abc"
+        std.sys.Stdio.Capture.feed_text("abc")
+        assert parts_command(["parts","put",pin.clone(),"store","0"])? == 0
+        assert parts_command(["parts","missing",pin.clone(),"store"])? == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "${plan}[0]abc[]"
+        assert parts_command(["parts","accept",digest.clone(),"store","out"])? == REFUSED
+        assert !std.sys.Fs.exists("out")?
+        assert parts_command(["parts","accept",pin.clone(),"store","out"])? == 0
+        assert std.sys.Fs.read_text("out")? == "abc"
+        std.sys.write_text("out","local")?
+        assert parts_command(["parts","accept",pin.clone(),"store","out"])? == REFUSED
+        assert std.sys.Fs.read_text("out")? == "local"
+    }
+}

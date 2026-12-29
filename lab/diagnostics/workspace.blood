@@ -1,4 +1,3 @@
 Workspace {
     members: ["adapter", "blood-cassette/core", "thrombin/thrombin"]
-    toolchain: "0.0.26"
 }

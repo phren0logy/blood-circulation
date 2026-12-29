@@ -1,26 +1,28 @@
 At the start of every task in this repository, load the Blood skill before
-planning, reviewing or editing. This applies to subagents too. Read the
-`toolchain` version from `workspace.blood`, check it against
-[`.version`](.agents/skills/blood/.version) and open the
-[repository Blood skill](.agents/skills/blood/SKILL.md). Remote reviewers
-without the compiler can use this copy for source review. Flag any mismatch.
+planning, reviewing or editing. This applies to subagents too. Open the
+[repository skill](.agents/skills/blood/SKILL.md). Check the official
+[releases](https://github.com/anomalyco/blood/releases), including prereleases,
+and run `blood update --check` and `blood --version`. Use the newest
+published release immediately as the machine default. Follow the
+[upgrade checklist](docs/upgrading.md) before work and at release.
+Leave root and lab workspaces unpinned. Do not override the default
+in scripts or CI. Document any exceptional hold, reason and removal condition.
 
-When the pinned compiler is installed, also open
-`~/.blood/toolchains/v<version>/share/skill/SKILL.md`. For a standalone
-installation, verify `blood --version` matches the workspace pin and open
-`share/skill/SKILL.md` under that installation's root. A skill listing alone
-does not load its instructions. Also consult `~/.codex/skills/blood/SKILL.md`
-for upstream changes when available. Prefer the pinned compiler's skill and
-`blood guide` if they differ.
+Compare the effective version with [.version](.agents/skills/blood/.version).
+Open the release's `share/skill/SKILL.md` under `~/.blood/default` or the
+standalone installation. Consult `~/.codex/skills/blood/SKILL.md` when
+available. Prefer the current release's skill and `blood guide`. Flag
+mismatches. Reviewers without Blood may use the repository skill for
+source review only.
 
-Before implementing a feature or helper, check the pinned standard library
+Before implementing a feature or helper, check the current standard library
 with `blood guide std`, `blood map --sig` and `blood show --docs`. Check
 `blood guide packages` for existing Blood packages too. Prefer provided
 tools wherever possible. Follow [the upgrade checklist](docs/upgrading.md)
-after each compiler release we adopt and look for local implementations
+with each official release and look for local implementations
 the new release can replace. Refresh the entire repository skill and its
-upstream license with every pin change. The installed Codex and Claude skills may
-follow the machine default. Verify the workspace pin independently.
+upstream license with every compiler change. The installed Codex and Claude skills may
+follow the machine default. Verify the effective version independently.
 
 When adopting or upgrading a third-party package, follow the
 [dependency checklist](docs/diagnostics.md#before-relying-on-a-package).
@@ -36,7 +38,7 @@ Run `blood run workflow.main -- verify` before finishing. It includes lint, unca
 
 ## Testing and verification
 
-- Keep the compiler pinned and commit `package.lock` with dependency changes.
+- Commit `package.lock` with dependency changes.
   Follow [package setup](README.md#package-setup) with an empty
   `BLOOD_PKG_CACHE` for a cold check. A fresh clone can reuse receipts.
 - Test observable behavior against independently derived expectations.
@@ -66,7 +68,7 @@ Run `blood run workflow.main -- verify` before finishing. It includes lint, unca
 
 - For every new or changed replication, delivery, reconciliation or
   persistence guarantee, add or extend an executable proof using Blood’s
-  pinned `verify` test package. State the invariant and its assumptions
+  locked `verify` test package. State the invariant and its assumptions
   before choosing the model bounds.
 - Exercise the actual implementation in the proof or check it against an
   independent model with `Spec.conform`. For host I/O, prove the modeled
@@ -103,7 +105,7 @@ byte equality and report any unavailable or differing copies.
 ## Pre-release design review
 
 First establish behavior with real callers, failure cases and integration
-checks. Then simplify using pinned Blood guidance, existing types and
+checks. Then simplify using current Blood guidance, existing types and
 packages, and clear ownership. Reverify behavior before optimizing. Measure
 speed and resource use on matched workloads with the same coverage. Keep
 the simpler version when gains do not justify added complexity.

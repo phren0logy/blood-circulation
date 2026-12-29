@@ -1,0 +1,9 @@
+namespace discovery
+
+// Only for a matching request. A hint never grants access.
+priv fn allow_hint(in_window: bool, same_context: bool, valid_route: bool) -> bool
+    ensures { ok => !ok || (in_window && same_context && valid_route) }
+    ensures { ok => ok || !in_window || !same_context || !valid_route }
+{
+    in_window && same_context && valid_route
+}

@@ -21,7 +21,7 @@ positions, so it could not reuse its own tree to answer a sender's range.
 
 ## Reproduce
 
-Use Blood 0.0.26, from the repository root. The [lab](../lab/cicatrix/adapter/spans.blood)
+Use the current Blood release from the repository root. The [lab](../lab/cicatrix/adapter/spans.blood)
 is a separate workspace. The checkout and the copied library files are
 ignored by Git and can be deleted afterwards.
 

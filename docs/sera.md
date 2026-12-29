@@ -51,7 +51,7 @@ No reconciliation or persistence guarantee changes here.
 
 From the repository root, use a disposable workspace. The
 [MIT upstream revision](https://github.com/m-srk/sera/tree/17468086afddec3f8773b970d2172773130ef0de)
-declares Blood 0.0.25. The lab selects 0.0.26 and uses only the three
+declares Blood 0.0.25. The lab uses the current default with only the three
 capability-free Sera packages. Its [lockfile](../lab/sera/package.lock)
 pins Blood’s first-party cbor and msgpack packages. The detached checkout
 pins Sera separately.

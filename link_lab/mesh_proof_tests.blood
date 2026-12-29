@@ -1,0 +1,337 @@
+namespace link_lab
+
+// Receiver 1 has overlapping deliveries from writers 2 and 3. Each writer has
+// one frozen first edit and one store on the receiver.
+//
+// Safety: withdrawing a writer freezes what it has staged. Its edit then
+// enters the log only if it was already applied. The other writer keeps its
+// permission, staged job and applied edit. A restart keeps saved edits, and a
+// staged job can still be applied without another delivery while permission
+// stands. A receipt means staged under current permission, never applied.
+//
+// Assumptions: the transport authenticates the writer. A frozen packet stays
+// deliverable forever, which covers delay, loss, replay and reordering. Each
+// step is atomic, both stores and the saved log survive a crash, and the
+// receiver may withdraw a writer while its network process is down. Nothing
+// here tells another device about a withdrawal. Renewed permission, torn
+// writes, disk faults, later edits and BLAKE3 collisions are outside the model.
+//
+// stage_job, set_job_approval, pair_protocol and Replica are the shipped code.
+// mesh_apply stands in for the receiving application.
+priv fn mesh_job(id: u64) -> str { "trial\n${wire_offer(id)}" }
+
+priv fn mesh_take(store: str, peer: str, wire: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let job = pair_protocol.review(.Direct, peer, wire) ?? { return .None }
+    stage_job(store, peer, job)?
+}
+
+// Repeating the exact stage rechecks permission under the store lock, so a
+// staged job left by a crash cannot be applied after withdrawal.
+priv fn mesh_apply(store: str, peer: str, mut log: circulation.Replica) -> Option<u64>
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    if !std.sys.Fs.exists("$store/pending")? { return .None }
+    let saved = std.sys.Fs.read_text("$store/pending")?
+    let job = saved.strip_prefix("$peer\n") ?? { return .None }
+    if stage_job(store, peer, job)?.is_none() { return .None }
+    let data = job.strip_prefix("trial\n") ?? { return .None }
+    let payload = circulation.Replica.restore(data) ?? { return .None }
+    let added = log.receive(payload) ?? { return .None }
+    .Some(added)
+}
+
+// Open, or withdrawn while nothing was staged, a job was staged but not in
+// the log, or the edit was already in the log.
+@derive(Copy, Eq, Hash, Show)
+priv enum MeshGrant { Open, Empty, Held, Applied }
+
+@derive(Copy, Eq, Hash, Show)
+priv struct MeshPeer {
+    grant: MeshGrant = .Open
+    staged: bool = false
+    live: bool = false
+    saved: bool = false
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv struct MeshState {
+    two: MeshPeer = MeshPeer {}
+    three: MeshPeer = MeshPeer {}
+    online: bool = true
+    // A wrong receipt, wrong add count or bytes that match no allowed state.
+    fault: bool = false
+}
+
+priv fn MeshState.of(s: MeshState, id: u64) -> MeshPeer { if id == 2 { s.two } else { s.three } }
+
+priv fn MeshState.with(s: MeshState, id: u64, p: MeshPeer) -> MeshState {
+    if id == 2 { MeshState { two: p, ..s } } else { MeshState { three: p, ..s } }
+}
+
+@derive(Copy, Eq, Show)
+priv enum MeshStep {
+    Deliver { id: u64 }
+    Apply { id: u64 }
+    Withdraw { id: u64 }
+    Forge,
+    Save,
+    Crash,
+    Restart,
+}
+
+priv fn mesh_step_name(a: MeshStep) -> str {
+    match a {
+        .Deliver { .. } => "deliver",
+        .Apply { .. } => "apply",
+        .Withdraw { .. } => "withdraw",
+        .Forge => "forge",
+        .Save => "save",
+        .Crash => "crash",
+        .Restart => "restart",
+    }
+}
+
+@derive(Copy)
+priv struct MeshPolicy {}
+
+impl verify.Named<MeshStep> for MeshPolicy {
+    fn action_name(_m: MeshPolicy, a: MeshStep) -> str { mesh_step_name(a) }
+}
+
+impl verify.Model<MeshState, MeshStep> for MeshPolicy {
+    fn init(_m: MeshPolicy, mut out: Vec<MeshState>) { out.push(MeshState {}) }
+
+    fn actions(_m: MeshPolicy, s: MeshState, mut out: Vec<MeshStep>) {
+        for id in 2u64..=3 {
+            if s.online {
+                out.push(.Deliver { id })
+                out.push(.Apply { id })
+            }
+            if s.of(id).grant == .Open { out.push(.Withdraw { id }) }
+        }
+        if s.online {
+            out.push(.Forge)
+            out.push(.Save)
+            out.push(.Crash)
+        } else {
+            out.push(.Restart)
+        }
+    }
+
+    fn step(_m: MeshPolicy, s: MeshState, a: MeshStep) -> Option<MeshState> {
+        match a {
+            .Deliver { id } => {
+                let p = s.of(id)
+                if p.grant == .Open { p.staged = true }
+                .Some(s.with(id, p))
+            },
+            .Apply { id } => {
+                let p = s.of(id)
+                if p.grant == .Open && p.staged { p.live = true }
+                .Some(s.with(id, p))
+            },
+            .Withdraw { id } => {
+                let p = s.of(id)
+                p.grant = if p.live || p.saved { .Applied } else if p.staged { .Held } else { .Empty }
+                .Some(s.with(id, p))
+            },
+            .Forge => .Some(s),
+            .Save => {
+                let next = s
+                next.two.saved = s.two.live
+                next.three.saved = s.three.live
+                .Some(next)
+            },
+            .Crash => {
+                let next = s
+                next.online = false
+                next.two.live = false
+                next.three.live = false
+                .Some(next)
+            },
+            .Restart => {
+                let next = s
+                next.online = true
+                next.two.live = s.two.saved
+                next.three.live = s.three.saved
+                .Some(next)
+            },
+        }
+    }
+
+    fn check(_m: MeshPolicy, s: MeshState, mut broken: Vec<verify.FailureId>) {
+        for id in 2u64..=3 {
+            let p = s.of(id)
+            let applied = p.live || p.saved
+            let frozen = match p.grant {
+                .Open => true,
+                .Empty => !p.staged && !applied,
+                .Held => p.staged && !applied,
+                .Applied => p.staged,
+            }
+            if !frozen { broken.push(verify.FailureId.invariant("mesh", .Custom("withdrawn writer gained"))) }
+            if applied && !p.staged { broken.push(verify.FailureId.invariant("mesh", .Custom("applied before staging"))) }
+            if s.online && p.saved && !p.live { broken.push(verify.FailureId.invariant("mesh", .Custom("saved edit lost"))) }
+        }
+        if s.fault { broken.push(verify.FailureId.invariant("mesh", .Custom("fault"))) }
+    }
+}
+
+@derive(Copy, Eq)
+priv enum MeshDefect { None, IgnoresWithdrawal, AppliesUnchecked, WithdrawsBoth, SkipsSave, LosesStaged, TrustsPeer }
+
+// The disk is held as text between steps and loaded into a fresh MemFs for each.
+priv struct MeshHub {
+    defect: MeshDefect = .None
+    approved: Vec<str> = []
+    pending: Vec<str> = []
+    grants: Vec<MeshGrant> = []
+    disk: str = ""
+    log: circulation.Replica
+    online: bool = true
+    fault: bool = false
+}
+
+priv fn mesh_peer(id: u64) -> str { std.text.repeat(if id == 2 { "a" } else { "b" }, 64) }
+priv fn mesh_bound(id: u64) -> str { "${mesh_peer(id)}\n${mesh_job(id)}" }
+
+priv fn mesh_wire(id: u64) -> str {
+    pair_protocol.encode(.Direct, "direct", mesh_peer(id), mesh_job(id)) ?? ""
+}
+
+priv fn MeshHub.start(defect: MeshDefect) -> MeshHub {
+    let log = local_log(Review {}, 1)
+    MeshHub {
+        defect, approved: [mesh_bound(2), mesh_bound(3)], pending: ["", ""], grants: [.Open, .Open]
+        disk: log.snapshot(), log: move log
+    }
+}
+
+priv fn MeshHub.slots(hub: MeshHub, id: u64) -> (bool, bool) {
+    let live = read_slots(hub.log.snapshot()) ?? LinkSlots {}
+    let saved = read_slots(hub.disk) ?? LinkSlots {}
+    if id == 2 { (hub.online && live.two == .Genuine, saved.two == .Genuine) }
+    else { (hub.online && live.three == .Genuine, saved.three == .Genuine) }
+}
+
+priv fn MeshHub.act(mut hub: MeshHub, a: MeshStep) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    for i in 0..2 {
+        std.sys.Fs.create_dir("s${i + 2}")?
+        std.sys.write_text("s${i + 2}/approved", hub.approved[i])?
+        if !hub.pending[i].is_empty() { std.sys.write_text("s${i + 2}/pending", hub.pending[i])? }
+    }
+    match a {
+        .Deliver { id } => {
+            let open = hub.grants[id - 2] == .Open
+            if hub.defect == .IgnoresWithdrawal { set_job_approval("s$id", .Some(mesh_bound(id)))? }
+            let receipt = mesh_take("s$id", mesh_peer(id), mesh_wire(id))?
+            let expected: Option<str> = if open { .Some("staged ${payload_digest(mesh_bound(id))}") } else { .None }
+            if receipt != expected { hub.fault = true }
+        },
+        .Apply { id } => {
+            let (live, _) = hub.slots(id)
+            let ready = hub.grants[id - 2] == .Open && !hub.pending[id - 2].is_empty()
+            if hub.defect == .AppliesUnchecked && !hub.pending[id - 2].is_empty() {
+                set_job_approval("s$id", .Some(mesh_bound(id)))?
+            }
+            let added = mesh_apply("s$id", mesh_peer(id), mut hub.log)?
+            let expected: Option<u64> = if !ready { .None } else if live { .Some(0) } else { .Some(1) }
+            if added != expected { hub.fault = true }
+        },
+        .Withdraw { id } => {
+            for other in 2u64..=3 {
+                if other != id && hub.defect != .WithdrawsBoth { continue }
+                let (live, saved) = hub.slots(other)
+                hub.grants[other - 2] = if live || saved { .Applied }
+                    else if !hub.pending[other - 2].is_empty() { .Held } else { .Empty }
+                set_job_approval("s$other", .None)?
+            }
+        },
+        .Forge => {
+            // The other writer's packet, its job relabelled, and a changed edit.
+            for id in 2u64..=3 {
+                let other = 5 - id
+                let claimed = if hub.defect == .TrustsPeer { other } else { id }
+                let relabelled = pair_protocol.encode(.Direct, "direct", mesh_peer(id), mesh_job(other)) ?? ""
+                let changed = pair_protocol.encode(.Direct, "direct", mesh_peer(id), mesh_job(id).replace("edit", "odd")) ?? ""
+                for (store, peer, wire) in [
+                    (claimed, claimed, mesh_wire(other)), (id, id, relabelled), (id, id, changed),
+                ] {
+                    if mesh_take("s$store", mesh_peer(peer), wire)?.is_some() { hub.fault = true }
+                }
+            }
+        },
+        .Save => if hub.defect != .SkipsSave { hub.disk = hub.log.snapshot() },
+        .Crash => {
+            hub.online = false
+            hub.log = circulation.Replica.new(1)
+            if hub.defect == .LosesStaged { for i in 0..2 { std.sys.Fs.remove("s${i + 2}/pending") ?? () } }
+        },
+        .Restart => {
+            hub.online = true
+            hub.log = circulation.Replica.restore(hub.disk) ?? { hub.fault = true; return }
+        },
+    }
+    for i in 0..2 {
+        hub.approved[i] = std.sys.Fs.read_text("s${i + 2}/approved")?
+        hub.pending[i] = if std.sys.Fs.exists("s${i + 2}/pending")? { std.sys.Fs.read_text("s${i + 2}/pending")? } else { "" }
+    }
+}
+
+impl verify.Sut<MeshState, MeshStep> for MeshHub {
+    fn reset(mut hub: MeshHub) { hub = MeshHub.start(hub.defect) }
+
+    fn apply(mut hub: MeshHub, a: MeshStep) fails { verify.Refused } {
+        provide { std.sys.MemFs } { hub.act(a) ?? { fail verify.Refused {} } }
+    }
+
+    fn observe(hub: MeshHub) -> MeshState {
+        let s = MeshState { online: hub.online, fault: hub.fault }
+        if (hub.online && read_slots(hub.log.snapshot()).is_none()) || read_slots(hub.disk).is_none() { s.fault = true }
+        for id in 2u64..=3 {
+            let i = id - 2
+            let approval = if hub.grants[i] == .Open { mesh_bound(id) } else { "" }
+            if hub.approved[i] != approval { s.fault = true }
+            if !hub.pending[i].is_empty() && hub.pending[i] != mesh_bound(id) { s.fault = true }
+            let (live, saved) = hub.slots(id)
+            s = s.with(id, MeshPeer { grant: hub.grants[i], staged: !hub.pending[i].is_empty(), live, saved })
+        }
+        s
+    }
+}
+
+priv fn mesh_conformance(defect: MeshDefect) -> verify.Proof<MeshStep> {
+    let spec = verify.spec<MeshPolicy, MeshState, MeshStep>(MeshPolicy {})
+    let result = spec.try_explore(verify.ExploreOptions { max_states: .Some(512) })
+    let hub = MeshHub.start(defect)
+    spec.try_conform(result.space, mut hub, verify.ConformOptions {})
+}
+
+test "withdrawing one mesh writer freezes it and leaves an overlapping delivery and restart intact" {
+    let spec = verify.spec<MeshPolicy, MeshState, MeshStep>(MeshPolicy {})
+    let result = spec.try_explore(verify.ExploreOptions { max_states: .Some(512) })
+    result.verdict.assert_proved()
+    assert result.space.is_exhausted()
+    // Online, each writer has 4 open and 5 withdrawn states. Offline it has
+    // 3 and 4, because nothing is live. The writers vary independently.
+    assert result.space.states_len() == 9 * 9 + 7 * 7
+    // Online has 7 fixed steps and offline has 1. Each open writer adds a
+    // withdrawal: 2 * 4 * 9 online and 2 * 3 * 7 offline.
+    assert result.space.generated_edges() == (81 * 7 + 72) + (49 + 42)
+    let hub = MeshHub.start(.None)
+    spec.try_conform(result.space, mut hub, verify.ConformOptions {}).assert_proved()
+}
+
+priv fn mesh_drift(a: str) -> verify.BreakOptions {
+    verify.BreakOptions { op: .Some(a.clone()), kind: .Some(.ConformDrift) }
+}
+
+test "removing a mesh permission check, save or staged job is caught" {
+    verify.assert_all_break([
+        verify.breaks("withdrawal ignored", mesh_conformance(.IgnoresWithdrawal), mesh_drift("deliver")),
+        verify.breaks("applied unchecked", mesh_conformance(.AppliesUnchecked), mesh_drift("apply")),
+        verify.breaks("both withdrawn", mesh_conformance(.WithdrawsBoth), mesh_drift("withdraw")),
+        verify.breaks("save skipped", mesh_conformance(.SkipsSave), mesh_drift("save")),
+        verify.breaks("staged job lost", mesh_conformance(.LosesStaged), mesh_drift("crash")),
+        verify.breaks("peer trusted", mesh_conformance(.TrustsPeer), mesh_drift("forge")),
+    ])
+}

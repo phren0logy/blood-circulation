@@ -1,111 +1,85 @@
-# Upgrading Blood in blood-circulation
+# Following Blood releases
 
-Start with `blood guide upgrading`. Blood is pre-alpha. Keep the previous
-compiler installed, preserve outstanding edits, and use disposable data.
-The worked example below moves from 0.0.25 to [0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26).
-Substitute the actual old and new versions for later upgrades.
+Before work and again before publishing, check the official
+[release list](https://github.com/anomalyco/blood/releases), including
+prereleases. Use the newest published release immediately. Exclude drafts
+and branch snapshots. Keep the root and all lab workspaces free of
+`toolchain:` entries and leave `BLOOD_TOOLCHAIN` unset in shells and CI.
+Only an exceptional hold may override this policy. Record its reason,
+affected workspaces and precise removal condition in the handoff.
 
-## Discover and stage
-
-`blood update --check` checks the stable rollout. Exit 0 can also mean no
-rollout for this machine, 1 means an update is available and 2 means an
-error. `blood update` installs stable and changes the default. It leaves the
-workspace pin alone. For reproducible upgrades select the version explicitly.
+## Check the effective compiler
 
 ```sh
+blood guide upgrading
+blood update --check
 blood toolchain list
-blood toolchain install 0.0.26
-BLOOD_TOOLCHAIN=0.0.26 blood --version
+blood --version --json
 ```
 
-Review the new toolchain's `share/migrations/UPGRADE.md`, `api-diff.txt`
-and `to-*.blood` under `~/.blood/toolchains/v0.0.26/`. Check silent
-behavior changes, messages about storage formats and package capabilities.
-Read `share/skill/SKILL.md` and its references. Recheck built-ins with
-`blood guide std`, `blood guide packages`, `blood pkg search`,
-`blood map --sig` and `blood show --docs`. Look for custom code we can retire.
-
-## Preview and apply
-
-The override selects the new compiler while the manifest still pins the old
-one. Update first-party dependencies before previewing rewrites. An old
-`verify` lock can block the preview. Review the lock diff and preserve
-independently pinned Git dependencies unless explicitly upgrading them.
+The rollout check can report success while a new release is still rolling
+out or available only as a prerelease. Compare with the published list.
+If behind, install the exact new release and change the machine default.
+Set `NEW` to the published version without the leading v.
 
 ```sh
-BLOOD_TOOLCHAIN=0.0.26 blood pkg update --dry-run
-BLOOD_TOOLCHAIN=0.0.26 blood pkg update verify
-BLOOD_TOOLCHAIN=0.0.26 blood pkg fetch
-BLOOD_TOOLCHAIN=0.0.26 blood rewrite --to 0.0.26 --from 0.0.25
-BLOOD_TOOLCHAIN=0.0.26 blood rewrite --to 0.0.26 --from 0.0.25 --apply
+blood toolchain install "${NEW:?set NEW to the published version}"
+blood toolchain default "$NEW"
+blood --version --json
 ```
 
-Prefer a clean checkout. With work in progress, inspect the entire preview
-before explicitly permitting `--allow-dirty`. Review notes even when the
-only edit is the pin. For this upgrade none of the six flagged Tape uses
-called `reject` or `assume`. `blood rewrite --list` shows individual passes.
-`blood toolchain use 0.0.26` changes the pin alone. A full `--to` rewrite
-normally updates it already. Check for deferred changes and bridge releases.
+If the manager cannot install a prerelease, use the official release
+distribution and verify its version. Report any unavailable build.
+Check the effective version from the root and from each workspace in
+`lab/cicatrix`, `lab/diagnostics` and `lab/sera`.
 
-## Refresh the repository skill
+## Review changes
 
-Use the release matching the new `workspace.blood` pin. For a standalone
-installation, verify `blood --version` and use that installation's root.
-Replace the whole [repository skill](../.agents/skills/blood/SKILL.md)
-so files removed upstream disappear too. Check for local edits first.
-Copy the complete `share/skill` directory, including hidden `.version`,
-examples, references and both signature files. Add the release root's
-`LICENSE` inside the copy. Leave the project license alone.
+Read the installed release's `share/migrations/UPGRADE.md`, API diff
+and rewrite rules. Review storage, language and capability changes.
+Check `blood guide std`, `blood guide packages`, `blood pkg search`,
+`blood map --sig` and `blood show --docs` for replacements for local code.
 
-Check the result against the release before committing it with the pin.
-The recursive comparison below should print nothing.
+Preview `blood pkg update --dry-run` and update affected first-party
+packages before testing rewrites. Preserve unrelated Git revisions.
+Preview `blood rewrite --from "$OLD" --to "$NEW"` using the previous
+and current release numbers. Review before adding `--apply`. Remove
+any compiler pins the rewrite generates. Keep dependency locks, inspect
+their diffs and start with new disposable stores. Preserve unrelated work.
+
+## Refresh skills from the release
+
+Check for local changes first. Copy the entire matching release's
+`share/skill` into [.agents/skills/blood](../.agents/skills/blood/SKILL.md),
+including hidden files, examples, references and signatures. Remove obsolete
+skill files. Include the release root's LICENSE inside the skill directory.
+Never hand-edit the upstream copy. Check installed agent skills as well.
 
 ```sh
-release="$HOME/.blood/toolchains/v0.0.26"
+release="$HOME/.blood/default"
 cat .agents/skills/blood/.version
 diff -r -x LICENSE "$release/share/skill" .agents/skills/blood
 cmp "$release/LICENSE" .agents/skills/blood/LICENSE
-git status --short -- .agents/skills/blood
 ```
 
-## Verify and switch the default
+## Verify
 
-For a cold cache, verify [package setup](../README.md#package-setup)
-against the committed upgrade in a clean checkout.
+Run [package setup](../README.md#package-setup) with an empty external
+cache in a clean checkout. Check the [optional labs](diagnostics.md#before-relying-on-a-package)
+against their documented dependency revisions, including [Sera](sera.md)
+and [Cicatrix](cicatrix.md).
 
 ```sh
-blood --version
 blood pkg fetch --frozen
-blood lint --fix --dry-run
 blood check
 blood test --skip-tag desktop
 blood run workflow.main -- verify
-blood toolchain default 0.0.26
-blood toolchain list
 ```
 
-Check the actual proof counts, mutation assertions, restart checks, compiler
-warnings and CLI output. Update version references and [claims](../CLAIMS.md).
-Rerun any external campaign separately. [Blood Oath 0.7.4](ecosystem.md#blood-oath)
-embeds Blood 0.0.26, BIR 32. Repeat proof, replay and the false-bound control.
-Recheck its version and regenerate certificates before attributing a proof
-to a new compiler. A previous compiler's result remains historical evidence.
-
-On this workstation the Codex and Claude Blood skills resolve through
-`~/.blood/default/share/skill`. Verify each skill's `.version`, `pkg.sig`
-and `std.sig` after changing the default. In a pinned workspace always load
-the exact version's skill first. Check [upstream](https://github.com/anomalyco/blood/tree/HEAD/skills/blood)
-separately for changes since the release. A fresh machine may need those
-skill links set up once.
-
-If migration fails, restore the previous manifest, lock, repository skill and affected source
-changes together. Keep unrelated edits. Use `blood toolchain default`
-with the previous version if the machine default was switched. Start with
-new disposable stores and rerun verification.
-
-## Check dependency availability
-
-Repeat the [offline dependency checks](diagnostics.md#before-relying-on-a-package)
-before removing the previous toolchain. Review the separate diagnostics
-workspace pin and test its adapter on the candidate compiler. Record a
-decision to upgrade, replace or retire incompatible dependencies.
+Record the compiler identity, warnings, proof counts, mutations and
+restart results in [claims](../CLAIMS.md) and the handoff. Recheck
+[Oath's embedded image and BIR](oath.md) separately with
+`blood-oath --version --json`. Prove and replay fresh certificates
+and repeat negative controls. Report any mismatch or unsupported claim.
+Keep historical results scoped to their actual image. Never downgrade
+the workspace compiler to match an external verifier.

@@ -8,3 +8,11 @@ priv fn right_width(width: u64) -> u64
     // Round up without adding one to a possibly maximal width.
     1 + (width - 1) / 2
 }
+
+// Plan.current must inspect the same pending window that answer pops.
+priv fn top_index(count: u64) -> u64
+    requires count > 0
+    ensures { index => index == count - 1 }
+{
+    count - 1
+}
