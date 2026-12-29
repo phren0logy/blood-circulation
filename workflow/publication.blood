@@ -53,6 +53,19 @@ priv fn publication_cut(trial: Publication, dir: str, marker: str) needs { std.s
     if leftovers.len() != 1 || read_data(std.path.join(dir, leftovers[0]))? != PAIR {
         fail Failed { reason: "expected one complete abandoned sibling at $marker" }
     }
+    if !linked {
+        // A content-only retry would confirm this unpublished sibling.
+        // Only this disposable pre-link directory gets a synthetic link.
+        std.sys.Fs.symlink(leftovers[0], path)?
+        if read_data(path)? != PAIR { fail Failed { reason: "fixture link did not resolve to reviewed bytes" } }
+        retry_release(trial, path, "target", 1)?
+        if std.sys.Fs.read_link(path)? != leftovers[0] || read_data(path)? != PAIR ||
+            read_data(trial.pending)? != staged || std.sys.Fs.list(dir)?.len() != 2 {
+            fail Failed { reason: "refused retry disturbed the link, sibling or pending envelope" }
+        }
+        std.sys.Fs.remove(path)?
+        std.sys.Stdio.eprintln("pre-link retry refused a symbolic link to the exact abandoned export")
+    }
     for attempt in 0..3 {
         if std.sys.Fs.exists(path)? != linked || (linked && read_data(path)? != PAIR) {
             fail Failed { reason: "wrong release after cut $marker or refusal" }

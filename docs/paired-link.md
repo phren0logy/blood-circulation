@@ -158,6 +158,13 @@ cannot establish ownership. Compare device and inode on Linux, or use
 Blood's `Stat.file_id()` when both identities are available. Stop for
 review if a path is unexpected, symbolic or of uncertain ownership.
 
+The [publication drill](../workflow/publication.blood) also tests a
+symbolic link from the destination to the complete pre-link leftover.
+An ordinary read matches the approved bytes, but retry exits 1 and leaves
+both names untouched. Treat that result as an inspection failure. Never
+use a matching digest alone to confirm publication. The final-component
+check assumes a trusted parent directory.
+
 - **Destination absent.** Treat release as unconfirmed, even if a sibling
   contains the exact payload. Never rename, link or import that sibling.
   Retry only from the original staged envelope with fresh receiver approval.

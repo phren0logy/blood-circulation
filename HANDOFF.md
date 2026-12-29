@@ -304,4 +304,6 @@ same post-link [SIGKILL recovery](docs/paired-link.md#interrupted-publication).
 Run `blood run workflow.main -- publication` for both cuts. Follow the
 [inspection procedure](docs/paired-link.md#inspect-an-interrupted-release)
 before retrying. A temporary file may alias the destination or belong to
-another writer. Power loss and a separately approved device handoff remain open.
+another writer. The drill now also checks that a symbolic link to the
+complete pre-link leftover cannot confirm publication, even with fresh
+acceptance. Power loss and a separately approved device handoff remain open.
