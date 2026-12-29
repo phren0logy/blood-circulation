@@ -335,6 +335,44 @@ relay URLs, whereas the [Blood lookup proof](discovery.md) covers socket
 address candidates. Neither establishes record freshness or cancellation
 of an in-flight public query. Keep public lookup separately opt-in.
 
+## Withdrawal during cross-network discovery
+
+On 2026-12-29 we ran `cross-01` with Circulation `0eb9a4f`, Blood
+0.0.26 and the disposable Iroh 1.7.0 harness. The sender used Wi-Fi
+through the isolated namespace described above. The receiver used
+Ethernet on another network without an exit node. The sender connected
+to US West. The receiver published only its US East relay. Both disabled
+direct connections. We paired the devices by exchanging their temporary
+IDs separately. The sender had no destination address or relay hint.
+
+We kept pairing and the receiver's approval in place. The sender paused
+when the first poll of the public lookup returned pending. We removed
+lookup permission and let the sender read the answer. It verified the
+signed US East route, checked permission again and stopped before dialing
+with exit 5 and an empty reply.
+
+The first receiver process exited between status checks. Its files were
+unchanged, but we could not confirm it was running during that attempt.
+We restarted it with the same identity and saved approval and repeated
+the withdrawal check. The same receiver process and relay connection
+were live before and after the repeat. The sender again stopped before
+dialing. The receiver kept its original 207-byte approval and empty lock
+file, with identical hashes and no pending delivery.
+
+After the refused lookup finished, we gave fresh permission and ran a
+new lookup. The sender verified the same route and sent one request
+carrying the invented text `abc`. It counted 16,065 relay bytes including
+protocol traffic and zero direct bytes. The receipt matched the expected
+digest of the sender ID and exact request. The pending file matched all
+207 approved bytes before and after receiver shutdown. Nothing was
+released. Both endpoints stopped and both temporary keys were removed.
+
+This tests discarding a late answer. It cannot show when the service
+first saw the query or undo any information already disclosed. It also
+does not cover withdrawal followed by renewed consent before the old
+answer arrives. Keep each new lookup tied to a fresh request ID as in
+the [Blood lookup model](discovery.md#caller-contract).
+
 ## Reproduce locally
 
 Run the receiver and staging tests from the Circulation root with the

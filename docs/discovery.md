@@ -6,6 +6,9 @@ capabilities. The current caller is the [SimNet exercise](../link_lab/mesh_tests
 SimNet contacts no public service. A separate [live Iroh trial](iroh.md#live-public-discovery)
 resolved a known ID to a signed relay route. That external endpoint
 consumed a relay URL outside this socket address API.
+In a [second trial across two networks](iroh.md#withdrawal-during-cross-network-discovery),
+the sender discarded a valid answer after permission ended. A new
+lookup with fresh consent led to a staging receipt.
 
 ## Caller contract
 

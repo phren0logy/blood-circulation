@@ -62,8 +62,9 @@ functions as live adapters. No runtime registry is needed.
 The [discovery and retry implementation](discovery.md) covers the local
 lookup decision and simulated network cases in the first two items.
 The [live public lookup](iroh.md#live-public-discovery) found a paired
-peer by ID on one host. Cross-network lookup and withdrawal during a
-live query remain open.
+peer by ID on one host. The [cross-network trial](iroh.md#withdrawal-during-cross-network-discovery)
+then checked that withdrawing permission during lookup stopped the
+sender before it connected to the other device.
 
 1. **Discovery.** Keep lookup opt-in and separate from transport choice.
    Start with a known endpoint ID and a disposable profile. A discovery

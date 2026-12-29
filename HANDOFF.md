@@ -380,5 +380,8 @@ Allow automatic routing only when both paths are approved.
 The [public discovery trial](docs/iroh.md#live-public-discovery) at
 `8e80ad4` resolved a paired ID across two public relays on one host.
 Withdrawal and unpairing still blocked staging after successful lookup.
-Keep cross-network discovery and live cancellation separate from these
-observations. Physical power loss stays open by request.
+The [cross-network trial](docs/iroh.md#withdrawal-during-cross-network-discovery)
+at `0eb9a4f` discarded a verified route after lookup consent ended.
+A fresh lookup with new permission produced a staging receipt.
+The service may already have seen the first query. Physical power loss
+stays open by request.

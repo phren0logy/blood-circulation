@@ -5,9 +5,11 @@ retries delivery of selected records. The [Blood library](replica.blood)
 runs in memory without a server or host capabilities. The application
 chooses what may travel, checks permissions and resolves competing edits.
 
-Fibril uses Circulation for its catalogue journal and offline exchange.
-In the [two-note trial](docs/paired-link.md#two-selected-notes), Marrow
-hands a fixed export to a separate delivery process. The Circulation demo
+[Fibril](https://github.com/phren0logy/blood-fibril) helps you tag and
+search files. It uses Circulation to record and exchange catalogue edits.
+[Marrow](https://github.com/phren0logy/blood-marrow) is an offline note
+editor. In the [two-note trial](docs/paired-link.md#two-selected-notes),
+it hands a fixed export to a separate delivery process. The Circulation demo
 runs independently of both applications.
 
 The [Iroh trials](docs/iroh.md#automatic-path-selection) use an optional
@@ -133,6 +135,17 @@ See the [roadmap](docs/ecosystem.md#blood-circulation-roadmap),
 inspired the claims ledger, merge laws, differential and mutation tests,
 range reconciliation and package boundaries. Only the
 [comparison tests](comparison/differential_tests.blood) use its pinned OR-Set.
+
+- [BloodChat](https://bloodchat.github.io/) inspired the [separation of
+  route permissions from the path a connection actually used](docs/bloodchat.md).
+- [Iroh](https://github.com/n0-computer/iroh) supplied the encrypted
+  connections and signed address lookup in our [live trials](docs/iroh.md#live-public-discovery).
+  Its public services help one device find another by ID. Finding a device
+  gives it no permission to send or open a file.
+- [Bloody Agents](https://github.com/hlix-ai/bloody-agents) inspired
+  [tests for interrupted writes and retries](docs/ecosystem.md).
+  [Coag](https://github.com/elcoosp/coag) lets us [replay the sequence
+  of events](docs/coag.md) that exposed a failure.
 
 ## License
 

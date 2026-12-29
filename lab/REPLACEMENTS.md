@@ -29,3 +29,7 @@ keys inside the endpoint. Publish only a relay route, allow a separate
 production home relay for the caller and supply only the paired ID to
 the dialer. Retire this exception with the endpoint once a Blood
 implementation also verifies signed records and rejects missing routes.
+For the cross-network check, expose a pause after the signed lookup
+first returns pending. Let the operator withdraw lookup consent before
+the endpoint consumes the result. Check consent again before dialing.
+Keep this instrumentation in the disposable fixture only.
