@@ -61,7 +61,10 @@ and database crash safety remain outside this proof.
 
 The [Blood Oath experiment](docs/ecosystem.md#blood-oath) separately proved
 strict progress of the split calculation for every valid 64-bit width on
-Oath's embedded Blood 0.0.25. That certificate does not cover 0.0.26.
+Oath 0.7.4's embedded Blood 0.0.26 (BIR 32). Fresh proof and replay
+passed for `right_width` at `bab2a76`. The false bound was refuted at
+width 2. The historical left-half formulation remains inconclusive.
+This check excludes native code generation and the caller.
 
 For compatible logs, the intended merge is union of maps keyed by
 `(tick, writer)`. At each key the value is absent or uniquely determined,

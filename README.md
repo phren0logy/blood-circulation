@@ -214,6 +214,10 @@ or against an independent model. Require `Proved` and exhaustion of the
 declared finite domain. Record assumptions and gaps in the claims ledger
 and include the proof in the uncached workflow.
 
+[Blood Oath 0.7.4](docs/ecosystem.md#blood-oath) separately checks that
+splitting a range always makes it smaller. This optional check runs
+outside the normal verification workflow.
+
 See the [roadmap](docs/ecosystem.md#blood-circulation-roadmap),
 [reconciliation costs](docs/reconciliation-costs.md) and
 [upgrade checklist](docs/upgrading.md).

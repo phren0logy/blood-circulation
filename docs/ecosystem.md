@@ -22,7 +22,8 @@ the replication library capability-free and isolate each comparison.
 | 6. Caller-reviewed delivery, disposable lab | [Paired exchange](paired-link.md#send-a-reviewed-export) uses a single bounded export, Blood BLAKE3 and UDP. The caller owns selection. | Require unchanged recovery after retry, local conflict review and independent grant revocation. Keep note parsing outside Circulation. [Offline handoff](paired-link.md#larger-local-exports) carries whole selections up to 4 MiB. Keep the paired UDP budget separate. Revisit network framing when a caller needs larger live transfers. |
 | 7. [Iroh](iroh.md), experimental | [Single-use pairing](iroh.md#receiver-controlled-pairing) passed the joint loopback trial. [Automatic selection](iroh.md#automatic-path-selection) moved a live connection from relay to direct across networks. | Keep the sample handler out of production. It returned stale bytes for a reused job key. Keep local approval independent of transport receipts and plan for relay traffic on short exchanges. |
 
-Rerun Oath when its compiler matches our pin. The [Coag campaign](coag.md)
+[Oath 0.7.4](#blood-oath) now checks split progress on Blood 0.0.26.
+The [Coag campaign](coag.md)
 now drives worker yields with replayable tapes. Keep real process kills
 in the ownership drill. Keep separate
 knowledge, simulation and agent projects outside the replication roadmap.
@@ -93,32 +94,46 @@ the value of a revision-based API for external callers remain open.
 
 ## Blood Oath
 
-[Oath 0.7.3](https://github.com/komplexkonjugat/blood-oath/releases/tag/v0.7.3)
+[Blood Oath 0.7.4](https://github.com/komplexkonjugat/blood-oath/releases/tag/v0.7.4)
 proved the contract on [right_width](../reconcile/split.blood) and replayed
-its certificate on Linux x86-64. For every u64 width greater than one,
-the right child has width at least one and strictly less than its parent.
-The planner subtracts that width from the end. This preserves the prior
-floor midpoint for odd and even lengths. Oath returned UNKNOWN for our
-first formulation using the left half. The equivalent right-half form
-uses a supported midpoint rule and avoids incrementing a maximal width.
+a fresh certificate on Linux x86-64 at Circulation `bab2a76`. For every
+unsigned 64-bit width greater than one, the right part has at least one
+entry and is smaller than the original range. The [planner](../reconcile/plan.blood)
+subtracts that width from the end, so each split makes progress.
 
-The [verifier](https://github.com/komplexkonjugat/blood-oath/blob/v0.7.3/docs/SUPPORT.md)
-checks compiled intermediate representation. Its embedded compiler is
-Blood 0.0.25, BIR 31. The proof covers this function on that image. It
-does not cover 0.0.26 code generation, the caller, the digest or the
-whole protocol. Keep it supplemental until a matching release is checked.
-The required [planner proof](../reconcile/split_proof_tests.blood) runs on
-the workspace compiler. To regenerate disposable evidence with the pinned
-Oath release on PATH, keep its bundled standard library beside the binary.
+Oath checked Blood's intermediate representation (BIR 32) with its own
+Blood 0.0.26 image `ab760444`, model `oath-bir-v4` and no added axioms.
+The workspace compiler reports the same release and store vintage but
+a different compiler hash. This certificate covers the helper on Oath's
+image. It does not establish native code generation, exact midpoint
+rounding or the whole protocol. The required [planner proof](../reconcile/split_proof_tests.blood)
+checks traversal and midpoint placement for widths 1 through 64. The
+same test separately checks the two largest widths.
+
+Keep Oath's bundled standard library beside its executable. From the
+repository root, use an empty directory for evidence and cache.
 
 ```sh
 blood-oath --version --json
-blood-oath prove reconcile/split.blood reconcile.right_width --out /tmp/circulation-split.ocp
-blood-oath replay reconcile/split.blood reconcile.right_width /tmp/circulation-split.ocp
+work=$(mktemp -d) || exit 1
+blood-oath prove reconcile/split.blood reconcile.right_width --cache "$work/cache" --out "$work/right.ocp" &&
+blood-oath replay reconcile/split.blood reconcile.right_width "$work/right.ocp"
 ```
 
-Require PROVED for both commands. Use a fresh output path for each run.
-A refusal, unknown or conditional result leaves an open proof obligation.
+Require `PROVED` twice. For a negative control, copy the source to
+`$work/false.blood` and change only `right < width` to `right < width - 1`.
+Repeat both commands with that copy, a fresh cache and `$work/false.ocv`.
+Run them separately since each should report `REFUTED` with exit 1,
+`width = 2` and `ensures_violation`. Replaying the original certificate
+against the changed source returned `UNKNOWN` for mismatched evidence.
+That refusal alone would not establish a counterexample.
+
+We also retried the earlier `left_width` formula, `width / 2`, with
+`requires width >= 2` and `ensures { left => left > 0 && left < width }`.
+Oath still reported `UNKNOWN` with an unproved fault path, even after
+rewriting the lower bounds as `1 < width` and `1 <= left`. Keep the
+proved right-half implementation. Treat unknown or conditional results
+as open obligations for the formulation checked.
 
 ## Coag
 

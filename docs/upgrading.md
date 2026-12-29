@@ -86,7 +86,8 @@ blood toolchain list
 
 Check the actual proof counts, mutation assertions, restart checks, compiler
 warnings and CLI output. Update version references and [claims](../CLAIMS.md).
-Rerun any external campaign separately. Oath embeds a compiler image.
+Rerun any external campaign separately. [Blood Oath 0.7.4](ecosystem.md#blood-oath)
+embeds Blood 0.0.26, BIR 32. Repeat proof, replay and the false-bound control.
 Recheck its version and regenerate certificates before attributing a proof
 to a new compiler. A previous compiler's result remains historical evidence.
 
