@@ -3,7 +3,7 @@
 The [link lab](../link_lab/main.blood) runs a two- or three-process star
 with disposable records. The hub is writer 1. Each peer contributes one
 shared edit and keeps a second edit private. The fixture approves exactly
-those first entries for every participant. It accepts no user documents.
+those first entries for every participant. Use invented data only.
 
 ## Run locally
 
@@ -58,60 +58,58 @@ Circulation transports selected immutable entries. Fibril owns local
 retrieval, bindings and grants. Marrow owns draft ancestry and conflict
 decisions. The synthetic exercise above exchanges no application records.
 
-## Send one disposable Inbox snapshot
+## Send a reviewed export
 
-Use Circulation `31f368d`, [Marrow](https://github.com/phren0logy/blood-marrow/tree/8bd5dc67c785d977f6e76b4b2b78b6290ea893fd)
-and [Fibril](https://github.com/phren0logy/blood-fibril/tree/26be6d7928af22361650e122c2ad19bb0e3e914a).
-Use disposable checkouts and a fresh scratch directory on each host.
-Build the link binary on both as above. From the Marrow root on both
-hosts run `blood build cli.transfer.main -o /tmp/marrow-transfer`.
-Use fresh output paths and the same new run ID on both sides. The
-examples use loopback. Substitute verified paired addresses for a live run.
+Use two paired endpoints and one disposable file selected by the application.
+Circulation treats the entire file as one immutable UTF-8 value. A new
+selection, reordering, whitespace change or conflict resolution needs a
+fresh review. The sender and receiver must independently agree on the
+destination, the run ID and the BLAKE3 digest of the reviewed bytes.
+Keep that decision separate from the candidate input. Computing a fresh
+digest over whatever arrives would defeat this check.
 
-Start the receiving hub first. Only consume the file after exit zero.
-
-```sh
-/tmp/circulation-link hub pond-run-01 127.0.0.1:45861 127.0.0.1:45862 inbox > "$PWD/received.json"
-```
-
-On peer 2, export from a fresh Marrow store and pass those bytes directly
-to the sender. The exporter selects saved Inbox ID 1 at revision 0. Its
-private draft, pad and stash stay local.
+After reviewing the invented export, calculate its fingerprint locally.
 
 ```sh
-/tmp/marrow-transfer export "$PWD/selected.json"
-/tmp/circulation-link 2 pond-run-01 127.0.0.1:45861 127.0.0.1:45862 inbox < "$PWD/selected.json"
+/tmp/circulation-link digest < selected.json
 ```
 
-The final `inbox` argument takes the place of a third endpoint. Both sides
-require the exact 145-byte invented snapshot for `lab-peer`, including
-the opaque source account, text `pond`, tag `lake` and flag. A trailing
-newline also fails review. The sender reads bounded stdin before opening
-the socket. After restart and confirmation the hub writes the received
-entry from its reopened log to stdout. Diagnostics go to stderr.
-
-On the receiving machine keep the original output. Run the last two
-commands from the Fibril root with the same absolute file path.
+Set `REVIEW` on each host to the agreed 64 lowercase hex digits. Set a
+fresh run ID on each side and start the hub first. Use a fresh private
+directory for output. Never redirect over a previous receipt.
 
 ```sh
-received="$PWD/received.json"
-/tmp/marrow-transfer receive "$received"
-# From the Fibril root
-blood build cli.main -o blood-fibril
-blood run workflow.main -- received "$received"
+# Hub
+umask 077
+/tmp/circulation-link hub reviewed-run-01 127.0.0.1:45861 127.0.0.1:45862 "${REVIEW:?}" > received.json
+# Sender, in a separate terminal
+/tmp/circulation-link 2 reviewed-run-01 127.0.0.1:45861 127.0.0.1:45862 "${REVIEW:?}" < selected.json
 ```
 
-Marrow imports into a disposable destination, edits locally, replays the
-same file and rejects a competing stale edit. Fibril separately checks
-retrieval before, during and after a local grant for a disposable Markdown
-copy. Neither the source account nor delivery grants access. The conflict
-is introduced in Marrow after delivery. These commands do not synchronize
-arbitrary profiles, transfer grants or resolve conflicts over the network.
+* The digest replaces the optional third address. Selected and synthetic
+  runs have disjoint wire identifiers, even for identical text.
+* The sender refuses empty input, invalid UTF-8, more than 384 bytes,
+  digest drift or an encoded exchange over 1,200 bytes before binding.
+  Escaping quotes and backslashes can exceed the wire limit even when
+  the raw input fits. The lab does not split an approval into fragments.
+* The hub checks the digest and the entire one-entry offer, then rechecks
+  the digest and expected log in the new worker. Only the recovered
+  export goes to stdout. The other edits stay in the disposable lab.
+* **Require hub exit zero before using the file.** The sender confirms
+  protocol replay only. In a Linux check with stdout directed to
+  `/dev/full`, the peer exited zero and the hub exited one on the refused
+  write. Discard failed output. Retry from the retained approved export
+  under a fresh run ID after checking authorization again.
+* An approval is frozen for one invocation. Cancel the run to stop it.
+  The digest neither authenticates a sender nor grants access to the
+  received data. Applications recheck local permissions and versions.
+  Only use disposable invented data on explicitly trusted routes.
 
 ### Live Inbox result
 
-On 2026-12-28 two Linux hosts ran `pond-dec28-31f` over Tailscale at
-the revisions above. Both exited zero. The sender exported one draft,
+The earlier fixed exercise used Circulation `31f368d`, Marrow `8bd5dc6`
+and Fibril `26be6d7`. On 2026-12-28 two Linux hosts ran `pond-dec28-31f`
+over Tailscale. Both exited zero. The sender exported one draft,
 refused the stale reply and reported unchanged replay. The hub reopened
 after the lost acknowledgement and returned the selected entry. The
 export and recovered file each contained 145 bytes with SHA-256

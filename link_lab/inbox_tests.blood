@@ -1,66 +1,111 @@
 namespace link_lab
 
-priv fn inbox_fixture() -> str {
-    "{\"destination\":\"lab-peer\",\"account\":\"00000000000000000000000000000001\",\"id\":1,\"revision\":0,\"note\":{\"text\":\"pond\",\"tags\":[\"lake\"],\"flagged\":true}}"
-}
-
-test "inbox pairing selects the reviewed two-address exchange" {
+test "only two hosts can pair with a caller supplied digest" {
     let a = "127.0.0.1:45001"
     let b = "127.0.0.1:45002"
-    for role in ["hub", "2"] {
-        let pair = pairing([role.clone(), "test-run", a.clone(), b.clone(), "inbox"])
+    let c = "127.0.0.1:45003"
+    let digest = "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85"
+    assert payload_digest("abc") == digest
+    for role in ["hub", "resume", "2"] {
+        let pair = pairing([role.clone(), "test-run", a.clone(), b.clone(), digest.clone()])
         let .Some(p) = pair else {
             assert false
             return
         }
         assert p.peers.len() == 2
-        assert local_log(p.review, 2).lines("shared") == [inbox_fixture()]
-        assert pairing([role.clone(), "test-run", a.clone(), b.clone(), "127.0.0.1:45003", "inbox"]).is_none()
+        assert p.digest == digest
     }
-    assert pairing(["3", "test-run", a, b, "inbox"]).is_none()
+    for bad in ["inbox", std.text.repeat("a", 63), "${digest}0", digest.replace("a", "A"), digest.replace("a", "g")] {
+        assert pairing(["hub", "test-run", a.clone(), b.clone(), bad.clone()]).is_none()
+    }
+    assert pairing(["3", "test-run", a.clone(), b.clone(), digest.clone()]).is_none()
+    assert pairing(["hub", "test-run", a.clone(), b.clone(), c.clone(), digest]).is_none()
+    let three = pairing(["3", "test-run", a, b, c])
+    let .Some(p) = three else {
+        assert false
+        return
+    }
+    assert p.digest.is_empty()
 }
 
-test "inbox review requires exact app bytes" {
-    let data = inbox_fixture()
-    let review = reviewed_input(data) ?? Review {}
-    assert local_log(review, 2).lines("shared") == [data.clone()]
-    for changed in [
-        "", "$data\n", " $data", data.replace("lab-peer", "other"), data.replace("01\"", "02\""),
-        data.replace("id\":1", "id\":2"), data.replace("revision\":0", "revision\":1"),
-        data.replace("pond", "pønd"), data.replace("lake", "river"), data.replace("true", "false")
-    ] {
-        assert reviewed_input(changed).is_none()
+test "review bounds UTF-8 bytes and the encoded exchange separately" {
+    assert reviewed_input(payload_digest(""), "").is_none()
+    let run = std.text.repeat("r", 48)
+    let limit = std.text.repeat("ø", 192)
+    let over = "${limit}x"
+    assert reviewed_input(payload_digest(over), over).is_none()
+    let review = reviewed_input(payload_digest(limit), limit) ?? Review {}
+    assert review.payload == .Some(limit)
+    assert fits_exchange(review, run)
+
+    let quotes = std.text.repeat("\"", 384)
+    let expanded = reviewed_input(payload_digest(quotes), quotes) ?? Review {}
+    assert expanded.payload == .Some(quotes)
+    let group = group_payload(expanded, expected_hub(expanded, 2), 2)
+    assert message(run, 2, 2, "done", group).len() > 1200
+    assert !fits_exchange(expanded, run)
+}
+
+test "opaque exports require the same bytes at input, offer and recovery" {
+    for data in ["pond|17", "pønd|17", "  \"reed\"\r\n"] {
+        let digest = payload_digest(data)
+        let review = reviewed_input(digest, data) ?? Review {}
+        assert review.payload == .Some(data.clone())
+        let frozen = offer(review, 2)
+        let received = reviewed_offer(digest, frozen) ?? Review {}
+        assert received.payload == .Some(data.clone())
+        assert reviewed_offer(digest, local_log(review, 2).snapshot()).is_none()
+        let hub = local_log(review, 1)
+        assert recovered_review(digest, hub).is_none()
+        assert accept_offer(received, mut hub, 2, frozen) == .Some(1)
+        let saved = circulation.Replica.restore(hub.snapshot()) ?? circulation.Replica.new(1)
+        let recovered = recovered_review(digest, saved) ?? Review {}
+        assert recovered.payload == .Some(data.clone())
+        let changed = "$data\n"
+        let stale = payload_digest(changed)
+        assert reviewed_input(digest, changed).is_none()
+        assert reviewed_offer(stale, frozen).is_none()
+        assert recovered_review(stale, saved).is_none()
+        hub.append("private", "extra")
+        assert recovered_review(digest, hub).is_none()
     }
 }
 
-test "inbox exchange isolates reviews and accepts only current acknowledgements" {
-    let app = inbox_review()
-    let synthetic = Review {}
+test "reviewed exchange isolates exports and accepts only current acknowledgements" {
+    let data = "pond|17"
+    let app = Review { payload: .Some(data.clone()) }
+    let changed = Review { payload: .Some("pond|18") }
     let hub = local_log(app, 1)
     let before = hub.snapshot()
-    assert accept_offer(app, mut hub, 2, offer(synthetic, 2)).is_none()
-    assert hub.snapshot() == before
-    let offer = offer(app, 2)
-    assert !offer.contains("private") && !offer.contains("local-2")
-    assert accept_offer(synthetic, mut hub, 2, offer).is_none()
-    assert hub.snapshot() == before
-    assert accept_offer(app, mut hub, 2, offer) == .Some(1)
-    assert hub.lines("shared") == ["edit-1", inbox_fixture()]
+    let frozen = offer(app, 2)
+    assert !frozen.contains("private") && !frozen.contains("local-2")
+    let peer = local_log(app, 2)
+    let original = peer.snapshot()
+    let run = std.text.repeat("r", 48)
+    for other in [Review {}, changed] {
+        let wrong = offer(other, 2)
+        assert reviewed_offer(payload_digest(data), wrong).is_none()
+        assert accept_offer(app, mut hub, 2, wrong).is_none()
+        assert hub.snapshot() == before
+        assert accept_offer(other, mut hub, 2, frozen).is_none()
+        assert hub.snapshot() == before
+        let stale = group_payload(other, expected_hub(other, 2), 2)
+        assert !accept_group(app, mut peer, 2, run, message(run, 2, 2, "ack", stale))
+        assert peer.snapshot() == original
+    }
+    assert accept_offer(app, mut hub, 2, frozen) == .Some(1)
+    assert hub.lines("shared") == ["edit-1", data.clone()]
     assert hub.lines("private") == ["local-1"]
     let group = group_payload(app, hub, 2)
-    let run = "123456789012345678901234567890123456789012345678"
     let ack = message(run, 2, 2, "ack", group)
     assert ack.len() <= 1200
     assert !ack.contains("private") && !ack.contains("local-")
-    let peer = local_log(app, 2)
-    let original = peer.snapshot()
-    let other = group_payload(synthetic, expected_hub(synthetic, 2), 2)
-    for stale in [message(run, 2, 2, "ack", other), message("previous", 2, 2, "ack", group), message(run, 2, 1, "ack", group)] {
+    for stale in [message("previous", 2, 2, "ack", group), message(run, 2, 1, "ack", group)] {
         assert !accept_group(app, mut peer, 2, run, stale)
         assert peer.snapshot() == original
     }
     assert accept_group(app, mut peer, 2, run, ack)
-    assert peer.lines("shared") == ["edit-1", inbox_fixture()]
+    assert peer.lines("shared") == ["edit-1", data]
     assert peer.lines("private") == ["local-2"]
     let saved = peer.snapshot()
     assert accept_group(app, mut peer, 2, run, ack)

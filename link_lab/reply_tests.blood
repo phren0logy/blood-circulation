@@ -1,5 +1,27 @@
 namespace link_lab
 
+test "synthetic confirmation cannot acknowledge an identically worded reviewed export" {
+    let a = "127.0.0.1:45001"
+    let b = "127.0.0.1:45002"
+    let digest = payload_digest("edit-2")
+    let synthetic = pairing(["hub", "same-run", a.clone(), b.clone()])
+    let selected = pairing(["2", "same-run", a, b, digest.clone()])
+    let .Some(hub) = synthetic else {
+        assert false
+        return
+    }
+    let .Some(peer) = selected else {
+        assert false
+        return
+    }
+    let review = reviewed_input(digest, "edit-2") ?? Review {}
+    let log = local_log(review, 2)
+    let before = log.snapshot()
+    let group = group_payload(Review {}, expected_hub(Review {}, 2), 2)
+    assert !accept_group(review, mut log, 2, peer.run, message(hub.run, 2, 2, "ack", group))
+    assert log.snapshot() == before
+}
+
 test "only the current reviewed group reply changes a paired peer" {
     let log = local_log(Review {}, 2)
     let before = log.snapshot()

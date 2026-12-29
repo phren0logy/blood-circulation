@@ -1,17 +1,22 @@
 namespace link_lab
 
-// Hub 1 takes one frozen Inbox item from sender 2.
+// Hub 1 takes one frozen opaque export from sender 2. The caller names it by
+// BLAKE3 digest, and the lab never reads its contents.
 //
-// Safety: only sender 2's exact bytes change the hub, a repeat adds nothing,
-// a refusal changes nothing, a reopen returns the last saved log, and the
-// peer's private entry never reaches the hub.
+// Safety: only sender 2's exact bytes under the reviewed digest change the hub,
+// a repeat adds nothing, a refusal changes nothing, a reopen returns the last
+// saved log, only a complete saved log recovers its review, and the peer's
+// private entry never reaches the hub.
 //
 // Assumptions: each step is atomic and the offer stays deliverable forever,
 // which covers delay, loss, replay and reordering. A save is the hub snapshot
-// string. Sockets, files, torn writes, sender authentication, later edits and
-// what an Inbox does with the item are outside the model.
+// string. The worker saves only a complete log, so continuing after an absent
+// or conflicting save is model-only. BLAKE3 collisions, sockets, files, torn
+// writes, sender authentication, later edits and what an Inbox does with the
+// export are outside the model.
 //
-// Expectations are literal wire bytes, so they share no code with the lab.
+// Expectations are literal wire bytes and digests, so they share no code with
+// the lab.
 @derive(Copy, Eq, Hash, Show)
 priv struct InboxState {
     live: LinkSlot = .Absent
@@ -71,118 +76,175 @@ impl verify.Model<InboxState, InboxStep> for InboxPolicy {
     }
 }
 
-priv fn inbox_item() -> str {
-    "{\"destination\":\"lab-peer\",\"account\":\"00000000000000000000000000000001\",\"id\":1,\"revision\":0,\"note\":{\"text\":\"pond\",\"tags\":[\"lake\"],\"flagged\":true}}"
+priv struct InboxCase { data: str, digest: str }
+
+// One note, then two lines with multibyte text, quotes and backslashes.
+// The digests come from a separate BLAKE3 implementation.
+priv fn inbox_cases() -> Vec<InboxCase> {
+    [
+        InboxCase {
+            data: r#"{"destination":"lab-peer","account":"00000000000000000000000000000001","id":1,"revision":0,"note":{"text":"pond","tags":["lake"],"flagged":true}}"#
+            digest: "ec924326b4ab2842a1f5dd44864d2cf708d128668386054f1098f67e0de6cf16"
+        },
+        InboxCase {
+            data: "{\"id\":1,\"text\":\"pønd 🦆\"}\n{\"id\":2,\"text\":\"say \\\"hi\\\" \\\\ 池\"}"
+            digest: "0dd44228c4d9f9d41c9a1ca2eb022b1a052790d99d403f2ebab860122c43f756"
+        },
+    ]
 }
 
-// The item holds quotes but no backslashes or control characters.
+priv fn InboxCase.review(c: InboxCase) -> Review { reviewed_input(c.digest, c.data) ?? Review {} }
+
+// Covers every character in these payloads that JSON must escape.
 priv fn wire_item(item: str) -> str {
-    wire_entry(2, 1, "shared", item.replace("\"", "\\\""))
+    wire_entry(2, 1, "shared", item.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n"))
 }
 
 priv fn wire_inbox_offer(item: str) -> str { wire_log(2, 1, [wire_item(item)]) }
 
-priv fn wire_inbox_peer() -> str {
-    wire_log(2, 2, [wire_item(inbox_item()), wire_entry(2, 2, "private", "local-2")])
+priv fn wire_inbox_peer(item: str) -> str {
+    wire_log(2, 2, [wire_item(item), wire_entry(2, 2, "private", "local-2")])
 }
 
-priv fn wire_inbox_hub(slot: LinkSlot) -> str {
+priv fn wire_inbox_hub(item: str, slot: LinkSlot) -> str {
     let entries: Vec<str> = [wire_entry(1, 1, "shared", "edit-1")]
     match slot {
         .Absent => {},
-        .Genuine => entries.push(wire_item(inbox_item())),
+        .Genuine => entries.push(wire_item(item)),
         .Conflicting => entries.push(wire_entry(2, 1, "shared", "conflict-2")),
     }
     entries.push(wire_entry(1, 2, "private", "local-1"))
     wire_log(1, 2, entries)
 }
 
-// Item changes keep a valid log, so only the exact comparison refuses them.
-priv fn altered_items() -> Vec<str> {
-    let item = inbox_item()
-    [
-        item.replace("lab-peer", "lab-other"),
-        item.replace("0001\"", "0002\""),
-        item.replace("\"id\":1", "\"id\":2"),
-        item.replace("\"revision\":0", "\"revision\":1"),
-        item.replace("pond", "Pond"),
-        item.replace("[\"lake\"]", "[]"),
-        item.replace("true", "false"),
-        item.replace("\"id\":1,\"revision\":0", "\"revision\":0,\"id\":1"),
-        "$item ",
+// These keep a valid log, so only the digest or exact comparison refuses them.
+priv fn altered_items(item: str) -> Vec<str> {
+    let altered = [
+        "",
         "edit-2",
+        " $item",
+        "$item ",
+        "$item\n",
+        "$item$item",
+        item[0..item.len() - 1].clone(),
+        item.replace("\"id\":1", "\"id\":2"),
+        item.replace("\"id\":1", "\"id\": 1"),
     ]
-}
-
-priv fn altered_inbox_offers() -> Vec<str> {
-    let exact = wire_inbox_offer(inbox_item())
-    let altered = [wire_inbox_offer(item) for item in altered_items()]
-    altered.push("")
-    altered.push("$exact ")
-    altered.push(exact[0..exact.len() - 1].clone())
-    altered.push(exact.replace("shared", "private"))
-    altered.push(exact.replace("\"tick\":1", "\"tick\":2").replace("\"clock\":1", "\"clock\":2"))
-    altered.push(exact.replace("{\"id\":2", "{\"id\":9"))
-    altered.push(wire_log(2, 0, []))
-    altered.push(wire_log(1, 1, [wire_entry(1, 1, "shared", "edit-1")]))
-    altered.push(wire_inbox_peer())
+    for c in inbox_cases() { if c.data != item { altered.push(c.data.clone()) } }
     altered
 }
 
+priv fn altered_logs(item: str) -> Vec<str> {
+    let exact = wire_inbox_offer(item)
+    [
+        "",
+        "$exact ",
+        exact[0..exact.len() - 1].clone(),
+        exact.replace("shared", "private"),
+        exact.replace("\"tick\":1", "\"tick\":2").replace("\"clock\":1", "\"clock\":2"),
+        exact.replace("{\"id\":2,\"clock\"", "{\"id\":9,\"clock\""),
+        wire_log(2, 0, []),
+        wire_log(1, 1, [wire_entry(1, 1, "shared", "edit-1")]),
+        wire_inbox_peer(item),
+    ]
+}
+
+// Another payload's digest, then malformed forms of the right one.
+priv fn wrong_digests(c: InboxCase) -> Vec<str> {
+    let wrong = [
+        std.text.ascii_upper_str(c.digest),
+        c.digest[0..63].clone(),
+        "${c.digest}0",
+        " ${c.digest}",
+        "g${c.digest[1..64]}",
+    ]
+    for other in inbox_cases() { if other.digest != c.digest { wrong.push(other.digest.clone()) } }
+    wrong
+}
+
 @derive(Copy, Eq)
-priv enum InboxDefect { None, IgnoresSender, TrustsBytes, SkipsSave }
+priv enum InboxDefect { None, IgnoresSender, IgnoresDigest, TrustsBytes, SkipsSave, ForgetsDigest }
 
 priv struct InboxHub {
     defect: InboxDefect = .None
+    item: InboxCase
     log: circulation.Replica
     disk: str
     outcome: LinkOutcome = .Idle
 }
 
-priv fn InboxHub.start(defect: InboxDefect) -> InboxHub {
-    let log = local_log(inbox_review(), 1)
+priv fn InboxHub.start(defect: InboxDefect, item: InboxCase) -> InboxHub {
+    let log = local_log(item.review(), 1)
     let disk = log.snapshot()
-    InboxHub { defect, log: move log, disk: move disk }
+    InboxHub { defect, item: item.clone(), log: move log, disk: move disk }
 }
 
-priv fn InboxHub.refuse(mut hub: InboxHub, sender: u64, data: str) {
+// The hub learns the payload from the offer, so the digest check comes first.
+priv fn InboxHub.admit(mut hub: InboxHub, digest: str, sender: u64, data: str) -> Option<u64> {
+    let .Some(review) = reviewed_offer(digest, data) else { return .None }
+    accept_offer(review, mut hub.log, sender, data)
+}
+
+priv fn InboxHub.refuse(mut hub: InboxHub, digest: str, sender: u64, data: str) {
     let before = hub.log.snapshot()
-    let result = accept_offer(inbox_review(), mut hub.log, sender, data)
+    if hub.admit(digest, sender, data).is_some() || hub.log.snapshot() != before { hub.outcome = .Unexpected }
+}
+
+// The digest check must not hide a missing check in accept_offer.
+priv fn InboxHub.refuse_reviewed(mut hub: InboxHub, sender: u64, data: str) {
+    let before = hub.log.snapshot()
+    let result = accept_offer(hub.item.review(), mut hub.log, sender, data)
     if result.is_some() || hub.log.snapshot() != before { hub.outcome = .Unexpected }
 }
 
 // Unknown bytes count as corruption rather than as some nearby state.
-priv fn read_inbox_slot(data: str) -> Option<LinkSlot> {
+priv fn read_inbox_slot(item: str, data: str) -> Option<LinkSlot> {
     let kinds: Vec<LinkSlot> = [.Absent, .Genuine, .Conflicting]
     for slot in kinds {
-        if data == wire_inbox_hub(slot) { return .Some(slot) }
+        if data == wire_inbox_hub(item, slot) { return .Some(slot) }
     }
     .None
 }
 
+priv fn recovers(digest: str, log: circulation.Replica, item: str) -> bool {
+    let .Some(review) = recovered_review(digest, log) else { return false }
+    review.payload == .Some(item.clone())
+}
+
 impl verify.Sut<InboxState, InboxStep> for InboxHub {
-    fn reset(mut hub: InboxHub) { hub = InboxHub.start(hub.defect) }
+    fn reset(mut hub: InboxHub) { hub = InboxHub.start(hub.defect, hub.item) }
 
     fn apply(mut hub: InboxHub, a: InboxStep) fails { verify.Refused } {
-        let review = inbox_review()
+        let item = hub.item.clone()
+        let exact = offer(item.review(), 2)
         hub.outcome = .Idle
         match a {
-            .Deliver => hub.outcome = link_outcome(accept_offer(review, mut hub.log, 2, offer(review, 2))),
+            .Deliver => hub.outcome = link_outcome(hub.admit(item.digest, 2, exact)),
             .WrongSender => {
                 hub.outcome = .Refused
                 for sender in [0u64, 1, 3] {
                     let named = if hub.defect == .IgnoresSender { 2 } else { sender }
-                    hub.refuse(named, offer(review, 2))
-                    hub.refuse(sender, offer(review, sender))
+                    hub.refuse(item.digest, named, exact)
+                    hub.refuse_reviewed(named, exact)
+                    hub.refuse_reviewed(sender, offer(item.review(), sender))
                 }
             },
             .Alter => {
                 hub.outcome = .Refused
                 if hub.defect == .TrustsBytes {
-                    let peer = circulation.Replica.restore(wire_inbox_peer()) ?? { fail verify.Refused {} }
+                    let peer = circulation.Replica.restore(wire_inbox_peer(item.data)) ?? { fail verify.Refused {} }
                     let _ = hub.log.receive(peer) ?? 0
                 }
-                for data in altered_inbox_offers() { hub.refuse(2, data) }
+                for changed in altered_items(item.data) {
+                    if hub.defect == .IgnoresDigest { hub.refuse(payload_digest(changed), 2, wire_inbox_offer(changed)) }
+                    hub.refuse(item.digest, 2, wire_inbox_offer(changed))
+                    hub.refuse_reviewed(2, wire_inbox_offer(changed))
+                }
+                for data in altered_logs(item.data) {
+                    hub.refuse(item.digest, 2, data)
+                    hub.refuse_reviewed(2, data)
+                }
+                for digest in wrong_digests(item) { hub.refuse(digest, 2, exact) }
             },
             .Conflict => {
                 let peer = circulation.Replica.new(2)
@@ -190,13 +252,22 @@ impl verify.Sut<InboxState, InboxStep> for InboxHub {
                 let _ = hub.log.receive(peer) ?? { fail verify.Refused {} }
             },
             .Save => if hub.defect != .SkipsSave { hub.disk = hub.log.snapshot() },
-            .Reopen => hub.log = circulation.Replica.restore(hub.disk) ?? { fail verify.Refused {} },
+            .Reopen => {
+                hub.log = circulation.Replica.restore(hub.disk) ?? { fail verify.Refused {} }
+                let done = hub.disk == wire_inbox_hub(item.data, .Genuine)
+                let digest = if hub.defect == .ForgetsDigest { payload_digest("edit-2") } else { item.digest.clone() }
+                if recovers(digest, hub.log, item.data) != done { hub.outcome = .Unexpected }
+                if !done && recovered_review(digest, hub.log).is_some() { hub.outcome = .Unexpected }
+                for wrong in wrong_digests(item) {
+                    if recovered_review(wrong, hub.log).is_some() { hub.outcome = .Unexpected }
+                }
+            },
         }
     }
 
     fn observe(hub: InboxHub) -> InboxState {
-        let live = read_inbox_slot(hub.log.snapshot())
-        let saved = read_inbox_slot(hub.disk)
+        let live = read_inbox_slot(hub.item.data, hub.log.snapshot())
+        let saved = read_inbox_slot(hub.item.data, hub.disk)
         InboxState {
             corrupt: live.is_none() || saved.is_none()
             live: live ?? .Absent
@@ -206,7 +277,7 @@ impl verify.Sut<InboxState, InboxStep> for InboxHub {
     }
 }
 
-test "every bounded Inbox schedule leaves the hub with the exact accepted item" {
+test "every bounded Inbox schedule leaves the hub with the exact reviewed export" {
     let spec = verify.spec<InboxPolicy, InboxState, InboxStep>(InboxPolicy {})
     let result = spec.try_explore(verify.ExploreOptions { max_states: .Some(64) })
     result.verdict.assert_proved()
@@ -217,14 +288,16 @@ test "every bounded Inbox schedule leaves the hub with the exact accepted item" 
     // Each state has 5 steps, plus a conflict from the 2 absent states.
     assert graph.states_len() == 12
     assert graph.generated_edges() == 62
-    let hub = InboxHub.start(.None)
-    spec.try_conform(graph, mut hub, verify.ConformOptions {}).assert_proved()
+    for item in inbox_cases() {
+        let hub = InboxHub.start(.None, item)
+        spec.try_conform(graph, mut hub, verify.ConformOptions {}).assert_proved()
+    }
 }
 
-priv fn inbox_conformance(defect: InboxDefect) -> verify.Proof<InboxStep> {
+priv fn inbox_conformance(defect: InboxDefect, item: InboxCase) -> verify.Proof<InboxStep> {
     let spec = verify.spec<InboxPolicy, InboxState, InboxStep>(InboxPolicy {})
     let result = spec.try_explore(verify.ExploreOptions { max_states: .Some(64) })
-    let hub = InboxHub.start(defect)
+    let hub = InboxHub.start(defect, item)
     spec.try_conform(result.space, mut hub, verify.ConformOptions {})
 }
 
@@ -233,25 +306,70 @@ priv fn inbox_drift(a: InboxStep) -> verify.BreakOptions {
 }
 
 test "removing an Inbox check or save is caught" {
-    verify.assert_all_break([
-        verify.breaks("sender ignored", inbox_conformance(.IgnoresSender), inbox_drift(.WrongSender)),
-        verify.breaks("bytes trusted", inbox_conformance(.TrustsBytes), inbox_drift(.Alter)),
-        verify.breaks("save skipped", inbox_conformance(.SkipsSave), inbox_drift(.Save)),
-    ])
+    for item in inbox_cases() {
+        verify.assert_all_break([
+            verify.breaks("sender ignored", inbox_conformance(.IgnoresSender, item), inbox_drift(.WrongSender)),
+            verify.breaks("digest ignored", inbox_conformance(.IgnoresDigest, item), inbox_drift(.Alter)),
+            verify.breaks("bytes trusted", inbox_conformance(.TrustsBytes, item), inbox_drift(.Alter)),
+            verify.breaks("save skipped", inbox_conformance(.SkipsSave, item), inbox_drift(.Save)),
+            verify.breaks("digest forgotten", inbox_conformance(.ForgetsDigest, item), inbox_drift(.Reopen)),
+        ])
+    }
 }
 
-test "the Inbox offer is the reviewed item without the private entry" {
-    let review = inbox_review()
-    assert local_log(review, 1).snapshot() == wire_inbox_hub(.Absent)
-    assert local_log(review, 2).snapshot() == wire_inbox_peer()
-    assert offer(review, 2) == wire_inbox_offer(inbox_item())
-    // Each alteration must really differ, or its refusal would prove nothing.
-    for data in altered_inbox_offers() { assert data != offer(review, 2) }
+test "the Inbox offer is the reviewed export without the private entry" {
+    for item in inbox_cases() {
+        let review = item.review()
+        let exact = wire_inbox_offer(item.data)
+        assert local_log(review, 1).snapshot() == wire_inbox_hub(item.data, .Absent)
+        assert local_log(review, 2).snapshot() == wire_inbox_peer(item.data)
+        assert offer(review, 2) == exact
+        // Each alteration must really differ, or its refusal would prove nothing.
+        for changed in altered_items(item.data) { assert changed != item.data }
+        for data in altered_logs(item.data) { assert data != exact }
+        for digest in wrong_digests(item) { assert digest != item.digest }
+    }
 }
 
-test "only Inbox hub 1 accepts the item" {
-    let review = inbox_review()
-    let peer = local_log(review, 2)
-    assert accept_offer(review, mut peer, 2, wire_inbox_offer(inbox_item())) == .None
-    assert peer.snapshot() == wire_inbox_peer()
+test "only the exact digest admits an Inbox export" {
+    for item in inbox_cases() {
+        assert payload_digest(item.data) == item.digest
+        let .Some(review) = reviewed_input(item.digest, item.data) else {
+            assert false
+            return
+        }
+        assert review.payload == .Some(item.data.clone())
+        for changed in altered_items(item.data) { assert reviewed_input(item.digest, changed).is_none() }
+        for digest in wrong_digests(item) { assert reviewed_input(digest, item.data).is_none() }
+        // The hub adopts this review before accept_offer runs, so it is exact alone.
+        assert reviewed_offer(item.digest, wire_inbox_offer(item.data)).is_some()
+        for data in altered_logs(item.data) { assert reviewed_offer(item.digest, data).is_none() }
+    }
+}
+
+test "only the complete Inbox hub log recovers its review" {
+    for item in inbox_cases() {
+        let full = wire_inbox_hub(item.data, .Genuine)
+        assert recovers(item.digest, circulation.Replica.restore(full)?, item.data)
+        for data in [
+            full.replace("local-1", "local-9"),
+            full.replace("edit-1", "edit-9"),
+            full.replace("{\"id\":1,\"clock\":2", "{\"id\":3,\"clock\":2"),
+            full.replace("\"clock\":2", "\"clock\":3").replace("]}", ",${wire_entry(1, 3, "shared", "later")}]}"),
+            wire_log(1, 1, [wire_entry(1, 1, "shared", "edit-1"), wire_item(item.data)]),
+            wire_inbox_offer(item.data),
+            wire_inbox_peer(item.data),
+        ] {
+            assert data != full
+            assert recovered_review(item.digest, circulation.Replica.restore(data)?).is_none()
+        }
+    }
+}
+
+test "only Inbox hub 1 accepts the export" {
+    for item in inbox_cases() {
+        let peer = local_log(item.review(), 2)
+        assert accept_offer(item.review(), mut peer, 2, wire_inbox_offer(item.data)) == .None
+        assert peer.snapshot() == wire_inbox_peer(item.data)
+    }
 }

@@ -1,5 +1,7 @@
 namespace link_lab
 
+priv const PACKET_LIMIT: u64 = 1200
+
 priv fn allowed_endpoint(addr: std.sys.SocketAddr) -> bool {
     let .V4 { ip, port } = addr else { return false }
     let bytes = ip.octets()
@@ -16,10 +18,10 @@ priv fn endpoint(text: str) -> Option<std.sys.SocketAddr> {
 priv fn receive_packet(fd: std.os.Fd, wait_ms: u64) -> Option<(std.sys.SocketAddr, str)>
     needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
     let timer = std.time.Timer.start()
-    let buf = std.bytes.Bytes.with_capacity(1200)
+    let buf = std.bytes.Bytes.with_capacity(PACKET_LIMIT)
     loop {
         buf.clear()
-        match try std.sys.Net.recv_from(fd, mut buf, 1200) {
+        match try std.sys.Net.recv_from(fd, mut buf, PACKET_LIMIT) {
             .Ok(info) => {
                 if info.len > 0 && allowed_endpoint(info.addr) {
                     if (try buf.to_str()) is .Ok(text) { return .Some((info.addr, text)) }

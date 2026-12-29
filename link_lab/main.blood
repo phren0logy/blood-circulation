@@ -1,12 +1,12 @@
 namespace link_lab
 
-priv struct Pairing { run: str, peers: Vec<std.sys.SocketAddr>, id: u64, review: Review }
+priv struct Pairing { run: str, peers: Vec<std.sys.SocketAddr>, id: u64, digest: str }
 
 priv fn pairing(args: Vec<str>) -> Option<Pairing> {
     if args.len() < 4 || args.len() > 5 || args[1].len() < 8 || args[1].len() > 48 { return .None }
     let peers: Vec<std.sys.SocketAddr> = []
-    let inbox = args.len() == 5 && args[4] == "inbox"
-    let end = if inbox { 4 } else { args.len() }
+    let selected = args.len() == 5 && args[4].len() == 64 && std.enc.is_lower_hex(args[4])
+    let end = if selected { 4 } else { args.len() }
     for i in 2..end {
         let .Some(addr) = endpoint(args[i]) else { return .None }
         if peers.contains(addr) || args[i].starts_with("127.") != args[2].starts_with("127.") { return .None }
@@ -16,8 +16,10 @@ priv fn pairing(args: Vec<str>) -> Option<Pairing> {
         "hub" => 1, "resume" => 1, "2" => 2, "3" => 3, _ => { return .None }
     }
     if id > peers.len() { return .None }
-    let review = if inbox { inbox_review() } else { Review {} }
-    .Some(Pairing { run: args[1].clone(), peers: move peers, id, review: move review })
+    let digest = if selected { args[4].clone() } else { "" }
+    // An opaque export may have exactly the synthetic peer's text.
+    let run = if selected { "selected/${args[1]}" } else { "synthetic/${args[1]}" }
+    .Some(Pairing { run: move run, peers: move peers, id, digest: move digest })
 }
 
 priv fn send(fd: std.os.Fd, addr: std.sys.SocketAddr, data: str) needs { std.sys.Net } fails { std.sys.IoError } {
@@ -31,7 +33,7 @@ priv fn collect(p: Pairing) -> Option<str> needs { std.sys.Net, std.sys.Clock } 
     let fd = std.sys.bind_udp(p.peers[0])?
     defer std.sys.Net.close_quiet(move fd)
     std.sys.Net.set_nonblocking(fd, true)?
-    let log = local_log(p.review, 1)
+    let log = local_log(Review {}, 1)
     let start = std.perf.now_ns()
     while std.perf.now_ns() - start < 180000000000 {
         let .Some((addr, data)) = receive_packet(fd, 500)? else { continue }
@@ -39,8 +41,13 @@ priv fn collect(p: Pairing) -> Option<str> needs { std.sys.Net, std.sys.Clock } 
             if addr != p.peers[i] { continue }
             let packet = std.json.decode<Packet>(data) ?? { continue }
             if packet.run != p.run || packet.peer != i + 1 || packet.round != 1 || packet.kind != "offer" { continue }
-            if accept_offer(p.review, mut log, i + 1, packet.body).is_none() { continue }
-            if complete(p.review, log, p.peers.len()) { return .Some(log.snapshot()) }
+            let review = if p.digest.is_empty() { Review {} } else {
+                let .Some(r) = reviewed_offer(p.digest, packet.body) else { continue }
+                if !fits_exchange(r, p.run) { continue }
+                move r
+            }
+            if accept_offer(review, mut log, i + 1, packet.body).is_none() { continue }
+            if complete(review, log, p.peers.len()) { return .Some(log.snapshot()) }
         }
     }
     .None
@@ -49,8 +56,11 @@ priv fn collect(p: Pairing) -> Option<str> needs { std.sys.Net, std.sys.Clock } 
 priv fn resume(p: Pairing) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     let saved = std.sys.Fs.read_text("snapshot") catch { std.Malformed { .. } => { return false }, _ => ? }
     let log = circulation.Replica.restore(saved) ?? { return false }
-    if saved != expected_hub(p.review, p.peers.len()).snapshot() { return false }
-    let group = group_payload(p.review, log, p.peers.len())
+    let review = if p.digest.is_empty() {
+        if saved != expected_hub(Review {}, p.peers.len()).snapshot() { return false }
+        Review {}
+    } else { recovered_review(p.digest, log) ?? { return false } }
+    let group = group_payload(review, log, p.peers.len())
     if group.is_empty() { return false }
     let fd = std.sys.bind_udp(p.peers[0])?
     defer std.sys.Net.close_quiet(move fd)
@@ -68,9 +78,9 @@ priv fn resume(p: Pairing) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.F
                 let _ = done.insert(id)
                 if done.len() == p.peers.len() - 1 {
                     if log.snapshot() != saved { return false }
-                    if p.review.inbox.is_some() {
+                    if review.payload.is_some() {
                         std.sys.Stdio.write_out(log.lines("shared")[1])?
-                        std.sys.Stdio.eprintln("hub reopened, peer confirmed, one reviewed Inbox snapshot")
+                        std.sys.Stdio.eprintln("hub reopened, peer confirmed, one reviewed opaque export")
                     } else {
                         std.sys.Stdio.eprintln("hub reopened, all peers confirmed, shared=${log.lines("shared")}, private=${log.lines("private")}")
                     }
@@ -78,7 +88,7 @@ priv fn resume(p: Pairing) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.F
                 }
                 continue
             }
-            if accept_offer(p.review, mut log, id, packet.body) != .Some(0) { continue }
+            if accept_offer(review, mut log, id, packet.body) != .Some(0) { continue }
             if packet.kind == "offer" && packet.round == 1 {
                 send(fd, addr, message(p.run, id, 1, "resume", ""))?
             } else if packet.kind == "offer" && packet.round == 2 {
@@ -91,13 +101,13 @@ priv fn resume(p: Pairing) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.F
     false
 }
 
-priv fn peer(p: Pairing) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+priv fn peer(p: Pairing, review: Review) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
     let fd = std.sys.bind_udp(p.peers[p.id - 1])?
     defer std.sys.Net.close_quiet(move fd)
     std.sys.Net.set_nonblocking(fd, true)?
-    let log = local_log(p.review, p.id)
+    let log = local_log(review, p.id)
     let original = log.snapshot()
-    let frozen = offer(p.review, p.id)
+    let frozen = offer(review, p.id)
     let phase: u64 = 1
     let start = std.perf.now_ns()
     while std.perf.now_ns() - start < 180000000000 {
@@ -113,16 +123,16 @@ priv fn peer(p: Pairing) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Std
         if r.run != p.run || r.peer != p.id || r.kind != "ack" { continue }
         if phase == 2 {
             if r.round != 1 { continue }
-            if accept_group(p.review, mut log, p.peers.len(), p.run, data) || log.snapshot() != original { return false }
+            if accept_group(review, mut log, p.peers.len(), p.run, data) || log.snapshot() != original { return false }
             phase = 3
             continue
         }
-        if !accept_group(p.review, mut log, p.peers.len(), p.run, data) { continue }
+        if !accept_group(review, mut log, p.peers.len(), p.run, data) { continue }
         let saved = log.snapshot()
-        if !accept_group(p.review, mut log, p.peers.len(), p.run, data) || saved != log.snapshot() { return false }
+        if !accept_group(review, mut log, p.peers.len(), p.run, data) || saved != log.snapshot() { return false }
         for _ in 0..3 { send(fd, addr, message(p.run, p.id, 2, "done", r.body))? }
-        if p.review.inbox.is_some() {
-            std.sys.Stdio.eprintln("Inbox peer stale refused, duplicate unchanged, private entry retained")
+        if review.payload.is_some() {
+            std.sys.Stdio.eprintln("paired peer stale refused, duplicate unchanged, private entry retained")
         } else {
             std.sys.Stdio.eprintln("peer ${p.id} stale refused, duplicate unchanged, shared=${log.lines("shared")}, private=${log.lines("private")}")
         }
@@ -132,7 +142,13 @@ priv fn peer(p: Pairing) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Std
 }
 
 priv fn run(args: Vec<str>, p: Pairing) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Net } fails { std.sys.IoError } {
-    if p.id != 1 { return peer(p)? }
+    if p.id != 1 {
+        if p.digest.is_empty() { return peer(p, Review {})? }
+        let data = read_export()?
+        let .Some(review) = reviewed_input(p.digest, data) else { std.sys.Stdio.eprintln("export differs from review"); return false }
+        if !fits_exchange(review, p.run) { std.sys.Stdio.eprintln("encoded export exceeds packet limit"); return false }
+        return peer(p, review)?
+    }
     if args[0] == "resume" { return resume(p)? }
     let tmp = std.r#test.TempDir.with_prefix("selected-link")?
     defer std.r#test.TempDir.close_quiet(move tmp)
@@ -151,16 +167,21 @@ priv fn run(args: Vec<str>, p: Pairing) -> bool needs { std.sys.Fs, std.sys.Env,
     true
 }
 
+priv fn read_export() -> str needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let bytes = std.sys.Stdio.read_all_bytes(EXPORT_LIMIT)?
+    bytes.to_str() ?? ""
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         let args = std.os.args()
-        let .Some(p) = pairing(args) else { std.sys.Stdio.eprintln("usage: link_lab hub|2|3 RUN HUB_IP:PORT SECOND_IP:PORT [THIRD_IP:PORT|inbox]"); return 2 }
-        if p.id == 2 && p.review.inbox.is_some() {
-            let bytes = std.sys.Stdio.read_all_bytes(APPROVED_INBOX.len()) catch { _ => { std.sys.Stdio.eprintln("cannot read bounded Inbox snapshot"); return 2 } }
-            let data = bytes.to_str() catch { _ => { std.sys.Stdio.eprintln("invalid UTF-8"); return 2 } }
-            let .Some(review) = reviewed_input(data) else { std.sys.Stdio.eprintln("unapproved Inbox snapshot"); return 2 }
-            p.review = move review
+        if args == ["digest"] {
+            let data = read_export() catch { _ => { std.sys.Stdio.eprintln("cannot read bounded export"); return 2 } }
+            if data.is_empty() { std.sys.Stdio.eprintln("expected nonempty UTF-8"); return 2 }
+            std.sys.Stdio.write_out(payload_digest(data)) catch { _ => { std.sys.Stdio.eprintln("cannot write digest"); return 1 } }
+            return 0
         }
+        let .Some(p) = pairing(args) else { std.sys.Stdio.eprintln("usage: link_lab digest | hub|2|3 RUN HUB_IP:PORT SECOND_IP:PORT [THIRD_IP:PORT|BLAKE3]"); return 2 }
         let ok = run(args, p) catch { std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("$path ${kind.message()}"); return 1 } }
         if ok { 0 } else { std.sys.Stdio.eprintln("incomplete link exercise"); 1 }
     }

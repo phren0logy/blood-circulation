@@ -1,20 +1,45 @@
 namespace link_lab
 
-// Invented, fixed review. No file paths, grants or dynamic export policy.
-priv struct Review { inbox: Option<str> = .None }
-priv const APPROVED_INBOX: str = r#"{"destination":"lab-peer","account":"00000000000000000000000000000001","id":1,"revision":0,"note":{"text":"pond","tags":["lake"],"flagged":true}}"#
+// The caller reviews one immutable export. The lab never interprets its contents.
+priv const EXPORT_LIMIT: u64 = 384
+priv struct Review { payload: Option<str> = .None }
 
-priv fn inbox_review() -> Review {
-    Review { inbox: .Some(APPROVED_INBOX) }
+priv fn payload_digest(data: str) -> str {
+    let bytes = std.bytes.of_str(data)
+    std.enc.hex_32(std.hash.blake3(bytes.view_of()))
 }
 
-priv fn reviewed_input(data: str) -> Option<Review> {
-    if data != APPROVED_INBOX { return .None }
-    .Some(Review { inbox: .Some(data.clone()) })
+priv fn reviewed_input(digest: str, data: str) -> Option<Review> {
+    if data.is_empty() || data.len() > EXPORT_LIMIT || payload_digest(data) != digest { return .None }
+    .Some(Review { payload: .Some(data.clone()) })
+}
+
+priv fn reviewed_offer(digest: str, data: str) -> Option<Review> {
+    let incoming = circulation.Replica.restore(data) ?? { return .None }
+    let lines = incoming.lines("shared")
+    if lines.len() != 1 { return .None }
+    let review = reviewed_input(digest, lines[0])?
+    if data != offer(review, 2) { return .None }
+    .Some(move review)
+}
+
+priv fn recovered_review(digest: str, log: circulation.Replica) -> Option<Review> {
+    let lines = log.lines("shared")
+    if lines.len() != 2 { return .None }
+    let review = reviewed_input(digest, lines[1])?
+    if log.snapshot() != expected_hub(review, 2).snapshot() { return .None }
+    .Some(move review)
+}
+
+// The group includes the offer and the hub edit. Its completion message
+// is the largest frame, including JSON escaping of both payload and run ID.
+priv fn fits_exchange(review: Review, run: str) -> bool {
+    let group = group_payload(review, expected_hub(review, 2), 2)
+    !group.is_empty() && message(run, 2, 2, "done", group).len() <= PACKET_LIMIT
 }
 
 priv fn edit(review: Review, id: u64) -> str {
-    if id == 2 && review.inbox is .Some(note) { return note.clone() }
+    if id == 2 && review.payload is .Some(data) { return data.clone() }
     "edit-$id"
 }
 
@@ -26,7 +51,7 @@ priv fn local_log(review: Review, id: u64) -> circulation.Replica {
 }
 
 priv fn offer(review: Review, id: u64) -> str {
-    if review.inbox.is_some() && id != 2 { return "" }
+    if review.payload.is_some() && id != 2 { return "" }
     let payload = circulation.Replica.new(id)
     let batch = local_log(review, id).selected([true, false]) ?? { return "" }
     let _ = payload.apply(batch) ?? { return "" }
@@ -34,7 +59,6 @@ priv fn offer(review: Review, id: u64) -> str {
 }
 
 priv fn accept_offer(review: Review, mut log: circulation.Replica, sender: u64, data: str) -> Option<u64> {
-    if review.inbox.is_some() && sender != 2 { return .None }
     if sender < 2 || sender > 3 || log.writer_id() != 1 || data != offer(review, sender) { return .None }
     let payload = circulation.Replica.restore(data) ?? { return .None }
     let added = log.receive(payload) ?? { return .None }
@@ -42,7 +66,7 @@ priv fn accept_offer(review: Review, mut log: circulation.Replica, sender: u64, 
 }
 
 priv fn complete(review: Review, log: circulation.Replica, n: u64) -> bool {
-    if review.inbox.is_some() && n != 2 { return false }
+    if review.payload.is_some() && n != 2 { return false }
     let id = log.writer_id()
     let expected: Vec<str> = []
     for i in 1..=n { expected.push(edit(review, i)) }
