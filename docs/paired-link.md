@@ -129,15 +129,23 @@ Require both acceptance and byte comparison to succeed. The [offline code](../li
 checks the canonical envelope against the receiver's decision, then links
 a complete file into place or confirms identical existing bytes. After
 validation, it reads an existing regular file without creating a second
-copy. An exact retry can therefore succeed even when the disk is full.
-A conflicting file stays untouched. If the read fails, stop and inspect
+copy. An exact retry can therefore succeed at full capacity if the
+directory flush succeeds. A conflicting file stays untouched.
+If the read or flush fails, stop and inspect
 the destination. A new release still needs space. Labels cannot authenticate
 a peer.
 
 After a lost result, [inspect the destination](#inspect-an-interrupted-release)
 before repeating `accept`. Supply the receiver's current approval again,
 even if the file already matches. Publication establishes neither power-loss
-durability nor application acceptance.
+durability on physical hardware nor application acceptance.
+
+The publisher flushes its own temporary file with `.Stable` and closes
+it before linking. It flushes the parent directory before reporting
+success, including when confirming matching bytes. A directory flush
+error can leave a complete visible file. An independently created match
+establishes byte equality only. The publisher cannot establish how
+another application wrote or flushed that file.
 
 On 2026-12-28, separate local processes staged the frozen 296-byte pair
 (IDs 1 and 3, withholding 2), refused a wrong receiver with no output
@@ -178,7 +186,26 @@ Two fresh matching accepts succeeded. A later local edit blocked replay.
 Marrow and Fibril repeated their checks above on the same post-link
 file at the same revisions. Both confirmed unchanged bytes. The drill
 covers process death on one host. Power loss and storage reordering
-remain untested.
+remain untested on physical hardware.
+
+### Competing publishers
+
+The same drill runs four local schedules in private disposable directories.
+One process waits with a complete temporary file after observing absence.
+The other finishes with identical or different bytes, or dies immediately
+before or after linking different bytes. The first successful link wins.
+The waiting process confirms a match or refuses a conflict. After the
+pre-link kill it can publish its own bytes. Both callers retry with their
+own decisions. The drill checks file identity, contents and leftover names.
+It assumes cooperative writers that never remove or edit a published file.
+The test-only resume signal cannot resume either kill barrier.
+
+The [flush tests](../link_lab/publication_crash_tests.blood) separately
+exercise a simulated disk. Before explicit flushes, seeds 0–63 after a
+successful release gave 33 missing files, 21 damaged files and 10 complete
+files. With both flushes, all 64 retained the exact export, as did all
+64 after retrying an uncertain directory flush. These samples cover
+one payload on Blood 0.0.26 with a separately retained review and envelope.
 
 ### Inspect an interrupted release
 

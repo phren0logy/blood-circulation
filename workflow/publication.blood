@@ -12,7 +12,7 @@ priv fn publication_child(exe: str, move args: Vec<str>) -> std.sys.IoChild need
     std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
 }
 
-priv struct Publication { exe: str, pending: str }
+priv struct Publication { exe: str, pending: str, digest: str = REVIEW }
 
 priv fn publication_usage(exe: str, path: str) needs { std.sys.Process, std.sys.Fs } fails { Failed, std.sys.IoError } {
     let cmd = std.sys.command(exe)
@@ -34,7 +34,7 @@ priv fn publication_usage(exe: str, path: str) needs { std.sys.Process, std.sys.
 
 priv fn retry_release(trial: Publication, path: str, receiver: str, code: u8, prefix: Option<u64> = .None) needs { std.sys.Process, std.sys.Fs } fails { Failed, std.sys.IoError } {
     let input = read_data(trial.pending)?
-    let child = publication_child(trial.exe, ["accept","offline-01","source",receiver.clone(),REVIEW,path.clone()])?
+    let child = publication_child(trial.exe, ["accept","offline-01","source",receiver.clone(),trial.digest.clone(),path.clone()])?
     defer std.sys.IoChild.abort(move child)
     child.write_all(input[0..(prefix ?? input.len())])?
     child.close_stdin()
@@ -105,17 +105,78 @@ priv fn publication(output: str = "") needs { std.sys.Env, std.sys.Process, std.
     let exe = tmp.join("link")?
     run(["build","link_lab.main","-o",exe.clone()])?
     publication_usage(exe, tmp.join("unused")?)?
-    let child = publication_child(exe, ["stage","offline-01","source","target",REVIEW])?
+    let trial = Publication { exe: exe.clone(), pending: tmp.join("pending")? }
+    let other = Publication {
+        exe, pending: tmp.join("other")?
+        digest: "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85"
+    }
+    stage_publication(trial, PAIR)?
+    stage_publication(other, "abc")?
+    publication_race(trial, trial, tmp.join("same")?, "")?
+    publication_race(trial, other, tmp.join("different")?, "")?
+    publication_race(trial, other, tmp.join("killed-before")?, "B")?
+    publication_race(trial, other, tmp.join("killed-after")?, "A")?
+    publication_cut(trial, tmp.join("before")?, "B")?
+    let after = if output.is_empty() { tmp.join("after")? } else { output.clone() }
+    publication_cut(trial, after, "A")?
+}
+
+priv fn stage_publication(trial: Publication, data: str) needs { std.sys.Fs, std.sys.Process } fails { Failed, std.sys.IoError } {
+    let child = publication_child(trial.exe, ["stage","offline-01","source","target",trial.digest.clone()])?
     defer std.sys.IoChild.abort(move child)
-    child.write_all(PAIR)?
+    child.write_all(data)?
     child.close_stdin()
     let bytes = std.bytes.Bytes.new()
     while child.read_stdout_within(mut bytes, 3000000000)? != 0 {}
     exited(mut child, 0)?
-    let pending = tmp.join("pending")?
-    std.sys.Fs.write_durable(pending, bytes.view_of(), .Stable)?
-    let trial = Publication { exe, pending }
-    publication_cut(trial, tmp.join("before")?, "B")?
-    let after = if output.is_empty() { tmp.join("after")? } else { output.clone() }
-    publication_cut(trial, after, "A")?
+    std.sys.Fs.write_durable(trial.pending, bytes.view_of(), .Stable)?
+}
+
+// Hold the first publisher after its absence check and complete write.
+// The second can finish or die on either side of the link without sleeps.
+priv fn publication_race(slow: Publication, fast: Publication, dir: str, cut: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Failed, std.sys.IoError } {
+    std.sys.Fs.create_dir_mode(dir, 448)?
+    let path = std.path.join(dir, "release")
+    let waiting = publication_child(slow.exe, ["--cut","offline-01","source","target",slow.digest.clone(),path.clone(),"R",slow.pending.clone()])?
+    defer std.sys.IoChild.abort(move waiting)
+    expect(mut waiting, "R")?
+    let siblings = std.sys.Fs.list(dir)?
+    if siblings.len() != 1 || std.sys.Fs.exists(path)? { fail Failed { reason: "expected one private pending write" } }
+    let temp = std.path.join(dir, siblings[0].name)
+    let slow_id = std.sys.Fs.stat(temp)?.file_id() ?? { fail Failed { reason: "missing pending identity" } }
+    if cut.is_empty() {
+        retry_release(fast, path, "target", 0)?
+    } else {
+        let rival = publication_child(fast.exe, ["--cut","offline-01","source","target",fast.digest.clone(),path.clone(),cut.clone(),fast.pending.clone()])?
+        defer std.sys.IoChild.abort(move rival)
+        expect(mut rival, cut)?
+        terminate(mut rival, "competing publisher", cut)?
+    }
+    let before = cut == "B"
+    if std.sys.Fs.exists(path)? == before || read_data(temp)? != PAIR || std.sys.Fs.stat(temp)?.file_id() != .Some(slow_id) {
+        fail Failed { reason: "competing publication disturbed the pending writer" }
+    }
+    let winner = if before { slow_id } else { std.sys.Fs.stat(path)?.file_id() ?? { fail Failed { reason: "missing winner identity" } } }
+    let same = slow.digest == fast.digest
+    let expected = if same || before { PAIR } else { "abc" }
+    let abandoned = [entry.name.clone() for entry in std.sys.Fs.list(dir)? if entry.name != "release" && entry.name != siblings[0].name]
+    waiting.write_all("R")?
+    waiting.close_stdin()
+    let code: u8 = if same || before { 0 } else { 3 }
+    exited(mut waiting, code)?
+    retry_release(slow, path, "target", code)?
+    retry_release(fast, path, "target", if before { 3 } else { 0 })?
+    if read_data(path)? != expected || std.sys.Fs.stat(path)?.file_id() != .Some(winner) ||
+        std.sys.Fs.exists(temp)? || abandoned.len() != (if cut.is_empty() { 0 } else { 1 }) ||
+        std.sys.Fs.list(dir)?.len() != 1 + abandoned.len() {
+        fail Failed { reason: "overlap changed winner or leaked a temporary file" }
+    }
+    for name in abandoned {
+        let leftover = std.path.join(dir, name)
+        if read_data(leftover)? != "abc" || (std.sys.Fs.stat(leftover)?.file_id() == .Some(winner)) != !before {
+            fail Failed { reason: "retry disturbed another publisher's abandoned file" }
+        }
+    }
+    std.sys.Stdio.eprintln("overlapping releases passed: same=$same cut=$cut")
 }

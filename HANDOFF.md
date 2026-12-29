@@ -35,7 +35,7 @@ blood run workflow.main -- verify
 The workflow bypasses verdict caching. It runs native cases, then the VM
 schedule and range tests over seeds 0 through 63, checks nine mutations, runs the
 restart and lease drills, lints and builds. The 2026-12-29 baseline is
-207 tests (204 native and three VM), with zero lint findings.
+213 tests (210 native and three VM), with zero lint findings.
 On this host Blood warns about a Clang 23.1.5 loop-vectorization issue at
 `-O2` and `-O3`. Use a corrected compiler before release benchmarking.
 
@@ -315,3 +315,13 @@ An exact offline retry now checks existing bytes before allocating a
 temporary copy. [SimFs tests](link_lab/offline_tests.blood) reproduce
 the former out-of-space failure and check that a read error cannot confirm
 delivery. Recovery still requires the original envelope and fresh approval.
+
+The [publication drill](docs/paired-link.md#competing-publishers) also
+runs two local publishers against one destination. The first link wins.
+A matching retry still needs a successful directory flush, even at full
+capacity. On a flush error inspect the destination before retrying.
+Keep the no-replace hard link because atomic replacement would overwrite
+a competing release. Blood’s AtomicFile supplies the private staging file
+and its descriptor for stable sync before linking. The bounded race and
+flush proofs are in [CLAIMS.md](CLAIMS.md). SimDisk retained all 128
+sampled confirmations across two paths. No new device run was performed.

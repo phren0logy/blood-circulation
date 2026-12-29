@@ -44,13 +44,33 @@ priv fn matches_release(path: str, data: str) -> bool needs { std.sys.Fs } fails
 priv fn release_offline(path: str, decision: Option<Decision>, staged: str, cut: str = "") -> bool
     needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     let .Some(data) = accepted_bytes(decision, staged) else { return false }
+    if !publish_reviewed(path, data, cut)? { return false }
+    // A retry can observe a link whose creator died before the directory flush.
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(std.path.parent(path) ?? "."))?
+    true
+}
+
+priv fn publish_reviewed(path: str, data: str, cut: str) -> bool
+    needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     // Confirm a lost result even when there is no room for another copy.
     if std.sys.Fs.exists(path)? { return matches_release(path, data)? }
     let file = std.sys.AtomicFile.create(path, 384)?
-    defer std.sys.AtomicFile.abort(move file)
-    std.sys.AtomicFile.write_all(file, std.bytes.of_str(data))?
+    let (temp, fd) = std.sys.AtomicFile.into_parts(move file)
+    defer { std.sys.Fs.remove_os(temp) ?? () }
+    // A visible name must never point at unflushed staging bytes.
+    try {
+        std.sys.Fs.write_all(fd, std.bytes.of_str(data))?
+        std.sys.Fs.sync(fd, .Stable)?
+    } catch {
+        std.sys.IoError { path: at, kind } => {
+            std.sys.Fs.close(move fd) ?? ()
+            fail std.sys.IoError { path: at, kind }
+        }
+    }
+    std.sys.Fs.close(move fd)?
     if cut == "B" { return cut_barrier(cut)? }
-    std.sys.Fs.link_os(std.sys.AtomicFile.temp_path(file), std.path.OsPath.from_str(path)) catch {
+    if cut == "R" && !cut_barrier(cut)? { return false }
+    std.sys.Fs.link_os(temp, std.path.OsPath.from_str(path)) catch {
         // A destination created since the check still wins.
         std.sys.IoError { kind: .Exists, .. } => { return matches_release(path, data)? },
         _ => ?
@@ -71,7 +91,7 @@ priv fn offline(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails 
         return 0
     }
     if cutting {
-        if args[6] != "B" && args[6] != "A" { std.sys.Stdio.eprintln(HELP); return 2 }
+        if args[6] != "B" && args[6] != "A" && args[6] != "R" { std.sys.Stdio.eprintln(HELP); return 2 }
         let bytes = std.sys.Fs.read_regular_bounded_nofollow(args[7], PACKET_LIMIT)?
         let staged = bytes.to_str() ?? { return REFUSED }
         if release_offline(args[5], .Some(move d), staged, args[6])? { return 0 }
@@ -87,10 +107,10 @@ priv fn offline(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails 
 }
 
 // Only the drill reads the staged file separately so stdin remains a barrier.
-// Neither EOF nor input can resume publication.
+// Only the race drill can resume. The two kill barriers always refuse.
 priv fn cut_barrier(marker: str) -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_out(marker)?
     let input = std.bytes.Bytes.new()
-    let _ = std.sys.Stdio.read_in(mut input)?
-    false
+    let n = std.sys.Stdio.read_in(mut input)?
+    marker == "R" && n == 1 && (input.to_str() ?? "") == "R"
 }

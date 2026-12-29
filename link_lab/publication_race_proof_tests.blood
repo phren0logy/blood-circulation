@@ -1,0 +1,243 @@
+namespace link_lab
+
+// The first successful link fixes the destination's identity and exact bytes.
+// Either writer can confirm those bytes with fresh approval for its own run.
+// A different payload, missing or crossed approval and a truncated envelope
+// must be refused without changing the file. A cut before the link publishes
+// nothing, and a cut after it loses only the result.
+//
+// Two writers each have one frozen envelope and at most one pending attempt.
+// Both can observe absence before either links. Retries reuse the envelope,
+// never the approval. Assume atomic no-replace links, readable retained files,
+// independent decisions, collision-free digests and no other directory edits.
+// We model only the destination and results, excluding abandoned siblings,
+// host scheduling, I/O faults, power loss and application import.
+@derive(Copy, Eq, Hash, Show)
+priv enum RaceWriter { Left, Right }
+
+@derive(Copy, Eq, Hash, Show)
+priv enum RaceStatus { Idle, Pending, CutBefore, CutAfter, Confirmed, Refused }
+
+@derive(Copy, Eq, Hash, Show)
+priv struct RaceState {
+    first: Option<RaceWriter> = .None
+    left: RaceStatus = .Idle
+    right: RaceStatus = .Idle
+    damaged: bool = false
+}
+
+priv fn RaceState.status(s: RaceState, writer: RaceWriter) -> RaceStatus {
+    if writer == .Left { s.left } else { s.right }
+}
+
+priv fn RaceState.record(mut s: RaceState, writer: RaceWriter, status: RaceStatus) {
+    if writer == .Left { s.left = status } else { s.right = status }
+}
+
+@derive(Copy, Eq, Show)
+priv enum RaceOp { Begin, NoDecision, OtherDecision, Truncated, CutBefore, Finish, CutAfter }
+
+@derive(Copy, Show)
+priv struct RaceStep { writer: RaceWriter, op: RaceOp }
+
+@derive(Copy)
+priv struct RacePolicy { same: bool }
+
+impl verify.Named<RaceStep> for RacePolicy {
+    fn action_name(_m: RacePolicy, a: RaceStep) -> str { "$a" }
+}
+
+impl verify.Model<RaceState, RaceStep> for RacePolicy {
+    fn init(_m: RacePolicy, mut out: Vec<RaceState>) { out.push(RaceState {}) }
+
+    fn actions(_m: RacePolicy, s: RaceState, mut out: Vec<RaceStep>) {
+        let writers: Vec<RaceWriter> = [.Left, .Right]
+        for writer in writers {
+            if s.status(writer) == .Pending {
+                out.push(RaceStep { writer, op: .CutBefore })
+                out.push(RaceStep { writer, op: .Finish })
+                if s.first.is_none() { out.push(RaceStep { writer, op: .CutAfter }) }
+            } else {
+                let starts: Vec<RaceOp> = [.Begin, .NoDecision, .OtherDecision, .Truncated]
+                for op in starts { out.push(RaceStep { writer, op }) }
+            }
+        }
+    }
+
+    fn step(m: RacePolicy, s: RaceState, a: RaceStep) -> Option<RaceState> {
+        let next = s
+        let status: RaceStatus = match a.op {
+            .NoDecision | .OtherDecision | .Truncated => .Refused,
+            .CutBefore => .CutBefore,
+            .CutAfter => {
+                next.first = .Some(a.writer)
+                .CutAfter
+            },
+            .Begin | .Finish => {
+                if s.first is .Some(first) {
+                    if first == a.writer || m.same { .Confirmed } else { .Refused }
+                } else if a.op == .Begin { .Pending } else {
+                    next.first = .Some(a.writer)
+                    .Confirmed
+                }
+            },
+        }
+        next.record(a.writer, status)
+        .Some(next)
+    }
+
+    fn check(m: RacePolicy, s: RaceState, mut broken: Vec<verify.FailureId>) {
+        let writers: Vec<RaceWriter> = [.Left, .Right]
+        for writer in writers {
+            let status = s.status(writer)
+            if status == .Confirmed && (s.first.is_none() || (!m.same && s.first != .Some(writer))) {
+                broken.push(verify.FailureId.invariant("race", .Custom("confirmed another payload")))
+            }
+            if status == .CutAfter && s.first != .Some(writer) {
+                broken.push(verify.FailureId.invariant("race", .Custom("lost a linked publication")))
+            }
+        }
+    }
+}
+
+// Recreate the overlap on resume. The writer has already observed absence
+// when it emits R. Restore the intervening winner before the writer links.
+priv layer PendingRelease: std.sys.Stdio needs { std.sys.Stdio, std.sys.Fs } {
+    fn write_out(bytes: [u8]) fails { std.sys.IoError } {
+        std.sys.Stdio.write_out(bytes)?
+        if bytes == std.bytes.of_str("R").view_of() {
+            std.sys.Fs.link_os(std.path.OsPath.from_str("winner"), std.path.OsPath.from_str("released"))?
+        }
+    }
+    ..
+}
+
+// Negative control for a writer that replaces the competing file.
+priv layer ReplaceWinner: std.sys.Fs needs { std.sys.Fs } {
+    fn link_os(r#from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        std.sys.Fs.rename_os(r#from, to)?
+    }
+    ..
+}
+
+priv struct RaceOffer { data: str, decision: Decision, envelope: str }
+
+priv fn race_offer(run: str, item: InboxCase) -> RaceOffer {
+    let decision = offline_decision(run, "source", "target", item.digest)
+    let envelope = stage_offline(decision, item.data) ?? ""
+    RaceOffer { data: item.data.clone(), decision, envelope }
+}
+
+priv struct RaceDesk {
+    left: RaceOffer
+    right: RaceOffer
+    replace: bool = false
+    state: RaceState = RaceState {}
+}
+
+priv fn RaceDesk.offer(d: RaceDesk, writer: RaceWriter) -> view RaceOffer {
+    if writer == .Left { d.left } else { d.right }
+}
+
+priv fn RaceDesk.attempt(d: RaceDesk, a: RaceStep) -> RaceStatus
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Stdio.CaptureControl } fails { verify.Refused } {
+    if a.op == .Finish && d.state.first.is_some() {
+        provide { PendingRelease } { return d.release(a)? }
+    }
+    d.release(a)?
+}
+
+priv fn RaceDesk.release(d: RaceDesk, a: RaceStep) -> RaceStatus
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Stdio.CaptureControl } fails { verify.Refused } {
+    // Begin stops at the real pre-link barrier. Dropping that pending
+    // attempt has no further destination effect.
+    if a.op == .CutBefore { return .CutBefore }
+    let offer = d.offer(a.writer)
+    let other: RaceWriter = if a.writer == .Left { .Right } else { .Left }
+    let grant: Option<Decision> = match a.op {
+        .NoDecision => .None,
+        .OtherDecision => .Some(d.offer(other).decision.clone()),
+        .Begin | .Finish | .CutAfter | .Truncated | .CutBefore => .Some(offer.decision.clone()),
+    }
+    let end = if a.op == .Truncated { offer.envelope.len() - 1 } else { offer.envelope.len() }
+    let envelope = offer.envelope[0..end]
+    let cut = match a.op {
+        .Finish => "R",
+        .CutAfter => "A",
+        .Begin | .NoDecision | .OtherDecision | .Truncated | .CutBefore => "B",
+    }
+    if a.op == .Finish { std.sys.Stdio.Capture.feed_text("R") }
+    let ok = if d.replace && a.op == .Finish && a.writer == .Right {
+        provide { ReplaceWinner } { release_offline("released", grant, envelope, cut) ?? { fail verify.Refused {} } }
+    } else { release_offline("released", grant, envelope, cut) ?? { fail verify.Refused {} } }
+    let marker = std.sys.Stdio.Capture.stdout_text() ?? { fail verify.Refused {} }
+    if a.op == .Finish {
+        if marker != "R" { fail verify.Refused {} }
+        return if ok { .Confirmed } else { .Refused }
+    }
+    if marker.is_empty() { return if ok { .Confirmed } else { .Refused } }
+    if !ok && marker == "B" { return .Pending }
+    if !ok && marker == "A" { return .CutAfter }
+    fail verify.Refused {}
+}
+
+impl verify.Sut<RaceState, RaceStep> for RaceDesk {
+    fn reset(mut d: RaceDesk) { d.state = RaceState {} }
+
+    fn apply(mut d: RaceDesk, a: RaceStep) fails { verify.Refused } {
+        // Rebuild only the retained file. Compare identities within each
+        // edge, including when both writers supplied identical bytes.
+        provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+            let before: Option<std.sys.FileId> = .None
+            if d.state.first is .Some(first) {
+                let path = if a.op == .Finish { "winner" } else { "released" }
+                std.sys.write_text(path, d.offer(first).data) ?? { fail verify.Refused {} }
+                let stat = std.sys.Fs.stat(path) ?? { fail verify.Refused {} }
+                before = stat.file_id()
+                if before.is_none() { fail verify.Refused {} }
+            }
+            let status = d.attempt(a)?
+            d.state.record(a.writer, status)
+            if (std.sys.Fs.exists("released") ?? { fail verify.Refused {} }) {
+                let stat = std.sys.Fs.stat("released") ?? { fail verify.Refused {} }
+                let saved = std.sys.Fs.read_text("released") ?? { fail verify.Refused {} }
+                let first = d.state.first ?? a.writer
+                d.state.first = .Some(first)
+                d.state.damaged = saved != d.offer(first).data || (before.is_some() && stat.file_id() != before)
+            } else { d.state.first = .None }
+        }
+    }
+
+    fn observe(d: RaceDesk) -> RaceState { d.state }
+}
+
+test "competing offline releases preserve the first link across cuts and retries" {
+    let items = inbox_cases()
+    assert items[0].data != items[1].data
+    for same in [true, false] {
+        let spec = verify.spec<RacePolicy, RaceState, RaceStep>(RacePolicy { same })
+        let result = spec.try_explore(verify.ExploreOptions { max_states: .Some(64) })
+        result.verdict.assert_proved()
+        let graph = result.space
+        assert graph.is_exhausted()
+        // Empty gives 4 x 4 statuses. Either winner has 3 statuses and
+        // the other has 4 plus confirmation only for identical bytes.
+        // Each writer has 4 choices except pending writers, with 3 before
+        // publication (8 occurrences) and 2 after (6 occurrences).
+        assert graph.states_len() == (if same { 46 } else { 40 })
+        assert graph.generated_edges() == (if same { 348 } else { 300 })
+        let desk = RaceDesk {
+            left: race_offer("race-left", items[0])
+            right: race_offer("race-right", items[if same { 0 } else { 1 }])
+        }
+        assert !desk.left.envelope.is_empty() && !desk.right.envelope.is_empty()
+        spec.try_conform(graph, mut desk, verify.ConformOptions {}).assert_proved()
+        desk.replace = true
+        let drift = spec.try_conform(graph, mut desk, verify.ConformOptions {})
+        let loser = RaceStep { writer: .Right, op: .Finish }
+        verify.breaks("rename over the winner", drift, verify.BreakOptions {
+            op: .Some("$loser")
+            kind: .Some(.ConformDrift)
+        }).assert_caught()
+    }
+}

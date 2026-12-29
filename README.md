@@ -81,7 +81,7 @@ Fibril checks local grants. Delivery grants no access and settles no conflict.
 Check selection and refusal locally without opening sockets.
 
 ```sh
-blood test selection_replay_tests.blood link_lab/offline_tests.blood link_lab/inbox_tests.blood --engine native
+blood test selection_replay_tests.blood link_lab/publication_race_tests.blood link_lab/publication_race_proof_tests.blood link_lab/publication_crash_tests.blood link_lab/offline_tests.blood link_lab/inbox_tests.blood --engine native
 ```
 
 For full verification in a disposable development checkout, run

@@ -203,7 +203,8 @@ impl verify.Sut<OfflineState, OfflineStep> for OfflineDesk {
                 let envelope = offline_envelope(desk.stage, desk.item)
                 provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Stdio.Capture } {
                     std.sys.write_text("released", prior) ?? { fail verify.Refused {} }
-                    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 1 })
+                    // Cap at current usage. A lower quota also rejects metadata sync.
+                    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: prior.len() })
                     let ok = release_offline("released", decision, envelope) ?? { fail verify.Refused {} }
                     desk.outcome = if ok { .Released } else { .Refused }
                     let saved = std.sys.Fs.read_text("released") ?? { fail verify.Refused {} }

@@ -1,0 +1,129 @@
+namespace link_lab
+
+priv enum Rival { File(str), Symlink(str) }
+
+// Another writer claims the destination after the absence check, just before
+// the real link. The hook adds no reads, so an injected read fault lands on
+// the collision check.
+priv layer RivalBeforeLink(path: str, size: u64, rival: Rival): std.sys.Fs needs { std.sys.Fs } {
+    fn link_os(r#from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        let ready = std.sys.Fs.stat_os(r#from)?.len == size
+        if !ready || std.sys.Fs.exists(path)? {
+            fail std.sys.IoError { kind: .TimedOut, path: "race setup" }
+        }
+        match rival {
+            .File(source) => std.sys.Fs.link_os(std.path.OsPath.from_str(source), std.path.OsPath.from_str(path))?,
+            .Symlink(target) => std.sys.Fs.symlink(target, path)?,
+        }
+        std.sys.Fs.link_os(r#from, to)?
+    }
+    ..
+}
+
+test "a destination linked after the absence check wins with its own identity" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Stdio.Capture } {
+        let tmp = std.r#test.TempDir.with_prefix("publication-race")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let data = "approved"
+        let d = Decision { run: "offline-01", sender: "source", receiver: "target", digest: payload_digest(data) }
+        let staged = stage_offline(d, data) ?? ""
+        let same = tmp.join("same")?
+        let edited = tmp.join("edited")?
+        let orphan = tmp.join(".matched.blood-tmp-1-2")?
+        std.sys.write_text(same, data)?
+        std.sys.write_text(edited, "a rival!")?
+        std.sys.write_text(orphan, "another writer")?
+        let same_id = std.sys.Fs.stat(same)?.file_id()
+        let edited_id = std.sys.Fs.stat(edited)?.file_id()
+        let orphan_id = std.sys.Fs.stat(orphan)?.file_id()
+        assert same_id.is_some() && edited_id.is_some() && orphan_id.is_some()
+
+        let matched = tmp.join("matched")?
+        provide { RivalBeforeLink(matched, data.len(), .File(same.clone())) } {
+            assert release_offline(matched, .Some(d.clone()), staged)?
+        }
+        assert std.sys.Fs.stat(matched)?.file_id() == same_id
+        assert std.sys.Fs.read_text(matched)? == data
+
+        let conflict = tmp.join("conflict")?
+        provide { RivalBeforeLink(conflict, data.len(), .File(edited.clone())) } {
+            assert !release_offline(conflict, .Some(d), staged)?
+        }
+        assert std.sys.Fs.stat(conflict)?.file_id() == edited_id
+        assert std.sys.Fs.read_text(conflict)? == "a rival!"
+
+        // Three originals and two destinations. No staging file remains.
+        assert std.sys.Fs.list(tmp.path())?.len() == 5
+        assert std.sys.Fs.stat(orphan)?.file_id() == orphan_id
+        assert std.sys.Fs.read_text(orphan)? == "another writer"
+    }
+}
+
+test "a matching symlink created after the absence check is refused without being followed" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Stdio.Capture } {
+        let tmp = std.r#test.TempDir.with_prefix("publication-symlink")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let data = "approved"
+        let d = Decision { run: "offline-01", sender: "source", receiver: "target", digest: payload_digest(data) }
+        let staged = stage_offline(d, data) ?? ""
+        let path = tmp.join("released")?
+        let target = tmp.join("target")?
+        let orphan = tmp.join(".released.blood-tmp-1-2")?
+        std.sys.write_text(target, data)?
+        std.sys.write_text(orphan, "another writer")?
+        let target_id = std.sys.Fs.stat(target)?.file_id()
+        let orphan_id = std.sys.Fs.stat(orphan)?.file_id()
+        assert target_id.is_some() && orphan_id.is_some()
+
+        provide { RivalBeforeLink(path, data.len(), .Symlink(target.clone())) } {
+            let refused = try {
+                let _ = release_offline(path, .Some(d), staged)?
+                false
+            } catch {
+                std.sys.IoError { path: at, kind } => kind == std.sys.io_of(std.os.ELOOP, at).kind,
+            }
+            assert refused
+        }
+        assert std.sys.Fs.stat(path)?.kind == std.sys.FileKind.Symlink
+        assert std.sys.Fs.read_link(path)? == target
+        assert std.sys.Fs.stat(target)?.file_id() == target_id
+        assert std.sys.Fs.read_text(target)? == data
+        assert std.sys.Fs.list(tmp.path())?.len() == 3
+        assert std.sys.Fs.stat(orphan)?.file_id() == orphan_id
+        assert std.sys.Fs.read_text(orphan)? == "another writer"
+    }
+}
+
+test "a read error at the late collision propagates and leaves the rival intact" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Stdio.Capture } {
+        let data = "approved"
+        let d = Decision { run: "offline-01", sender: "source", receiver: "target", digest: payload_digest(data) }
+        let staged = stage_offline(d, data) ?? ""
+        std.sys.write_text("rival", data)?
+        std.sys.write_text("other", "another writer")?
+        let rival_id = std.sys.Fs.stat("rival")?.file_id()
+        let other_id = std.sys.Fs.stat("other")?.file_id()
+        assert rival_id.is_some() && other_id.is_some()
+
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0, read_eio_at: 1 })
+        provide { RivalBeforeLink("released", data.len(), .File("rival")) } {
+            let failed = try {
+                let _ = release_offline("released", .Some(d.clone()), staged)?
+                false
+            } catch {
+                std.sys.IoError { path, kind } => kind == std.sys.io_of(std.os.EIO, path).kind,
+            }
+            assert failed
+        }
+        // The rival arrived before the failed read. The staging file is gone.
+        assert std.sys.Fs.stat("released")?.file_id() == rival_id
+        assert std.sys.Fs.list(".")?.len() == 3
+        assert std.sys.Fs.read_text("released")? == data
+        assert std.sys.Fs.stat("other")?.file_id() == other_id
+        assert std.sys.Fs.read_text("other")? == "another writer"
+
+        // The one-shot fault has passed. A retry confirms the same file.
+        assert release_offline("released", .Some(d), staged)?
+        assert std.sys.Fs.stat("released")?.file_id() == rival_id
+    }
+}

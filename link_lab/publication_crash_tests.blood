@@ -1,0 +1,90 @@
+namespace link_lab
+
+// A file flush failure must leave no release. A directory flush failure
+// can leave the entire release visible, but cannot return confirmation.
+// Both cuts require a new decision. A retry of a visible release must
+// flush its directory too. Assume a private directory, a retained external
+// envelope and no other writers. SimDisk models stable sync, not hardware.
+priv layer ReleaseFault(directory: bool, after: bool): std.sys.Fs needs { std.sys.Fs } {
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        if directory || after { std.sys.Fs.sync(fd, how)? }
+        if !directory { fail std.sys.IoError { kind: .TimedOut, path: "file" } }
+    }
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } {
+        if !directory || after { std.sys.Fs.sync_dir_os(dir)? }
+        if directory { fail std.sys.IoError { kind: .TimedOut, path: "directory" } }
+    }
+    ..
+}
+
+priv fn flush_case(bits: u64) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let data = "reviewed opaque export"
+    let d = exact_decision(payload_digest(data))
+    let envelope = stage_offline(d, data) ?? { return false }
+    let directory = bits & 1 != 0
+    let after = bits & 2 != 0
+    for _ in 0..2 {
+        let interrupted = try {
+            provide { ReleaseFault(directory, after) } {
+                let _ = release_offline("released", .Some(d.clone()), envelope)?
+            }
+            false
+        } catch {
+            std.sys.IoError { kind: .TimedOut, path } => path == (if directory { "directory" } else { "file" }),
+            _ => ?
+        }
+        if !interrupted || release_offline("released", .None, envelope)? ||
+            std.sys.Fs.exists("released")? != directory ||
+            std.sys.Fs.list(".")?.len() != (if directory { 1 } else { 0 }) { return false }
+        if directory && std.sys.Fs.read_text("released")? != data { return false }
+    }
+    release_offline("released", .Some(d), envelope)? && std.sys.Fs.read_text("released")? == data
+}
+
+@derive(Copy)
+priv struct FlushCases {}
+
+impl verify.Model<u64, u64> for FlushCases {
+    fn init(_m: FlushCases, mut out: Vec<u64>) { out.push(0) }
+    fn actions(_m: FlushCases, _s: u64, mut out: Vec<u64>) {
+        out.push(0)
+        out.push(1)
+    }
+    fn step(_m: FlushCases, s: u64, bit: u64) -> Option<u64> { .Some(s ^ (1 << bit)) }
+    fn check(_m: FlushCases, s: u64, mut broken: Vec<verify.FailureId>) {
+        provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Stdio.Capture } {
+            if !(flush_case(s) ?? false) {
+                broken.push(verify.FailureId.invariant("release", .Custom("uncertain flush")))
+            }
+        }
+    }
+}
+
+test "offline confirmation requires both flushes even after an uncertain result" {
+    let proof = verify.spec<FlushCases, u64, u64>(FlushCases {}).try_explore(verify.ExploreOptions {})
+    proof.verdict.assert_proved()
+    assert proof.space.is_exhausted()
+    assert proof.space.states_len() == 4
+    assert proof.space.generated_edges() == 8
+}
+
+test "offline release survives simulated power loss after success or directory retry" {
+    let data = "reviewed opaque export"
+    let d = exact_decision(payload_digest(data))
+    let envelope = stage_offline(d, data) ?? ""
+    for retry in [false, true] {
+        for seed in 0..64 {
+            provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Stdio.Capture } {
+                if retry {
+                    assert flush_case(1)?
+                } else {
+                    assert release_offline("released", .Some(d.clone()), envelope)?
+                }
+                std.sim.Disk.crash(seed)
+                assert std.sys.Fs.read_text("released")? == data
+                assert !release_offline("released", .None, envelope)?
+                assert release_offline("released", .Some(d.clone()), envelope)?
+            }
+        }
+    }
+}

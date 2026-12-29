@@ -49,7 +49,7 @@ pub fn main() -> u8 {
         let publish = !args.is_empty() && args[0] == "publication"
         let campaign = !args.is_empty() && args[0] == "recovery"
         if args == ["--help"] || args == ["recovery", "--help"] {
-            let help = "$USAGE\n  verify    Run all checks and build the demo (default).\n  drill     Exercise interrupted delivery and restart.\n  publication [NEW_DIR]    Kill the publisher before and after linking. Optionally retain the post-link directory.\n  recovery  Persist a Coag campaign in .coag/$RECOVERY_SUITE/.\n            Supply a $RECOVERY_SUITE token to replay once in a temporary directory.\n"
+            let help = "$USAGE\n  verify    Run all checks and build the demo (default).\n  drill     Exercise interrupted delivery and restart.\n  publication [NEW_DIR]    Exercise competing publishers and kills before and after linking. Optionally retain the post-link directory.\n  recovery  Persist a Coag campaign in .coag/$RECOVERY_SUITE/.\n            Supply a $RECOVERY_SUITE token to replay once in a temporary directory.\n"
             std.sys.Stdio.write_out(std.bytes.of_str(help).view_of()) ?? { return 1 }
             return 0
         }

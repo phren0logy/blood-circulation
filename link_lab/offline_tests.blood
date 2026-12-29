@@ -130,7 +130,18 @@ test "offline replay confirms existing bytes when the disk cannot grow" {
         let staged = stage_offline(d, data) ?? ""
         std.sys.write_text("released", data)?
         std.sys.write_text("conflict", "local edit")?
+        // Below current usage even a directory flush fails in SimDisk.
         std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 1 })
+        let unconfirmed = try {
+            let _ = release_offline("released", .Some(d.clone()), staged)?
+            false
+        } catch {
+            std.sys.IoError { path, kind } => kind == std.sys.io_of(std.os.ENOSPC, path).kind,
+        }
+        assert unconfirmed
+        assert std.sys.Fs.read_text("released")? == data
+        // Exactly full. Leave directory sync available, but no room for a copy.
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: data.len() + "local edit".len() })
         assert !release_offline("released", .None, staged)?
         assert release_offline("released", .Some(d.clone()), staged)?
         assert !release_offline("conflict", .Some(d.clone()), staged)?
