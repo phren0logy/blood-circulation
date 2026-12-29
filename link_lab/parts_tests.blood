@@ -10,11 +10,15 @@ test "parts commands pin the reviewed plan across invocations and require explic
         assert payload_digest(plan) == pin
         std.sys.Stdio.Capture.feed_text(plan)
         assert parts_command(["parts","start",digest.clone(),"store"])? == REFUSED
+        assert std.sys.Stdio.Capture.stderr_text()? == "parts start refused. Check the reviewed plan and use a new directory.\n"
+        std.sys.Stdio.Capture.clear_stderr()
         assert !std.sys.Fs.exists("store")?
         std.sys.Stdio.Capture.feed_text(plan)
         assert parts_command(["parts","start",pin.clone(),"store"])? == 0
         assert parts_command(["parts","missing",pin.clone(),"store"])? == 0
         assert parts_command(["parts","accept",pin.clone(),"store","out"])? == REFUSED
+        assert std.sys.Stdio.Capture.stderr_text()? == "parts accept refused. Check the plan, run parts missing and inspect the destination before retrying.\n"
+        std.sys.Stdio.Capture.clear_stderr()
         assert !std.sys.Fs.exists("out")?
         std.sys.Stdio.Capture.feed_text("abc")
         assert parts_command(["parts","send","parts-01","source","other",digest.clone(),pin.clone(),"0"])? == REFUSED
@@ -23,10 +27,17 @@ test "parts commands pin the reviewed plan across invocations and require explic
         std.sys.Stdio.Capture.feed_text("abc")
         assert parts_command(["parts","send","parts-01","source","target",digest.clone(),pin.clone(),"0"])? == 0
         assert std.sys.Stdio.Capture.stdout_text()? == "${plan}[0]abc"
+        std.sys.Stdio.Capture.clear_stderr()
+        std.sys.Stdio.Capture.feed_text("xyz")
+        assert parts_command(["parts","put",pin.clone(),"store","0"])? == REFUSED
+        assert std.sys.Stdio.Capture.stderr_text()? == "parts put refused. Check the plan, piece index and exact bytes. Run parts missing before retrying.\n"
+        assert !std.sys.Fs.exists("store/0")?
+        std.sys.Stdio.Capture.clear_stderr()
         std.sys.Stdio.Capture.feed_text("abc")
         assert parts_command(["parts","put",pin.clone(),"store","0"])? == 0
         assert parts_command(["parts","missing",pin.clone(),"store"])? == 0
         assert std.sys.Stdio.Capture.stdout_text()? == "${plan}[0]abc[]"
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
         // Fail the actual accept command after flushing its temporary file
         // but before linking the destination. Reopen using only CLI inputs.
         let failed = try {

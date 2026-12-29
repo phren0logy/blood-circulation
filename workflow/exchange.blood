@@ -108,9 +108,11 @@ priv fn next_turn(mut s: Sending, text: str) -> Vec<str> fails { Failed, circula
             s.ask()?
         },
         .Delivering => {
-            let sent = s.parcels.pop() ?? { fail Failed { reason: "reply without a batch" } }
+            if s.parcels.is_empty() { fail Failed { reason: "reply without a batch" } }
+            let sent = s.parcels[s.parcels.len() - 1]
             if text == control("conflict", sent.serial) { return s.conflict() }
             if text != stored_batch(sent) { fail Failed { reason: "reply does not match batch" } }
+            s.parcels.truncate(s.parcels.len() - 1)
             s.deliver()
         },
         .Ended => { fail Failed { reason: "reply after the exchange ended" } },

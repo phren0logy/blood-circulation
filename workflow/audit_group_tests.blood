@@ -50,6 +50,9 @@ impl verify.Model<u64, u64> for ReplyPairs {
         if !(ordered_answers(bits) ?? false) {
             broken.push(verify.FailureId.invariant("group", .Custom("only a complete ordered current group can advance")))
         }
+        if !(ordered_receipts(bits) ?? false) {
+            broken.push(verify.FailureId.invariant("receipt", .Custom("only the current receipt can retire a parcel")))
+        }
     }
 }
 
@@ -137,4 +140,38 @@ test "literal newlines and escaped separators stay in the selected entry" {
     let result = commit_request(mut r, mut peer)?
     assert result.save && peer.snapshot() == ledger(2, 2, entries)
     assert next_turn(mut s, result.text)?.is_empty() && s.ending == .Stored
+}
+
+// Two single-entry parcels. At each position try the matching receipt,
+// a previous attempt's identical payload, the other parcel or an altered
+// digest. Refusal must leave exactly the same parcel ready for retry.
+priv fn ordered_receipts(bits: u64) -> bool fails { Failed, circulation.Collision, circulation.InvalidSnapshot } {
+    let (log, peer) = exchange_pair(2, 0)?
+    let s = new_sending(log, 10, true, 1)?
+    let r = new_receiving(peer)?
+    let opening = open_turn(mut s)?
+    let leaves = next_turn(mut s, answer_group(r, opening[1])?)?
+    let turn = next_turn(mut s, answer_group(r, leaves[0])?)?
+    let entries = records(2,"edit")
+    let tickets: Vec<Ticket> = [Ticket { sender: 1, peer: 2, serial: 14+i, payload: ledger(1, i+1, entries.slice(i,i+1)) } for i in 0..2]
+    for i in 0..2 {
+        let current = tickets[i]
+        if turn != [encode_probe("batch", current)] { return false }
+        let old = current.clone()
+        old.serial -= 9
+        let changed = current.clone()
+        changed.payload = "wrong"
+        let kind = (bits >> (2*i)) & 3
+        if kind != 0 {
+            let wrong = if kind == 1 { stored_batch(old) } else if kind == 2 { stored_batch(tickets[1-i]) } else { stored_batch(changed) }
+            let accepted: Option<Vec<str>> = try next_turn(mut s, wrong)
+            if accepted.is_some() || s.ending != .Open || s.parcels.len() != 2-i { return false }
+        }
+        turn = next_turn(mut s, stored_batch(current))?
+    }
+    turn.is_empty() && s.ending == .Stored
+}
+
+test "a stale receipt must not discard a pending parcel" {
+    assert ordered_receipts(1)?
 }

@@ -45,6 +45,16 @@ nonzero exit, keep diagnostics private and withhold partial output. See
 [exit codes](paired-link.md#exit-status). The [command test](../link_lab/parts_tests.blood)
 exercises the full sequence with an independently pinned example.
 
+If a step exits 3, read its refusal guidance on stderr. Keep stdout for
+the manifest, raw piece or missing indices. Check the trusted plan before
+retrying. A piece forwarded to a pipe can still be missing on disk.
+`parts missing` reports what the receiver verified on reopening. Even
+when it returns `[]`, releasing the file needs a separate decision.
+If release was interrupted, inspect the destination first. Only retry
+with the same reviewed bytes and explicit approval. An exact retry
+confirms an existing matching file. The application still decides whether
+to import it.
+
 1. The sender checks the frozen export digest with `offline-digest` and runs
    `parts plan RUN FROM TO DIGEST < EXPORT` to produce a canonical JSON
    manifest. Save the exact output without adding a newline. It binds the

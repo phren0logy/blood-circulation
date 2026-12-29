@@ -120,6 +120,15 @@ requires at least a tenfold turn reduction and checks the original counts.
 The cut targets the actual 41st batch reply because longer IDs after
 restart can change the number of questions fitting a frame.
 
+The sender checks the current batch ID and digest before removing that
+batch from memory. An older receipt for identical bytes cannot confirm a
+retry. The worker exits on bad evidence. A fresh process rechecks the
+saved history. The [receipt regression](../workflow/audit_group_tests.blood)
+also exercises a caller that retains the same state machine. Before the
+fix, rejecting a stale receipt discarded its outstanding batch in memory.
+The disk worker exited at that point, so the test demonstrates an
+in-memory error only.
+
 The [local benchmark](../workflow/exchange_costs.blood) forces exact mode
 on 600 entries with a 100-entry prefix and the same 1,000-byte padding.
 It measures framing and in-memory commits with setup outside the timer.

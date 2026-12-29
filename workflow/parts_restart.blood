@@ -27,11 +27,13 @@ priv fn parts_restart(exe: str, store: str, dir: str)
     let accept: Vec<str> = ["parts","accept",pin.clone(),store.clone(),path.clone()]
     let _ = publication_step(exe,["parts","start",pin.clone(),store.clone()],plan)?
     let _ = publication_step(exe,["parts","put",pin.clone(),store.clone(),"0"],first)?
+    std.sys.Stdio.eprintln("Pieces saved: 1 of 2 (65,536 of 65,539 bytes). No file released.")
     sender_restart(exe, "$dir-counter", put, missing, path, store)?
     let child = publication_child(exe,["--cut","parts","accept",pin.clone(),store.clone(),path.clone()])?
     defer std.sys.IoChild.abort(move child)
     expect(mut child,"A")?
     terminate(mut child,"parts accept","A")?
+    std.sys.Stdio.eprintln("Release interrupted after linking. The file may be visible. Checking before retry.")
     let id = std.sys.Fs.stat(path)?.file_id() ?? { fail Failed { reason: "missing published identity" } }
     let siblings = [entry.name.clone() for entry in std.sys.Fs.list(dir)? if entry.name != "out"]
     if siblings.len() != 1 { fail Failed { reason: "expected one abandoned parts link" } }
@@ -65,7 +67,7 @@ priv fn parts_restart(exe: str, store: str, dir: str)
         read_data("$store/manifest")? != plan || read_data("$store/0")? != first || read_data("$store/1")? != "abc" {
         fail Failed { reason: "parts refusal changed occupant, sibling or checkpoint" }
     }
-    std.sys.Stdio.eprintln("parts SIGKILL A: verified missing tail refusal, explicit confirmation and occupied destination")
+    std.sys.Stdio.eprintln("Explicit release retry confirmed the same file. A missing piece blocked release and a local edit was preserved. No application import.")
 }
 
 // The parent is the relay. It retains the suffix across sender death,
@@ -91,6 +93,7 @@ priv fn sender_restart(exe: str, counter: str, put: Vec<str>, missing: Vec<str>,
     let tail = read_tail(mut old)?
     receiver.write_all(tail[0..1])?
     terminate(mut old, "piece sender", "one byte forwarded")?
+    std.sys.Stdio.eprintln("Sender stopped after forwarding one byte of the tail. Checking the saved pieces before retry.")
     let reserved = std.sys.Fs.read(counter)?
     if !publication_step(exe, first,"",3)?.is_empty() ||
         !publication_step(exe, ["--cut","sender",counter.clone(),"2","deny"],"",3)?.is_empty() ||
@@ -116,5 +119,6 @@ priv fn sender_restart(exe: str, counter: str, put: Vec<str>, missing: Vec<str>,
     if std.sys.Fs.stat("$store/1")?.file_id() != .Some(id) || std.sys.Fs.exists(path)? {
         fail Failed { reason: "confirmed retry replaced or released the tail" }
     }
-    std.sys.Stdio.eprintln("sender SIGKILL after one byte forwarded, fresh permission required, late completion ignored")
+    std.sys.Stdio.eprintln("Retry required fresh permission and ignored the late receipt.")
+    std.sys.Stdio.eprintln("Pieces saved: 2 of 2 (65,539 bytes). Release still requires a separate decision.")
 }

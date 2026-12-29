@@ -7,11 +7,22 @@ priv const PARTS_HELP: str = "usage: circulation-link parts plan RUN FROM TO DIG
 priv fn parts_command(args: Vec<str>, cut: str = "") -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
     if args == ["parts","--help"] { std.sys.Stdio.write_out(PARTS_HELP)?; return 0 }
     if args.len() < 4 { return 2 }
-    match (args[1], args.len()) {
+    let code = match (args[1], args.len()) {
         ("plan", 6) | ("send", 8) => export_parts(args)?,
         ("start", 4) | ("missing", 4) | ("put", 5) | ("accept", 5) => receive_parts(args, cut)?,
         _ => 2
     }
+    if code == REFUSED {
+        let hint = match args[1] {
+            "plan" | "send" => "Check the reviewed export, labels and digest.",
+            "start" => "Check the reviewed plan and use a new directory.",
+            "accept" => "Check the plan, run parts missing and inspect the destination before retrying.",
+            "put" => "Check the plan, piece index and exact bytes. Run parts missing before retrying.",
+            _ => "Check the reviewed plan digest and checkpoint.",
+        }
+        std.sys.Stdio.eprintln("parts ${args[1]} refused. $hint")
+    }
+    code
 }
 
 priv fn export_parts(args: Vec<str>) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {

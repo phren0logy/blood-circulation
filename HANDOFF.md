@@ -48,6 +48,12 @@ The [20,000-entry drill](docs/slow-link.md#independent-processes) repaired
 reduced the oversized case from 10,168 turns to 278. All 10,013 questions
 still precede delivery. The 154 separate delivery receipts now account
 for more than half the turns. The serial outbox audit is unchanged.
+The [receipt regression](workflow/audit_group_tests.blood) reproduced
+loss of an in-memory pending parcel after a stale reply. The caller now
+checks the receipt before retiring that parcel. The worker still ends
+the session on invalid evidence. The [parts drill](docs/chunks.md)
+distinguishes forwarded bytes, saved pieces and separately approved
+file release. Refusal guidance goes to stderr. No application import runs.
 
 Bandage 0.2.3 flagged three required capability declarations. In a clean
 `2bdb1d4` copy, deleting any of `bsqlite`, `coag.fit` or `coag.report`
