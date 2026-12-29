@@ -54,9 +54,73 @@ The final completion datagrams can all be lost. Treat a timeout as
 inconclusive. The hub starts a new worker after closing its socket. This
 does not simulate a machine reboot or disconnect the Tailscale service.
 
-Circulation transports selected immutable entries. Fibril owns review,
-local bindings, grants and tags. Marrow owns draft ancestry and conflict
-decisions. The fixture does not transmit any of those application records.
+Circulation transports selected immutable entries. Fibril owns local
+retrieval, bindings and grants. Marrow owns draft ancestry and conflict
+decisions. The synthetic exercise above exchanges no application records.
+
+## Send one disposable Inbox snapshot
+
+Use Circulation `31f368d`, [Marrow](https://github.com/phren0logy/blood-marrow/tree/8bd5dc67c785d977f6e76b4b2b78b6290ea893fd)
+and [Fibril](https://github.com/phren0logy/blood-fibril/tree/26be6d7928af22361650e122c2ad19bb0e3e914a).
+Use disposable checkouts and a fresh scratch directory on each host.
+Build the link binary on both as above. From the Marrow root on both
+hosts run `blood build cli.transfer.main -o /tmp/marrow-transfer`.
+Use fresh output paths and the same new run ID on both sides. The
+examples use loopback. Substitute verified paired addresses for a live run.
+
+Start the receiving hub first. Only consume the file after exit zero.
+
+```sh
+/tmp/circulation-link hub pond-run-01 127.0.0.1:45861 127.0.0.1:45862 inbox > "$PWD/received.json"
+```
+
+On peer 2, export from a fresh Marrow store and pass those bytes directly
+to the sender. The exporter selects saved Inbox ID 1 at revision 0. Its
+private draft, pad and stash stay local.
+
+```sh
+/tmp/marrow-transfer export "$PWD/selected.json"
+/tmp/circulation-link 2 pond-run-01 127.0.0.1:45861 127.0.0.1:45862 inbox < "$PWD/selected.json"
+```
+
+The final `inbox` argument takes the place of a third endpoint. Both sides
+require the exact 145-byte invented snapshot for `lab-peer`, including
+the opaque source account, text `pond`, tag `lake` and flag. A trailing
+newline also fails review. The sender reads bounded stdin before opening
+the socket. After restart and confirmation the hub writes the received
+entry from its reopened log to stdout. Diagnostics go to stderr.
+
+On the receiving machine keep the original output. Run the last two
+commands from the Fibril root with the same absolute file path.
+
+```sh
+received="$PWD/received.json"
+/tmp/marrow-transfer receive "$received"
+# From the Fibril root
+blood build cli.main -o blood-fibril
+blood run workflow.main -- received "$received"
+```
+
+Marrow imports into a disposable destination, edits locally, replays the
+same file and rejects a competing stale edit. Fibril separately checks
+retrieval before, during and after a local grant for a disposable Markdown
+copy. Neither the source account nor delivery grants access. The conflict
+is introduced in Marrow after delivery. These commands do not synchronize
+arbitrary profiles, transfer grants or resolve conflicts over the network.
+
+### Live Inbox result
+
+On 2026-12-28 two Linux hosts ran `pond-dec28-31f` over Tailscale at
+the revisions above. Both exited zero. The sender exported one draft,
+refused the stale reply and reported unchanged replay. The hub reopened
+after the lost acknowledgement and returned the selected entry. The
+export and recovered file each contained 145 bytes with SHA-256
+`20e8dd096a23207e431bdb9336ed7ddb22638def149c2f3e2750d38b8c13f3f4`.
+Both consumers used that same recovered file. Marrow retained one edited
+draft and required review for the competing edit. Fibril returned zero,
+one and zero results across the three permission states and excluded the
+withheld document. The digest records this observation, without providing
+sender authentication.
 
 ## Observed on 2026-12-28
 

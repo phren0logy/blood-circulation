@@ -72,6 +72,9 @@ Blood UDP sockets on loopback or explicitly paired Tailscale endpoints.
 It tests a lost acknowledgement, worker restart, stale reply and duplicate
 delivery using invented records. The replication library retains zero host
 capabilities. No application profiles or grants are exchanged.
+The [Inbox exercise](docs/paired-link.md#send-one-disposable-inbox-snapshot)
+sends one explicitly selected Marrow fixture to a single destination.
+Marrow checks conflicts there and Fibril requires its own local grant.
 
 ## Interrupted delivery
 

@@ -29,7 +29,7 @@ blood run workflow.main -- verify
 The workflow bypasses verdict caching. It runs native cases, then the VM
 schedule and range tests over seeds 0 through 63, checks nine mutations, runs the
 restart and lease drills, lints and builds. The 2026-12-28 baseline is
-182 tests (179 native and three VM), with zero lint findings.
+189 tests (186 native and three VM), with zero lint findings.
 On this host Blood warns about a Clang 23.1.5 loop-vectorization issue at
 `-O2` and `-O3`. Use a corrected compiler before release benchmarking.
 
@@ -251,3 +251,14 @@ without duplicates and retained its own private edit. The socket closed
 between workers. The tailnet stayed up. The lab has no application import
 API and changes no durable library format or consumer pin. Keep reviewed
 selection and grants with Fibril and draft conflict decisions with Marrow.
+
+### Disposable Inbox exchange
+
+The [live two-host trial](docs/paired-link.md#live-inbox-result) used
+Marrow `8bd5dc6`, Circulation `31f368d` and Fibril `26be6d7`. The
+restarted hub returned the exact 145-byte export. Marrow replay preserved
+the local edit and rejected a stale update. Fibril required separate local
+approval and revoked retrieval. The lab uses the same paired worker and
+retry code for both exercises. Only the executable and its tests know the
+approved bytes. The library has no Inbox schema or application dependencies.
+Recreate disposable stores for each run. No desktop or deployment change.

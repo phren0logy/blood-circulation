@@ -72,6 +72,7 @@ associativity violation and a trace showing distinct outer operands.
 
 | Claim under test | Evidence and limits |
 | --- | --- |
+| An explicitly selected Inbox export survives the paired worker restart. | [Live two-host result](docs/paired-link.md#live-inbox-result) matched the sender and receiver bytes. Marrow and Fibril exercised local conflict and permission checks on the recovered file. One fixed fixture only. |
 | Selected edits survive a lost reply and hub worker restart across hosts. | [Two live runs](docs/paired-link.md#observed-on-2026-12-28) observed stale refusal and unchanged replay with two and three hosts. Fixed invented selections only. No guarantee of eventual delivery or application authorization. |
 | Writer reuse can escape detection. Changing writer cannot resolve an existing conflict. | [Clone examples](writer_reuse_tests.blood) cover equal edits, disjoint ticks and atomic rejection on delayed replay. [Disk example](writer_recovery_tests.blood) reopens a separate profile and rejects a prior fork. No proof of global uniqueness or crash durability. |
 | Both stores can reopen after a lost reply and shifted positions without persisting a payload queue. | [Disk example](sender_disk_tests.blood) injects two publication cuts after saving a trusted approval. [Refusals](sender_refusal_tests.blood) cover endpoint, history, syntax and key conflicts. [Limits](docs/sender-retry.md) include stale peer evidence. |
