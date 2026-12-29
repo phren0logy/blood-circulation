@@ -48,8 +48,15 @@ exercises the full sequence with an independently pinned example.
 If a step exits 3, read its refusal guidance on stderr. Keep stdout for
 the manifest, raw piece or missing indices. Check the trusted plan before
 retrying. A piece forwarded to a pipe can still be missing on disk.
-`parts missing` reports what the receiver verified on reopening. Even
-when it returns `[]`, releasing the file needs a separate decision.
+`parts missing` reports what the receiver verified on reopening.
+
+- A list such as `[1]` means piece 1 is absent. Retry only the listed
+  pieces from the reviewed export if delivery is still authorized.
+- Exit 3 with empty stdout can mean a stored piece changed. Keep the
+  checkpoint intact. Verify the original plan and source before starting
+  in a new directory. Never overwrite a conflicting piece.
+- `[]` means every piece checked out. Release still needs a separate decision.
+
 If release was interrupted, inspect the destination first. Only retry
 with the same reviewed bytes and explicit approval. An exact retry
 confirms an existing matching file. The application still decides whether

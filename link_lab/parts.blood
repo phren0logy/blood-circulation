@@ -18,7 +18,7 @@ priv fn parts_command(args: Vec<str>, cut: str = "") -> u8 needs { std.sys.Stdio
             "start" => "Check the reviewed plan and use a new directory.",
             "accept" => "Check the plan, run parts missing and inspect the destination before retrying.",
             "put" => "Check the plan, piece index and exact bytes. Run parts missing before retrying.",
-            _ => "Check the reviewed plan digest and checkpoint.",
+            _ => "Preserve the checkpoint. Verify the reviewed plan and source before starting in a new directory.",
         }
         std.sys.Stdio.eprintln("parts ${args[1]} refused. $hint")
     }

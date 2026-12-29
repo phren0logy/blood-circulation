@@ -1,6 +1,6 @@
 namespace workflow
 
-priv fn publication_step(exe: str, move args: Vec<str>, input: str = "", code: u8 = 0) -> str
+priv fn publication_step(exe: str, move args: Vec<str>, input: str = "", code: u8 = 0, hint: str = "") -> str
     needs { std.sys.Process } fails { Failed, std.sys.IoError } {
     let child = publication_child(exe, move args)?
     defer std.sys.IoChild.abort(move child)
@@ -8,7 +8,13 @@ priv fn publication_step(exe: str, move args: Vec<str>, input: str = "", code: u
     child.close_stdin()
     let bytes = std.bytes.Bytes.new()
     while child.read_stdout_within(mut bytes, 3000000000)? != 0 {}
+    let errors = std.bytes.Bytes.new()
+    while child.read_stderr_within(mut errors, 3000000000)? != 0 {}
     exited(mut child, code)?
+    if code == 3 && !bytes.is_empty() { fail Failed { reason: "refusal wrote to stdout" } }
+    if !hint.is_empty() && errors.view_of() != std.bytes.of_str("$hint\n").view_of() {
+        fail Failed { reason: "unexpected recovery guidance" }
+    }
     bytes.to_str() ?? { fail Failed { reason: "invalid publication output" } }
 }
 
@@ -41,10 +47,20 @@ priv fn parts_restart(exe: str, store: str, dir: str)
     if publication_step(exe,missing.clone())? != "[]" { fail Failed { reason: "lost complete checkpoint" } }
     let _ = publication_step(exe,["parts","accept",pin.clone(),store.clone()],"",2)?
     let _ = publication_step(exe,["parts","accept",digest,store.clone(),path.clone()],"",3)?
-    // A matching output must never stand in for a missing piece.
+    // A matching output cannot substitute for a missing or changed piece.
+    let refused = "parts accept refused. Check the plan, run parts missing and inspect the destination before retrying."
     std.sys.Fs.remove("$store/1")?
-    let _ = publication_step(exe,accept.clone(),"",3)?
+    let _ = publication_step(exe,accept.clone(),"",3,refused)?
     if publication_step(exe,missing.clone())? != "[1]" { fail Failed { reason: "expected only tail missing" } }
+    std.sys.write_text("$store/1","xyz")?
+    let _ = publication_step(exe,accept.clone(),"",3,refused)?
+    let _ = publication_step(exe,missing.clone(),"",3,"parts missing refused. Preserve the checkpoint. Verify the reviewed plan and source before starting in a new directory.")?
+    if read_data("$store/1")? != "xyz" || read_data("$store/manifest")? != plan ||
+        read_data(path)? != body || std.sys.Fs.stat(path)?.file_id() != .Some(id) {
+        fail Failed { reason: "refusal disturbed the changed checkpoint or visible release" }
+    }
+    // Undo only the injected fault in this disposable fixture.
+    std.sys.Fs.remove("$store/1")?
     let _ = publication_step(exe,put.clone(),"abc")?
     for step in [missing.clone(),accept.clone()] {
         let _ = publication_step(exe,step.clone())?
