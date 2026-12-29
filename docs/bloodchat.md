@@ -59,6 +59,10 @@ functions as live adapters. No runtime registry is needed.
 
 ## Experiments in priority order
 
+The [discovery and retry implementation](discovery.md) covers the local
+lookup decision and simulated network cases in the first two items.
+Public endpoint lookup remains open.
+
 1. **Discovery.** Keep lookup opt-in and separate from transport choice.
    Start with a known endpoint ID and a disposable profile. A discovery
    result supplies a candidate address only. Test stale results, a wrong

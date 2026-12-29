@@ -95,6 +95,9 @@ files. Applications using only replication need no pairing dependency.
 
 ## Verification
 
+[Discovery and retry](docs/discovery.md) describes the optional address
+checks and the reproducible 25-writer network simulation.
+
 Check selection and refusal locally without opening sockets.
 
 ```sh

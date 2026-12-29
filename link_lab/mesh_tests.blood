@@ -1,0 +1,140 @@
+namespace link_lab
+
+// The simulation supplies authenticated endpoint identities. A resolved
+// address alone never authorizes an offer or its application.
+priv fn mesh_addr(id: u64) -> std.sys.SocketAddr {
+    std.sys.SocketAddr.localhost((45000 + id).to_u16())
+}
+
+priv fn mesh_endpoint(id: u64) -> std.sim.Endpoint {
+    std.sim.Endpoint { addr: std.sim.SIMNET_LOOPBACK, port: mesh_addr(id).port() }
+}
+
+priv fn mesh_round(receiver: u64, seed: u64) -> bool
+    needs { std.sys.Net, std.sys.Clock, std.sim.NetCtrl, std.sim.ClockCtrl }
+    fails { std.sys.IoError, circulation.InvalidSnapshot, circulation.Collision } {
+    let dest = mesh_addr(receiver)
+    let hub = std.sys.bind_udp(dest)?
+    defer std.sys.Net.close_quiet(move hub)
+    std.sys.Net.set_nonblocking(hub,true)?
+    let log = local_log(Review {},receiver)
+    let recipient = payload_digest("peer-$receiver")
+    for step in 0..25 {
+        let id = (seed + step) % 25 + 1
+        if id == receiver { continue }
+        let source = mesh_addr(id)
+        let fd = std.sys.bind_udp(source)?
+        defer std.sys.Net.close_quiet(move fd)
+        std.sys.Net.set_nonblocking(fd,true)?
+        let peer = payload_digest("peer-$id")
+        let body = offer(Review {},id)
+        let packet = pair_protocol.encode(.Direct,"direct",peer,body) ?? { return false }
+        if packet.len() > PACKET_LIMIT { return false }
+        let lost = (id + seed) % 3 == 0
+        for attempt in 0..2 {
+            let request = ((receiver - 1) * 25 + id) * 2 + attempt
+            let now = std.sim.Env.now_ns()
+            let pending = discovery.begin(true,recipient,.Direct,request,now,now+1000000000)
+            let withdrawn = id == 25 || receiver == 25 || (attempt == 1 && id % 2 == 0)
+            if withdrawn { pending = .None }
+            if attempt == 1 && discovery.resolve(mut pending,request-1,recipient,.Direct,"direct",dest,now).is_some() {
+                return false
+            }
+            let hint = discovery.resolve(mut pending,request,recipient,.Direct,"direct",dest,now)
+            if withdrawn {
+                if hint.is_some() || receive_packet(fd,0)?.is_some() { return false }
+                break
+            }
+            let target = hint ?? { return false }
+            if target != dest || !allowed_endpoint(target) { return false }
+            if attempt == 0 && lost { std.sim.Env.partition(mesh_endpoint(receiver),mesh_endpoint(id)) }
+            send(fd,target,packet)?
+            let .Some((from,wire)) = receive_packet(hub,0)? else { return false }
+            if from != source { return false }
+            let job = pair_protocol.review(.Direct,peer,wire) ?? { return false }
+            if job != body { return false }
+            let payload = circulation.Replica.restore(job)?
+            let added = log.receive(payload)?
+            if added != 1 - attempt { return false }
+            let delay = 300000000 + seed * 1000000
+            std.sim.Env.set_net_faults(std.sim.NetFaults { base_delay_ns: delay })
+            send(hub,source,pair_protocol.receipt(wire))?
+            std.sim.Env.set_net_faults(std.sim.NetFaults.none())
+            if receive_packet(fd,0)?.is_some() { return false }
+            std.sim.Env.advance_ns(delay)
+            if attempt == 0 && lost {
+                if receive_packet(fd,0)?.is_some() { return false }
+                std.sim.Env.heal(mesh_endpoint(receiver),mesh_endpoint(id))
+                log = circulation.Replica.restore(log.snapshot())?
+                continue
+            }
+            if receive_packet(fd,0)? != .Some((dest,pair_protocol.receipt(packet))) { return false }
+            break
+        }
+    }
+    if std.sim.NetCtrl.partition_count() != 0 { return false }
+    if receiver == 25 { return log.snapshot() == local_log(Review {},25).snapshot() }
+    if !complete(Review {},log,24) { return false }
+    // A conflicting first tick from another writer cannot replace the
+    // selected operation or disturb the receiver's private edit.
+    let before = log.snapshot()
+    let writer: u64 = if receiver == 1 { 2 } else { 1 }
+    let conflict = circulation.Replica.new(writer)
+    conflict.append("shared","different")
+    let .Err(collision) = try log.receive(conflict) else { return false }
+    collision.writer == writer && collision.tick == 1 && log.snapshot() == before
+}
+
+test "25 simulated peers converge after lost receipts while one withdraws" {
+    for receiver in 1..=25 {
+        provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv } {
+            std.sim.Env.seed(42)
+            assert mesh_round(receiver,42)?
+        }
+    }
+}
+
+// Vary receiver, arrival order, cut set and receipt delay. The fixed test
+// above covers all receivers. Each campaign tape samples one receiver.
+@derive(Copy)
+priv struct MeshTarget {}
+
+impl coag.campaign.Target for MeshTarget {
+    fn name() -> str { "circulation-mesh-v1" }
+    fn run(mut t: std.Tape, mut _ctx: coag.campaign.Ctx) -> coag.campaign.Coverage {
+        let receiver = 1 + t.pick(25)
+        let seed = t.pick(701)
+        provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv } {
+            std.sim.Env.seed(seed)
+            if !(mesh_round(receiver,seed) ?? false) {
+                return coag.campaign.Coverage.fail(verify.FailureId.in_suite("circulation","mesh",.Custom("exchange")),
+                    "receiver=$receiver seed=$seed")
+            }
+        }
+        coag.campaign.Coverage.hit([
+            coag.corpus.EdgeBucket { slot: receiver.to_u32(), bucket: 1 },
+            coag.corpus.EdgeBucket { slot: (26 + seed % 75).to_u32(), bucket: 1 }
+        ])
+    }
+}
+
+test "Coag mesh campaign" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemStdio, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let opts = coag.campaign.Options {
+            name: "circulation-mesh-v1", seed: 42, workers: 1, max_execs: 32,
+            corpus: coag.corpus.Options { dir: "corpus" }, ledger: "ledger.jsonl"
+        }
+        let token = std.sys.Env.var("CIRCULATION_MESH_REPLAY") ?? "bt1_19_circulation-mesh-v1_42_z2"
+        assert std.tape.decode_token(token)?.suite == opts.name
+        let replay = coag.campaign.replay<MeshTarget>(opts,token)
+        assert replay.stats.drifts == 0
+        assert replay.proof is .Sampled { accepted: 1, rejected: 0, .. }
+        let result = coag.campaign.run<MeshTarget>(opts)?
+        if !result.failures.is_empty() {
+            let w = result.failures[0]
+            std.sys.Stdio.eprintln("${w.detail} replay ${w.token}")
+        }
+        assert result.stats.accepted == 32 && result.stats.drifts == 0
+        assert result.proof is .Sampled { .. }
+    }
+}

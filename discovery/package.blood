@@ -1,0 +1,6 @@
+Package {
+    name: "discovery"
+    deps: [Dep { name: "pair_protocol" }]
+    test_deps: [Dep { name: "verify", source: .Blood }]
+    caps: []
+}

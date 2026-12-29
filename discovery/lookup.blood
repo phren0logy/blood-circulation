@@ -1,0 +1,31 @@
+namespace discovery
+
+// One outstanding lookup per slot. The caller supplies a fresh, never
+// reused request ID across retries and restarts, and a monotonic deadline.
+pub struct Lookup {
+    priv peer: str
+    priv mode: pair_protocol.Mode
+    priv request: u64
+    priv started: u64
+    priv deadline: u64
+}
+
+pub fn begin(opt_in: bool, peer: str, mode: pair_protocol.Mode, request: u64, now: u64, deadline: u64) -> Option<Lookup> {
+    if !opt_in || mode == .Offline || !pair_protocol.valid_peer(peer) || request == 0 || now >= deadline {
+        return .None
+    }
+    .Some(Lookup { peer: peer.clone(), mode, request, started: now, deadline })
+}
+
+// Discard pending on withdrawal, context change or restart. A stale
+// request ID cannot cancel a newer lookup. A matching reply consumes
+// the slot even on refusal. The returned address is only a hint.
+pub fn resolve(mut pending: Option<Lookup>, request: u64, peer: str, mode: pair_protocol.Mode,
+    sample: str, address: std.sys.SocketAddr, now: u64) -> Option<std.sys.SocketAddr> {
+    let .Some(active) = pending else { return .None }
+    if active.request != request { return .None }
+    let allowed = active.started <= now && now < active.deadline && active.peer == peer && active.mode == mode &&
+        pair_protocol.permits(mode,sample) && address.port() != 0
+    pending = .None
+    if allowed { .Some(address) } else { .None }
+}

@@ -1,4 +1,4 @@
 Workspace {
-    members: [".", "demo", "workflow", "reconcile", "comparison", "storage", "lease_lab", "link_lab", "pair_protocol"]
+    members: [".", "demo", "workflow", "reconcile", "comparison", "storage", "lease_lab", "link_lab", "pair_protocol", "discovery"]
     toolchain: "0.0.26"
 }
