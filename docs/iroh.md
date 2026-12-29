@@ -176,14 +176,49 @@ A response should identify the reviewed request and confirmed stage.
 Never use process exit, echoed bytes or a transport peer list as import
 permission. Require a separate local decision before publication.
 
-The next live gate is a pair on distinct networks without a shared VPN.
-The archived adapter permits only loopback, private and carrier-grade NAT
-addresses and uses HTTP to its private relay. Do not expose it publicly.
-Select an approved relay with authenticated HTTPS and explicit metadata
-policy, or a reviewed direct route. Agree on disposable identities, route,
-run and invented data first. Check both endpoints' path counters, refusal
-after unpairing, a lost response and unchanged receiver state. A relay
-can observe peer metadata even with encrypted payloads.
+## Public relay trial
+
+On 2026-12-29 two Linux hosts on separate networks used Blood 0.0.26
+receiver `d2b41c5` and the locked Iroh 1.7.0 fixture above. The user
+approved public infrastructure for invented data. A relay can observe
+endpoint IDs, IP addresses, sizes and timing. Both sides exchanged
+temporary IDs separately and used `--relay-only` with no address lookup.
+The test did not need public endpoint discovery.
+
+In disposable builds only, the relay parser accepted one additional
+literal URL, `https://use1-1.relay.n0.iroh.link/`. The receiver attached
+the fixture's existing traffic observer at connection acceptance and
+reported counters immediately before invoking the handler. Both sides
+kept TLS verification and peer checks. The sender's live TCP connection
+used Ethernet without an exit node. The receiver normally uses an exit
+node, so a temporary pasta namespace bound outbound traffic to Wi-Fi.
+The host socket showed that interface on the connection to port 443.
+Neither host changed its routing configuration.
+
+* For `public-01`, the sender submitted the fixed trial line and a
+  137-byte envelope from `source` to `target` carrying `abc`. The receiver
+  counted 13,276 relay bytes before handling. The sender counted 20,712
+  at completion. Both counted zero direct bytes. These counters include
+  protocol traffic and cover different intervals. The sender's receipt
+  matched the BLAKE3 digest of the route, peer and complete request.
+  Separate staging and release decisions produced the exact envelope
+  and three payload bytes respectively.
+* For `public-02`, the receiver counted 13,270 relay bytes and zero
+  direct bytes. The sender timed out after five seconds with exit 6,
+  no receipt and no counters. The receiver then approved staging, saw
+  the connection loss and verified the entire pending envelope. Withdrawing
+  release returned exit 3 with no released file. A timeout leaves the
+  outcome unknown even when the sender has already stopped.
+* After inspecting pending bytes, the receiver atomically replaced its
+  peer list with an empty file. One exact retry of `public-02` returned
+  exit 3 and no receipt. The receiver never invoked the handler again.
+  Names, file identities, sizes, modification times and content hashes
+  matched the snapshot taken before retry in both session directories.
+  Both hosts stopped their endpoints and removed the temporary keys.
+
+This observation covers a forced public relay. It leaves automatic path
+selection, direct NAT traversal and persistent pairing outside the claim.
+Neither live session ran an application import.
 
 ## Reproduce locally
 

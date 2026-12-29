@@ -354,5 +354,8 @@ fixtures without Iroh. The [receiver session](docs/iroh.md#receiver-controlled-p
 uses a private Unix socket and separate staging and release prompts.
 The joint regression passed with Marrow `038a978` and Fibril `eb9fe62`.
 The local session ends after one decision to release or withdraw.
-The independent-network Iroh trial and physical power-loss check remain
-open. Prior live checks used Tailscale.
+The [public relay trial](docs/iroh.md#public-relay-trial) at `d2b41c5`
+passed on separate networks without a VPN. A timeout left an exact
+pending copy after delayed approval. Unpairing blocked retry without
+changing either session. This was relay-only with temporary identities.
+Physical power loss remains open at the user's direction.
