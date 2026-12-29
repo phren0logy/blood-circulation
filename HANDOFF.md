@@ -376,5 +376,9 @@ The [automatic route trial](docs/iroh.md#automatic-path-selection) at
 `7d134bb` observed relay-assisted NAT traversal on separate networks and
 both directions of failover on isolated loopback. A short retry finished
 direct on the sender even though the receiver read the body on relay.
-Allow automatic routing only when both paths are approved. Public endpoint
-discovery remains untested. Physical power loss stays open by request.
+Allow automatic routing only when both paths are approved.
+The [public discovery trial](docs/iroh.md#live-public-discovery) at
+`8e80ad4` resolved a paired ID across two public relays on one host.
+Withdrawal and unpairing still blocked staging after successful lookup.
+Keep cross-network discovery and live cancellation separate from these
+observations. Physical power loss stays open by request.

@@ -22,3 +22,10 @@ isolated physical route, sample path counters and delay the test body
 to allow migration. Keep port mapping disabled. This exception uses
 the same locked QUIC and TLS implementation and retirement checks.
 Discard the modified build and ephemeral keys after the check.
+
+For the public discovery trial, use the same disposable Iroh endpoint
+for signed pkarr publication and verification over HTTPS. Keep signing
+keys inside the endpoint. Publish only a relay route, allow a separate
+production home relay for the caller and supply only the paired ID to
+the dialer. Retire this exception with the endpoint once a Blood
+implementation also verifies signed records and rejects missing routes.

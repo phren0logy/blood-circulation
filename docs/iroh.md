@@ -287,8 +287,7 @@ Pending contents, inode and modification time were unchanged.
 
 This demonstrates NAT traversal for this pair of networks with relay
 assistance. It does not establish direct reachability from a cold start
-without a rendezvous service. The known relay and out-of-band IDs also
-leave public endpoint discovery untested.
+without a rendezvous service. This trial supplied the relay in advance.
 
 ### Route policy
 
@@ -298,6 +297,43 @@ arrived. A direct sample cannot guarantee that a relay saw no traffic.
 If relay use is forbidden, disable relays before connecting and refuse
 when no approved direct path exists. Do not add a fixed sleep to the
 application or use a path change as a reason to resubmit a request.
+
+## Live public discovery
+
+On 2026-12-29 at `8e80ad4`, two disposable Iroh 1.7.0 processes ran
+in separate network namespaces on one Linux host. Both used the physical
+IPv4 interface and public services. Each had a fresh identity, a separate
+pairing file and no direct transport. The sender registered on US West
+and the receiver on US East. The two relays formed the allowed set.
+The caller supplied only the expected peer ID as a destination.
+
+The receiver used `PkarrPublisher::n0_dns()`. Before each dial the sender
+called `PkarrResolver::n0_dns()` through Iroh's address lookup service.
+Iroh verified the signed response over HTTPS. The harness required the
+expected ID, pkarr provenance and exactly one allowed relay. It used the
+returned route without appending its own relay or an IP hint. All four
+successful lookups returned US East alone.
+
+| Attempt | Observed result |
+| --- | --- |
+| Before the receiver started | Lookup failed, exit 5, no pending file. The error did not identify the HTTP status. |
+| After publication | Exit 0. The sender counted 16,030 relay bytes and zero direct bytes. The staged receipt matched the independently checked digest of the approved peer and request. |
+| Exact retry | Exit 0, identical receipt, 16,004 relay bytes and zero direct bytes. |
+| After withdrawing staging approval | Exit 4, declined, empty reply. |
+| After also removing the sender from the receiver's pairing file | Exit 3, unpaired, empty reply. |
+
+Blood 0.0.26 staged three invented bytes (`abc`) under run `lookup-01`.
+The 208-byte pending file matched the approved copy. Its contents, inode
+and modification time survived the retry and both refusals unchanged.
+No release, import or grant occurred. Both processes stopped and their
+temporary keys were discarded. Public services could observe IDs, IPs,
+timing and sizes. Stopping publication does not erase cached records.
+
+This observation covers relay discovery on one host. The earlier
+independent networks used a known relay. The external harness consumed
+relay URLs, whereas the [Blood lookup proof](discovery.md) covers socket
+address candidates. Neither establishes record freshness or cancellation
+of an in-flight public query. Keep public lookup separately opt-in.
 
 ## Reproduce locally
 

@@ -3,9 +3,9 @@
 The optional [discovery package](../discovery/lookup.blood) decides whether
 a caller may use a returned socket address as a candidate. It has no host
 capabilities. The current caller is the [SimNet exercise](../link_lab/mesh_tests.blood).
-No public directory, DNS service or Iroh publisher is contacted. The
-[earlier Iroh trials](iroh.md#across-two-networks) used known endpoint IDs
-and a known relay.
+SimNet contacts no public service. A separate [live Iroh trial](iroh.md#live-public-discovery)
+resolved a known ID to a signed relay route. That external endpoint
+consumed a relay URL outside this socket address API.
 
 ## Caller contract
 
