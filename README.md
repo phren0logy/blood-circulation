@@ -77,6 +77,8 @@ Paired UDP uses `digest` and accepts up to 384 bytes within its packet budget.
 Use invented data only. A local save, confirmed receipt
 and application import are separate outcomes. Marrow checks draft history.
 Fibril checks local grants. Delivery grants no access and settles no conflict.
+The [pairing lab](docs/iroh.md#receiver-controlled-pairing) uses separate local
+staging and release prompts for one export. It requires a trusted adapter.
 
 ## Verification
 

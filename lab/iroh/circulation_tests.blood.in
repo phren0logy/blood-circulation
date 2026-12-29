@@ -135,3 +135,67 @@ test "circulation binds the trial receipt to the actual Iroh peer and complete r
         assert std.sys.Fs.read_text(saved)? == bound
     }
 }
+
+@timeout(ms: 90000)
+test "receiver session ends after one release or withdrawal and rejects later retries" {
+    provide { std.sys.Host } {
+        let fixture = std.sys.Env.var("CIRC_PAIR")
+        let data = if fixture is .Some(file) { std.sys.Fs.read_text(file)? } else { "abc" }
+        let digest = std.enc.hex_32(std.hash.blake3(std.bytes.of_str(data).view_of()))
+        if fixture.is_some() {
+            assert data.len() == 296 && digest == "d9085cb279e70c267f5a9ed6377b740698546d3d0880849228f63dc8fe584d71"
+        }
+        let staged = link_command(["stage","local-01","source","lab-peer",digest.clone()],data)?
+        assert staged.code == 0
+        let envelope = staged.out.to_str()?
+        let request = "trial\n$envelope"
+        for release in [false,true] {
+            let t = std.r#test.TempDir.with_prefix("pair")?
+            defer std.r#test.TempDir.close_quiet(move t)
+            let l = lab(t.path())?
+            let dir = l.dir.clone()
+            let store = if release && fixture.is_some() { "${fixture ?? ""}.session" } else { "$dir/session" }
+            let cmd = std.sys.command("../target/debug/link")
+            cmd.args = ["pair","local-01","source","lab-peer",digest.clone(),l.a.clone(),"direct",store.clone()]
+            cmd.timeout_ns = 30000000000
+            let reader = std.sys.spawn_io(cmd,std.sys.SpawnOptions.piped())?
+            defer std.sys.IoChild.abort(move reader)
+            let prompt = std.bytes.Bytes.new()
+            assert reader.read_stderr_within(mut prompt,3000000000)? > 0
+            assert std.sys.Fs.exists("$store/offer.sock")?
+            let a = node(l,"a",[],false)?
+            defer std.sys.IoChild.abort(move a)
+            let b = launch(["serve","--key","$dir/b.key","--peers","$dir/b.peers","--socket","$dir/b.sock",
+                "--handler","../target/debug/link","--pair-offer",store.clone()],move .Null)?
+            defer std.sys.IoChild.abort(move b)
+            ready(dir,"b")?
+            let args = sending(l,card(l,"b")?.addrs[0],"10")
+            let job = begin(args,request)?
+            {
+                errdefer std.sys.IoChild.abort(move job)
+                while !prompt.to_str()?.contains("Type stage") {
+                    assert reader.read_stderr_within(mut prompt,3000000000)? > 0
+                }
+                assert prompt.to_str()?.contains(l.a) && prompt.to_str()?.contains(digest)
+                assert !std.sys.Fs.exists("$store/pending")?
+                reader.write_all("stage\n")?
+            }
+            let ack = finish(move job)?
+            let packet = "direct\n${l.a}\n$request"
+            assert ack.code == 0 && ack.out.to_str()? == "staged ${std.enc.hex_32(std.hash.blake3(std.bytes.of_str(packet).view_of()))}"
+            assert !std.sys.Fs.exists("$store/released")?
+            while !prompt.to_str()?.contains("Type release") {
+                assert reader.read_stderr_within(mut prompt,3000000000)? > 0
+            }
+            reader.write_all(if release { "release\n" } else { "withdraw\n" })?
+            reader.close_stdin()
+            assert reader.wait_within(3000000000)? == .Some(.Code { code: if release { 0 } else { 3 } })
+            assert !std.sys.Fs.exists("$store/offer.sock")?
+            let later = cli(args,request)?
+            assert later.code == 4 && later.out.len() == 0
+            assert std.sys.Fs.read_text("$store/pending")? == envelope
+            assert std.sys.Fs.exists("$store/released")? == release
+            if release { assert std.sys.Fs.read_text("$store/released")? == data }
+        }
+    }
+}

@@ -200,9 +200,15 @@ priv const REFUSED: u8 = 3
 @derive(Copy)
 priv struct ReviewRefused {}
 
-priv const HELP: str = "usage: link_lab digest RUN\n       link_lab offline-digest RUN\n       link_lab stage RUN FROM TO DIGEST\n       link_lab accept RUN FROM TO DIGEST OUTPUT\n       link_lab hub|2|3 RUN HUB_IP:PORT SECOND_IP:PORT [THIRD_IP:PORT|BLAKE3]\nExit codes: 0 success, 1 I/O failure or incomplete exchange, 2 usage error, 3 review refused.\n"
+priv const HELP: str = "usage: link_lab pair RUN FROM TO DIGEST PEER direct|relay NEW_ABSOLUTE_DIR\n       link_lab digest RUN\n       link_lab offline-digest RUN\n       link_lab stage RUN FROM TO DIGEST\n       link_lab accept RUN FROM TO DIGEST OUTPUT\n       link_lab hub|2|3 RUN HUB_IP:PORT SECOND_IP:PORT [THIRD_IP:PORT|BLAKE3]\nExit codes: 0 success, 1 I/O failure or incomplete exchange, 2 usage error, 3 review refused.\n"
 
 priv fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Net } fails { std.sys.IoError, ReviewRefused } {
+    if !args.is_empty() && (args[0] == "pair" || args[0] == "--pair-offer") {
+        provide { std.sys.Unix.Live } {
+            if args[0] == "pair" { return pair_session(args)? }
+            return pair_offer(args)?
+        }
+    }
     if !args.is_empty() && args[0] == "--iroh-test" { return iroh_handler(args)? }
     if !args.is_empty() && (args[0] == "--iroh-approve-test" || args[0] == "--iroh-withdraw-test") {
         return local_job_decision(args)?

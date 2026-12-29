@@ -79,69 +79,85 @@ copy failed the expected contention assertion. The loopback probe also
 checks refusal after withdrawal and an identical receipt after reapproval.
 Direct edits to the approval file bypass this cooperative protocol.
 
-## Receiver-controlled pairing proposal
+## Receiver-controlled pairing
 
-Start with **one sender, one receiver session, one reviewed export**.
-This is a design for the next local experiment. The current harness
-supplies approval from a file and has no human confirmation surface.
+The [receiver](../link_lab/pair_session.blood) handles one approved
+export in a fresh private directory. The purpose is a disposable
+reviewed-copy trial. It has no device registry, stored consent or
+automatic consumer dispatch. Both humans and automated tests supply
+the same two decisions. Only the test harness scripts them.
 
-1. The receiving application selects its local profile and shows the
-   intended sender, destination, purpose, route, run, byte count and
-   digest of the independently reviewed snapshot. Compare the complete
-   peer ID from the authenticated connection with the sender's ID over
-   a separate trusted channel. Stop on a mismatch or missing evidence.
-   A device name, address or label inside the export cannot identify a peer.
-2. Offer **Allow staging for this export** and **Decline**, with no
-   default approval. Keep the association in the receiver process's
-   memory. Bind the observed peer, local profile and exact reviewed
-   scope together. Require the same explicit decision for agent requests.
-   Keep endpoint IDs out of application records and the wire envelope.
-3. A staging receipt confirms pending bytes only. Show the actual peer,
-   destination and verified snapshot again before **Release this copy**.
-   Recheck the active decision under the same lock as withdrawal before
-   release or dispatch. Report delivery only after checking the released
-   file. Marrow import and Fibril access each require their own local
-   decision. A late receipt cannot authorize either step.
+Start from independently reviewed run, sender and receiver labels,
+payload digest, complete sender endpoint ID and route. Obtain the
+endpoint ID through a trusted channel outside the incoming request.
+The destination label and directory identify the local scope. Use a
+new absolute path under a trusted private parent, short enough for
+a Unix socket. With a trusted lab adapter running locally, invoke
 
-**Withdraw** clears the association. End it on session exit, restart,
-profile switch, unpairing or a change to the approved peer, route, run,
-purpose or snapshot. Reject unrelated arrivals without displacing the
-legitimate session. Inspect pending or released bytes after interruption.
-Never rebuild consent from a receipt, pending file or old lab approval.
-Require fresh confirmation before resuming. Withdrawal cannot recall a
-copy, undo an import or revoke a Fibril grant. Revoking a Fibril grant
-does not withdraw transport approval.
+```sh
+"$LINK" pair "$RUN" "$FROM" "$TO" "$DIGEST" "$PEER" direct "$NEW_DIR"
+```
 
-Keep this experiment reversible by discarding session state. A different
-transport must supply a verifiable peer identity and the same exact bytes.
-If it cannot, decline. Remembering devices across sessions would require
-a separate user decision about storage, expiration and key replacement.
+Configure the receiving adapter with `--handler "$LINK" --pair-offer "$NEW_DIR"`.
+It appends the authenticated peer and observed path to each invocation.
+The sender supplies the fixed line `trial` followed by LF and the whole
+[offline envelope](paired-link.md#offline-handoff). The adapter sends
+the route, peer and job over a private Unix socket. Same-user processes
+with access to the directory are trusted. This local interface cannot
+authenticate a peer on its own. No external service is required.
 
-### Joint regression to run before adoption
+1. Check the full ID, route, labels, run, byte count, digest and directory
+   in the prompt. A mismatched offer gets no receipt. The receiver keeps
+   waiting for a match. Stop the process to cancel while waiting.
+2. Type `stage` and press Enter to save the matching envelope as
+   `pending`. The reply covers the observed route, peer and whole job.
+   It confirms staging only. The receiver closes the listener before
+   the second prompt. A late receipt cannot trigger a release.
+3. At the second prompt, type `release` to recheck the pending bytes,
+   publish `released` without replacement and verify the exact result.
+   Type `withdraw` at either prompt to refuse. Empty input, EOF and
+   unexpected answers refuse too. Withdrawal preserves staged bytes.
+   Inspect files after any interruption or I/O error.
 
-Circulation owns the joint run and records each outcome separately.
-Use the [296-byte invented pair](paired-link.md#two-selected-notes)
-with source IDs 1 and 3 at revision zero. Withhold ID 2. The following
-expectations were reviewed with both consumers. The combined session
-test has not run.
+The session ends on either refusal or release. Closing the listener
+withdraws permission for all further offers, including identical retries.
+A fresh run requires a new directory and new decisions. Stop and start
+over on profile, purpose, peer, route or snapshot changes. The adapter
+owns transport unpairing. There is no callback for a remote trust change
+while a local prompt is open. Stop the receiver if trust changes.
+A released copy cannot be recalled. Local application acceptance and
+Fibril grant revocation remain separate. Use this only on a trusted
+disposable host. The socket waits for its local adapter and the adapter
+may time out while waiting for a person.
 
-* **Circulation** confirms, stages and explicitly releases one copy.
-  Record its identity and exact bytes. Withdraw, then retry the identical
-  job. Require refusal, no new receipt, unchanged pending and released
-  files, and zero new consumer calls. Also withdraw between staging and
-  release in a fresh session and require the destination to stay absent.
-  An earlier receipt arriving late must not change either result.
-* **Marrow** checks the first authorized file in one disposable store.
-  Import creates local IDs 1 and 2 with receipts 21 and 22. Replay in
-  that store adds nothing. Preserve divergent pond edits and history,
-  reject stale cross-edits and retain willow metadata. Separate CLI
-  invocations recreate stores and cannot establish deduplication.
-* **Fibril** checks the first authorized file only. Delivery grants
-  nothing. Allow pond locally, check willow and the withheld item stay
-  excluded, then revoke pond. Reopen and replay the local file. Require
-  no grants or preview and byte-identical catalogue state, including
-  local file bindings and the receiver's reviewed tag at revision 4.
-  This checks no Marrow binding or transport receipt.
+### Joint regression
+
+On 2026-12-29 the optional suite passed 12 native tests on Linux with
+Blood 0.0.26. The new test used real Iroh loopback endpoints, scripted
+receiver input and the [296-byte pair](paired-link.md#two-selected-notes)
+from Marrow `038a978`. Draft 2 was withheld.
+
+* One session withdrew after staging. It retained pending bytes and
+  created no release. Another released one exact copy and ended.
+  In both cases a later identical offer got no receipt. Neither retry
+  invoked a consumer. The [bounded proof](../link_lab/pair_session_tests.blood)
+  also checks wrong peers, wrong paths and changes before release.
+* The original released file alone went to Marrow's `receive` drill.
+  Both competing edits survived replay in its disposable store, with
+  draft 1 still requiring review. Separate CLI calls do not share a store.
+* Fibril `eb9fe62` ran its `received` workflow on the same file.
+  The local edit survived restart and replay. The revoked pond grant
+  and preview stayed unavailable. Willow and the withheld item stayed
+  excluded. The file matched the producer before and after both checks.
+
+To repeat the joint case, set `CIRC_PAIR` to the absolute path of a
+fresh invented Marrow pair before the optional test command below.
+Export that variable and bypass cached verdicts. The test checks the
+fixed digest and retains only the successful session beside the input
+at `$CIRC_PAIR.session`. Compare its `released` file with the original
+before running the two authorized consumer drills. Without the variable
+the test uses disposable `abc` and runs no consumer. This exercise
+establishes neither human usability nor independent-network pairing.
 
 ## Integration decision
 

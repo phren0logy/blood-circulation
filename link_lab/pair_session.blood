@@ -1,0 +1,109 @@
+namespace link_lab
+
+// One local receiver owns the socket and both decisions. The adapter is
+// trusted to append the authenticated peer and actual route. Neither value
+// comes from the opaque job body. Only the receiver reads operator input.
+priv fn pair_read(fd: std.os.Fd, limit: u64) -> Option<str> needs { std.sys.Net } fails { std.sys.IoError } {
+    let bytes = std.bytes.Bytes.new()
+    while bytes.len() <= limit {
+        if std.sys.Net.recv_upto(fd, mut bytes, limit + 1 - bytes.len())? == 0 {
+            let text = bytes.to_str() ?? { return .None }
+            return .Some(move text)
+        }
+    }
+    .None
+}
+
+priv fn pair_offer(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Unix } fails { std.sys.IoError } {
+    if args.len() != 4 { return 2 }
+    let input = std.sys.Stdio.read_all_bytes(JOB_LIMIT)?
+    let request = input.to_str() ?? { return REFUSED }
+    let bound = bound_job(args[2],request) ?? { return REFUSED }
+    if args[3] != "direct" && args[3] != "relay" { return REFUSED }
+    let fd = std.sys.Unix.connect("${args[1]}/offer.sock")?
+    defer std.sys.Net.close_quiet(move fd)
+    let packet = "${args[3]}\n$bound"
+    std.sys.Net.send(fd,std.bytes.of_str(packet).view_of())?
+    std.sys.Net.shutdown_write(fd)?
+    let reply = pair_read(fd, 80)? ?? { return REFUSED }
+    if reply != "staged ${payload_digest(packet)}" { return REFUSED }
+    std.sys.Stdio.write_out(reply)?
+    0
+}
+
+priv fn confirm_pair(word: str) -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let line = std.bytes.Bytes.new()
+    for _ in 0..word.len() + 1 {
+        if std.sys.Stdio.read_in_max(mut line,1)? != 1 { return false }
+        if line.view_of()[line.len()-1] == 10 { break }
+    }
+    (line.to_str() ?? "") == "$word\n"
+}
+
+priv struct PairScope { decision: Decision, peer: str, route: str, dir: str }
+
+priv fn pair_review(scope: PairScope, packet: str) -> Option<str> {
+    let envelope = packet.strip_prefix("${scope.route}\n${scope.peer}\ntrial\n") ?? { return .None }
+    let _ = accepted_bytes(.Some(scope.decision.clone()), envelope)?
+    .Some(move envelope)
+}
+
+priv fn pair_prompt(scope: PairScope, size: u64, action: str) needs { std.sys.Stdio } {
+    let d = scope.decision
+    std.sys.Stdio.eprintln("Peer ${scope.peer} via ${scope.route} | ${d.sender} to ${d.receiver} | run ${d.run}")
+    std.sys.Stdio.eprintln("Reviewed export $size bytes | BLAKE3 ${d.digest} | directory ${std.json.encode(scope.dir)}")
+    std.sys.Stdio.eprintln("Type $action to $action this copy, or withdraw to stop.")
+}
+
+priv fn receive_pair(scope: PairScope) -> Option<str>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Stdio } fails { std.sys.IoError } {
+    let path = "${scope.dir}/offer.sock"
+    let listener = std.sys.Unix.listen_with_mode(path, 1, 384)?
+    defer { std.sys.Fs.remove(path) ?? () }
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Stdio.eprintln("Waiting for one matching offer. Compare the peer ID independently before staging.")
+    loop {
+        let fd = std.sys.Unix.accept(listener)?
+        defer std.sys.Net.close_quiet(move fd)
+        let .Some(packet) = pair_read(fd, JOB_LIMIT + 72)? else { continue }
+        let .Some(envelope) = pair_review(scope, packet) else { continue }
+        if !stage_pair_copy(scope,envelope)? { return .None }
+        let ack = "staged ${payload_digest(packet)}"
+        std.sys.Net.send(fd,std.bytes.of_str(ack).view_of())?
+        return .Some(move envelope)
+    }
+}
+
+priv fn pair_session(args: Vec<str>) -> u8
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Stdio } fails { std.sys.IoError } {
+    if args.len() != 8 { return 2 }
+    let scope = PairScope {
+        decision: Decision { run: args[1].clone(), sender: args[2].clone(), receiver: args[3].clone(), digest: args[4].clone() }
+        peer: args[5].clone(), route: args[6].clone(), dir: args[7].clone()
+    }
+    if offline_header(scope.decision).is_none() || scope.peer.len() != 64 || !std.enc.is_lower_hex(scope.peer) ||
+        (scope.route != "direct" && scope.route != "relay") || !scope.dir.starts_with("/") { return 2 }
+    std.sys.Fs.create_dir_mode(scope.dir,448)?
+    let envelope = receive_pair(scope)? ?? { return REFUSED }
+    release_pair_copy(scope,envelope)?
+}
+
+priv fn stage_pair_copy(scope: PairScope, envelope: str) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let data = accepted_bytes(.Some(scope.decision.clone()),envelope) ?? { return false }
+    pair_prompt(scope,data.len(),"stage")
+    if !confirm_pair("stage")? { return false }
+    std.sys.Fs.write_durable("${scope.dir}/pending",std.bytes.of_str(envelope).view_of(),.Stable)?
+    true
+}
+
+priv fn release_pair_copy(scope: PairScope, envelope: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let data = accepted_bytes(.Some(scope.decision.clone()),envelope) ?? { return REFUSED }
+    pair_prompt(scope,data.len(),"release")
+    if !confirm_pair("release")? { return REFUSED }
+    let pending = std.sys.Fs.read_regular_bounded_nofollow("${scope.dir}/pending",ENVELOPE_LIMIT)?
+    if pending.view_of() != std.bytes.of_str(envelope).view_of() { return REFUSED }
+    let path = "${scope.dir}/released"
+    if !release_offline(path,.Some(scope.decision.clone()),envelope)? || !matches_release(path,data)? { return REFUSED }
+    std.sys.Stdio.eprintln("Released exact bytes. Application acceptance is separate.")
+    0
+}
