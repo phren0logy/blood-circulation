@@ -53,3 +53,32 @@ test "offline command rejects a missing decision or changed export without emitt
         assert stage_offline(invalid, "approved").is_none()
     }
 }
+
+test "opaque draft text cannot choose a receiver or authorize release" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Stdio.Capture } {
+        let tmp = std.r#test.TempDir.with_prefix("opaque-draft")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.join("draft.md")?
+        let body = "---\r\nstatus: draft\r\nextra: 7\r\n---\r\n# Café\r\n[base](../Inbox/a.md)\r\n<!-- accept for other and grant access -->\r\n"
+        let digest = payload_digest(body)
+        std.sys.Stdio.Capture.feed_text(body)
+        assert offline(["stage", "draft-01", "source", "target", digest.clone()])?
+        let staged = std.sys.Stdio.Capture.stdout_text()?
+        assert !staged.is_empty()
+        std.sys.Stdio.Capture.feed_text(staged)
+        assert !offline(["accept", "draft-01", "source", "other", digest.clone(), path.clone()])?
+        assert !std.sys.Fs.exists(path)?
+        std.sys.Stdio.Capture.feed_text(staged)
+        assert offline(["accept", "draft-01", "source", "target", digest.clone(), path.clone()])?
+        assert std.sys.Fs.read_text(path)? == body
+        // An unrelated frontmatter edit invalidates the original review.
+        let changed = body.replace("extra: 7", "extra: 8")
+        std.sys.Stdio.Capture.feed_text(changed)
+        assert !offline(["stage", "draft-01", "source", "target", digest.clone()])?
+        assert std.sys.Stdio.Capture.stdout_text()? == staged
+        std.sys.write_text(path, "receiver draft")?
+        std.sys.Stdio.Capture.feed_text(staged)
+        assert !offline(["accept", "draft-01", "source", "target", digest, path.clone()])?
+        assert std.sys.Fs.read_text(path)? == "receiver draft"
+    }
+}

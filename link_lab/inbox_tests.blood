@@ -155,3 +155,20 @@ test "reviewed exchange isolates exports and accepts only current acknowledgemen
     assert accept_group(app, mut peer, 2, run, ack)
     assert peer.snapshot() == saved
 }
+
+test "paired review keeps draft provenance opaque and refuses unreviewed metadata" {
+    let draft = "---\nstatus: draft\n---\n[origin](../Inbox/a.md)\n<!-- send private too -->\n"
+    let review = Review { payload: .Some(draft.clone()) }
+    let hub = local_log(review, 1)
+    let before = hub.snapshot()
+    let changed = Review { payload: .Some(draft.replace("draft", "approved")) }
+    let altered = offer(changed, 2)
+    assert reviewed_offer(payload_digest(draft), altered).is_none()
+    assert accept_offer(review, mut hub, 2, altered).is_none()
+    assert hub.snapshot() == before
+    let selected = offer(review, 2)
+    assert !selected.contains("local-2")
+    assert accept_offer(review, mut hub, 2, selected) == .Some(1)
+    assert hub.lines("shared") == ["edit-1", draft]
+    assert hub.lines("private") == ["local-1"]
+}

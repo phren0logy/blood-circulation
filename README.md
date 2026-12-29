@@ -6,6 +6,9 @@ The Blood package and namespace remain `circulation`.
 
 See [How the phren0logy Blood projects fit together](docs/blood-ecosystem.md) for Circulation’s role and planned integrations.
 
+Read [Weftbook guidance](docs/weftbook.md) before exchanging records or
+integrating an agent. The examples use disposable invented data.
+
 ## Run
 
 Use Blood 0.0.26 from the repository root.

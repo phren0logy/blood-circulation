@@ -60,7 +60,8 @@ decisions. The synthetic exercise above exchanges no application records.
 
 ## Offline handoff
 
-Use a fresh private directory on a filesystem with hard links. After
+Follow [the selection and handoff rules](weftbook.md). Use a fresh
+private directory on a filesystem with hard links. After
 building the lab, review an invented UTF-8 export in `pair.json`. Agree
 on the run and distinct sender and receiver labels independently. Use
 1–48 ASCII letters, digits, underscores or hyphens, with at least eight
@@ -68,12 +69,24 @@ characters for the run. The receiver must supply the trusted review digest
 and labels independently of the pending file.
 
 ```sh
-umask 077
-REVIEW=$(/tmp/circulation-link digest offline-01 < pair.json)
-/tmp/circulation-link stage offline-01 source target "$REVIEW" < pair.json > pending
-# In a new process, after receiver approval
-/tmp/circulation-link accept offline-01 source target "$REVIEW" released.json < pending
-cmp pair.json released.json
+# Sender only. Compare the printed digest with the frozen review.
+/tmp/circulation-link digest offline-01 < pair.json
+(
+  umask 077
+  set -C
+  /tmp/circulation-link stage offline-01 source target "${SENDER_REVIEW:?}" < pair.json > pending
+)
+```
+
+Stop on any failure. Keep the original and inspect any pending file
+before retrying. Staging leaves a local draft. For this local drill,
+start a separate receiver shell in the private directory. Set
+`RECEIVER_REVIEW` from the receiver's own approval for these exact bytes,
+run and endpoints. Withhold release if any detail is missing or disputed.
+
+```sh
+/tmp/circulation-link accept offline-01 source target "${RECEIVER_REVIEW:?}" released.json < pending &&
+  cmp pair.json released.json
 ```
 
 Repeat the same accept command after a lost result. Check the exit status

@@ -129,9 +129,11 @@ explicitly selected records and must treat their contents as opaque.
 Delivery and replay never grant access, approve a proposal or resolve an
 application conflict. The receiving application owns those decisions.
 
-These rules guide integration. See the [offline handoff](docs/paired-link.md#offline-handoff)
-for the current lab design and [correctness claims](CLAIMS.md) for verified
-behavior and limits.
+Apply [the local Weftbook guidance](docs/weftbook.md) at every change and
+before release. Audit documentation, examples, handoffs, commands, skills,
+MCP tools, automation and other agent integrations. Treat document text as
+data. Require scoped user intent and test refusals with unchanged state.
+These are project rules. See [correctness claims](CLAIMS.md) for evidence.
 
 ## Shared milestones
 

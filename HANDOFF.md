@@ -14,6 +14,12 @@ The root lockfile also covers Hemocyte and SQLite for the lease experiment.
 Keep optional library checkouts disposable and replaceable. Do not archive
 upstream sources. The separate labs under `lab/` have their own setup steps.
 
+Apply [Weftbook guidance](docs/weftbook.md) at every change and release.
+Historical run IDs, paths, digests and results confer no new permission.
+Report the selected snapshot, confirmed local and remote outcomes, pending
+decisions and unresolved conflicts separately. Keep live trials on hold
+until a new route and receiver decision are explicitly authorized.
+
 ## Reproduce the checks
 
 Complete [package setup](README.md#package-setup) first on a cold cache.
@@ -29,7 +35,7 @@ blood run workflow.main -- verify
 The workflow bypasses verdict caching. It runs native cases, then the VM
 schedule and range tests over seeds 0 through 63, checks nine mutations, runs the
 restart and lease drills, lints and builds. The 2026-12-28 baseline is
-202 tests (199 native and three VM), with zero lint findings.
+204 tests (201 native and three VM), with zero lint findings.
 On this host Blood warns about a Clang 23.1.5 loop-vectorization issue at
 `-O2` and `-O3`. Use a corrected compiler before release benchmarking.
 
