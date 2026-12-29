@@ -1,5 +1,8 @@
 # Weftbook in Circulation
 
+Reviewed against Weftbook `b0c6064c14b4818dc93c0b4a5410d8f5e20a59bb`
+on 2026-12-28 with Blood 0.0.26.
+
 These project rules apply to each change and release, including examples,
 handoffs and tools acting for a user. [Claims](../CLAIMS.md) lists the
 behavior verified in Blood. Circulation has no Markdown editor, folder
@@ -22,7 +25,9 @@ changed or cannot be checked, keep the draft separate and surface the
 difference. Preserve unrelated bytes, including comments, line endings,
 unknown fields and frontmatter. Keep the prior version recoverable.
 
-Distinguish drafts, stable decisions and historical versions. Applying a
+The application treats missing status as stable. Neither that default nor
+an explicit stable status establishes approval. Keep drafts, deprecated
+records and unknown statuses out of current decisions. Applying a
 proposal requires explicit approval for that revision. Preserve competing
 edits for review even when one arrives later or claims approval. Use one
 replication owner per folder. Keep backups independent.
@@ -58,17 +63,41 @@ destination. Recheck scope and source revision on return.
   synthetic data. Keep them separate from user stores. The library's
   [selection](../selection.blood) and [revision](revisions.md) operations
   rely on callers to choose scope and authorize decisions.
-- There is no project agent skill or MCP server. The bundled Blood skill
-  is upstream compiler guidance. Leave it intact. For a future command,
-  check the pinned signatures and namespace first. Prefer `cli.Command`
-  and `cli.run` where they fit. Keep typed services and errors shared
-  across callers. For MCP evaluate Blood's early `mcp` and `mcp.stdio`
-  packages. Keep diagnostics off protocol output. Require the same scope,
-  refusal and unchanged-state tests through each interface.
+
+### Command failures and agent integrations
+
+The [link lab](../link_lab/main.blood) uses positional arguments. Its
+`digest` command reads only the selected stdin and emits a digest.
+`stage` emits a pending envelope. Neither authorizes sending. Exit 2 can
+mean bad arguments or a refused review. Exit 1 can mean an I/O error or
+incomplete exchange. On either, stop, inspect stderr privately and withhold
+partial output. Check the destination before retrying. Never infer from
+one process's exit that the other party imported the record.
+
+For new commands, check package names and namespaces before using Blood's
+`@derive(cli.Command)` and `cli.run`. Neither `cli` nor `mcp` is a project
+namespace here. Reserve stdout for results, stderr for diagnostics and
+exit 2 for usage. Document a distinct nonzero refusal code in help.
+Partial or unknown outcomes must fail. Keep a single caller's checks in
+plain functions. If another interface needs them, share typed operations
+and named errors so both routes reject the same requests for the same reasons.
+
+Circulation ships no project skill or MCP server. Leave the vendored
+compiler skill intact. A future skill must state its scope and approval
+steps, link this guide and show a verified refusal and recovery on the
+pinned build. It grants no access and must use the same command or tool.
+
+For a real MCP client, evaluate Blood's early `mcp` and `mcp.stdio`
+packages first. Enforce user-configured roots on the server. Separate
+reads, proposals and application. Require the expected revision and
+host-confirmed approval for changes. Tool hints and model flags cannot
+authorize them. Report conflicts, omissions and truncation explicitly.
+Return a refused call as a tool error (`status: .Error`) and keep the
+session usable. Reserve stdout for protocol messages. Test refusal and
+unchanged state on every route.
 
 Use invented data to test changed content, wrong recipient, unchanged
-destination and exact replay. Link this guidance from first-party skills
-and show verified commands and failure handling. Run from the workspace
+destination and exact replay. Run from the workspace
 after [package setup](../README.md#package-setup).
 
 ```sh
@@ -79,3 +108,15 @@ blood run workflow.main -- verify
 
 Stop on failure. Retain evidence of the failed invariant and withhold
 delivery claims until the affected checks pass.
+
+## Refresh at interface milestones and before release
+
+Compare the reviewed revision with current Weftbook main for editing,
+folders, context, discovery and interchange. Check the shared guidance
+in `blood-language-experiments/docs/weftbook.md` on `experiment/next`.
+If a source is unavailable, retain the last reviewed pin and report the gap.
+Trace changed rules through callers, examples and refusal tests. Coordinate
+changes in meaning with consumers. Update the pin and date together after
+review. Recheck signatures and package maturity on compiler upgrades.
+Verify the README and AGENTS links, run the checks above and record
+remaining limits in [Claims](../CLAIMS.md).
