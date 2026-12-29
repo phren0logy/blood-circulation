@@ -1,0 +1,323 @@
+namespace link_lab
+
+// Hub 1 takes one frozen offer from each of senders 2 and 3.
+//
+// Safety: only the exact offer of the named sender changes the hub, a repeat
+// adds nothing, a refusal changes nothing, a restart returns the last saved
+// log, and no peer's private entry reaches the hub.
+//
+// Assumptions: each step is atomic and every offer stays deliverable forever,
+// which covers delay, loss, replay and reordering. A save is the hub snapshot
+// string. Sockets, files, torn writes and later edits are outside the model.
+//
+// Expectations are literal wire bytes, so they share no code with the lab.
+@derive(Copy, Eq, Hash, Show)
+priv enum LinkSlot { Absent, Genuine, Conflicting }
+
+@derive(Copy, Eq, Hash, Show)
+priv enum LinkOutcome { Idle, Added, Duplicate, Refused, Unexpected }
+
+@derive(Copy, Eq, Hash, Show)
+priv struct LinkSlots { two: LinkSlot = .Absent, three: LinkSlot = .Absent }
+
+@derive(Copy, Eq, Hash, Show)
+priv struct LinkState {
+    live: LinkSlots = LinkSlots {}
+    saved: LinkSlots = LinkSlots {}
+    outcome: LinkOutcome = .Idle
+    // Set when a log matches none of the nine allowed logs.
+    corrupt: bool = false
+}
+
+@derive(Copy, Show)
+priv enum LinkStep {
+    Deliver { sender: u64 }
+    Relabel { claimed: u64 }
+    Tamper { sender: u64 }
+    Conflict { sender: u64 }
+    Save,
+    Restart,
+}
+
+@derive(Copy)
+priv struct LinkPolicy {}
+
+priv fn LinkSlots.of(s: LinkSlots, sender: u64) -> LinkSlot {
+    if sender == 2 { s.two } else { s.three }
+}
+
+priv fn LinkSlots.put(s: LinkSlots, sender: u64, slot: LinkSlot) -> LinkSlots {
+    if sender == 2 { LinkSlots { two: slot, three: s.three } } else { LinkSlots { two: s.two, three: slot } }
+}
+
+impl verify.Named<LinkStep> for LinkPolicy {
+    fn action_name(_m: LinkPolicy, a: LinkStep) -> str { "$a" }
+}
+
+impl verify.Model<LinkState, LinkStep> for LinkPolicy {
+    fn init(_m: LinkPolicy, mut out: Vec<LinkState>) { out.push(LinkState {}) }
+
+    fn actions(_m: LinkPolicy, s: LinkState, mut out: Vec<LinkStep>) {
+        for sender in 2u64..=3 {
+            out.push(.Deliver { sender })
+            out.push(.Relabel { claimed: sender })
+            out.push(.Tamper { sender })
+            if s.live.of(sender) == .Absent { out.push(.Conflict { sender }) }
+        }
+        out.push(.Save)
+        out.push(.Restart)
+    }
+
+    fn step(_m: LinkPolicy, s: LinkState, a: LinkStep) -> Option<LinkState> {
+        let next = s
+        next.outcome = .Idle
+        match a {
+            .Deliver { sender } => {
+                match s.live.of(sender) {
+                    .Absent => {
+                        next.live = s.live.put(sender, .Genuine)
+                        next.outcome = .Added
+                    },
+                    .Genuine => next.outcome = .Duplicate,
+                    .Conflicting => next.outcome = .Refused,
+                }
+            },
+            .Relabel { claimed: _ } => next.outcome = .Refused,
+            .Tamper { sender: _ } => next.outcome = .Refused,
+            .Conflict { sender } => {
+                if s.live.of(sender) != .Absent { return .None }
+                next.live = s.live.put(sender, .Conflicting)
+            },
+            .Save => next.saved = s.live,
+            .Restart => next.live = s.saved,
+        }
+        .Some(next)
+    }
+
+    fn check(_m: LinkPolicy, s: LinkState, mut broken: Vec<verify.FailureId>) {
+        for sender in 2u64..=3 {
+            let kept = s.saved.of(sender)
+            if kept != .Absent && s.live.of(sender) != kept {
+                broken.push(verify.FailureId.invariant("link", .Custom("saved entry lost")))
+            }
+        }
+    }
+}
+
+priv fn wire_entry(writer: u64, tick: u64, document: str, text: str) -> str {
+    "{\"writer\":$writer,\"tick\":$tick,\"document\":\"$document\",\"text\":\"$text\"}"
+}
+
+priv fn wire_log(id: u64, clock: u64, entries: Vec<str>) -> str {
+    let body = std.text.join(entries, ",")
+    "{\"id\":$id,\"clock\":$clock,\"entries\":[$body]}"
+}
+
+priv fn wire_offer(id: u64) -> str {
+    wire_log(id, 1, [wire_entry(id, 1, "shared", "edit-$id")])
+}
+
+priv fn wire_local(id: u64) -> str {
+    wire_log(id, 2, [wire_entry(id, 1, "shared", "edit-$id"), wire_entry(id, 2, "private", "local-$id")])
+}
+
+// Peer entries share tick 1, so writer order fixes their place in the log.
+priv fn wire_hub(slots: LinkSlots) -> str {
+    let entries: Vec<str> = [wire_entry(1, 1, "shared", "edit-1")]
+    for sender in 2u64..=3 {
+        match slots.of(sender) {
+            .Absent => {},
+            .Genuine => entries.push(wire_entry(sender, 1, "shared", "edit-$sender")),
+            .Conflicting => entries.push(wire_entry(sender, 1, "shared", "conflict-$sender")),
+        }
+    }
+    entries.push(wire_entry(1, 2, "private", "local-1"))
+    wire_log(1, 2, entries)
+}
+
+// Every variant differs from the offer. Most still decode as a valid log.
+priv fn altered_offers(sender: u64) -> Vec<str> {
+    let exact = wire_offer(sender)
+    [
+        "",
+        "$exact ",
+        exact[0..exact.len() - 1].clone(),
+        wire_log(sender, 0, []),
+        wire_log(sender, 1, [wire_entry(sender, 1, "shared", "edit-9")]),
+        wire_log(sender, 1, [wire_entry(sender, 1, "private", "edit-$sender")]),
+        wire_log(sender, 1, [wire_entry(1, 1, "shared", "edit-1")]),
+        wire_log(sender, 2, [wire_entry(sender, 2, "shared", "edit-$sender")]),
+        wire_log(9, 1, [wire_entry(sender, 1, "shared", "edit-$sender")]),
+        wire_local(sender),
+    ]
+}
+
+@derive(Copy, Eq)
+priv enum LinkDefect { None, IgnoresSender, TrustsBytes, SkipsSave }
+
+priv struct LinkHub {
+    defect: LinkDefect = .None
+    log: circulation.Replica
+    disk: str
+    outcome: LinkOutcome = .Idle
+}
+
+priv fn LinkHub.start(defect: LinkDefect) -> LinkHub {
+    let log = local_log(1)
+    let disk = log.snapshot()
+    LinkHub { defect, log: move log, disk: move disk }
+}
+
+priv fn link_outcome(result: Option<u64>) -> LinkOutcome {
+    match result {
+        .None => .Refused,
+        .Some(added) => if added == 0 { .Duplicate } else if added == 1 { .Added } else { .Unexpected },
+    }
+}
+
+// Unknown bytes count as corruption rather than as some nearby state.
+priv fn read_slots(data: str) -> Option<LinkSlots> {
+    let kinds: Vec<LinkSlot> = [.Absent, .Genuine, .Conflicting]
+    for two in kinds {
+        for three in kinds {
+            let slots = LinkSlots { two, three }
+            if data == wire_hub(slots) { return .Some(slots) }
+        }
+    }
+    .None
+}
+
+impl verify.Sut<LinkState, LinkStep> for LinkHub {
+    fn reset(mut hub: LinkHub) { hub = LinkHub.start(hub.defect) }
+
+    fn apply(mut hub: LinkHub, a: LinkStep) fails { verify.Refused } {
+        hub.outcome = .Idle
+        match a {
+            .Deliver { sender } => hub.outcome = link_outcome(accept_offer(mut hub.log, sender, offer(sender))),
+            .Relabel { claimed } => {
+                let actual = 5 - claimed
+                let named = if hub.defect == .IgnoresSender { actual } else { claimed }
+                hub.outcome = link_outcome(accept_offer(mut hub.log, named, offer(actual)))
+            },
+            .Tamper { sender } => {
+                hub.outcome = .Refused
+                if hub.defect == .TrustsBytes {
+                    let peer = circulation.Replica.restore(wire_local(sender)) ?? { fail verify.Refused {} }
+                    let _ = hub.log.receive(peer) ?? 0
+                }
+                for data in altered_offers(sender) {
+                    if accept_offer(mut hub.log, sender, data).is_some() { hub.outcome = .Unexpected }
+                }
+            },
+            .Conflict { sender } => {
+                let peer = circulation.Replica.new(sender)
+                peer.append("shared", "conflict-$sender")
+                let _ = hub.log.receive(peer) ?? { fail verify.Refused {} }
+            },
+            .Save => if hub.defect != .SkipsSave { hub.disk = hub.log.snapshot() },
+            .Restart => hub.log = circulation.Replica.restore(hub.disk) ?? { fail verify.Refused {} },
+        }
+    }
+
+    fn observe(hub: LinkHub) -> LinkState {
+        let live = read_slots(hub.log.snapshot())
+        let saved = read_slots(hub.disk)
+        LinkState {
+            corrupt: live.is_none() || saved.is_none()
+            live: live ?? LinkSlots {}
+            saved: saved ?? LinkSlots {}
+            outcome: hub.outcome
+        }
+    }
+}
+
+test "every bounded offer schedule leaves the hub with exact accepted entries" {
+    let spec = verify.spec<LinkPolicy, LinkState, LinkStep>(LinkPolicy {})
+    let result = spec.try_explore(verify.ExploreOptions { max_states: .Some(1024) })
+    result.verdict.assert_proved()
+    let graph = result.space
+    assert graph.is_exhausted()
+    // Per sender (live, saved) is one of 5 pairs, so 25 logs. By outcome:
+    // 18 idle, 9 added, 16 duplicate, 25 refused. Each state has 8 steps
+    // plus one conflict per absent sender, 24 in all: 68 * 8 + 24.
+    assert graph.states_len() == 68
+    assert graph.generated_edges() == 568
+    let hub = LinkHub.start(.None)
+    spec.try_conform(graph, mut hub, verify.ConformOptions {}).assert_proved()
+}
+
+priv fn link_conformance(defect: LinkDefect) -> verify.Proof<LinkStep> {
+    let spec = verify.spec<LinkPolicy, LinkState, LinkStep>(LinkPolicy {})
+    let result = spec.try_explore(verify.ExploreOptions { max_states: .Some(1024) })
+    let hub = LinkHub.start(defect)
+    spec.try_conform(result.space, mut hub, verify.ConformOptions {})
+}
+
+priv fn link_drift(a: LinkStep) -> verify.BreakOptions {
+    verify.BreakOptions { op: .Some("$a"), kind: .Some(.ConformDrift) }
+}
+
+test "removing a link check or save is caught" {
+    verify.assert_all_break([
+        verify.breaks("sender ignored", link_conformance(.IgnoresSender), link_drift(.Relabel { claimed: 2 })),
+        verify.breaks("bytes trusted", link_conformance(.TrustsBytes), link_drift(.Tamper { sender: 2 })),
+        verify.breaks("save skipped", link_conformance(.SkipsSave), link_drift(.Save)),
+    ])
+}
+
+test "an offer carries only the first shared entry" {
+    for id in 1u64..=3 {
+        assert local_log(id).snapshot() == wire_local(id)
+        assert offer(id) == wire_offer(id)
+        assert !offer(id).contains("private") && !offer(id).contains("local-")
+    }
+}
+
+test "offers converge in either order across a restart and add nothing twice" {
+    let orders: Vec<Vec<u64>> = [[2, 3], [3, 2]]
+    for order in orders {
+        let log = local_log(1)
+        for sender in order {
+            assert accept_offer(mut log, sender, offer(sender)) == .Some(1)
+            log = circulation.Replica.restore(log.snapshot())?
+            assert accept_offer(mut log, sender, offer(sender)) == .Some(0)
+        }
+        assert log.snapshot() == wire_hub(LinkSlots { two: .Genuine, three: .Genuine })
+        assert log.lines("shared") == ["edit-1", "edit-2", "edit-3"]
+        assert log.lines("private") == ["local-1"]
+    }
+}
+
+test "wrong senders and altered offers leave the hub unchanged" {
+    for sender in 2u64..=3 {
+        let log = local_log(1)
+        assert accept_offer(mut log, sender, offer(5 - sender)) == .None
+        for data in altered_offers(sender) {
+            assert accept_offer(mut log, sender, data) == .None
+            assert log.snapshot() == wire_local(1)
+        }
+        assert accept_offer(mut log, sender, offer(sender)) == .Some(1)
+    }
+}
+
+test "a conflicting entry refuses its offer without blocking the other sender" {
+    let log = local_log(1)
+    let peer = circulation.Replica.new(2)
+    peer.append("shared", "conflict-2")
+    assert log.receive(peer)? == 1
+    assert accept_offer(mut log, 2, offer(2)) == .None
+    assert log.snapshot() == wire_hub(LinkSlots { two: .Conflicting })
+    assert accept_offer(mut log, 3, offer(3)) == .Some(1)
+    assert log.snapshot() == wire_hub(LinkSlots { two: .Conflicting, three: .Genuine })
+}
+
+test "only hub 1 accepts offers and only from senders 2 and 3" {
+    let hub = local_log(1)
+    for sender in [0u64, 1, 4] {
+        assert accept_offer(mut hub, sender, wire_offer(sender)) == .None
+        assert hub.snapshot() == wire_local(1)
+    }
+    let other = local_log(2)
+    assert accept_offer(mut other, 3, offer(3)) == .None
+    assert other.snapshot() == wire_local(2)
+}

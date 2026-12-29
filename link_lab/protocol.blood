@@ -1,0 +1,71 @@
+namespace link_lab
+
+// Invented, fixed review. No file paths, grants or dynamic export policy.
+priv fn local_log(id: u64) -> circulation.Replica {
+    let log = circulation.Replica.new(id)
+    log.append("shared", "edit-$id")
+    log.append("private", "local-$id")
+    move log
+}
+
+priv fn offer(id: u64) -> str {
+    let payload = circulation.Replica.new(id)
+    let batch = local_log(id).selected([true, false]) ?? { return "" }
+    let _ = payload.apply(batch) ?? { return "" }
+    payload.snapshot()
+}
+
+priv fn accept_offer(mut log: circulation.Replica, sender: u64, data: str) -> Option<u64> {
+    if sender < 2 || sender > 3 || log.writer_id() != 1 || data != offer(sender) { return .None }
+    let payload = circulation.Replica.restore(data) ?? { return .None }
+    let added = log.receive(payload) ?? { return .None }
+    .Some(added)
+}
+
+priv fn complete(log: circulation.Replica, n: u64) -> bool {
+    let id = log.writer_id()
+    let expected: Vec<str> = []
+    for i in 1..=n { expected.push("edit-$i") }
+    log.entry_count() == n + 1 && log.lines("shared") == expected && log.lines("private") == ["local-$id"]
+}
+
+// Every participant explicitly approves sharing tick 1 with the whole group.
+priv fn group_payload(log: circulation.Replica, n: u64) -> str {
+    if log.writer_id() != 1 || !complete(log, n) { return "" }
+    let mask: Vec<bool> = []
+    for _ in 0..n { mask.push(true) }
+    mask.push(false)
+    let batch = log.selected(mask) ?? { return "" }
+    let shared = circulation.Replica.new(1)
+    let _ = shared.apply(batch) ?? { return "" }
+    shared.snapshot()
+}
+
+@derive(std.Json)
+priv struct Packet {
+    run: str
+    peer: u64
+    round: u64
+    kind: str
+    body: str
+}
+
+priv fn message(run: str, peer: u64, round: u64, kind: str, body: str) -> str {
+    std.json.encode(Packet { run: run.clone(), peer, round, kind: kind.clone(), body: body.clone() })
+}
+
+priv fn expected_hub(n: u64) -> circulation.Replica {
+    let expected = local_log(1)
+    for i in 2..=n { let _ = accept_offer(mut expected, i, offer(i)) }
+    move expected
+}
+
+priv fn accept_group(mut log: circulation.Replica, n: u64, run: str, data: str) -> bool {
+    let reply = std.json.decode<Packet>(data) ?? { return false }
+    if reply.run != run || reply.peer != log.writer_id() || reply.round != 2 || reply.kind != "ack" { return false }
+    let received = circulation.Replica.restore(reply.body) ?? { return false }
+    let expected = expected_hub(n)
+    if reply.body != group_payload(expected, n) { return false }
+    let _ = log.receive(received) ?? { return false }
+    complete(log, n)
+}

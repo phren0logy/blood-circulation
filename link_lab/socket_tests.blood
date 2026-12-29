@@ -1,0 +1,57 @@
+namespace link_lab
+
+test "endpoint accepts only the loopback host and the inclusive shared IPv4 range" {
+    assert endpoint("127.0.0.1:1") == .Some(std.sys.SocketAddr.localhost(1))
+    assert endpoint("100.64.0.0:1") == .Some(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([100, 64, 0, 0]), 1))
+    assert endpoint("100.99.42.8:8532") == .Some(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([100, 99, 42, 8]), 8532))
+    assert endpoint("100.127.255.255:65535") == .Some(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([100, 127, 255, 255]), 65535))
+    for text in [
+        "100.63.255.255:1", "100.128.0.0:1", "99.64.0.1:1", "101.127.0.1:1",
+        "127.0.0.0:1", "127.0.0.2:1", "0.0.0.0:1", "192.168.0.1:1", "8.8.8.8:1",
+        "[::1]:1", "[::ffff:100.64.0.1]:1", "localhost:1",
+    ] {
+        assert endpoint(text).is_none()
+    }
+}
+
+test "endpoint refuses noncanonical addresses and invalid ports" {
+    for text in [
+        "", "127.1:1", "127.0.00.1:1", "100.064.0.1:1", "100.64.0.256:1",
+        " 127.0.0.1:1", "127.0.0.1:1\n", "100.64.0.1", "100.64.0.1:", "100.64.0.1:0",
+        "127.0.0.1:0", "127.0.0.1:01", "127.0.0.1:+1", "127.0.0.1:-1", "127.0.0.1:65536",
+        "127.0.0.1:18446744073709551616", "127.0.0.1:1:2",
+    ] {
+        assert endpoint(text).is_none()
+    }
+}
+
+test "receive skips empty, invalid UTF-8 and oversized packets and preserves a full packet" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live } {
+        let receiver = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move receiver)
+        std.sys.Net.set_nonblocking(receiver, true)?
+        let sender = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move sender)
+        let dest = std.sys.SocketAddr.localhost(std.sys.Net.local_port(receiver)?)
+        let source = std.sys.SocketAddr.localhost(std.sys.Net.local_port(sender)?)
+        let invalid: Vec<u8> = [255]
+        let full = std.text.repeat("é", 600)
+        assert std.sys.Net.send_to(sender, dest, "")? == 0
+        assert std.sys.Net.send_to(sender, dest, invalid)? == 1
+        assert std.sys.Net.send_to(sender, dest, std.text.repeat("a", 1201))? == 1201
+        assert std.sys.Net.send_to(sender, dest, full)? == 1200
+        assert receive_packet(receiver, 500)? == .Some((source, full))
+    }
+}
+
+test "idle UDP socket polls once without sleeping or waits up to the requested timeout" {
+    provide { std.sys.Net.Live, std.sys.Clock.Test } {
+        let receiver = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move receiver)
+        std.sys.Net.set_nonblocking(receiver, true)?
+        assert receive_packet(receiver, 0)?.is_none()
+        assert std.sys.Clock.Test.reading() == 0
+        assert receive_packet(receiver, 7)?.is_none()
+        assert std.sys.Clock.Test.reading() == 7000000
+    }
+}

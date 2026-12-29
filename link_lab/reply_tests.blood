@@ -1,0 +1,35 @@
+namespace link_lab
+
+test "only the current reviewed group reply changes a paired peer" {
+    let log = local_log(2)
+    let before = log.snapshot()
+    let group = group_payload(expected_hub(3), 3)
+    let run = "lab-test"
+    for stale in [
+        message(run, 2, 1, "ack", group),
+        message("old-test", 2, 2, "ack", group),
+        message(run, 3, 2, "ack", group),
+        message(run, 2, 2, "done", group),
+        message(run, 2, 2, "ack", expected_hub(3).snapshot()),
+        message(run, 2, 2, "ack", group_payload(expected_hub(2), 2))
+    ] {
+        assert !accept_group(mut log, 3, run, stale)
+        assert log.snapshot() == before
+    }
+    let valid = message(run, 2, 2, "ack", group)
+    assert accept_group(mut log, 3, run, valid)
+    assert log.lines("shared") == ["edit-1", "edit-2", "edit-3"]
+    assert log.lines("private") == ["local-2"]
+    let saved = log.snapshot()
+    assert accept_group(mut log, 3, run, valid)
+    assert saved == log.snapshot()
+}
+
+test "pairing rejects mixed routes, duplicate peers and absent roles" {
+    let a = "127.0.0.1:45001"
+    let b = "127.0.0.1:45002"
+    assert pairing(["hub","local-run",a.clone(),b.clone()]).is_some()
+    assert pairing(["hub","local-run",a.clone(),a.clone()]).is_none()
+    assert pairing(["hub","local-run",a.clone(),"100.64.1.2:45002"]).is_none()
+    assert pairing(["3","local-run",a,b]).is_none()
+}

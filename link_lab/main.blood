@@ -1,0 +1,147 @@
+namespace link_lab
+
+priv struct Pairing { run: str, peers: Vec<std.sys.SocketAddr>, id: u64 }
+
+priv fn pairing(args: Vec<str>) -> Option<Pairing> {
+    if args.len() < 4 || args.len() > 5 || args[1].len() < 8 || args[1].len() > 48 { return .None }
+    let peers: Vec<std.sys.SocketAddr> = []
+    for i in 2..args.len() {
+        let .Some(addr) = endpoint(args[i]) else { return .None }
+        if peers.contains(addr) || args[i].starts_with("127.") != args[2].starts_with("127.") { return .None }
+        peers.push(addr)
+    }
+    let id: u64 = match args[0] {
+        "hub" => 1, "resume" => 1, "2" => 2, "3" => 3, _ => { return .None }
+    }
+    if id > peers.len() { return .None }
+    .Some(Pairing { run: args[1].clone(), peers: move peers, id })
+}
+
+priv fn send(fd: std.os.Fd, addr: std.sys.SocketAddr, data: str) needs { std.sys.Net } fails { std.sys.IoError } {
+    let bytes = std.bytes.of_str(data)
+    let _ = std.sys.Net.send_to(fd, addr, bytes.view_of())?
+}
+
+// The first socket disappears without acknowledging any offer. The next
+// process must recover every selected record from the saved snapshot.
+priv fn collect(p: Pairing) -> Option<str> needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let fd = std.sys.bind_udp(p.peers[0])?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    let log = local_log(1)
+    let start = std.perf.now_ns()
+    while std.perf.now_ns() - start < 180000000000 {
+        let .Some((addr, data)) = receive_packet(fd, 500)? else { continue }
+        for i in 1..p.peers.len() {
+            if addr != p.peers[i] { continue }
+            let packet = std.json.decode<Packet>(data) ?? { continue }
+            if packet.run != p.run || packet.peer != i + 1 || packet.round != 1 || packet.kind != "offer" { continue }
+            if accept_offer(mut log, i + 1, packet.body).is_none() { continue }
+            if complete(log, p.peers.len()) { return .Some(log.snapshot()) }
+        }
+    }
+    .None
+}
+
+priv fn resume(p: Pairing) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let saved = std.sys.Fs.read_text("snapshot") catch { std.Malformed { .. } => { return false }, _ => ? }
+    let log = circulation.Replica.restore(saved) ?? { return false }
+    if saved != expected_hub(p.peers.len()).snapshot() { return false }
+    let group = group_payload(log, p.peers.len())
+    if group.is_empty() { return false }
+    let fd = std.sys.bind_udp(p.peers[0])?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    let done: Set<u64> = Set.new()
+    let start = std.perf.now_ns()
+    while std.perf.now_ns() - start < 60000000000 {
+        let .Some((addr, data)) = receive_packet(fd, 500)? else { continue }
+        for i in 1..p.peers.len() {
+            if addr != p.peers[i] { continue }
+            let id = i + 1
+            let packet = std.json.decode<Packet>(data) ?? { continue }
+            if packet.run != p.run || packet.peer != id { continue }
+            if packet.kind == "done" && packet.round == 2 && packet.body == group {
+                let _ = done.insert(id)
+                if done.len() == p.peers.len() - 1 {
+                    std.sys.Stdio.eprintln("hub reopened, all peers confirmed, shared=${log.lines("shared")}, private=${log.lines("private")}")
+                    return log.snapshot() == saved
+                }
+                continue
+            }
+            if accept_offer(mut log, id, packet.body) != .Some(0) { continue }
+            if packet.kind == "offer" && packet.round == 1 {
+                send(fd, addr, message(p.run, id, 1, "resume", ""))?
+            } else if packet.kind == "offer" && packet.round == 2 {
+                send(fd, addr, message(p.run, id, 1, "ack", group))?
+            } else if packet.kind == "retry" && packet.round == 2 {
+                send(fd, addr, message(p.run, id, 2, "ack", group))?
+            }
+        }
+    }
+    false
+}
+
+priv fn peer(p: Pairing) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let fd = std.sys.bind_udp(p.peers[p.id - 1])?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    let log = local_log(p.id)
+    let original = log.snapshot()
+    let frozen = offer(p.id)
+    let phase: u64 = 1
+    let start = std.perf.now_ns()
+    while std.perf.now_ns() - start < 180000000000 {
+        let kind = if phase == 3 { "retry" } else { "offer" }
+        send(fd, p.peers[0], message(p.run, p.id, if phase == 1 { 1 } else { 2 }, kind, frozen))?
+        let .Some((addr, data)) = receive_packet(fd, 400)? else { continue }
+        if addr != p.peers[0] { continue }
+        if phase == 1 {
+            if data == message(p.run, p.id, 1, "resume", "") { phase = 2 }
+            continue
+        }
+        let r = std.json.decode<Packet>(data) ?? { continue }
+        if r.run != p.run || r.peer != p.id || r.kind != "ack" { continue }
+        if phase == 2 {
+            if r.round != 1 { continue }
+            if accept_group(mut log, p.peers.len(), p.run, data) || log.snapshot() != original { return false }
+            phase = 3
+            continue
+        }
+        if !accept_group(mut log, p.peers.len(), p.run, data) { continue }
+        let saved = log.snapshot()
+        if !accept_group(mut log, p.peers.len(), p.run, data) || saved != log.snapshot() { return false }
+        for _ in 0..3 { send(fd, addr, message(p.run, p.id, 2, "done", r.body))? }
+        std.sys.Stdio.eprintln("peer ${p.id} stale refused, duplicate unchanged, shared=${log.lines("shared")}, private=${log.lines("private")}")
+        return true
+    }
+    false
+}
+
+priv fn run(args: Vec<str>, p: Pairing) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Net } fails { std.sys.IoError } {
+    if p.id != 1 { return peer(p)? }
+    if args[0] == "resume" { return resume(p)? }
+    let tmp = std.r#test.TempDir.with_prefix("selected-link")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let .Some(saved) = collect(p)? else { return false }
+    let bytes = std.bytes.of_str(saved)
+    std.sys.Fs.write_durable(tmp.join("snapshot")?, bytes.view_of(), .Stable)?
+    std.sys.Stdio.eprintln("hub persisted selected records, disconnected without ACK, starting new worker")
+    let cmd = std.sys.command(std.sys.Process.self_path()?)
+    cmd.cwd = tmp.path().clone()
+    cmd.args = args.clone()
+    cmd.args[0] = "resume"
+    cmd.stderr = .Inherit
+    cmd.timeout_ns = 70000000000
+    let _ = std.sys.Process.run(cmd) catch { std.sys.Nonzero { .. } => { return false }, _ => ? }
+    true
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let .Some(p) = pairing(args) else { std.sys.Stdio.eprintln("usage: link_lab hub|2|3 RUN HUB_IP:PORT SECOND_IP:PORT [THIRD_IP:PORT]"); return 2 }
+        let ok = run(args, p) catch { std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("$path ${kind.message()}"); return 1 } }
+        if ok { 0 } else { std.sys.Stdio.eprintln("incomplete link exercise"); 1 }
+    }
+}

@@ -1,0 +1,39 @@
+namespace link_lab
+
+priv fn allowed_endpoint(addr: std.sys.SocketAddr) -> bool {
+    let .V4 { ip, port } = addr else { return false }
+    let bytes = ip.octets()
+    port != 0 && (ip == std.sys.Ipv4Addr.LOCALHOST ||
+        (bytes[0] == 100 && bytes[1] >= 64 && bytes[1] <= 127))
+}
+
+priv fn endpoint(text: str) -> Option<std.sys.SocketAddr> {
+    let addr = std.sys.SocketAddr.parse(text) ?? { return .None }
+    if allowed_endpoint(addr) { .Some(addr) } else { .None }
+}
+
+// The caller sets the socket nonblocking and checks peer identity and protocol.
+priv fn receive_packet(fd: std.os.Fd, wait_ms: u64) -> Option<(std.sys.SocketAddr, str)>
+    needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let timer = std.time.Timer.start()
+    let buf = std.bytes.Bytes.with_capacity(1200)
+    loop {
+        buf.clear()
+        match try std.sys.Net.recv_from(fd, mut buf, 1200) {
+            .Ok(info) => {
+                if info.len > 0 && allowed_endpoint(info.addr) {
+                    if (try buf.to_str()) is .Ok(text) { return .Some((info.addr, text)) }
+                }
+            }
+            .Err(e) => {
+                if e.kind == .WouldBlock {
+                    if timer.elapsed_ms() >= wait_ms { return .None }
+                    std.time.sleep(std.time.millis(1))
+                } else if !e.is_interrupted() && e.kind != std.sys.io_of(std.os.EMSGSIZE, "").kind {
+                    fail e
+                }
+            }
+        }
+        if timer.elapsed_ms() >= wait_ms { return .None }
+    }
+}
