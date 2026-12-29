@@ -39,6 +39,20 @@ priv enum Question {
     Exact { ticket: Ticket }
 }
 
+priv fn question_request(q: Question) -> str fails { Failed } {
+    match q {
+        .Range { summary } => summary.request(),
+        .Exact { ticket } => probe(ticket)?,
+    }
+}
+
+priv fn question_result(q: Question, text: str) -> bool fails { Failed } {
+    match q {
+        .Range { summary } => summary.result(text) ?? { fail Failed { reason: "answer does not match question" } },
+        .Exact { ticket } => present(ticket, text)?,
+    }
+}
+
 priv fn question(prior: circulation.Replica, index: circulation.WriterIndex, plan: reconcile.Plan, w: reconcile.Window, id: u64) -> Question fails { Failed, circulation.Collision } {
     if w.end - w.start > 1 {
         let summary = reconcile.Summary.indexed(prior, index, 2, id, w) ?? { fail Failed { reason: "invalid receipt interval" } }
@@ -74,20 +88,14 @@ priv fn audit_sender() -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Failed,
         if i >= budget { fail Failed { reason: "audit exceeded query budget" } }
         let q = question(prior, index, plan, w, first + i)?
         i += 1
-        let request = match q {
-            .Range { summary } => summary.request(),
-            .Exact { ticket } => probe(ticket)?,
-        }
+        let request = question_request(q)?
         std.sys.Stdio.write_out(frame(request)?)?
         let response = read_turn() catch {
             Failed { .. } => { return DISCONNECTED },
             _ => ?
         }
         let .Some(text) = response else { return DISCONNECTED }
-        let found = match q {
-            .Range { summary } => summary.result(text) ?? { return INVALID_EVIDENCE },
-            .Exact { ticket } => present(ticket, text) ?? { return INVALID_EVIDENCE },
-        }
+        let found = question_result(q, text) ?? { return INVALID_EVIDENCE }
         plan.answer(found) ?? { fail Failed { reason: "unexpected audit response" } }
     }
     // Only a complete set of fresh answers can replace previous progress.

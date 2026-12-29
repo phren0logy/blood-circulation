@@ -11,7 +11,11 @@ priv enum Break {
 }
 
 @derive(Copy)
-priv struct BreakAt { frame: u64, how: Break }
+priv enum BreakAt {
+    Frame { index: u64 }
+    GroupReply
+    BatchReply { number: u64 }
+}
 
 @derive(Copy)
 priv struct Trace {
@@ -19,6 +23,8 @@ priv struct Trace {
     turns: u64 = 0
     frames: u64 = 0
     bytes: u64 = 0
+    queries: u64 = 0
+    query_turns: u64 = 0
     batches: u64 = 0
     repair: bool = false
     exact: bool = false
@@ -62,17 +68,17 @@ priv fn abandoned(mut child: std.sys.IoChild, code: u8) needs { std.sys.Process 
 }
 
 // Both kinds of break kill one process. The other sees its pipes close.
-priv fn cut_link(mut sender: std.sys.IoChild, mut receiver: std.sys.IoChild, at: BreakAt, wire: [u8], reply: bool) needs { std.sys.Process } fails { Failed, std.sys.IoError } {
-    let torn = at.how == .Torn
+priv fn cut_link(mut sender: std.sys.IoChild, mut receiver: std.sys.IoChild, how: Break, index: u64, wire: [u8], reply: bool) needs { std.sys.Process } fails { Failed, std.sys.IoError } {
+    let torn = how == .Torn
     if torn {
         let part = wire[0..wire.len() - 1]
         if reply { sender.write_all(part)? } else { receiver.write_all(part)? }
     }
     if reply == torn {
-        terminate(mut receiver, "exchange receiver", "frame ${at.frame}")?
+        terminate(mut receiver, "exchange receiver", "frame $index")?
         abandoned(mut sender, DISCONNECTED)?
     } else {
-        terminate(mut sender, "exchange sender", "frame ${at.frame}")?
+        terminate(mut sender, "exchange sender", "frame $index")?
         abandoned(mut receiver, if torn { DISCONNECTED } else { 0 })?
     }
 }
@@ -92,13 +98,20 @@ priv fn expects_reply(mut t: Trace, mut owed: u64, text: str) -> bool fails { Fa
         return false
     }
     if text.starts_with("{\"op\":\"exact\"") { t.exact = true; return false }
-    if text.starts_with("{\"op\":\"batch\"") { t.batches += 1 }
+    if text.starts_with("{\"op\":\"batch\"") { t.batches += 1; return true }
+    // Count both range questions and single-entry probes from the wire.
+    if t.exact {
+        let count = text.split("\n").len()
+        demand(count <= 128, "too many questions in one frame")?
+        t.queries += count
+        t.query_turns += 1
+    }
     true
 }
 
 // edited replaces the receiver file just before frame edit_at is
 // forwarded, under the receiver's lock.
-priv fn run_exchange(d: Desk, fault: Option<BreakAt>, edit_at: Option<u64> = .None, edited: str = "", code: u8 = 0) -> Trace needs { std.sys.Process, std.sys.Fs } fails { Failed, std.sys.IoError } {
+priv fn run_exchange(d: Desk, fault: Option<(BreakAt, Break)>, edit_at: Option<u64> = .None, edited: str = "", code: u8 = 0) -> Trace needs { std.sys.Process, std.sys.Fs } fails { Failed, std.sys.IoError } {
     let sender = exchange_child(d.root, "sender")?
     defer std.sys.IoChild.abort(move sender)
     let receiver = exchange_child(d.root, "receiver")?
@@ -120,9 +133,16 @@ priv fn run_exchange(d: Desk, fault: Option<BreakAt>, edit_at: Option<u64> = .No
             defer owner.release()
             std.sys.write_text(std.path.join(d.root.dir, "receiver/receiver"), edited)?
         }
-        if fault is .Some(at) && at.frame == t.frames {
-            cut_link(mut sender, mut receiver, at, wire, reply)?
-            return t
+        if fault is .Some((at, how)) {
+            let hit = match at {
+                .Frame { index } => index == t.frames,
+                .GroupReply => reply && t.exact && (unframe(wire)? ?? "").contains("\n"),
+                .BatchReply { number } => reply && t.batches == number,
+            }
+            if hit {
+                cut_link(mut sender, mut receiver, how, t.frames, wire, reply)?
+                return t
+            }
         }
         t.frames += 1
         t.bytes += wire.len()
@@ -201,7 +221,7 @@ priv fn cut_repairs(exe: str, dir: str) needs { std.sys.Fs, std.sys.Process, std
     for at in [0u64, 1, 2, 3, ack - 1, ack] {
         for how in [Break.Torn, Break.Lost] {
             std.sys.write_text(std.path.join(dir, "receiver/receiver"), old)?
-            let _ = run_exchange(d, .Some(BreakAt { frame: at, how }))?
+            let _ = run_exchange(d, .Some((.Frame { index: at }, how)))?
             // Only a cut acknowledgement comes after the save.
             d.check("cut at frame $at", if at == ack { union } else { old })?
             let again = run_exchange(d, .None)?
@@ -222,16 +242,19 @@ priv fn oversized(exe: str, dir: str) needs { std.sys.Fs, std.sys.Process, std.s
     let old = d.expected([])
     let clean = run_exchange(d, .None)?
     d.check("oversized fallback", d.expected(missing))?
-    demand(!clean.repair && clean.exact && clean.batches > 40, "expected a planner fallback")?
-    std.sys.Stdio.eprintln("exchange: 6000 entries, 5000 missing, fallback took ${clean.turns} turns, ${clean.batches} batches, ${clean.bytes} bytes")
+    demand(!clean.repair && clean.exact, "expected a planner fallback")?
+    std.sys.Stdio.eprintln("exchange: 6000 entries, 5000 missing, ${clean.queries} exact planner questions in ${clean.query_turns} turns, ${clean.batches} delivery batches, ${clean.turns} total turns, ${clean.bytes} bytes")
+    // c38aa88 used one offer, one turn per question and one per delivery.
+    // Keep the same work and require at least a tenfold reduction in turns.
+    demand(clean.queries == 10013 && clean.batches == 154, "oversized audit or delivery count changed")?
+    demand(clean.turns == 1 + clean.query_turns + clean.batches, "unexpected fallback turn count")?
+    demand(clean.turns * 10 <= 10168, "oversized fallback did not cut turns tenfold")?
     for how in [Break.Torn, Break.Lost] {
         std.sys.write_text(std.path.join(dir, "receiver/receiver"), old)?
-        // Frames end question, answer, ... batch, stored. Break the reply to
-        // the 41st batch, after its save.
-        let at = clean.frames - 2 * (clean.batches - 40) + 1
-        let _ = run_exchange(d, .Some(BreakAt { frame: at, how }))?
+        // Longer ids on retries can change how many questions fit one frame.
+        let _ = run_exchange(d, .Some((.BatchReply { number: 41 }, how)))?
         let saved = reopen(std.path.join(dir, "receiver/receiver"))?.entry_count()
-        demand(saved > 1000 && saved < 6000, "expected a partly delivered fallback")?
+        demand(saved == 1000 + 1312, "wrong saved prefix after 41 batches")?
         d.check("cut fallback", d.expected(missing.slice(0, saved - 1000)))?
         let again = run_exchange(d, .None)?
         d.check("fallback restart", d.expected(missing))?
@@ -255,6 +278,15 @@ priv fn stale_repair(exe: str, dir: str) needs { std.sys.Fs, std.sys.Process, st
     d.check("stale repair", d.expected(expected))?
     demand(t.repair && t.exact, "expected a refused repair and a fallback")?
     std.sys.Stdio.eprintln("exchange: concurrent import refused the repair, planner finished in ${t.turns} turns")
+
+    // Repeat the import, then tear the first grouped reply before delivery.
+    std.sys.write_text(std.path.join(dir, "receiver/receiver"), d.expected([]))?
+    let cut = run_exchange(d, .Some((.GroupReply, .Torn)), .Some(2), edited)?
+    demand(cut.repair && cut.batches == 0, "expected a grouped audit before delivery")?
+    d.check("torn group reply", edited)?
+    let again = run_exchange(d, .None)?
+    d.check("restart after torn group reply", d.expected(expected))?
+    std.sys.Stdio.eprintln("exchange: torn group reply kept the concurrent import, restart finished in ${again.turns} turns")
 }
 
 priv fn conflicting(exe: str, dir: str) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Failed, std.sys.IoError } {

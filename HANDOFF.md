@@ -44,9 +44,10 @@ starts an exact audit before batch delivery. A restart reserves fresh IDs
 and tries the fast path again. The workers reconcile invented histories
 selected in full. Never point them at a mixed private application store.
 The [20,000-entry drill](docs/slow-link.md#independent-processes) repaired
-5,000 gaps in two turns. The oversized case needed 10,168 turns.
-The next performance question is whether batching exact questions can
-reduce that cost while preserving the full audit before delivery.
+5,000 gaps in two turns. On base `c38aa88`, [grouping exact questions](docs/slow-link.md#batching-exact-questions)
+reduced the oversized case from 10,168 turns to 278. All 10,013 questions
+still precede delivery. The 154 separate delivery receipts now account
+for more than half the turns. The serial outbox audit is unchanged.
 
 Bandage 0.2.3 flagged three required capability declarations. In a clean
 `2bdb1d4` copy, deleting any of `bsqlite`, `coag.fit` or `coag.report`

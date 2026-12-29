@@ -14,7 +14,8 @@ priv struct Sending {
     index: circulation.WriterIndex
     fast: Option<reconcile.RepairSender>
     plan: reconcile.Plan
-    asked: Option<Question> = .None
+    asked: Vec<Question> = []
+    width: u64
     parcels: Vec<Ticket> = []
     // Most entries in one fallback batch.
     limit: u64
@@ -36,13 +37,14 @@ priv fn control(op: str, id: u64) -> str {
 }
 
 // Exact mode skips the offer. A log too large to offer does so by itself.
-priv fn new_sending(log: circulation.Replica, first: u64, exact: bool, limit: u64 = PARCEL_ENTRIES) -> Sending fails { Failed } {
+priv fn new_sending(log: circulation.Replica, first: u64, exact: bool, limit: u64 = PARCEL_ENTRIES, width: u64 = AUDIT_WIDTH) -> Sending fails { Failed } {
+    if width == 0 || width > AUDIT_WIDTH { fail Failed { reason: "invalid audit width" } }
     if log.writer_id() != 1 || log.entry_count() == 0 || first == 0 || limit == 0 { fail Failed { reason: "nothing to reconcile from sender 1" } }
     let index = circulation.WriterIndex.new(log)
     let plan = reconcile.Plan.indexed(index)
     let fast: Option<reconcile.RepairSender> = if exact { .None } else { reconcile.RepairSender.new(log.clone(), 2, first) }
     let phase = if fast.is_some() { SendPhase.Offered } else { SendPhase.Auditing }
-    Sending { log: log.clone(), index: move index, fast: move fast, plan: move plan, limit, first, next: first + 1, phase }
+    Sending { log: log.clone(), index: move index, fast: move fast, plan: move plan, width, limit, first, next: first + 1, phase }
 }
 
 priv fn open_turn(mut s: Sending) -> Vec<str> fails { Failed, circulation.Collision } {
@@ -61,19 +63,9 @@ priv fn Sending.fall_back(mut s: Sending) -> Vec<str> fails { Failed, circulatio
 }
 
 priv fn Sending.ask(mut s: Sending) -> Vec<str> fails { Failed, circulation.Collision } {
-    if s.plan.current() is .Some(w) {
-        let q = question(s.log, s.index, s.plan, w, s.next)?
-        s.next += 1
-        let text = match q {
-            .Range { summary } => summary.request(),
-            .Exact { ticket } => probe(ticket)?,
-        }
-        s.asked = .Some(move q)
-        return [move text]
-    }
+    if s.plan.current().is_some() { return [ask_group(mut s)?] }
     // Deliver only after the whole audit, so a conflict found by it refuses
     // the exchange before the peer changes.
-    s.asked = .None
     let plan = std.mem.replace(mut s.plan, reconcile.Plan.new(0))
     let kept = reconcile.Plan.finish(move plan) ?? { fail Failed { reason: "incomplete exchange audit" } }
     s.parcels = pack(s.log, kept, s.next, s.limit)?
@@ -92,7 +84,7 @@ priv fn Sending.deliver(mut s: Sending) -> Vec<str> {
 }
 
 // One reply in, the next turn out. An empty turn means the attempt ended.
-// Exact mode accepts only the reply to its own last question.
+// Exact mode validates every answer against the last group in order.
 priv fn next_turn(mut s: Sending, text: str) -> Vec<str> fails { Failed, circulation.Collision } {
     match s.phase {
         .Offered => {
@@ -112,13 +104,7 @@ priv fn next_turn(mut s: Sending, text: str) -> Vec<str> fails { Failed, circula
             []
         },
         .Auditing => {
-            if text == control("conflict", s.next - 1) { return s.conflict() }
-            let .Some(asked) = s.asked else { fail Failed { reason: "answer without a question" } }
-            let found = match asked {
-                .Range { summary } => summary.result(text) ?? { fail Failed { reason: "answer does not match question" } },
-                .Exact { ticket } => present(ticket, text)?,
-            }
-            s.plan.answer(found) ?? { fail Failed { reason: "unexpected exchange answer" } }
+            if !accept_group_answers(mut s, text)? { return s.conflict() }
             s.ask()?
         },
         .Delivering => {
@@ -237,15 +223,8 @@ priv fn is_marker(text: str) -> bool {
 }
 
 priv fn Receiving.exact(mut r: Receiving, text: str) -> Taken fails { Failed } {
-    if reconcile.respond(text, 1, r.view, r.index) is .Some(reply) { return .Reply { text: reply.clone() } }
+    if !text.starts_with("{\"op\":\"batch\"") { return .Reply { text: answer_group(r, text)? } }
     let query = std.json.decode<Probe>(text) ?? { fail Failed { reason: "invalid exchange request" } }
-    if query.op != "batch" {
-        let reply = answer_probe(text, r.view) catch {
-            circulation.Collision { .. } => control("conflict", query.id),
-            _ => ?
-        }
-        return .Reply { text: move reply }
-    }
     let ticket = Ticket { sender: query.from, peer: query.to, serial: query.id, payload: query.body.clone() }
     if ticket.sender != 1 || ticket.peer != 2 || ticket.serial == 0 || encode_probe("batch", ticket) != text {
         fail Failed { reason: "invalid exchange batch" }

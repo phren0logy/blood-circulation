@@ -1,0 +1,140 @@
+namespace workflow
+
+// A two-leaf audit after the range split. Peer holds tick one. Each
+// position receives its matching answer, its neighbour, a prior attempt's
+// answer or malformed text. The only accepted pair is the current pair.
+// A rejected group must still allow the exact current pair, with the same
+// missing entry, under the same serials. Honest snapshot and distinct IDs.
+priv fn split_pair(first: u64) -> (Sending, Vec<str>) fails { Failed, circulation.Collision, circulation.InvalidSnapshot } {
+    let (log, peer) = exchange_pair(2, 1)?
+    let s = new_sending(log, first, true)?
+    let r = new_receiving(peer)?
+    let opening = open_turn(mut s)?
+    let split = answer_group(r, opening[1])?
+    let leaves = next_turn(mut s, split)?
+    let replies = audit_items(answer_group(r, leaves[0])?)?
+    if replies.len() != 2 { fail Failed { reason: "expected two leaves" } }
+    (move s, move replies)
+}
+
+priv fn ordered_answers(bits: u64) -> bool fails { Failed, circulation.Collision, circulation.InvalidSnapshot } {
+    let (s, current) = split_pair(10)?
+    let (_old, stale) = split_pair(1)?
+    let candidate: Vec<str> = []
+    for i in 0..2 {
+        let options = [current[i].clone(), current[1-i].clone(), stale[i].clone(), "{"]
+        candidate.push(options[(bits >> (2*i)) & 3].clone())
+    }
+    let reply = audit_frame(candidate)?
+    if bits != 0 {
+        let accepted: Option<Vec<str>> = try next_turn(mut s, reply)
+        if accepted.is_some() { return false }
+        if s.ending != .Open || !s.parcels.is_empty() || s.asked.len() != 2 { return false }
+    }
+    let batch = next_turn(mut s, audit_frame(current)?)?
+    let entries = records(2, "edit")
+    let expected = Ticket { sender: 1, peer: 2, serial: 14, payload: ledger(1, 2, entries.slice(1, 2)) }
+    batch == [encode_probe("batch", expected)]
+}
+
+@derive(Copy)
+priv struct ReplyPairs {}
+
+impl verify.Model<u64, u64> for ReplyPairs {
+    fn init(_m: ReplyPairs, mut out: Vec<u64>) { out.push(0) }
+    fn actions(_m: ReplyPairs, _s: u64, mut out: Vec<u64>) {
+        for bit in 0..4 { out.push(bit) }
+    }
+    fn step(_m: ReplyPairs, s: u64, bit: u64) -> Option<u64> { .Some(s ^ (1 << bit)) }
+    fn check(_m: ReplyPairs, bits: u64, mut broken: Vec<verify.FailureId>) {
+        if !(ordered_answers(bits) ?? false) {
+            broken.push(verify.FailureId.invariant("group", .Custom("only a complete ordered current group can advance")))
+        }
+    }
+}
+
+test "a rejected group leaves both questions outstanding" {
+    let proof = verify.spec<ReplyPairs, u64, u64>(ReplyPairs {}).try_explore(verify.ExploreOptions {})
+    proof.verdict.assert_proved()
+    assert proof.space.is_exhausted()
+    assert proof.space.states_len() == 16 && proof.space.generated_edges() == 64
+}
+
+test "audit envelopes refuse missing extra and nested members without committing" {
+    let (s, replies) = split_pair(1)?
+    let (_log, peer) = exchange_pair(2, 1)?
+    let r = new_receiving(peer)?
+    let _ = take_request(mut r, control("exact", 1))?
+    let before = r.view.snapshot()
+    let extra = std.text.join([replies[0].clone(), replies[1].clone(), replies[1].clone()], "\n")
+    for text in ["", replies[0].clone(), extra, "x\n".repeat(128), "\n${replies[1]}", "${replies[0]}\n"] {
+        let accepted: Option<Vec<str>> = try next_turn(mut s, text)
+        assert accepted.is_none()
+    }
+    let request = question_request(s.asked[0])?
+    let body = encode_probe("batch", Ticket { sender: 1, peer: 2, serial: 8, payload: s.log.snapshot() })
+    for item in [body, control("exact", 1), std.json.encode<Vec<str>>([request.clone(), request.clone()])] {
+        assert (try take_request(mut r, std.text.join([request.clone(), item.clone()], "\n"))).is_err()
+        assert r.batch.is_none() && r.view.snapshot() == before
+    }
+    assert (next_turn(mut s, audit_frame(replies)?)?).len() == 1
+}
+
+test "an individually legal leaf can exceed the grouped frame budget" {
+    let all = records(2, "x".repeat(33000))
+    let log = circulation.Replica.restore(ledger(1, 2, all))?
+    let peer = circulation.Replica.new(2)
+    let r = new_receiving(peer)?
+    let s = new_sending(log, 1, true)?
+    let opening = open_turn(mut s)?
+    let turn = next_turn(mut s, answer_group(r, opening[1])?)?
+    for i in 0..2 {
+        assert turn.len() == 1 && !turn[0].contains("\n")
+        let query = std.json.decode<Probe>(turn[0])?
+        assert query.op == "ask" && query.id == 3 + i
+        assert query.body == ledger(1, i + 1, all.slice(i, i+1))
+        assert turn[0].len() > FRAME_LIMIT / 2 && turn[0].len() <= FRAME_LIMIT
+        turn = next_turn(mut s, answer_group(r, turn[0])?)?
+    }
+    assert std.json.decode<Probe>(turn[0])?.op == "batch"
+}
+
+test "group width limits split a wide audit without skipping entries" {
+    let (log, peer) = exchange_pair(512, 0)?
+    let r = new_receiving(peer)?
+    for width in [0u64,129] { assert (try new_sending(log, 1, true, 1, width)).is_err() }
+    let s = new_sending(log, 1, true)?
+    let opening = open_turn(mut s)?
+    let request = opening[1].clone()
+    let widest: u64 = 0
+    let count: u64 = 0
+    while !request.starts_with("{\"op\":\"batch\"") {
+        let questions = audit_items(request)?
+        widest = std.num.max(widest, questions.len())
+        count += questions.len()
+        let reply = answer_group(r, request)?
+        assert request.len() <= FRAME_LIMIT && reply.len() <= FRAME_LIMIT
+        let turn = next_turn(mut s, reply)?
+        assert turn.len() == 1
+        request = turn[0].clone()
+    }
+    assert widest == 128 && count == 1023
+    assert s.next == 1025
+}
+
+test "literal newlines and escaped separators stay in the selected entry" {
+    let entries = records(2, "λ\nsecond\r\n\\n")
+    let log = circulation.Replica.restore(ledger(1, 2, entries))?
+    let peer = circulation.Replica.restore(ledger(2, 1, entries.slice(0,1)))?
+    let r = new_receiving(peer)?
+    let s = new_sending(log, 1, true)?
+    let opening = open_turn(mut s)?
+    let leaves = next_turn(mut s, answer_group(r, opening[1])?)?
+    assert leaves[0].split("\n").len() == 2
+    let batch = next_turn(mut s, answer_group(r, leaves[0])?)?
+    let _ = take_request(mut r, opening[0])?
+    assert take_request(mut r, batch[0])? is .Commit
+    let result = commit_request(mut r, mut peer)?
+    assert result.save && peer.snapshot() == ledger(2, 2, entries)
+    assert next_turn(mut s, result.text)?.is_empty() && s.ending == .Stored
+}

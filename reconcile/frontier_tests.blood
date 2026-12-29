@@ -1,0 +1,355 @@
+namespace reconcile
+
+// Plan.frontier and Plan.answer_many against an oracle with no stack. The
+// oracle keeps one mark per position in writer order and reads the frontier
+// off from left to right. Answers are arbitrary, so no claim depends on a
+// peer being consistent. Bounds are every log with up to three, three and
+// one entries from three writers, plus plain logs of four to six entries.
+priv const ABSENT: u8 = 0
+priv const KEPT: u8 = 1
+priv const OPENS: u8 = 2
+priv const CONTINUES: u8 = 3
+
+@derive(Eq, Hash)
+priv struct Marks {
+    whole: bool
+    cells: Vec<u8>
+    // Set only by observation, when the plan contradicts itself.
+    broken: bool = false
+}
+
+// Bit i of bits answers frontier window i.
+@derive(Copy, Eq, Show)
+priv struct Reply { count: u64, bits: u64 }
+
+priv struct Layout {
+    // Entries per writer, or a single plain log when by_writer is false.
+    groups: Vec<u64>
+    // Log position of each entry in writer order.
+    order: Vec<u64>
+    by_writer: bool
+}
+
+priv fn plain(count: u64) -> Layout {
+    Layout { groups: if count == 0 { [] } else { [count] }, order: Vec.from_fn(count) { i => i }, by_writer: false }
+}
+
+// The log sorts by tick and then writer, so an entry's position is the
+// number of entries with a smaller pair.
+priv fn grouped(counts: Vec<u64>) -> Layout {
+    let total: u64 = 0
+    let repeated = false
+    for count in counts {
+        total += count
+        if count > 1 { repeated = true }
+    }
+    if !repeated { return plain(total) }
+    let order: Vec<u64> = []
+    for writer in 0..counts.len() {
+        for tick in 0..counts[writer] {
+            let before: u64 = 0
+            for other in 0..counts.len() {
+                before += std.num.min(counts[other], if other < writer { tick + 1 } else { tick })
+            }
+            order.push(before)
+        }
+    }
+    Layout { groups: counts.filter { count => count > 0 }, order: move order, by_writer: true }
+}
+
+priv fn opening(l: Layout) -> Marks {
+    let cells: Vec<u8> = []
+    for width in l.groups {
+        for i in 0..width { cells.push(if i == 0 { OPENS } else { CONTINUES }) }
+    }
+    Marks { whole: l.groups.len() > 1, cells: move cells }
+}
+
+priv fn windows(s: Marks, by_writer: bool) -> Vec<Window> {
+    if s.whole { return [Window { start: 0, end: s.cells.len() }] }
+    let out: Vec<Window> = []
+    for i in 0..s.cells.len() {
+        if s.cells[i] == OPENS {
+            let end = i + 1
+            while end < s.cells.len() && s.cells[end] == CONTINUES { end += 1 }
+            out.push(Window { start: i, end, by_writer })
+        }
+    }
+    out
+}
+
+priv fn bit(bits: u64, i: u64) -> bool {
+    let rest = bits
+    for _ in 0..i { rest /= 2 }
+    rest % 2 == 1
+}
+
+priv fn power(n: u64) -> u64 {
+    let out: u64 = 1
+    for _ in 0..n { out *= 2 }
+    out
+}
+
+priv struct Frontiers { layout: Layout }
+
+impl verify.Named<Reply> for Frontiers {
+    fn action_name(_m: Frontiers, a: Reply) -> str { "$a" }
+}
+
+impl verify.Model<Marks, Reply> for Frontiers {
+    fn init(m: Frontiers, mut out: Vec<Marks>) { out.push(opening(m.layout)) }
+
+    // Every reply to every prefix, then lengths no frontier can have.
+    fn actions(m: Frontiers, s: Marks, mut out: Vec<Reply>) {
+        let open = windows(s, m.layout.by_writer).len()
+        for count in 1..=open {
+            for bits in 0..power(count) { out.push(Reply { count, bits }) }
+        }
+        out.push(Reply { count: 0, bits: 0 })
+        out.push(Reply { count: open + 1, bits: 0 })
+        out.push(Reply { count: open + 1, bits: power(open + 1) - 1 })
+    }
+
+    fn step(m: Frontiers, s: Marks, a: Reply) -> Option<Marks> {
+        let open = windows(s, m.layout.by_writer)
+        if a.count == 0 || a.count > open.len() { return .None }
+        let next = s.clone()
+        next.whole = false
+        for i in 0..a.count {
+            let w = open[i]
+            if bit(a.bits, i) {
+                for at in w.start..w.end { next.cells[at] = KEPT }
+            } else if !s.whole {
+                if w.end - w.start == 1 { next.cells[w.start] = ABSENT }
+                else { next.cells[w.start + (w.end - w.start) / 2] = OPENS }
+            }
+        }
+        .Some(next)
+    }
+
+    fn check(_m: Frontiers, _s: Marks, mut _broken: Vec<verify.FailureId>) {}
+}
+
+// Wrong implementations the comparison must reject.
+@derive(Copy, Eq)
+priv enum Fault { None, OneAtATime, Reversed, ExtraIgnored }
+
+priv struct Planner {
+    layout: Layout
+    index: circulation.WriterIndex
+    plan: Plan
+    fault: Fault = .None
+}
+
+priv fn same_plan(a: Plan, b: Plan) -> bool {
+    a.whole == b.whole && a.kept == b.kept && same_windows(a.pending, b.pending)
+}
+
+priv fn same_windows(a: Vec<Window>, b: Vec<Window>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i].start != b[i].start || a[i].end != b[i].end || a[i].by_writer != b[i].by_writer { return false }
+    }
+    true
+}
+
+// Rebuild the marks from public results and check they agree with each other.
+priv fn marks_of(p: Plan, layout: Layout) -> Marks {
+    let size = layout.order.len()
+    let bad = Marks { whole: false, cells: [], broken: true }
+    let all = p.frontier(std.u64.MAX)
+    if p.kept.len() != size { return bad }
+    for limit in 0..=all.len() + 1 {
+        if !same_windows(p.frontier(limit), all.slice(0, std.num.min(limit, all.len()))) { return bad }
+    }
+    let current: Vec<Window> = if p.current() is .Some(w) { [w] } else { [] }
+    if !same_windows(current, p.frontier(1)) { return bad }
+    let cells: Vec<u8> = []
+    for i in 0..size {
+        let original = p.original(i) ?? { return bad }
+        if original != layout.order[i] { return bad }
+        cells.push(if p.kept[original] { KEPT } else { ABSENT })
+    }
+    let mask = Plan.finish(p.clone())
+    if mask.is_some() != all.is_empty() { return bad }
+    if mask is .Some(kept) && kept != p.kept { return bad }
+    if p.whole {
+        // The windows below the full-log check surface once it is answered.
+        if all.len() != 1 || all[0].start != 0 || all[0].end != size || all[0].by_writer { return bad }
+        let start = opening(layout)
+        return Marks { whole: true, cells: start.cells }
+    }
+    let next: u64 = 0
+    for w in all {
+        if w.start < next || w.end <= w.start || w.end > size || w.by_writer != layout.by_writer { return bad }
+        for i in w.start..w.end {
+            if cells[i] != ABSENT { return bad }
+            cells[i] = if i == w.start { OPENS } else { CONTINUES }
+        }
+        next = w.end
+    }
+    Marks { whole: false, cells: move cells }
+}
+
+impl verify.Sut<Marks, Reply> for Planner {
+    fn reset(mut sut: Planner) {
+        sut.plan = if sut.layout.by_writer { Plan.indexed(sut.index) } else { Plan.new(sut.layout.order.len()) }
+    }
+
+    fn apply(mut sut: Planner, a: Reply) fails { verify.Refused } {
+        let found: Vec<bool> = Vec.from_fn(a.count) { i => bit(a.bits, i) }
+        match sut.fault {
+            .None => {},
+            .OneAtATime => {
+                if a.count == 0 || a.count > sut.plan.frontier(a.count).len() { fail verify.Refused {} }
+                for answer in found { sut.plan.answer(answer) ?? { fail verify.Refused {} } }
+                return
+            },
+            .Reversed => found.reverse(),
+            .ExtraIgnored => found.truncate(sut.plan.frontier(a.count).len()),
+        }
+        let serial = sut.plan.clone()
+        sut.plan.answer_many(found) ?? { fail verify.Refused {} }
+        if a.count == 1 {
+            serial.answer(found[0]) ?? { fail verify.Refused {} }
+            if !same_plan(serial, sut.plan) { fail verify.Refused {} }
+        }
+    }
+
+    fn observe(sut: Planner) -> Marks { marks_of(sut.plan, sut.layout) }
+}
+
+priv fn planner(layout: Layout, counts: Vec<u64>, fault: Fault) -> Planner fails { circulation.Collision } {
+    let source = circulation.Replica.new(9)
+    for writer in 0..counts.len() {
+        let author = circulation.Replica.new(writer + 1)
+        for _ in 0..counts[writer] { author.append("doc", "repeat") }
+        let _ = source.receive(author)?
+    }
+    Planner { layout: layout.clone(), index: circulation.WriterIndex.new(source), plan: Plan.new(0), fault }
+}
+
+// An independent count of the reachable states. A window left open after d
+// answers stops everything to its right at d answers. Entry c of ways holds
+// the weight of the arrangements so far whose tightest such limit is c. Each
+// open window multiplies the weight by x.
+priv const FREE: u64 = 8
+
+priv fn arrange(width: u64, depth: u64, ways: Vec<u64>, x: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.filled(FREE + 1, 0)
+    let deeper: Vec<u64> = Vec.filled(FREE + 1, 0)
+    for limit in depth..=FREE {
+        out[depth] += ways[limit] * x
+        if limit > depth { deeper[limit] = ways[limit] }
+    }
+    if width == 1 {
+        // The entry is kept or absent.
+        for limit in 0..=FREE { out[limit] += 2 * deeper[limit] }
+        return out
+    }
+    // The split already counts a fully kept window unless it is out of reach.
+    out[depth + 1] += deeper[depth + 1]
+    let left = arrange(width / 2, depth + 1, deeper, x)
+    let both = arrange(width - width / 2, depth + 1, left, x)
+    for limit in 0..=FREE { out[limit] += both[limit] }
+    out
+}
+
+priv fn weigh(l: Layout, x: u64) -> u64 {
+    let ways: Vec<u64> = Vec.filled(FREE + 1, 0)
+    ways[FREE] = 1
+    for width in l.groups { ways = arrange(width, 0, ways, x) }
+    let total: u64 = 0
+    for way in ways { total += way }
+    total
+}
+
+@derive(Copy)
+priv struct Size { states: u64, edges: u64 }
+
+// At one, weigh counts states. A state with k open windows has 2^(k+1) - 2
+// replies, so twice the difference between two and one counts edges. The
+// full-log check adds one state and its two replies.
+priv fn expected_size(l: Layout) -> Size {
+    let one = weigh(l, 1)
+    let extra: u64 = if l.groups.len() > 1 { 1 } else { 0 }
+    Size { states: one + extra, edges: 2 * (weigh(l, 2) - one) + 2 * extra }
+}
+
+priv fn prove_layout(layout: Layout, counts: Vec<u64>) -> Size needs { std.r#test.Asserts } fails { circulation.Collision } {
+    let spec = verify.spec<Frontiers, Marks, Reply>(Frontiers { layout: layout.clone() })
+    let found = spec.try_explore(verify.ExploreOptions {})
+    found.verdict.assert_proved()
+    assert found.space.is_exhausted()
+    let size = expected_size(layout)
+    assert found.space.states_len() == size.states
+    assert found.space.generated_edges() == size.edges
+    let sut = planner(layout, counts, .None)?
+    spec.try_conform(found.space, mut sut, verify.ConformOptions { name: "frontier" }).assert_proved()
+    size
+}
+
+test "every batched reply to every writer layout matches the positional oracle" {
+    let layouts: u64 = 0
+    let states: u64 = 0
+    let edges: u64 = 0
+    for first in 0..=3 {
+        for second in 0..=3 {
+            for third in 0..=1 {
+                let counts: Vec<u64> = [first, second, third]
+                let size = prove_layout(grouped(counts), counts)?
+                layouts += 1
+                states += size.states
+                edges += size.edges
+            }
+        }
+    }
+    assert layouts == 32
+    assert states == 2408
+    assert edges == 11634
+}
+
+test "every batched reply to a plain log matches the positional oracle" {
+    let states: u64 = 0
+    let edges: u64 = 0
+    for count in 4..=6 {
+        let size = prove_layout(plain(count), [])?
+        states += size.states
+        edges += size.edges
+    }
+    assert states == 329
+    assert edges == 1282
+}
+
+test "the oracle rejects serial replay, reversed replies and ignored extras" {
+    let counts: Vec<u64> = [2, 3, 1]
+    let layout = grouped(counts)
+    let spec = verify.spec<Frontiers, Marks, Reply>(Frontiers { layout: layout.clone() })
+    let found = spec.try_explore(verify.ExploreOptions {})
+    found.verdict.assert_proved()
+    for fault in [Fault.OneAtATime, Fault.Reversed, Fault.ExtraIgnored] {
+        let sut = planner(layout, counts, fault)?
+        spec.try_conform(found.space, mut sut, verify.ConformOptions { name: "frontier" }).assert_violated()
+    }
+}
+
+test "a batch leaves its splits leftmost first and refuses impossible lengths" {
+    let plan = Plan.new(8)
+    plan.answer_many([false])?
+    plan.answer_many([false, false])?
+    let expected: Vec<Window> = [Window { start: 0, end: 2 }, Window { start: 2, end: 4 }, Window { start: 4, end: 6 }, Window { start: 6, end: 8 }]
+    assert same_windows(plan.frontier(9), expected)
+    assert same_windows(plan.frontier(2), expected.slice(0, 2))
+    assert plan.frontier(0).is_empty()
+    let before = plan.clone()
+    for count in [0u64, 5, 64] {
+        let refused = try { plan.answer_many(Vec.filled(count, true))?; false } catch { NotFound {} => true }
+        assert refused
+        assert same_plan(plan, before)
+    }
+    plan.answer_many([true, false])?
+    let rest: Vec<Window> = [Window { start: 2, end: 3 }, Window { start: 3, end: 4 }, Window { start: 4, end: 6 }, Window { start: 6, end: 8 }]
+    assert same_windows(plan.frontier(9), rest)
+    plan.answer_many([true, false, true, true])?
+    assert Plan.finish(move plan) == .Some([true, true, true, false, true, true, true, true])
+}

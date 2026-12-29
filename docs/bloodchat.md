@@ -81,8 +81,8 @@ sender before it connected to the other device.
    targets a thousand missed events in two round trips. The [experiment](slow-link.md)
    met that target in memory. [Independent workers](slow-link.md#independent-processes)
    also repaired 5,000 missing entries in two turns. Over the size limit,
-   the exact planner took 10,168 turns in a different history. Compare
-   batched range queries against our [per-writer baseline](reconciliation-costs.md).
+   [grouping exact questions](slow-link.md#batching-exact-questions)
+   reduced the oversized trial from 10,168 turns to 278.
    Measure sequential rounds separately from query count, bytes, CPU and
    allocation. Evaluate Merkle prefixes and Bloom hints only if needed.
    Force false positives and require an exact check before declaring

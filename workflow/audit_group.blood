@@ -1,0 +1,76 @@
+namespace workflow
+
+// Canonical JSON escapes every embedded LF. One question still gets the full frame.
+priv const AUDIT_WIDTH: u64 = 128
+
+priv fn audit_frame(items: Vec<str>) -> str fails { Failed } {
+    let text = std.text.join(items, "\n")
+    check_frame_size(text.len())?
+    move text
+}
+
+priv fn audit_items(text: str) -> Vec<str> fails { Failed } {
+    check_frame_size(text.len())?
+    let items = std.text.splitn(text, "\n", AUDIT_WIDTH + 1)
+    if items.len() > AUDIT_WIDTH { fail Failed { reason: "too many audit questions" } }
+    move items
+}
+
+priv fn ask_group(mut s: Sending) -> str fails { Failed, circulation.Collision } {
+    let requests: Vec<str> = []
+    // Reserve the growth from writer to
+    // writer_equal or writer_split. Exact replies never grow.
+    let size: u64 = 0
+    for w in s.plan.frontier(s.width) {
+        let q = question(s.log, s.index, s.plan, w, s.next)?
+        let text = question_request(q)?
+        size += text.len()
+        if w.by_writer && w.end - w.start > 1 { size += 6 }
+        if size > FRAME_LIMIT { break }
+        size += 1 // LF before another question
+        requests.push(move text)
+        s.asked.push(move q)
+        s.next += 1
+        if size >= FRAME_LIMIT { break }
+    }
+    audit_frame(requests)?
+}
+
+// Validate the entire ordered reply before changing any membership bit.
+// A collision stops delivery, even when other answers in the group match.
+priv fn accept_group_answers(mut s: Sending, text: str) -> bool fails { Failed } {
+    let answers = audit_items(text)?
+    if answers.len() != s.asked.len() { fail Failed { reason: "wrong audit reply count" } }
+    let found: Vec<bool> = []
+    let conflict = false
+    for i in 0..answers.len() {
+        let q = s.asked[i]
+        if q is .Exact(ticket) && answers[i] == control("conflict", ticket.serial) {
+            conflict = true
+            continue
+        }
+        found.push(question_result(q, answers[i])?)
+    }
+    if conflict { return false }
+    s.plan.answer_many(found) ?? { fail Failed { reason: "unexpected audit answers" } }
+    s.asked.clear()
+    true
+}
+
+// A grouped request can only read the snapshot, never commit a batch.
+priv fn answer_group(r: Receiving, text: str) -> str fails { Failed } {
+    let answers: Vec<str> = []
+    for item in audit_items(text)? {
+        let answer = reconcile.respond(item, 1, r.view, r.index) ?? {
+            answer_probe(item, r.view) catch {
+                circulation.Collision { .. } => {
+                    let query = std.json.decode<Probe>(item) ?? { fail Failed { reason: "invalid probe" } }
+                    control("conflict", query.id)
+                },
+                _ => ?
+            }
+        }
+        answers.push(move answer)
+    }
+    audit_frame(answers)?
+}

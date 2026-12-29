@@ -170,7 +170,9 @@ data only.
 - [Slow-link reconciliation](docs/slow-link.md) runs two workers with
   separate stores. When a repair is too large or a concurrent edit makes
   it stale, the sender checks the history in smaller ranges before sending
-  batches. A restart uses the entries already saved.
+  batches. [Grouping the questions](docs/slow-link.md#batching-exact-questions)
+  reduced the oversized trial from 10,168 turns to 278. A restart uses
+  the entries already saved.
 - [Finding a device's address](docs/discovery.md) covers optional checks on
   an address reply. In the [live renewal trial](docs/iroh.md#live-renewal-before-a-delayed-answer),
   an old answer was refused even after permission was granted again.

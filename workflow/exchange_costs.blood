@@ -1,0 +1,45 @@
+namespace workflow
+
+// Exercise both exact machines, including framing and in-memory commits.
+// The process drill measures the actual traffic and checks the saved files.
+priv fn exact_exchange(log: circulation.Replica, peer: circulation.Replica, grouped: bool) -> u64 fails { Failed, circulation.Collision } {
+    let s = if grouped { new_sending(log, 1, true)? } else { new_sending(log, 1, true, PARCEL_ENTRIES, 1)? }
+    let r = new_receiving(peer)?
+    let local = peer.clone()
+    let turn = open_turn(mut s)?
+    while !turn.is_empty() {
+        let reply: Option<str> = .None
+        for text in turn {
+            let request = unframe(frame(text)?)? ?? { fail Failed { reason: "incomplete request" } }
+            match take_request(mut r, request)? {
+                .Quiet => {},
+                .Reply { text: answer } => { reply = .Some(answer.clone()) },
+                .Commit => {
+                    let ack = commit_request(mut r, mut local)?
+                    demand(ack.save, "refused benchmark delivery")?
+                    reply = .Some(move ack.text)
+                },
+            }
+        }
+        let .Some(answer) = reply else { fail Failed { reason: "missing benchmark reply" } }
+        let response = unframe(frame(answer)?)? ?? { fail Failed { reason: "incomplete reply" } }
+        turn = next_turn(mut s, response)?
+    }
+    demand(s.ending == .Stored && local.entry_count() == log.entry_count(), "incomplete benchmark exchange")?
+    local.entry_count()
+}
+
+// One tenth the oversized history, with the same payload size and held prefix ratio.
+priv fn time_exchange(mut b: std.perf.Bencher, grouped: bool) -> u64 {
+    let all = records(600, "x".repeat(1000))
+    let log = circulation.Replica.restore(ledger(1, 600, all)) ?? { assert false; return 0 }
+    let peer = circulation.Replica.restore(ledger(2, 100, all.slice(0, 100))) ?? { assert false; return 0 }
+    let total: u64 = 0
+    while b.step() {
+        total += exact_exchange(log, peer, grouped) ?? { assert false; return 0 }
+    }
+    total
+}
+
+pub fn bench_exchange_sequential(mut b: std.perf.Bencher) -> u64 { time_exchange(mut b, false) }
+pub fn bench_exchange_batched(mut b: std.perf.Bencher) -> u64 { time_exchange(mut b, true) }

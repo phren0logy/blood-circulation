@@ -50,6 +50,15 @@ pub fn Plan.current(p: Plan) -> Option<Window> {
     .Some(p.pending[top_index(p.pending.len())])
 }
 
+// The next windows to ask about, in the order serial answers would reach
+// them. An unanswered full-log check stands alone, since it may make every
+// window below it unnecessary.
+pub fn Plan.frontier(p: Plan, limit: u64) -> Vec<Window> {
+    if p.whole { return if limit == 0 { [] } else { [Window { start: 0, end: p.kept.len() }] } }
+    let count = p.pending.len()
+    Vec.from_fn(std.num.min(limit, count)) { i => p.pending[count - 1 - i] }
+}
+
 pub fn Plan.answer(mut p: Plan, found: bool) fails { NotFound } {
     if p.whole {
         p.whole = false
@@ -60,6 +69,27 @@ pub fn Plan.answer(mut p: Plan, found: bool) fails { NotFound } {
         return
     }
     let w = p.pending.pop()?
+    p.settle(w, found)?
+}
+
+// Answers the first found.len() frontier windows together. A length the
+// frontier cannot have fails before anything changes.
+pub fn Plan.answer_many(mut p: Plan, found: [bool]) fails { NotFound } {
+    let count = found.len()
+    if count == 1 { return p.answer(found[0])? }
+    if count == 0 || p.whole || count > p.pending.len() { fail NotFound {} }
+    let asked = p.frontier(count)
+    // Remove every answered window before a split can cover one of them.
+    p.pending.truncate(p.pending.len() - count)
+    // Settle from the bottom up so the leftmost split ends on top.
+    for i in 0..count {
+        let at = count - 1 - i
+        p.settle(asked[at], found[at])?
+    }
+}
+
+// Records the answer for a window already removed from pending.
+priv fn Plan.settle(mut p: Plan, w: Window, found: bool) fails { NotFound } {
     if found {
         for i in w.start..w.end {
             let original = p.original(i)?

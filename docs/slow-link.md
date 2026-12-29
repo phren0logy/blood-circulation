@@ -1,8 +1,8 @@
 # Slow-link reconciliation experiment
 
 A thousand missed events can be found, delivered and verified in **two
-application round trips** in the tested in-memory histories. The shipped
-planner needs 2,003 to 5,999 sequential
+application round trips** in the tested in-memory histories. The original
+serial planner needs 2,003 to 5,999 sequential
 questions to find the same gaps, before delivering anything. This is an
 [experiment](../reconcile/slow_link.blood). Two disposable workflow
 processes exchange it over [real pipes](#independent-processes) and switch
@@ -86,14 +86,49 @@ after every attempt and runs inside `verify`:
 |---|---|
 | 20,000 entries, every fourth missing, 10 peer edits | 2 turns, 9 frames, 340,812 bytes |
 | Same, 12 cuts at offer, answer, header, first and last piece and acknowledgement | Old file, or the union once saved. A restart takes 2 turns, or 1 after the save |
-| 6,000 entries of about 1,000 bytes, last 5,000 missing, over the 4 MiB limit | Planner finished in 10,168 turns, 154 batches and 19,135,174 bytes |
+| 6,000 entries of about 1,000 bytes, last 5,000 missing, over the 4 MiB limit | Planner finished in 278 turns, 154 batches and 19,075,834 bytes |
 | Same, two separate cuts at the reply to the 41st batch | 1,312 entries kept. The rest took one two-turn repair |
-| 400 entries, peer imports a key the sender lacks after its answer | Repair refused, planner finished in the same session |
+| 400 entries, peer imports a key the sender lacks after its answer | Repair refused, planner finished in 15 turns |
+| Same import, last byte of the first grouped answer lost | Peer kept the import, no delivery began and restart took two turns |
 | 400 entries, one with different text | Conflict, no batch sent, peer file unchanged |
 
 Each cut kills one process with SIGKILL. A torn frame loses its last byte
 and its writer. A lost frame never arrives and its reader is killed. The
 other process sees its pipes close and exits. Bytes include frame lengths.
+
+## Batching exact questions
+
+The [planner](../reconcile/plan.blood) exposes independent pending ranges.
+The full-log check goes alone. After a mismatch the sender takes up to
+128 ranges that fit a request and its largest reply in 65,536 bytes each.
+It reserves six extra bytes for each writer range reply. The existing
+canonical JSON messages share a frame with one LF between messages.
+JSON escapes embedded line breaks. An array of JSON strings also worked
+but double escaping added 741,966 bytes over the serial baseline.
+
+The [sender](../workflow/audit_group.blood) checks every answer against
+its position and fresh ID before advancing. It removes all answered
+windows before adding any children. Replaying answers one by one would
+let a split redirect the next answer to a child. Delivery starts only
+after the entire audit succeeds.
+
+On the same oversized history as `c38aa88`, both runs asked 10,013
+questions and saved 154 batches. Grouping cut audit turns from 10,013 to
+123. Including the initial offer, total turns fell from 10,168 to 278
+and framed traffic fell from 19,135,174 to 19,075,834 bytes. The drill
+requires at least a tenfold turn reduction and checks the original counts.
+The cut targets the actual 41st batch reply because longer IDs after
+restart can change the number of questions fitting a frame.
+
+The [local benchmark](../workflow/exchange_costs.blood) forces exact mode
+on 600 entries with a 100-entry prefix and the same 1,000-byte padding.
+It measures framing and in-memory commits with setup outside the timer.
+Blood 0.0.26 on Linux reported 17.19 versus 14.69 ms median per iteration,
+78,311,845 versus 76,661,362 cumulative heap bytes and 6,385,664 versus
+6,443,008 bytes peak process RSS, serial then grouped. A separate
+`blood profile --alloc --release` including setup showed the opposite
+timing order. Load varied and Clang 23.1.5 warned about optimization.
+No local speedup is established. Retained data was not measured.
 
 ## Observed costs
 
@@ -164,7 +199,8 @@ their place on sparse ticks with few gaps. 128 is a compromise.
   histories of one writer with three ticks and six cases per entry. An
   attempt may start with the offer or the planner, lose the link before any
   message or on either side of a save, and see the peer import one key the
-  sender lacks. It exhausts 680 states and 22,182 edges. The state count was
+  sender lacks. It exhausts 680 states and 20,306 edges. Grouping removed
+  1,876 cut and import edges because siblings now share a turn. The state count was
   also derived by hand. Every uncut attempt without a conflict ends with the
   saved union. A conflict never delivers anything. A cut keeps earlier
   deliveries and adds only whole sender entries. A control that acknowledges
@@ -219,8 +255,8 @@ step in a disposable mutation.
 - **Integration.** The workers are fixed to sender 1 and peer 2 and
   disposable files. They save no sender receipt and are not connected to
   the outbox, discovery or any network link.
-- **Fallback speed.** The planner asks one question per turn and waits for
-  each batch. The oversized case above needs over 10,000 turns.
+- **Fallback speed.** The planner still waits for each delivery receipt.
+  Delivery now accounts for 154 of 278 turns in the oversized case.
 - **Large entries.** The planner cannot carry an entry whose escaped message
   exceeds one 65,536-byte frame. The exchange then stops with an error.
 - **Transport.** These are application turns. Connection setup, loss and
@@ -243,9 +279,11 @@ step in a disposable mutation.
 
 Observed on base `2718cbe` plus these files, Blood 0.0.26 (`9278c48e`),
 native engine, deterministic inputs and the SimFs seeds above. The process
-drill and its proof were observed on base `2bdb1d4` plus these files.
+drill and its proof were extended on base `c38aa88` for grouped audits.
 
 ```sh
 BLOOD_NO_VERDICT_CACHE=1 blood test reconcile/slow_link_socket_tests.blood reconcile/slow_link_tests.blood reconcile/slow_link_proof_tests.blood reconcile/slow_link_delivery_proof_tests.blood reconcile/slow_link_restart_tests.blood workflow/exchange_tests.blood workflow/exchange_proof_tests.blood --engine native --show-output
 blood run workflow.main -- drill
+blood test reconcile/frontier_tests.blood workflow/audit_group_tests.blood --engine native
+blood bench -k bench_exchange --samples 11 --warmup-ms 150 --min-ms 100 --json
 ```
