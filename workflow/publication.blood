@@ -41,7 +41,8 @@ priv fn retry_release(trial: Publication, path: str, receiver: str, code: u8, pr
     exited(mut child, code)?
 }
 
-priv fn refuse_sibling_link(trial: Publication, dir: str, path: str, sibling: str, staged: str) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Failed, std.sys.IoError } {
+priv fn refuse_sibling_link(trial: Publication, path: str, sibling: str, staged: str) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Failed, std.sys.IoError } {
+    let dir = std.path.parent(path) ?? { fail Failed { reason: "missing publication directory" } }
     // A content-only retry would confirm this unpublished sibling.
     // Only this disposable pre-link directory gets a synthetic link.
     std.sys.Fs.symlink(sibling, path)?
@@ -69,7 +70,7 @@ priv fn publication_cut(trial: Publication, dir: str, marker: str) needs { std.s
         fail Failed { reason: "expected one complete abandoned sibling at $marker" }
     }
     if !linked {
-        refuse_sibling_link(trial, dir, path, leftovers[0], staged)?
+        refuse_sibling_link(trial, path, leftovers[0], staged)?
     }
     // Even a matching destination cannot substitute for the original envelope.
     let sibling = std.path.join(dir, leftovers[0])
