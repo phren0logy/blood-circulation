@@ -1,0 +1,43 @@
+namespace link_lab
+
+// One serialized owner reserves each attempt before sending. Only the
+// high-water mark survives death. The transport owns the callback number.
+@derive(Copy, Eq, Hash, Show)
+priv struct PieceSender { number: u64, writing: bool = false }
+
+priv fn approve_stream(counter: str, number: u64, approved: bool) -> Option<PieceSender>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !approved || !reserve_lookup(counter, number)? { return .None }
+    .Some(PieceSender { number })
+}
+
+priv fn begin_piece(mut active: Option<PieceSender>, number: u64) -> bool {
+    if active != .Some(PieceSender { number }) { return false }
+    active = .Some(PieceSender { number, writing: true })
+    true
+}
+
+priv fn finish_piece(mut active: Option<PieceSender>, number: u64) -> bool {
+    if active != .Some(PieceSender { number, writing: true }) { return false }
+    active = .Some(PieceSender { number })
+    true
+}
+
+// Private process drill. The trusted parent relays the invented final
+// piece and reports each successful put with its original attempt number.
+// One byte per callback, one outstanding write per process.
+priv fn cut_sender(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if args.len() != 5 { return 2 }
+    let number = std.num.parse_u64(args[3]) ?? { return 2 }
+    if number != 1 && number != 2 { return 2 }
+    let active = approve_stream(args[2], number, args[4] == "approve")?
+    if !begin_piece(mut active, number) { return REFUSED }
+    std.sys.Stdio.write_out("abc")?
+    loop {
+        let event = std.bytes.Bytes.new()
+        if std.sys.Stdio.read_in_max(mut event, 1)? != 1 { return REFUSED }
+        let done = std.num.parse_u64(event.to_str() ?? "") ?? { return REFUSED }
+        if finish_piece(mut active, done) { return 0 }
+        std.sys.Stdio.write_out("S")?
+    }
+}

@@ -26,8 +26,8 @@ priv fn parts_restart(exe: str, store: str, dir: str)
     let missing: Vec<str> = ["parts","missing",pin.clone(),store.clone()]
     let accept: Vec<str> = ["parts","accept",pin.clone(),store.clone(),path.clone()]
     let _ = publication_step(exe,["parts","start",pin.clone(),store.clone()],plan)?
-    let _ = publication_step(exe,put.clone(),"abc")?
     let _ = publication_step(exe,["parts","put",pin.clone(),store.clone(),"0"],first)?
+    sender_restart(exe, "$dir-counter", put, missing, path, store)?
     let child = publication_child(exe,["--cut","parts","accept",pin.clone(),store.clone(),path.clone()])?
     defer std.sys.IoChild.abort(move child)
     expect(mut child,"A")?
@@ -66,4 +66,55 @@ priv fn parts_restart(exe: str, store: str, dir: str)
         fail Failed { reason: "parts refusal changed occupant, sibling or checkpoint" }
     }
     std.sys.Stdio.eprintln("parts SIGKILL A: verified missing tail refusal, explicit confirmation and occupied destination")
+}
+
+// The parent is the relay. It retains the suffix across sender death,
+// while a real receiver has only the first byte in its input pipe.
+priv fn read_tail(mut sender: std.sys.IoChild) -> str fails { Failed, std.sys.IoError } {
+    let buf = std.bytes.Bytes.new()
+    while buf.len() < 3 {
+        if sender.read_stdout_within(mut buf, 3000000000)? == 0 { fail Failed { reason: "sender closed before tail" } }
+    }
+    let text = buf.to_str() ?? { fail Failed { reason: "invalid tail" } }
+    if text != "abc" { fail Failed { reason: "changed retry body" } }
+    move text
+}
+
+priv fn sender_restart(exe: str, counter: str, put: Vec<str>, missing: Vec<str>, path: str, store: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Failed, std.sys.IoError } {
+    std.sys.Fs.write(counter, Vec.filled(8, 0))?
+    let first: Vec<str> = ["--cut","sender",counter.clone(),"1","approve"]
+    let old = publication_child(exe, first.clone())?
+    defer std.sys.IoChild.abort(move old)
+    let receiver = publication_child(exe, put.clone())?
+    defer std.sys.IoChild.abort(move receiver)
+    let tail = read_tail(mut old)?
+    receiver.write_all(tail[0..1])?
+    terminate(mut old, "piece sender", "one byte forwarded")?
+    let reserved = std.sys.Fs.read(counter)?
+    if !publication_step(exe, first,"",3)?.is_empty() ||
+        !publication_step(exe, ["--cut","sender",counter.clone(),"2","deny"],"",3)?.is_empty() ||
+        std.sys.Fs.read(counter)?.view_of() != reserved.view_of() || publication_step(exe, missing.clone())? != "[1]" ||
+        std.sys.Fs.exists(path)? { fail Failed { reason: "restart reused approval or changed checkpoint" } }
+
+    let fresh = publication_child(exe, ["--cut","sender",counter.clone(),"2","approve"])?
+    defer std.sys.IoChild.abort(move fresh)
+    let retry = read_tail(mut fresh)?
+    receiver.write_all(tail[1..3])?
+    receiver.close_stdin()
+    exited(mut receiver, 0)?
+    let id = std.sys.Fs.stat("$store/1")?.file_id() ?? { fail Failed { reason: "missing late tail" } }
+    fresh.write_all("1")?
+    expect(mut fresh, "S")?
+    if publication_step(exe, missing.clone())? != "[]" || std.sys.Fs.exists(path)? {
+        fail Failed { reason: "late completion lost the tail or released it" }
+    }
+    let _ = publication_step(exe, put.clone(), retry)?
+    fresh.write_all("2")?
+    fresh.close_stdin()
+    exited(mut fresh, 0)?
+    if std.sys.Fs.stat("$store/1")?.file_id() != .Some(id) || std.sys.Fs.exists(path)? {
+        fail Failed { reason: "confirmed retry replaced or released the tail" }
+    }
+    std.sys.Stdio.eprintln("sender SIGKILL after one byte forwarded, fresh permission required, late completion ignored")
 }

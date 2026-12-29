@@ -93,6 +93,14 @@ associativity violation and a trace showing distinct outer operands.
 
 ## Other executable evidence
 
+* [Sender SIGKILL](workflow/parts_restart.blood) on Linux, base `7ef33a0`
+  plus the drill, Blood 0.0.26. A trusted relay forwards one of three
+  bytes, retains two and survives the sender. Restart requires fresh
+  approval and a new reservation. The replacement ignores the old
+  completion before confirming its own. Accepting attempt 1 in a
+  disposable mutation failed the expected `S` barrier. See the
+  [assumptions and cut](docs/chunks.md#sender-death-during-delivery).
+
 * [Withdrawal on Unix sockets](link_lab/discovery_stream_tests.blood) observed two local attempts on separate live sockets with identical tail bytes. A truncated old write produced no receipt. A complete old reply could neither acknowledge the renewed attempt nor free its busy slot. A separate acceptance released the exact export. [Bounds and negative control](docs/discovery.md#local-socket-completion-after-renewal) cover one process and a reopened host counter.
 
 * [Socket repair](reconcile/slow_link_socket_tests.blood) at base `f849c94`

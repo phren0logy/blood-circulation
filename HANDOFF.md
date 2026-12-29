@@ -16,6 +16,13 @@ labs passed separately. Dependency revisions remain locked.
 
 ## Current experiments
 
+Starting from `7ef33a0`, the [process drill](docs/chunks.md#sender-death-during-delivery)
+kills a sender after the relay forwards one byte of the tail. The parent
+retains the suffix and finishes delivery after an approved replacement
+starts. The old completion cannot confirm the retry. The gate is shared
+with the proof and socket tests. Live Iroh mid-write termination and
+physical power loss remain open.
+
 At base `036f7e3`, the [local withdrawal drill](docs/discovery.md#local-socket-completion-after-renewal)
 reopened a sender counter during partial receipt and rejected a late
 completion while a renewed write was busy. Both sockets stayed open.
@@ -30,7 +37,7 @@ independent workers retry or fall back to the exact planner after a cut.
 
 The [withdrawal model](docs/discovery.md#withdrawal-after-a-write-starts)
 allows an in-flight piece to land and blocks the stale attempt’s next
-write. The gate exists only in the model. [SAM reset tests](docs/i2p.md)
+write. [SAM reset tests](docs/i2p.md)
 show why a sender can remain uncertain even after the receiver has replied.
 No new public trials ran. Public I2P performance and physical power loss
 remain open.

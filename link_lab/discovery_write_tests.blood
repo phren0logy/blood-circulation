@@ -6,37 +6,14 @@ namespace link_lab
 // a stale attempt cannot start another write, free its successor's write slot
 // or release the export. Only an attempt with fresh permission can continue.
 //
-// The send gate below is a local model. Pieces go through the actual parts
+// The sender gate also runs in the local process drill. Pieces go through the actual parts
 // send and put commands, checkpoint and release code on MemFs. Assumptions:
 // one serialized owner on each side, never reused attempt numbers, withdrawal
 // recorded before the next gate check, an independently retained review and
 // fault-free storage. A short arrival also stands for a lost one.
-@derive(Copy, Eq, Hash, Show)
-priv struct PieceSender { number: u64, writing: bool = false }
 
 @derive(Copy, Eq, Hash, Show)
 priv enum WriteMutant { Intact, KeepStarted, FreeAny, AcceptStale, AssumeConsent }
-
-// Taking the slot is the last local decision before bytes leave.
-priv fn begin_piece(mut active: Option<PieceSender>, number: u64, mutant: WriteMutant) -> bool {
-    // The mutant lets attempt 1 rely on the permission it started with.
-    let stale = mutant == .KeepStarted && number == 1
-    let .Some(current) = active else { return stale }
-    if current.number != number { return stale }
-    if current.writing { return false }
-    active = .Some(PieceSender { number, writing: true })
-    true
-}
-
-// True only when this call completes the current attempt's outstanding write.
-// Stale, withdrawn and idle completions are false and change nothing. FreeAny
-// frees the slot but reports honestly. AcceptStale only reports falsely.
-priv fn finish_piece(mut active: Option<PieceSender>, number: u64, mutant: WriteMutant) -> bool {
-    let .Some(current) = active else { return mutant == .AcceptStale }
-    let completed = current.number == number && current.writing
-    if completed || mutant == .FreeAny { active = .Some(PieceSender { number: current.number }) }
-    completed || mutant == .AcceptStale && current.number != number
-}
 
 // renewed, permitted and the two wires record what the environment did.
 // They are kept apart from the sender so the gate cannot vouch for itself.
@@ -86,7 +63,8 @@ priv fn send_step(s: WriteState, number: u64, index: u64, mutant: WriteMutant) -
     let next = s
     let idle = if number == 1 { s.old_wire.is_none() } else { s.new_wire.is_none() }
     let expected = s.permitted && number == latest(s) && idle
-    if begin_piece(mut next.sender, number, mutant) != expected { next.broken = true; return next }
+    let started = begin_piece(mut next.sender, number) || (mutant == .KeepStarted && number == 1)
+    if started != expected { next.broken = true; return next }
     if !expected { next.broken = next != s; return next }
     let pin = open_pieces(s)?
     let digest = payload_digest(write_body())
@@ -114,7 +92,9 @@ priv fn arrive_step(s: WriteState, number: u64, index: u64, whole: bool, mutant:
     if number == 1 { next.old_wire = .None } else { next.new_wire = .None }
     // These bytes were out, so the attempt is busy exactly while permitted.
     let expected = s.permitted && number == latest(s)
-    next.misreported = finish_piece(mut next.sender, number, mutant) != expected
+    let completed = finish_piece(mut next.sender, number)
+    if mutant == .FreeAny && next.sender is .Some(current) { next.sender = .Some(PieceSender { number: current.number }) }
+    next.misreported = (completed || mutant == .AcceptStale) != expected
     next
 }
 
@@ -237,26 +217,26 @@ test "a withdrawn write still lands but only fresh permission sends the next pie
 
 test "only the current busy write reports completion" {
     let active: Option<PieceSender> = .Some(PieceSender { number: 1 })
-    assert !finish_piece(mut active, 1, .Intact)
+    assert !finish_piece(mut active, 1)
     assert active == .Some(PieceSender { number: 1 })
-    assert begin_piece(mut active, 1, .Intact)
-    assert finish_piece(mut active, 1, .Intact)
+    assert begin_piece(mut active, 1)
+    assert finish_piece(mut active, 1)
     assert active == .Some(PieceSender { number: 1 })
     // A repeated completion finds the slot idle.
-    assert !finish_piece(mut active, 1, .Intact)
+    assert !finish_piece(mut active, 1)
     assert active == .Some(PieceSender { number: 1 })
 
     // Withdrawn, with attempt 1's bytes still out.
     active = .None
-    assert !finish_piece(mut active, 1, .Intact)
+    assert !finish_piece(mut active, 1)
     assert active.is_none()
 
     // Renewed and busy: the late completion leaves attempt 2's write alone.
     active = .Some(PieceSender { number: 2 })
-    assert begin_piece(mut active, 2, .Intact)
-    assert !finish_piece(mut active, 1, .Intact)
+    assert begin_piece(mut active, 2)
+    assert !finish_piece(mut active, 1)
     assert active == .Some(PieceSender { number: 2, writing: true })
-    assert finish_piece(mut active, 2, .Intact)
+    assert finish_piece(mut active, 2)
     assert active == .Some(PieceSender { number: 2 })
 }
 

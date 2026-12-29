@@ -86,8 +86,34 @@ Only a new matching invocation publishes the file. The
 [lower-level test](../link_lab/chunks_tests.blood) separately checks that
 the release function refuses a missing decision after restart.
 
-The [process drill](../workflow/parts_restart.blood) puts the last three
-bytes of a 65,539-byte export first, then the first 65,536. It kills
+### Sender death during delivery
+
+The [process drill](../workflow/parts_restart.blood) saves the first
+65,536 bytes of a 65,539-byte invented export. A trusted parent holds
+the three-byte tail from the sender, forwards one byte to a waiting
+`parts put` process and kills the sender with SIGKILL. It verifies the
+signal exit. The receiver pipe remains open. This cut is after forwarding
+one byte, without assuming the receiver has read it yet.
+
+Two new processes try the reserved number with approval and a fresh
+number without approval. Both must exit 3 without output, leave the
+counter unchanged and keep the tail missing. A new approved sender
+then emits the same tail. The parent finishes the old delivery and
+reports its successful completion to the new sender. The sender must
+signal that it ignored the old completion and wait for its own. Only
+after an independent retry of `parts put` succeeds does the parent
+confirm the new write. The tail keeps its file identity. Neither
+completion publishes the export.
+
+The [private sender](../link_lab/piece_sender.blood) receives the original
+attempt number from the relay over a local pipe. These numbers identify
+one outstanding write per child. They are neither remote receipts nor
+permission to release. This uses one serialized owner and an intact
+counter. It does not interrupt a blocked network write.
+
+### Receiver death during acceptance
+
+The same drill separately kills
 `parts accept` with SIGKILL after linking the output and before directory
 sync or success. The output is already visible. A missing operand or
 wrong plan digest fails. Even with matching output, removing the last

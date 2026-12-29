@@ -4,15 +4,9 @@ namespace link_lab
 // started with. Neither the wire nor a later approval can supply that number.
 priv struct PendingPiece { number: u64, socket: i32, digest: str }
 
-priv fn approve_stream(counter: str, number: u64, approved: bool) -> Option<PieceSender>
-    needs { std.sys.Fs } fails { std.sys.IoError } {
-    if !approved || !reserve_lookup(counter, number)? { return .None }
-    .Some(PieceSender { number })
-}
-
 priv fn send_tail(mut active: Option<PieceSender>, number: u64, tx: std.os.Fd, packet: [u8], cut: bool)
     -> Option<PendingPiece> needs { std.sys.Net } fails { std.sys.IoError } {
-    if !begin_piece(mut active, number, .Intact) { return .None }
+    if !begin_piece(mut active, number) { return .None }
     let end = if cut { packet.len() - 1 } else { packet.len() }
     std.sys.Net.send(tx, packet[0..end])?
     std.sys.Net.shutdown_write(tx)?
@@ -24,7 +18,7 @@ priv fn complete_tail(mut active: Option<PieceSender>, pending: PendingPiece, tx
     // Both owners remain open until the callbacks finish. Never persist fd numbers.
     if tx.borrow().raw_fd() != pending.socket { return false }
     let reply = pair_read(tx, 64)?
-    let current = finish_piece(mut active, pending.number, .Intact)
+    let current = finish_piece(mut active, pending.number)
     current && reply == .Some(pending.digest.clone())
 }
 
@@ -74,7 +68,7 @@ test "late socket completion after withdrawal cannot confirm the restarted sende
             }
             assert prefix.view_of()[65..67] == std.bytes.of_str("ta").view_of()
             active = .None
-            assert !begin_piece(mut active, 1, .Intact)
+            assert !begin_piece(mut active, 1)
             assert missing_chunks(store, plan)? == .Some([1u64])
 
             // Restart the owner with only its file. The transport retains
@@ -93,7 +87,7 @@ test "late socket completion after withdrawal cannot confirm the restarted sende
             assert land_tail(incoming, mut prefix, store, plan, pin)? == !cut
             assert std.sys.Net.readable(old)? == (if cut { 0 } else { 64 })
             assert !complete_tail(mut renewed, late, old)?
-            assert renewed == busy && !begin_piece(mut renewed, 2, .Intact)
+            assert renewed == busy && !begin_piece(mut renewed, 2)
             assert std.sys.Fs.exists("$store/1")? == !cut
             assert !release_chunks(store, plan, path, { => .None })?
             assert !std.sys.Fs.exists(path)?
@@ -101,7 +95,7 @@ test "late socket completion after withdrawal cannot confirm the restarted sende
             let body = std.bytes.Bytes.new()
             assert land_tail(retry, mut body, store, plan, pin)?
             assert complete_tail(mut renewed, current, fresh)?
-            assert !finish_piece(mut renewed, 2, .Intact)
+            assert !finish_piece(mut renewed, 2)
             assert !std.sys.Fs.exists(path)?
             assert release_chunks(store, plan, path, { => .Some(plan.review.clone()) })?
             assert std.sys.Fs.read_text(path)? == write_body()
