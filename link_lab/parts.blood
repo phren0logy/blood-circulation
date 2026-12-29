@@ -4,7 +4,7 @@ namespace link_lab
 // Only the operator's accept command can name a release destination.
 priv const PARTS_HELP: str = "usage: link_lab parts plan RUN FROM TO DIGEST < EXPORT\n       link_lab parts send RUN FROM TO DIGEST PLAN_DIGEST INDEX < EXPORT\n       link_lab parts start PLAN_DIGEST NEW_DIR < PLAN\n       link_lab parts missing PLAN_DIGEST DIR\n       link_lab parts put PLAN_DIGEST DIR INDEX < PART\n       link_lab parts accept PLAN_DIGEST DIR OUTPUT\n"
 
-priv fn parts_command(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+priv fn parts_command(args: Vec<str>, cut: str = "") -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
     if args == ["parts","--help"] { std.sys.Stdio.write_out(PARTS_HELP)?; return 0 }
     if args.len() < 4 { return 2 }
     let op = args[1]
@@ -49,5 +49,5 @@ priv fn parts_command(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } 
         let piece = std.sys.Stdio.read_all_bytes(CHUNK_BYTES)?
         return if save_chunk(store,plan,index,piece.view_of())? { 0 } else { REFUSED }
     }
-    if release_chunks(store,plan,args[4],{ => .Some(plan.review.clone()) })? { 0 } else { REFUSED }
+    if release_chunks(store,plan,args[4],{ => .Some(plan.review.clone()) },cut)? { 0 } else { REFUSED }
 }

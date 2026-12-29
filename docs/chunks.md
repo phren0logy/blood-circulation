@@ -30,8 +30,12 @@ piece 0. On reopening, the receiver requests only 2 through 49. A duplicate
 leaves the original file in place. A test barrier stops release after the
 temporary file flush and before the link. A retry without acceptance fails,
 then a fresh decision releases the exact bytes. This is a controlled stop.
-The separate [publication drill](paired-link.md#interrupted-publication)
-exercises process termination in the shared publisher.
+Run the [publication drill](paired-link.md#interrupted-publication) to
+exercise the receiver in separate processes with disposable files.
+
+```sh
+blood run workflow.main -- publication
+```
 
 ## Carry pieces locally
 
@@ -81,6 +85,17 @@ path and supplying a different digest all leave the destination absent.
 Only a new matching invocation publishes the file. The
 [lower-level test](../link_lab/chunks_tests.blood) separately checks that
 the release function refuses a missing decision after restart.
+
+The [process drill](../workflow/parts_restart.blood) puts the last three
+bytes of a 65,539-byte export first, then the first 65,536. It kills
+`parts accept` with SIGKILL after linking the output and before directory
+sync or success. The output is already visible. A missing operand or
+wrong plan digest fails. Even with matching output, removing the last
+piece causes refusal. Restoring it and explicitly accepting again confirms
+the original file identity. After removing the output, replaying the last
+piece and listing missing pieces leave it absent. A subsequent accept
+preserves a different occupant and the abandoned staging link.
+This checks process restart on a running host. Power loss remains open.
 
 In a separate process-per-command run, a 2,162,690-byte invented export
 split into 34 pieces. We sent 1 then 0. Early acceptance returned 3

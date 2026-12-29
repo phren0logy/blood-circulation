@@ -204,6 +204,10 @@ priv const HELP: str = "usage: link_lab parts --help\n       link_lab pair RUN F
 
 priv fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Net } fails { std.sys.IoError, ReviewRefused } {
     if !args.is_empty() && args[0] == "parts" { return parts_command(args)? }
+    // Private publication drill. Keep the ordinary accept operands and checks.
+    if args.len() == 6 && args[0] == "--cut" && args[1] == "parts" && args[2] == "accept" {
+        return parts_command(args.slice(1,6), "A")?
+    }
     if !args.is_empty() && (args[0] == "pair" || args[0] == "--pair-offer") {
         provide { std.sys.Unix.Live } {
             if args[0] == "pair" { return pair_session(args)? }

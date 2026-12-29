@@ -105,6 +105,7 @@ priv fn publication(output: str = "") needs { std.sys.Env, std.sys.Process, std.
     let exe = tmp.join("link")?
     run(["build","link_lab.main","-o",exe.clone()])?
     publication_usage(exe, tmp.join("unused")?)?
+    parts_restart(exe, tmp.join("pieces")?, tmp.join("published")?)?
     let trial = Publication { exe: exe.clone(), pending: tmp.join("pending")? }
     let other = Publication {
         exe, pending: tmp.join("other")?
@@ -122,14 +123,8 @@ priv fn publication(output: str = "") needs { std.sys.Env, std.sys.Process, std.
 }
 
 priv fn stage_publication(trial: Publication, data: str) needs { std.sys.Fs, std.sys.Process } fails { Failed, std.sys.IoError } {
-    let child = publication_child(trial.exe, ["stage","offline-01","source","target",trial.digest.clone()])?
-    defer std.sys.IoChild.abort(move child)
-    child.write_all(data)?
-    child.close_stdin()
-    let bytes = std.bytes.Bytes.new()
-    while child.read_stdout_within(mut bytes, 3000000000)? != 0 {}
-    exited(mut child, 0)?
-    std.sys.Fs.write_durable(trial.pending, bytes.view_of(), .Stable)?
+    let staged = publication_step(trial.exe, ["stage","offline-01","source","target",trial.digest.clone()],data)?
+    std.sys.Fs.write_durable(trial.pending, std.bytes.of_str(staged), .Stable)?
 }
 
 // Hold the first publisher after its absence check and complete write.

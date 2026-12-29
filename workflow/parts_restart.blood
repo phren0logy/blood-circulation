@@ -1,0 +1,69 @@
+namespace workflow
+
+priv fn publication_step(exe: str, move args: Vec<str>, input: str = "", code: u8 = 0) -> str
+    needs { std.sys.Process } fails { Failed, std.sys.IoError } {
+    let child = publication_child(exe, move args)?
+    defer std.sys.IoChild.abort(move child)
+    if !input.is_empty() { child.write_all(input)? }
+    child.close_stdin()
+    let bytes = std.bytes.Bytes.new()
+    while child.read_stdout_within(mut bytes, 3000000000)? != 0 {}
+    exited(mut child, code)?
+    bytes.to_str() ?? { fail Failed { reason: "invalid publication output" } }
+}
+
+priv fn parts_restart(exe: str, store: str, dir: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Failed, std.sys.IoError } {
+    std.sys.Fs.create_dir_mode(dir,448)?
+    let path = "$dir/out"
+    let first = std.text.repeat("a",65536)
+    let body = "${first}abc"
+    let digest = std.enc.hex_32(std.hash.blake3(std.bytes.of_str(body)))
+    let plan = publication_step(exe,["parts","plan","restart-01","source","target",digest.clone()],body)?
+    // Retain the sender's plan outside the receiver checkpoint.
+    let pin = std.enc.hex_32(std.hash.blake3(std.bytes.of_str(plan)))
+    let put: Vec<str> = ["parts","put",pin.clone(),store.clone(),"1"]
+    let missing: Vec<str> = ["parts","missing",pin.clone(),store.clone()]
+    let accept: Vec<str> = ["parts","accept",pin.clone(),store.clone(),path.clone()]
+    let _ = publication_step(exe,["parts","start",pin.clone(),store.clone()],plan)?
+    let _ = publication_step(exe,put.clone(),"abc")?
+    let _ = publication_step(exe,["parts","put",pin.clone(),store.clone(),"0"],first)?
+    let child = publication_child(exe,["--cut","parts","accept",pin.clone(),store.clone(),path.clone()])?
+    defer std.sys.IoChild.abort(move child)
+    expect(mut child,"A")?
+    terminate(mut child,"parts accept","A")?
+    let id = std.sys.Fs.stat(path)?.file_id() ?? { fail Failed { reason: "missing published identity" } }
+    let siblings = [entry.name.clone() for entry in std.sys.Fs.list(dir)? if entry.name != "out"]
+    if siblings.len() != 1 { fail Failed { reason: "expected one abandoned parts link" } }
+    let sibling = "$dir/${siblings[0]}"
+    if publication_step(exe,missing.clone())? != "[]" { fail Failed { reason: "lost complete checkpoint" } }
+    let _ = publication_step(exe,["parts","accept",pin.clone(),store.clone()],"",2)?
+    let _ = publication_step(exe,["parts","accept",digest,store.clone(),path.clone()],"",3)?
+    // A matching output must never stand in for a missing piece.
+    std.sys.Fs.remove("$store/1")?
+    let _ = publication_step(exe,accept.clone(),"",3)?
+    if publication_step(exe,missing.clone())? != "[1]" { fail Failed { reason: "expected only tail missing" } }
+    let _ = publication_step(exe,put.clone(),"abc")?
+    for step in [missing.clone(),accept.clone()] {
+        let _ = publication_step(exe,step.clone())?
+        if std.sys.Fs.stat(path)?.file_id() != .Some(id) || std.sys.Fs.stat(sibling)?.file_id() != .Some(id) ||
+            read_data(path)? != body || std.sys.Fs.list(dir)?.len() != 2 {
+            fail Failed { reason: "parts retry disturbed linked export" }
+        }
+    }
+    std.sys.Fs.remove(path)?
+    // Replaying delivery after the output disappears cannot republish it.
+    let _ = publication_step(exe,put,"abc")?
+    if publication_step(exe,missing)? != "[]" || std.sys.Fs.exists(path)? {
+        fail Failed { reason: "delivery replay published without a new accept" }
+    }
+    std.sys.write_text(path,"occupied")?
+    let occupied = std.sys.Fs.stat(path)?.file_id() ?? { fail Failed { reason: "missing occupant identity" } }
+    let _ = publication_step(exe,accept,"",3)?
+    if std.sys.Fs.stat(path)?.file_id() != .Some(occupied) || read_data(path)? != "occupied" ||
+        std.sys.Fs.stat(sibling)?.file_id() != .Some(id) || read_data(sibling)? != body ||
+        read_data("$store/manifest")? != plan || read_data("$store/0")? != first || read_data("$store/1")? != "abc" {
+        fail Failed { reason: "parts refusal changed occupant, sibling or checkpoint" }
+    }
+    std.sys.Stdio.eprintln("parts SIGKILL A: verified missing tail refusal, explicit confirmation and occupied destination")
+}
