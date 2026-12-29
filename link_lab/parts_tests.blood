@@ -37,7 +37,9 @@ test "parts commands pin the reviewed plan across invocations and require explic
         assert parts_command(["parts","put",pin.clone(),"store","0"])? == 0
         assert parts_command(["parts","missing",pin.clone(),"store"])? == 0
         assert std.sys.Stdio.Capture.stdout_text()? == "${plan}[0]abc[]"
-        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        let complete = "All pieces verified. Prior acceptance unknown. Inspect the destination. Run parts accept only with fresh approval.\n"
+        assert std.sys.Stdio.Capture.stderr_text()? == complete
+        std.sys.Stdio.Capture.clear_stderr()
         // Fail the actual accept command after flushing its temporary file
         // but before linking the destination. Reopen using only CLI inputs.
         let failed = try {
@@ -50,16 +52,27 @@ test "parts commands pin the reviewed plan across invocations and require explic
             _ => ?
         }
         assert failed && !std.sys.Fs.exists("out")?
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
         std.sim.Disk.crash(42)
         assert parts_command(["parts","missing",pin.clone(),"store"])? == 0
         assert std.sys.Stdio.Capture.stdout_text()? == "${plan}[0]abc[][]"
+        assert std.sys.Stdio.Capture.stderr_text()? == complete
         assert parts_command(["parts","accept",pin.clone(),"store"])? == 2
         assert parts_command(["parts","accept",digest.clone(),"store","out"])? == REFUSED
         assert !std.sys.Fs.exists("out")?
         assert std.sys.Fs.list("store")?.len() == 2
         assert std.sys.Fs.read_text("store/manifest")? == plan
         assert std.sys.Fs.read_text("store/0")? == "abc"
+        std.sys.Stdio.Capture.clear_stderr()
+        std.sys.Stdio.Capture.clear_stdout()
         assert parts_command(["parts","accept",pin.clone(),"store","out"])? == 0
+        assert std.sys.Stdio.Capture.stderr_text()? == "Release confirmed. No application import performed.\n"
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        std.sys.Stdio.Capture.clear_stderr()
+        std.sim.Disk.crash(42)
+        assert parts_command(["parts","missing",pin.clone(),"store"])? == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "[]"
+        assert std.sys.Stdio.Capture.stderr_text()? == complete
         assert std.sys.Fs.read_text("out")? == "abc"
         std.sys.write_text("out","local")?
         assert parts_command(["parts","accept",pin.clone(),"store","out"])? == REFUSED

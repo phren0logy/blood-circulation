@@ -60,6 +60,9 @@ priv fn receive_parts(args: Vec<str>, cut: str) -> u8 needs { std.sys.Stdio, std
     if op == "missing" {
         let missing = missing_chunks(store,plan)? ?? { return REFUSED }
         std.sys.Stdio.write_out(std.json.encode(missing))?
+        if missing.is_empty() {
+            std.sys.Stdio.eprintln("All pieces verified. Prior acceptance unknown. Inspect the destination. Run parts accept only with fresh approval.")
+        }
         return 0
     }
     if op == "put" {
@@ -67,5 +70,7 @@ priv fn receive_parts(args: Vec<str>, cut: str) -> u8 needs { std.sys.Stdio, std
         let piece = std.sys.Stdio.read_all_bytes(CHUNK_BYTES)?
         return if save_chunk(store,plan,index,piece.view_of())? { 0 } else { REFUSED }
     }
-    if release_chunks(store,plan,args[4],{ => .Some(plan.review.clone()) },cut)? { 0 } else { REFUSED }
+    if !release_chunks(store,plan,args[4],{ => .Some(plan.review.clone()) },cut)? { return REFUSED }
+    std.sys.Stdio.eprintln("Release confirmed. No application import performed.")
+    0
 }

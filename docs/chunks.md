@@ -55,7 +55,12 @@ retrying. A piece forwarded to a pipe can still be missing on disk.
 - Exit 3 with empty stdout can mean a stored piece changed. Keep the
   checkpoint intact. Verify the original plan and source before starting
   in a new directory. Never overwrite a conflicting piece.
-- `[]` means every piece checked out. Release still needs a separate decision.
+- `[]` means every piece checked out. It looks the same before and after
+  acceptance. The message on stderr reminds you to inspect the destination.
+  If you already recorded a successful `parts accept` for this plan and
+  destination, keep that result. Do not repeat it just because you see `[]`.
+  If the outcome is uncertain, a visible file alone cannot confirm success.
+  Obtain fresh approval before running `parts accept` again.
 
 If release was interrupted, inspect the destination first. Only retry
 with the same reviewed bytes and explicit approval. An exact retry
@@ -88,6 +93,9 @@ to import it.
 
 ## Recovery and evidence
 
+On success, `parts accept` exits 0 and reports `Release confirmed` on
+stderr. Keep the exit status with the reviewed plan and destination.
+This confirms the file only. Application import is separate.
 After a restart, inspect the destination before deciding what to do.
 An empty missing list only confirms that the pieces are intact. The
 checkpoint stores no release decision. The CLI treats each complete
