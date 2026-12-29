@@ -1,12 +1,15 @@
 namespace link_lab
 
-// Fixed trusted adapter and fresh receiver directory. Vary the peer,
+// Fixed trusted adapter and fresh receiver directory. Vary approved and enabled modes, peer,
 // observed route, body, both decisions and pending-file drift independently.
 // A receipt alone is never input to the release decision.
 priv fn pair_case(bits: u64) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Stdio.CaptureControl } fails { std.sys.IoError, std.Malformed } {
     let item = inbox_cases()[0]
     let peer = std.text.repeat("a",64)
-    let scope = PairScope { peer: peer.clone(), route: "direct", dir: "store", decision: exact_decision(item.digest) }
+    let modes = ["offline","direct","relay","direct+relay"]
+    let approved = (bits >> 6) & 3
+    let enabled = (bits >> 8) & 3
+    let scope = PairScope { peer: peer.clone(), mode: modes[approved].clone(), dir: "store", decision: exact_decision(item.digest) }
     let actual = if bits & 1 == 0 { peer } else { std.text.repeat("b",64) }
     let route = if bits & 2 == 0 { "direct" } else { "relay" }
     let envelope = stage_offline(scope.decision,item.data) ?? { return false }
@@ -17,10 +20,12 @@ priv fn pair_case(bits: u64) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.
     std.sys.Fs.create_dir("store")?
     std.sys.Stdio.Capture.feed_text(if allow { "stage\n" } else { "withdraw\n" })
     std.sys.Stdio.Capture.feed_text(if release { "release\n" } else { "withdraw\n" })
-    let reviewed = pair_review(scope,"$route\n$actual\ntrial\n$body")
-    if reviewed.is_some() != (bits & 7 == 0) { return false }
+    let reviewed = pair_review(scope,"${modes[enabled]}\n$route\n$actual\ntrial\n$body")
+    let path_bit: u64 = if bits & 2 == 0 { 1 } else { 2 }
+    let matches = approved == enabled && approved & path_bit != 0 && bits & 5 == 0
+    if reviewed.is_some() != matches { return false }
     let staged = reviewed.is_some() && stage_pair_copy(scope, reviewed ?? "")?
-    if staged != (bits & 7 == 0 && allow) { return false }
+    if staged != (matches && allow) { return false }
     if !staged { return std.sys.Fs.list("store")?.is_empty() }
     if std.sys.Fs.read_text("store/pending")? != envelope { return false }
     if drift { std.sys.write_text("store/pending","changed")? }
@@ -35,7 +40,7 @@ priv struct PairCases {}
 impl verify.Model<u64, u64> for PairCases {
     fn init(_m: PairCases, mut out: Vec<u64>) { out.push(0) }
     fn actions(_m: PairCases, _s: u64, mut out: Vec<u64>) {
-        for bit in 0..6 { out.push(bit) }
+        for bit in 0..10 { out.push(bit) }
     }
     fn step(_m: PairCases, s: u64, bit: u64) -> Option<u64> { .Some(s ^ (1 << bit)) }
     fn check(_m: PairCases, bits: u64, mut broken: Vec<verify.FailureId>) {
@@ -51,8 +56,8 @@ test "receiver session binds the peer route bytes and both local decisions" {
     let proof = verify.spec<PairCases, u64, u64>(PairCases {}).try_explore(verify.ExploreOptions {})
     proof.verdict.assert_proved()
     assert proof.space.is_exhausted()
-    assert proof.space.states_len() == 64
-    assert proof.space.generated_edges() == 384
+    assert proof.space.states_len() == 1024
+    assert proof.space.generated_edges() == 10240
 }
 
 test "receiver prompts reject empty partial or unexpected input without default approval" {
@@ -64,7 +69,7 @@ test "receiver prompts reject empty partial or unexpected input without default 
     }
     provide { std.sys.Stdio.Capture, std.sys.MemFs } {
         let item = inbox_cases()[0]
-        let scope = PairScope { peer: std.text.repeat("b",64), route: "relay", dir: "store", decision: exact_decision(item.digest) }
+        let scope = PairScope { peer: std.text.repeat("b",64), mode: "relay", dir: "store", decision: exact_decision(item.digest) }
         let envelope = stage_offline(scope.decision,item.data) ?? ""
         std.sys.Fs.create_dir("store")?
         std.sys.Stdio.Capture.feed_text("stage\n")
@@ -72,5 +77,17 @@ test "receiver prompts reject empty partial or unexpected input without default 
         assert release_pair_copy(scope,envelope)? == REFUSED
         assert !std.sys.Fs.exists("store/released")?
         assert std.sys.Fs.read_text("store/pending")? == envelope
+    }
+}
+
+test "a final direct sample cannot conceal a dual transport declaration" {
+    let item = inbox_cases()[0]
+    let peer = std.text.repeat("a",64)
+    let scope = PairScope { peer: peer.clone(), mode: "direct", dir: "store", decision: exact_decision(item.digest) }
+    let body = stage_offline(scope.decision,item.data) ?? ""
+    let job = "$peer\ntrial\n$body"
+    assert pair_review(scope,"direct\ndirect\n$job") == .Some(body.clone())
+    for prefix in ["direct+relay\ndirect", "direct\nunknown", "direct\nrelay", "direct", "unknown\ndirect", "direct\n"] {
+        assert pair_review(scope,"$prefix\n$job").is_none()
     }
 }

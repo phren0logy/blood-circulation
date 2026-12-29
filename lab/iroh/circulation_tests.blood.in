@@ -166,7 +166,7 @@ test "receiver session ends after one release or withdrawal and rejects later re
             let a = node(l,"a",[],false)?
             defer std.sys.IoChild.abort(move a)
             let b = launch(["serve","--key","$dir/b.key","--peers","$dir/b.peers","--socket","$dir/b.sock",
-                "--handler","../target/debug/link","--pair-offer",store.clone()],move .Null)?
+                "--handler","../target/debug/link","--pair-offer",store.clone(),"direct"],move .Null)?
             defer std.sys.IoChild.abort(move b)
             ready(dir,"b")?
             let args = sending(l,card(l,"b")?.addrs[0],"10")
@@ -181,7 +181,7 @@ test "receiver session ends after one release or withdrawal and rejects later re
                 reader.write_all("stage\n")?
             }
             let ack = finish(move job)?
-            let packet = "direct\n${l.a}\n$request"
+            let packet = "direct\ndirect\n${l.a}\n$request"
             assert ack.code == 0 && ack.out.to_str()? == "staged ${std.enc.hex_32(std.hash.blake3(std.bytes.of_str(packet).view_of()))}"
             assert !std.sys.Fs.exists("$store/released")?
             while !prompt.to_str()?.contains("Type release") {

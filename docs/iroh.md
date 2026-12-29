@@ -86,7 +86,7 @@ automatic consumer dispatch. Both humans and automated tests supply
 the same two decisions. Only the test harness scripts them.
 
 Start from independently reviewed run, sender and receiver labels,
-payload digest, complete sender endpoint ID and route. Obtain the
+payload digest, complete sender endpoint ID and transport mode. Obtain the
 endpoint ID through a trusted channel outside the incoming request.
 The destination label and directory identify the local scope. Use a
 new absolute path under a trusted private parent, short enough for
@@ -96,19 +96,29 @@ a Unix socket. With a trusted lab adapter running locally, invoke
 "$LINK" pair "$RUN" "$FROM" "$TO" "$DIGEST" "$PEER" direct "$NEW_DIR"
 ```
 
-Configure the receiving adapter with `--handler "$LINK" --pair-offer "$NEW_DIR"`.
+Choose the adapter configuration before connecting. The last mode argument
+to the handler must describe the actual enabled transports, independently
+of the sample it will append. For the direct-only example above, disable
+the relay and configure `--handler "$LINK" --pair-offer "$NEW_DIR" direct`.
 It appends the authenticated peer and observed path to each invocation.
+Use `relay` for relay-only or `direct+relay` for automatic routing in
+both commands. The mode must match exactly. Unknown samples and samples
+outside that mode are refused. The receiver's `offline` mode returns 3
+before creating a directory or listener. Use the separate offline
+handoff and leave the adapter stopped. These controls apply to the
+pairing lab only. See the [BloodChat review](bloodchat.md) for scope.
+
 The sender supplies the fixed line `trial` followed by LF and the whole
 [offline envelope](paired-link.md#offline-handoff). The adapter sends
-the route, peer and job over a private Unix socket. Same-user processes
+the enabled mode, sampled path, peer and job over a private Unix socket. Same-user processes
 with access to the directory are trusted. This local interface cannot
 authenticate a peer on its own. No external service is required.
 
-1. Check the full ID, route, labels, run, byte count, digest and directory
+1. Check the full ID, permitted paths, labels, run, byte count, digest and directory
    in the prompt. A mismatched offer gets no receipt. The receiver keeps
    waiting for a match. Stop the process to cancel while waiting.
 2. Type `stage` and press Enter to save the matching envelope as
-   `pending`. The reply covers the observed route, peer and whole job.
+   `pending`. The reply covers mode, sampled path, peer and whole job.
    It confirms staging only. The receiver closes the listener before
    the second prompt. A late receipt cannot trigger a release.
 3. At the second prompt, type `release` to recheck the pending bytes,
@@ -130,7 +140,7 @@ may time out while waiting for a person.
 
 ### Joint regression
 
-On 2026-12-29 the optional suite passed 12 native tests on Linux with
+Before the mode field was added, the optional suite passed 12 native tests on Linux with
 Blood 0.0.26. The new test used real Iroh loopback endpoints, scripted
 receiver input and the [296-byte pair](paired-link.md#two-selected-notes)
 from Marrow `038a978`. Draft 2 was withheld.
@@ -283,7 +293,7 @@ leave public endpoint discovery untested.
 ### Route policy
 
 Enable automatic selection only when the user permits both paths.
-The receiver's route prompt describes a sample taken after the bytes
+The prompt names the permitted paths. The adapter samples the path after the bytes
 arrived. A direct sample cannot guarantee that a relay saw no traffic.
 If relay use is forbidden, disable relays before connecting and refuse
 when no approved direct path exists. Do not add a fixed sleep to the

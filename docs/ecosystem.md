@@ -154,6 +154,8 @@ correctness of their document or synchronization subsystems.
 
 ## Other projects worth revisiting
 
+[BloodChat review and experiments](bloodchat.md) covers transport permissions, discovery, simulation and slow-link reconciliation.
+
 These are design references. We did not qualify them as dependencies.
 
 | Project | Useful experiment |
