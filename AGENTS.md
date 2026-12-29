@@ -122,6 +122,17 @@ Coordinate breaking changes with consumers. Update callers, tests, docs and
 pins together, then verify the new contract end to end. At handoff, note
 what was simplified or why the current design still earns its place.
 
+## Weftbook design rules
+
+Assign one replication owner per folder. Circulation may transport only
+explicitly selected records and must treat their contents as opaque.
+Delivery and replay never grant access, approve a proposal or resolve an
+application conflict. The receiving application owns those decisions.
+
+These rules guide integration. See the [offline handoff](docs/paired-link.md#offline-handoff)
+for the current lab design and [correctness claims](CLAIMS.md) for verified
+behavior and limits.
+
 ## Shared milestones
 
 Coordinate directly with affected consumers before implementation changes
