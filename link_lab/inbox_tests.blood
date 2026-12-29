@@ -1,0 +1,68 @@
+namespace link_lab
+
+priv fn inbox_fixture() -> str {
+    "{\"destination\":\"lab-peer\",\"account\":\"00000000000000000000000000000001\",\"id\":1,\"revision\":0,\"note\":{\"text\":\"pond\",\"tags\":[\"lake\"],\"flagged\":true}}"
+}
+
+test "inbox pairing selects the reviewed two-address exchange" {
+    let a = "127.0.0.1:45001"
+    let b = "127.0.0.1:45002"
+    for role in ["hub", "2"] {
+        let pair = pairing([role.clone(), "test-run", a.clone(), b.clone(), "inbox"])
+        let .Some(p) = pair else {
+            assert false
+            return
+        }
+        assert p.peers.len() == 2
+        assert local_log(p.review, 2).lines("shared") == [inbox_fixture()]
+        assert pairing([role.clone(), "test-run", a.clone(), b.clone(), "127.0.0.1:45003", "inbox"]).is_none()
+    }
+    assert pairing(["3", "test-run", a, b, "inbox"]).is_none()
+}
+
+test "inbox review requires exact app bytes" {
+    let data = inbox_fixture()
+    let review = reviewed_input(data) ?? Review {}
+    assert local_log(review, 2).lines("shared") == [data.clone()]
+    for changed in [
+        "", "$data\n", " $data", data.replace("lab-peer", "other"), data.replace("01\"", "02\""),
+        data.replace("id\":1", "id\":2"), data.replace("revision\":0", "revision\":1"),
+        data.replace("pond", "pønd"), data.replace("lake", "river"), data.replace("true", "false")
+    ] {
+        assert reviewed_input(changed).is_none()
+    }
+}
+
+test "inbox exchange isolates reviews and accepts only current acknowledgements" {
+    let app = inbox_review()
+    let synthetic = Review {}
+    let hub = local_log(app, 1)
+    let before = hub.snapshot()
+    assert accept_offer(app, mut hub, 2, offer(synthetic, 2)).is_none()
+    assert hub.snapshot() == before
+    let offer = offer(app, 2)
+    assert !offer.contains("private") && !offer.contains("local-2")
+    assert accept_offer(synthetic, mut hub, 2, offer).is_none()
+    assert hub.snapshot() == before
+    assert accept_offer(app, mut hub, 2, offer) == .Some(1)
+    assert hub.lines("shared") == ["edit-1", inbox_fixture()]
+    assert hub.lines("private") == ["local-1"]
+    let group = group_payload(app, hub, 2)
+    let run = "123456789012345678901234567890123456789012345678"
+    let ack = message(run, 2, 2, "ack", group)
+    assert ack.len() <= 1200
+    assert !ack.contains("private") && !ack.contains("local-")
+    let peer = local_log(app, 2)
+    let original = peer.snapshot()
+    let other = group_payload(synthetic, expected_hub(synthetic, 2), 2)
+    for stale in [message(run, 2, 2, "ack", other), message("previous", 2, 2, "ack", group), message(run, 2, 1, "ack", group)] {
+        assert !accept_group(app, mut peer, 2, run, stale)
+        assert peer.snapshot() == original
+    }
+    assert accept_group(app, mut peer, 2, run, ack)
+    assert peer.lines("shared") == ["edit-1", inbox_fixture()]
+    assert peer.lines("private") == ["local-2"]
+    let saved = peer.snapshot()
+    assert accept_group(app, mut peer, 2, run, ack)
+    assert peer.snapshot() == saved
+}

@@ -1,27 +1,27 @@
 namespace link_lab
 
 test "only the current reviewed group reply changes a paired peer" {
-    let log = local_log(2)
+    let log = local_log(Review {}, 2)
     let before = log.snapshot()
-    let group = group_payload(expected_hub(3), 3)
+    let group = group_payload(Review {}, expected_hub(Review {}, 3), 3)
     let run = "lab-test"
     for stale in [
         message(run, 2, 1, "ack", group),
         message("old-test", 2, 2, "ack", group),
         message(run, 3, 2, "ack", group),
         message(run, 2, 2, "done", group),
-        message(run, 2, 2, "ack", expected_hub(3).snapshot()),
-        message(run, 2, 2, "ack", group_payload(expected_hub(2), 2))
+        message(run, 2, 2, "ack", expected_hub(Review {}, 3).snapshot()),
+        message(run, 2, 2, "ack", group_payload(Review {}, expected_hub(Review {}, 2), 2))
     ] {
-        assert !accept_group(mut log, 3, run, stale)
+        assert !accept_group(Review {}, mut log, 3, run, stale)
         assert log.snapshot() == before
     }
     let valid = message(run, 2, 2, "ack", group)
-    assert accept_group(mut log, 3, run, valid)
+    assert accept_group(Review {}, mut log, 3, run, valid)
     assert log.lines("shared") == ["edit-1", "edit-2", "edit-3"]
     assert log.lines("private") == ["local-2"]
     let saved = log.snapshot()
-    assert accept_group(mut log, 3, run, valid)
+    assert accept_group(Review {}, mut log, 3, run, valid)
     assert saved == log.snapshot()
 }
 

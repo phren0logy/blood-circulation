@@ -1,37 +1,57 @@
 namespace link_lab
 
 // Invented, fixed review. No file paths, grants or dynamic export policy.
-priv fn local_log(id: u64) -> circulation.Replica {
+priv struct Review { inbox: Option<str> = .None }
+priv const APPROVED_INBOX: str = r#"{"destination":"lab-peer","account":"00000000000000000000000000000001","id":1,"revision":0,"note":{"text":"pond","tags":["lake"],"flagged":true}}"#
+
+priv fn inbox_review() -> Review {
+    Review { inbox: .Some(APPROVED_INBOX) }
+}
+
+priv fn reviewed_input(data: str) -> Option<Review> {
+    if data != APPROVED_INBOX { return .None }
+    .Some(Review { inbox: .Some(data.clone()) })
+}
+
+priv fn edit(review: Review, id: u64) -> str {
+    if id == 2 && review.inbox is .Some(note) { return note.clone() }
+    "edit-$id"
+}
+
+priv fn local_log(review: Review, id: u64) -> circulation.Replica {
     let log = circulation.Replica.new(id)
-    log.append("shared", "edit-$id")
+    log.append("shared", edit(review, id))
     log.append("private", "local-$id")
     move log
 }
 
-priv fn offer(id: u64) -> str {
+priv fn offer(review: Review, id: u64) -> str {
+    if review.inbox.is_some() && id != 2 { return "" }
     let payload = circulation.Replica.new(id)
-    let batch = local_log(id).selected([true, false]) ?? { return "" }
+    let batch = local_log(review, id).selected([true, false]) ?? { return "" }
     let _ = payload.apply(batch) ?? { return "" }
     payload.snapshot()
 }
 
-priv fn accept_offer(mut log: circulation.Replica, sender: u64, data: str) -> Option<u64> {
-    if sender < 2 || sender > 3 || log.writer_id() != 1 || data != offer(sender) { return .None }
+priv fn accept_offer(review: Review, mut log: circulation.Replica, sender: u64, data: str) -> Option<u64> {
+    if review.inbox.is_some() && sender != 2 { return .None }
+    if sender < 2 || sender > 3 || log.writer_id() != 1 || data != offer(review, sender) { return .None }
     let payload = circulation.Replica.restore(data) ?? { return .None }
     let added = log.receive(payload) ?? { return .None }
     .Some(added)
 }
 
-priv fn complete(log: circulation.Replica, n: u64) -> bool {
+priv fn complete(review: Review, log: circulation.Replica, n: u64) -> bool {
+    if review.inbox.is_some() && n != 2 { return false }
     let id = log.writer_id()
     let expected: Vec<str> = []
-    for i in 1..=n { expected.push("edit-$i") }
+    for i in 1..=n { expected.push(edit(review, i)) }
     log.entry_count() == n + 1 && log.lines("shared") == expected && log.lines("private") == ["local-$id"]
 }
 
 // Every participant explicitly approves sharing tick 1 with the whole group.
-priv fn group_payload(log: circulation.Replica, n: u64) -> str {
-    if log.writer_id() != 1 || !complete(log, n) { return "" }
+priv fn group_payload(review: Review, log: circulation.Replica, n: u64) -> str {
+    if log.writer_id() != 1 || !complete(review, log, n) { return "" }
     let mask: Vec<bool> = []
     for _ in 0..n { mask.push(true) }
     mask.push(false)
@@ -54,18 +74,18 @@ priv fn message(run: str, peer: u64, round: u64, kind: str, body: str) -> str {
     std.json.encode(Packet { run: run.clone(), peer, round, kind: kind.clone(), body: body.clone() })
 }
 
-priv fn expected_hub(n: u64) -> circulation.Replica {
-    let expected = local_log(1)
-    for i in 2..=n { let _ = accept_offer(mut expected, i, offer(i)) }
+priv fn expected_hub(review: Review, n: u64) -> circulation.Replica {
+    let expected = local_log(review, 1)
+    for i in 2..=n { let _ = accept_offer(review, mut expected, i, offer(review, i)) }
     move expected
 }
 
-priv fn accept_group(mut log: circulation.Replica, n: u64, run: str, data: str) -> bool {
+priv fn accept_group(review: Review, mut log: circulation.Replica, n: u64, run: str, data: str) -> bool {
     let reply = std.json.decode<Packet>(data) ?? { return false }
     if reply.run != run || reply.peer != log.writer_id() || reply.round != 2 || reply.kind != "ack" { return false }
     let received = circulation.Replica.restore(reply.body) ?? { return false }
-    let expected = expected_hub(n)
-    if reply.body != group_payload(expected, n) { return false }
+    let expected = expected_hub(review, n)
+    if reply.body != group_payload(review, expected, n) { return false }
     let _ = log.receive(received) ?? { return false }
-    complete(log, n)
+    complete(review, log, n)
 }

@@ -163,7 +163,7 @@ priv struct LinkHub {
 }
 
 priv fn LinkHub.start(defect: LinkDefect) -> LinkHub {
-    let log = local_log(1)
+    let log = local_log(Review {}, 1)
     let disk = log.snapshot()
     LinkHub { defect, log: move log, disk: move disk }
 }
@@ -193,11 +193,11 @@ impl verify.Sut<LinkState, LinkStep> for LinkHub {
     fn apply(mut hub: LinkHub, a: LinkStep) fails { verify.Refused } {
         hub.outcome = .Idle
         match a {
-            .Deliver { sender } => hub.outcome = link_outcome(accept_offer(mut hub.log, sender, offer(sender))),
+            .Deliver { sender } => hub.outcome = link_outcome(accept_offer(Review {}, mut hub.log, sender, offer(Review {}, sender))),
             .Relabel { claimed } => {
                 let actual = 5 - claimed
                 let named = if hub.defect == .IgnoresSender { actual } else { claimed }
-                hub.outcome = link_outcome(accept_offer(mut hub.log, named, offer(actual)))
+                hub.outcome = link_outcome(accept_offer(Review {}, mut hub.log, named, offer(Review {}, actual)))
             },
             .Tamper { sender } => {
                 hub.outcome = .Refused
@@ -206,7 +206,7 @@ impl verify.Sut<LinkState, LinkStep> for LinkHub {
                     let _ = hub.log.receive(peer) ?? 0
                 }
                 for data in altered_offers(sender) {
-                    if accept_offer(mut hub.log, sender, data).is_some() { hub.outcome = .Unexpected }
+                    if accept_offer(Review {}, mut hub.log, sender, data).is_some() { hub.outcome = .Unexpected }
                 }
             },
             .Conflict { sender } => {
@@ -267,20 +267,20 @@ test "removing a link check or save is caught" {
 
 test "an offer carries only the first shared entry" {
     for id in 1u64..=3 {
-        assert local_log(id).snapshot() == wire_local(id)
-        assert offer(id) == wire_offer(id)
-        assert !offer(id).contains("private") && !offer(id).contains("local-")
+        assert local_log(Review {}, id).snapshot() == wire_local(id)
+        assert offer(Review {}, id) == wire_offer(id)
+        assert !offer(Review {}, id).contains("private") && !offer(Review {}, id).contains("local-")
     }
 }
 
 test "offers converge in either order across a restart and add nothing twice" {
     let orders: Vec<Vec<u64>> = [[2, 3], [3, 2]]
     for order in orders {
-        let log = local_log(1)
+        let log = local_log(Review {}, 1)
         for sender in order {
-            assert accept_offer(mut log, sender, offer(sender)) == .Some(1)
+            assert accept_offer(Review {}, mut log, sender, offer(Review {}, sender)) == .Some(1)
             log = circulation.Replica.restore(log.snapshot())?
-            assert accept_offer(mut log, sender, offer(sender)) == .Some(0)
+            assert accept_offer(Review {}, mut log, sender, offer(Review {}, sender)) == .Some(0)
         }
         assert log.snapshot() == wire_hub(LinkSlots { two: .Genuine, three: .Genuine })
         assert log.lines("shared") == ["edit-1", "edit-2", "edit-3"]
@@ -290,34 +290,34 @@ test "offers converge in either order across a restart and add nothing twice" {
 
 test "wrong senders and altered offers leave the hub unchanged" {
     for sender in 2u64..=3 {
-        let log = local_log(1)
-        assert accept_offer(mut log, sender, offer(5 - sender)) == .None
+        let log = local_log(Review {}, 1)
+        assert accept_offer(Review {}, mut log, sender, offer(Review {}, 5 - sender)) == .None
         for data in altered_offers(sender) {
-            assert accept_offer(mut log, sender, data) == .None
+            assert accept_offer(Review {}, mut log, sender, data) == .None
             assert log.snapshot() == wire_local(1)
         }
-        assert accept_offer(mut log, sender, offer(sender)) == .Some(1)
+        assert accept_offer(Review {}, mut log, sender, offer(Review {}, sender)) == .Some(1)
     }
 }
 
 test "a conflicting entry refuses its offer without blocking the other sender" {
-    let log = local_log(1)
+    let log = local_log(Review {}, 1)
     let peer = circulation.Replica.new(2)
     peer.append("shared", "conflict-2")
     assert log.receive(peer)? == 1
-    assert accept_offer(mut log, 2, offer(2)) == .None
+    assert accept_offer(Review {}, mut log, 2, offer(Review {}, 2)) == .None
     assert log.snapshot() == wire_hub(LinkSlots { two: .Conflicting })
-    assert accept_offer(mut log, 3, offer(3)) == .Some(1)
+    assert accept_offer(Review {}, mut log, 3, offer(Review {}, 3)) == .Some(1)
     assert log.snapshot() == wire_hub(LinkSlots { two: .Conflicting, three: .Genuine })
 }
 
 test "only hub 1 accepts offers and only from senders 2 and 3" {
-    let hub = local_log(1)
+    let hub = local_log(Review {}, 1)
     for sender in [0u64, 1, 4] {
-        assert accept_offer(mut hub, sender, wire_offer(sender)) == .None
+        assert accept_offer(Review {}, mut hub, sender, wire_offer(sender)) == .None
         assert hub.snapshot() == wire_local(1)
     }
-    let other = local_log(2)
-    assert accept_offer(mut other, 3, offer(3)) == .None
+    let other = local_log(Review {}, 2)
+    assert accept_offer(Review {}, mut other, 3, offer(Review {}, 3)) == .None
     assert other.snapshot() == wire_local(2)
 }

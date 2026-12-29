@@ -1,0 +1,257 @@
+namespace link_lab
+
+// Hub 1 takes one frozen Inbox item from sender 2.
+//
+// Safety: only sender 2's exact bytes change the hub, a repeat adds nothing,
+// a refusal changes nothing, a reopen returns the last saved log, and the
+// peer's private entry never reaches the hub.
+//
+// Assumptions: each step is atomic and the offer stays deliverable forever,
+// which covers delay, loss, replay and reordering. A save is the hub snapshot
+// string. Sockets, files, torn writes, sender authentication, later edits and
+// what an Inbox does with the item are outside the model.
+//
+// Expectations are literal wire bytes, so they share no code with the lab.
+@derive(Copy, Eq, Hash, Show)
+priv struct InboxState {
+    live: LinkSlot = .Absent
+    saved: LinkSlot = .Absent
+    outcome: LinkOutcome = .Idle
+    // Set when a log matches none of the three allowed logs.
+    corrupt: bool = false
+}
+
+@derive(Copy, Eq, Show)
+priv enum InboxStep { Deliver, WrongSender, Alter, Conflict, Save, Reopen }
+
+@derive(Copy)
+priv struct InboxPolicy {}
+
+impl verify.Named<InboxStep> for InboxPolicy {
+    fn action_name(_m: InboxPolicy, a: InboxStep) -> str { "$a" }
+}
+
+impl verify.Model<InboxState, InboxStep> for InboxPolicy {
+    fn init(_m: InboxPolicy, mut out: Vec<InboxState>) { out.push(InboxState {}) }
+
+    fn actions(_m: InboxPolicy, s: InboxState, mut out: Vec<InboxStep>) {
+        let always: Vec<InboxStep> = [.Deliver, .WrongSender, .Alter, .Save, .Reopen]
+        for a in always { out.push(a) }
+        if s.live == .Absent { out.push(.Conflict) }
+    }
+
+    fn step(_m: InboxPolicy, s: InboxState, a: InboxStep) -> Option<InboxState> {
+        let next = s
+        next.outcome = .Idle
+        match a {
+            .Deliver => match s.live {
+                .Absent => {
+                    next.live = .Genuine
+                    next.outcome = .Added
+                },
+                .Genuine => next.outcome = .Duplicate,
+                .Conflicting => next.outcome = .Refused,
+            },
+            .WrongSender => next.outcome = .Refused,
+            .Alter => next.outcome = .Refused,
+            .Conflict => {
+                if s.live != .Absent { return .None }
+                next.live = .Conflicting
+            },
+            .Save => next.saved = s.live,
+            .Reopen => next.live = s.saved,
+        }
+        .Some(next)
+    }
+
+    fn check(_m: InboxPolicy, s: InboxState, mut broken: Vec<verify.FailureId>) {
+        if s.saved != .Absent && s.live != s.saved {
+            broken.push(verify.FailureId.invariant("inbox", .Custom("saved item lost")))
+        }
+    }
+}
+
+priv fn inbox_item() -> str {
+    "{\"destination\":\"lab-peer\",\"account\":\"00000000000000000000000000000001\",\"id\":1,\"revision\":0,\"note\":{\"text\":\"pond\",\"tags\":[\"lake\"],\"flagged\":true}}"
+}
+
+// The item holds quotes but no backslashes or control characters.
+priv fn wire_item(item: str) -> str {
+    wire_entry(2, 1, "shared", item.replace("\"", "\\\""))
+}
+
+priv fn wire_inbox_offer(item: str) -> str { wire_log(2, 1, [wire_item(item)]) }
+
+priv fn wire_inbox_peer() -> str {
+    wire_log(2, 2, [wire_item(inbox_item()), wire_entry(2, 2, "private", "local-2")])
+}
+
+priv fn wire_inbox_hub(slot: LinkSlot) -> str {
+    let entries: Vec<str> = [wire_entry(1, 1, "shared", "edit-1")]
+    match slot {
+        .Absent => {},
+        .Genuine => entries.push(wire_item(inbox_item())),
+        .Conflicting => entries.push(wire_entry(2, 1, "shared", "conflict-2")),
+    }
+    entries.push(wire_entry(1, 2, "private", "local-1"))
+    wire_log(1, 2, entries)
+}
+
+// Item changes keep a valid log, so only the exact comparison refuses them.
+priv fn altered_items() -> Vec<str> {
+    let item = inbox_item()
+    [
+        item.replace("lab-peer", "lab-other"),
+        item.replace("0001\"", "0002\""),
+        item.replace("\"id\":1", "\"id\":2"),
+        item.replace("\"revision\":0", "\"revision\":1"),
+        item.replace("pond", "Pond"),
+        item.replace("[\"lake\"]", "[]"),
+        item.replace("true", "false"),
+        item.replace("\"id\":1,\"revision\":0", "\"revision\":0,\"id\":1"),
+        "$item ",
+        "edit-2",
+    ]
+}
+
+priv fn altered_inbox_offers() -> Vec<str> {
+    let exact = wire_inbox_offer(inbox_item())
+    let altered = [wire_inbox_offer(item) for item in altered_items()]
+    altered.push("")
+    altered.push("$exact ")
+    altered.push(exact[0..exact.len() - 1].clone())
+    altered.push(exact.replace("shared", "private"))
+    altered.push(exact.replace("\"tick\":1", "\"tick\":2").replace("\"clock\":1", "\"clock\":2"))
+    altered.push(exact.replace("{\"id\":2", "{\"id\":9"))
+    altered.push(wire_log(2, 0, []))
+    altered.push(wire_log(1, 1, [wire_entry(1, 1, "shared", "edit-1")]))
+    altered.push(wire_inbox_peer())
+    altered
+}
+
+@derive(Copy, Eq)
+priv enum InboxDefect { None, IgnoresSender, TrustsBytes, SkipsSave }
+
+priv struct InboxHub {
+    defect: InboxDefect = .None
+    log: circulation.Replica
+    disk: str
+    outcome: LinkOutcome = .Idle
+}
+
+priv fn InboxHub.start(defect: InboxDefect) -> InboxHub {
+    let log = local_log(inbox_review(), 1)
+    let disk = log.snapshot()
+    InboxHub { defect, log: move log, disk: move disk }
+}
+
+priv fn InboxHub.refuse(mut hub: InboxHub, sender: u64, data: str) {
+    let before = hub.log.snapshot()
+    let result = accept_offer(inbox_review(), mut hub.log, sender, data)
+    if result.is_some() || hub.log.snapshot() != before { hub.outcome = .Unexpected }
+}
+
+// Unknown bytes count as corruption rather than as some nearby state.
+priv fn read_inbox_slot(data: str) -> Option<LinkSlot> {
+    let kinds: Vec<LinkSlot> = [.Absent, .Genuine, .Conflicting]
+    for slot in kinds {
+        if data == wire_inbox_hub(slot) { return .Some(slot) }
+    }
+    .None
+}
+
+impl verify.Sut<InboxState, InboxStep> for InboxHub {
+    fn reset(mut hub: InboxHub) { hub = InboxHub.start(hub.defect) }
+
+    fn apply(mut hub: InboxHub, a: InboxStep) fails { verify.Refused } {
+        let review = inbox_review()
+        hub.outcome = .Idle
+        match a {
+            .Deliver => hub.outcome = link_outcome(accept_offer(review, mut hub.log, 2, offer(review, 2))),
+            .WrongSender => {
+                hub.outcome = .Refused
+                for sender in [0u64, 1, 3] {
+                    let named = if hub.defect == .IgnoresSender { 2 } else { sender }
+                    hub.refuse(named, offer(review, 2))
+                    hub.refuse(sender, offer(review, sender))
+                }
+            },
+            .Alter => {
+                hub.outcome = .Refused
+                if hub.defect == .TrustsBytes {
+                    let peer = circulation.Replica.restore(wire_inbox_peer()) ?? { fail verify.Refused {} }
+                    let _ = hub.log.receive(peer) ?? 0
+                }
+                for data in altered_inbox_offers() { hub.refuse(2, data) }
+            },
+            .Conflict => {
+                let peer = circulation.Replica.new(2)
+                peer.append("shared", "conflict-2")
+                let _ = hub.log.receive(peer) ?? { fail verify.Refused {} }
+            },
+            .Save => if hub.defect != .SkipsSave { hub.disk = hub.log.snapshot() },
+            .Reopen => hub.log = circulation.Replica.restore(hub.disk) ?? { fail verify.Refused {} },
+        }
+    }
+
+    fn observe(hub: InboxHub) -> InboxState {
+        let live = read_inbox_slot(hub.log.snapshot())
+        let saved = read_inbox_slot(hub.disk)
+        InboxState {
+            corrupt: live.is_none() || saved.is_none()
+            live: live ?? .Absent
+            saved: saved ?? .Absent
+            outcome: hub.outcome
+        }
+    }
+}
+
+test "every bounded Inbox schedule leaves the hub with the exact accepted item" {
+    let spec = verify.spec<InboxPolicy, InboxState, InboxStep>(InboxPolicy {})
+    let result = spec.try_explore(verify.ExploreOptions { max_states: .Some(64) })
+    result.verdict.assert_proved()
+    let graph = result.space
+    assert graph.is_exhausted()
+    // (live, saved) is one of 5 pairs. By outcome: 4 idle, 1 added,
+    // 2 duplicate, 5 refused. An unsaved genuine item is never idle.
+    // Each state has 5 steps, plus a conflict from the 2 absent states.
+    assert graph.states_len() == 12
+    assert graph.generated_edges() == 62
+    let hub = InboxHub.start(.None)
+    spec.try_conform(graph, mut hub, verify.ConformOptions {}).assert_proved()
+}
+
+priv fn inbox_conformance(defect: InboxDefect) -> verify.Proof<InboxStep> {
+    let spec = verify.spec<InboxPolicy, InboxState, InboxStep>(InboxPolicy {})
+    let result = spec.try_explore(verify.ExploreOptions { max_states: .Some(64) })
+    let hub = InboxHub.start(defect)
+    spec.try_conform(result.space, mut hub, verify.ConformOptions {})
+}
+
+priv fn inbox_drift(a: InboxStep) -> verify.BreakOptions {
+    verify.BreakOptions { op: .Some("$a"), kind: .Some(.ConformDrift) }
+}
+
+test "removing an Inbox check or save is caught" {
+    verify.assert_all_break([
+        verify.breaks("sender ignored", inbox_conformance(.IgnoresSender), inbox_drift(.WrongSender)),
+        verify.breaks("bytes trusted", inbox_conformance(.TrustsBytes), inbox_drift(.Alter)),
+        verify.breaks("save skipped", inbox_conformance(.SkipsSave), inbox_drift(.Save)),
+    ])
+}
+
+test "the Inbox offer is the reviewed item without the private entry" {
+    let review = inbox_review()
+    assert local_log(review, 1).snapshot() == wire_inbox_hub(.Absent)
+    assert local_log(review, 2).snapshot() == wire_inbox_peer()
+    assert offer(review, 2) == wire_inbox_offer(inbox_item())
+    // Each alteration must really differ, or its refusal would prove nothing.
+    for data in altered_inbox_offers() { assert data != offer(review, 2) }
+}
+
+test "only Inbox hub 1 accepts the item" {
+    let review = inbox_review()
+    let peer = local_log(review, 2)
+    assert accept_offer(review, mut peer, 2, wire_inbox_offer(inbox_item())) == .None
+    assert peer.snapshot() == wire_inbox_peer()
+}
