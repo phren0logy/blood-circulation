@@ -33,20 +33,33 @@ priv fn restore_review(source: Replica, destination: u64, approval: str) -> Opti
     .Some(Batch { entries: move entries })
 }
 
+// The application supplies the receiver's current decision separately.
+// Never infer it from the sender's offer or an earlier successful delivery.
+priv fn accepted_replay(source: Replica, destination: u64, approval: str, acceptance: Option<str>) -> Option<Batch> {
+    let accepted = acceptance?
+    if accepted != approval { return .None }
+    restore_review(source, destination, approval)
+}
+
 // Optional optimization when fresh membership evidence is already available.
 priv fn rebuild_selected(source: Replica, peer: Replica, approval: str) -> Option<Batch> fails { Collision } {
     let .Some(packet) = restore_review(source, peer.writer_id(), approval) else { return .None }
-    let cursor: u64 = 0
-    packet.entries.retain() { entry => !contains_entry(peer, entry, mut cursor)? }
-    .Some(move packet)
+    .Some(missing_selected(peer, move packet)?)
 }
 
-// Under trusted endpoint identities, retained approval, immutable keys,
+priv fn missing_selected(peer: Replica, move packet: Batch) -> Batch fails { Collision } {
+    let cursor: u64 = 0
+    packet.entries.retain() { entry => !contains_entry(peer, entry, mut cursor)? }
+    move packet
+}
+
+// Under trusted endpoint identities, independent current decisions, immutable keys,
 // stable encoding and collision-free digests, retry yields precisely the
 // approved records absent from the reopened peer. Source loss must stop
 // delivery if any reviewed record is missing, even after a lost ACK.
 // Two equal payloads surround one private record. Vary approval, prior
-// peer holdings, surviving source records and first delivery outcome.
+// peer holdings, surviving source records, first delivery outcome and
+// receiver selection. Without exact acceptance no retry may be released.
 @derive(Copy)
 priv struct SenderRestart {}
 
@@ -56,7 +69,9 @@ priv fn restart_case(bits: u64) -> bool fails { Collision, InvalidSnapshot, NotF
     let prior = (bits >> 2) & 3
     let retained = (bits >> 4) & 3
     let committed = bits & 64 != 0
+    let accepted = (bits >> 7) & 3
     let approval = reviewed_scope(original, 3, freeze_exchange(original, approved)?)
+    let decision = reviewed_scope(original, 3, freeze_exchange(original, accepted)?)
     let peer = Replica.new(3)
     peer.append("local", "before")
     let _ = peer.apply(freeze_exchange(original, prior)?)?
@@ -72,8 +87,10 @@ priv fn restart_case(bits: u64) -> bool fails { Collision, InvalidSnapshot, NotF
     peer.append("local", "after")
     let sender = Replica.restore(source.snapshot())?
     let receiver = Replica.restore(peer.snapshot())?
+    if accepted_replay(sender, 3, approval, .None).is_some() { return false }
+    let full = accepted_replay(sender, 3, approval, .Some(decision))
+    if accepted != approved { return full.is_none() }
     let pending = rebuild_selected(sender, receiver, approval)?
-    let full = restore_review(sender, 3, approval)
     if approved & retained != approved { return pending.is_none() && full.is_none() }
     let .Some(replay) = full else { return false }
     if !exact_packet(replay, 2, approved)? { return false }
@@ -95,7 +112,7 @@ priv fn restart_case(bits: u64) -> bool fails { Collision, InvalidSnapshot, NotF
 impl verify.Model<u64, u64> for SenderRestart {
     fn init(_m: SenderRestart, mut out: Vec<u64>) { out.push(0) }
     fn actions(_m: SenderRestart, _s: u64, mut out: Vec<u64>) {
-        for bit in 0..7 { out.push(bit) }
+        for bit in 0..9 { out.push(bit) }
     }
     fn step(_m: SenderRestart, s: u64, bit: u64) -> Option<u64> { .Some(s ^ (1 << bit)) }
     fn check(_m: SenderRestart, s: u64, mut broken: Vec<verify.FailureId>) {
@@ -104,12 +121,12 @@ impl verify.Model<u64, u64> for SenderRestart {
     }
 }
 
-test "sender restart rebuilds only missing reviewed records or refuses incomplete history" {
+test "offline retry requires exact receiver acceptance and complete reviewed history" {
     let proof = verify.spec<SenderRestart, u64, u64>(SenderRestart {}).try_explore(verify.ExploreOptions {})
     proof.verdict.assert_proved()
     assert proof.space.is_exhausted()
-    assert proof.space.states_len() == 128
-    assert proof.space.generated_edges() == 896
+    assert proof.space.states_len() == 512
+    assert proof.space.generated_edges() == 4608
 }
 
 test "identical durable logs and peer state cannot identify the approved selection" {

@@ -28,8 +28,13 @@ review can use it directly. Do not write a second Circulation approval.
 
 1. Resolve current authorization and endpoint identities in the application.
    Stop if the decision is unavailable, expired or revoked. The fixture
-   assumes trusted local storage and a still-valid decision. A digest cannot
-   authenticate a grant.
+   assumes trusted local storage. A digest cannot authenticate a grant.
+   In the [offline handoff fixture](../sender_retry_tests.blood), the
+   application supplies the receiver’s explicit acceptance separately.
+   Compare it with the entire approved scope before filtering. Matching
+   only the missing entries could hide a changed decision about a record
+   already delivered. Neither an earlier write nor a lost reply implies
+   acceptance. Withdrawal blocks retry but cannot retract a prior write.
 2. Reopen the sender journal. Resolve every approved key against the sender
    and verify its contents **before** consulting peer state. Missing or
    replaced history, invalid order and wrong endpoints require fresh review.
@@ -49,7 +54,10 @@ The [disk test](../sender_disk_tests.blood) sends the last selected record
 first, cuts publication before rename or during directory flush, drops the
 batch, then reopens both stores and changes both histories. A lower writer
 shifts the original positions. The retry sends either both approved entries
-or just the first. A subsequent rebuild is empty. The [refusal cases](../sender_refusal_tests.blood)
+or just the first. Missing acceptance, partial acceptance and a different
+revision under the same writer and tick leave the reopened file unchanged.
+The accepted batch excludes the private gap and both later drafts.
+A subsequent rebuild is empty. The [refusal cases](../sender_refusal_tests.blood)
 check malformed approvals, endpoint substitution and conflicting histories.
 
 The filtered exercise has both histories locally. For that optimization, a transport

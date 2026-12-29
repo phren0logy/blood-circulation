@@ -58,6 +58,22 @@ test "sender reopens a durable approval and retries only missing entries after p
             let source = read_disk_replica(sender)?
             let peer = read_disk_replica(receiver)?
             let scope = std.sys.Fs.read_text(approval)?
+            // The receiver reviews the original immutable IDs independently.
+            // Reopening either endpoint must never imply consent to retry.
+            let reviewed = Replica.new(2)
+            reviewed.append("journal", "first approved")
+            reviewed.append("journal", "unseen gap")
+            reviewed.append("journal", "last approved")
+            let decision = reviewed_scope(reviewed, 3, reviewed.selected([true, false, true])?)
+            let partial = reviewed_scope(reviewed, 3, reviewed.entry_batch(0)?)
+            assert accepted_replay(source, 3, scope, .None).is_none()
+            assert accepted_replay(source, 3, scope, .Some(partial)).is_none()
+            reviewed.entries[2].text = "different revision"
+            let changed = reviewed_scope(reviewed, 3, reviewed.selected([true, false, true])?)
+            assert accepted_replay(source, 3, scope, .Some(changed)).is_none()
+            assert std.sys.Fs.read_text(receiver)? == peer.snapshot()
+            let .Some(full) = accepted_replay(source, peer.writer_id(), scope, .Some(decision.clone())) else { assert false; return }
+            assert inspect(full.entries) == [first.clone(), last.clone()]
             for entry in source.entries {
                 assert !scope.contains(entry.document) && !scope.contains(entry.text)
             }
@@ -68,7 +84,7 @@ test "sender reopens a durable approval and retries only missing entries after p
                 last.clone(),
                 Record { writer: 2, tick: 4, document: "journal", text: "sender later" }
             ]
-            let pending = rebuild_selected(source, peer, scope)? ?? { assert false; return }
+            let pending = missing_selected(peer, move full)?
             let missing: Vec<Record> = [first.clone()]
             if !after { missing.push(last.clone()) }
             assert inspect(pending.entries) == missing
@@ -82,9 +98,8 @@ test "sender reopens a durable approval and retries only missing entries after p
             assert std.sys.Fs.read_text(approval)? == scope
             let duplicate = rebuild_selected(source, saved, scope)? ?? { assert false; return }
             assert duplicate.len() == 0
-            let .Some(full) = restore_review(source, 3, scope) else { assert false; return }
-            assert full.len() == 2
-            assert deliver_selected(receiver, full)? == 0
+            let .Some(replay) = accepted_replay(source, saved.writer_id(), scope, .Some(decision)) else { assert false; return }
+            assert deliver_selected(receiver, replay)? == 0
             assert std.sys.Fs.read_text(receiver)? == saved.snapshot()
         }
     }
