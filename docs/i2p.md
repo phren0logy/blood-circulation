@@ -11,6 +11,11 @@ those details private. Once the bulk write starts, a failure reports
 body. Stop and reconcile with the receiver before considering a new run.
 Neither result changes the outcome of earlier streams.
 
+Both failures exit 1. A `requested_hops` line confirms session setup only.
+If a reply is lost, keep the outcome unknown even if the receiver saw the
+body. Check with the receiver before retrying. There is no release or import
+step in the SAM program. A later success confirms only that later stream.
+
 Run the [SAM tests](../link_lab/i2p_tests.blood) locally with
 `blood test link_lab/i2p_tests.blood --engine native`. Fresh loopback
 sockets exercise a full 64 KiB transfer, a 4 KiB cut and a full retry.
@@ -213,6 +218,12 @@ For the eight pairs starting with a complete match, the proof also repeats
 the pair with a reset after the first reply is queued. The sender must see
 `ECONNRESET`, and the next stream must pass its own frame check. These
 extra checks run within the same 64 states.
+
+The [caller regression](../link_lab/i2p_tests.blood) scripts the SAM
+handshake in SimNet, then uses the real command path and transfer code.
+A connect refusal and a reset after the first checked reply both stop
+before the next dial. Only the setup line reaches stdout. Stderr distinguishes
+the two outcomes without printing router details.
 
 **Observed in SimNet.** The 64 KiB test resets the stream after the receiver
 writes `checked fig` and before the sender reads it. The transfer fails.

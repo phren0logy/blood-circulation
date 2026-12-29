@@ -150,7 +150,7 @@ test "SAM reset after a checked body fails the transfer and a fresh trial needs 
             defer std.sys.Net.close_quiet(move server)
             let result = try transfer(client, server, false)
             assert result is .Err(e) && e.kind == std.sys.io_of(std.os.ECONNRESET, "").kind
-            assert result is .Err(e) && e.path == "body outcome unknown. Do not retry automatically"
+            assert result is .Err(e) && e.path == "body outcome unknown. Check with the receiver before retrying. No release or import performed."
         }
         assert std.sim.NetCtrl.open_socket_count() == 0
         // Only the test driver chooses to repeat this disposable fixture.
@@ -237,6 +237,67 @@ test "SAM transfer on fresh loopback sockets checks the cut and full retry separ
             let report = transfer(client,server,cut)?
             if cut { assert report == "interrupted_bytes=4096 eof=true" }
             else { assert report.starts_with("bytes=65536 transfer_us=") }
+        }
+    }
+}
+
+// Script only the SAM handshake. The two control sockets form one pair,
+// and the two ends of the first application stream form the next pair.
+// A fifth dial would be an implicit retry or continuation after failure.
+priv layer TrialBridge(listener: std.os.Fd, replies: str): std.sys.Net
+    needs { std.sys.Net, std.sim.NetCtrl } {
+    let calls: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    let offset: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+
+    fn connect(addr: std.sys.SocketAddr, timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } {
+        let n = calls.fetch_add(1,.Relaxed)
+        assert n < 4
+        if n % 2 == 1 { return std.sys.Net.accept(listener)? }
+        std.sys.Net.connect(std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?),timeout)?
+    }
+
+    fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        let i = offset.load(.Relaxed)
+        if i >= replies.len() { return std.sys.Net.recv_upto(fd,mut into,max_bytes)? }
+        assert max_bytes == 1
+        into.push_str(replies[i..i+1])
+        offset.store(i+1,.Relaxed)
+        1
+    }
+
+    fn send(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        if offset.load(.Relaxed) < replies.len() { return }
+        std.sys.Net.send(fd,bytes)?
+        if bytes == std.bytes.of_str("checked fig\n").view_of() {
+            std.sim.NetCtrl.reset_socket(fd.borrow().raw_fd())?
+        }
+    }
+    ..
+}
+
+test "SAM caller stops on refusal or lost reply and never reports an unconfirmed transfer" {
+    for refused in [false,true] {
+        provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv, std.sys.Stdio.Capture } {
+            std.sim.Env.seed(0)
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions {})?
+            defer std.sys.Net.close_quiet(move listener)
+            let hello = "HELLO REPLY RESULT=OK VERSION=3.1\n"
+            let session = "${hello}SESSION STATUS RESULT=OK DESTINATION=private\nNAMING REPLY RESULT=OK NAME=ME VALUE="
+            let ok = "STREAM STATUS RESULT=OK\n"
+            let status = if refused { "STREAM STATUS RESULT=CANT_REACH_PEER MESSAGE=private\n" } else { "${ok}sender\n" }
+            let replies = "${session}receiver\n${session}sender\n$hello$ok$hello$status"
+            provide { TrialBridge(listener,replies) } {
+                assert run_trial(["17613","--publish-in-isolated-lab","17614","--two-hop-recovery"]) == 1
+            }
+            assert std.sim.NetCtrl.open_socket_count() == 1
+            assert std.sys.Stdio.Capture.stdout_text()? == "requested_hops=2 sessions_ms=0\n"
+            let errors = std.sys.Stdio.Capture.stderr_text()?
+            if refused { assert errors.starts_with("SAM connect CANT_REACH_PEER (no payload sent on this stream)") }
+            else {
+                let reset = std.sys.io_of(std.os.ECONNRESET,"").kind.message()
+                assert errors == "SAM body outcome unknown. Check with the receiver before retrying. No release or import performed. ($reset)\n"
+            }
+            assert !errors.contains("private")
         }
     }
 }
