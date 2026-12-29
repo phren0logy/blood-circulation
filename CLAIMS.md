@@ -2,7 +2,7 @@
 
 Run `blood run workflow.main -- verify` from the workspace root with the latest
 official Blood release, including prereleases. To run just the in-workspace proofs, use
-`blood test link_lab/i2p_tests.blood reconcile/slow_link_delivery_proof_tests.blood reconcile/slow_link_proof_tests.blood link_lab/discovery_restart_tests.blood link_lab/chunk_proof_tests.blood link_lab/mesh_proof_tests.blood discovery/lookup_tests.blood pair_protocol/offer_tests.blood link_lab/pair_session_tests.blood link_lab/iroh_job_tests.blood link_lab/publication_race_proof_tests.blood link_lab/publication_crash_tests.blood link_lab/offline_proof_tests.blood link_lab/protocol_tests.blood link_lab/inbox_proof_tests.blood workflow/reservation_tests.blood workflow/session_tests.blood sender_retry_tests.blood selected_exchange_tests.blood recovery_install_tests.blood writer_recovery_tests.blood durable_review_tests.blood revision_tests.blood selection_replay_tests.blood merge_laws_tests.blood conformance_tests.blood reconcile/split_proof_tests.blood storage/ownership_proof_tests.blood storage/recovery_proof_tests.blood workflow/interleaved_proof_tests.blood workflow/ack_proof_tests.blood workflow/recovery_model_tests.blood lease_lab/lease_proof_tests.blood --engine native`.
+`blood test link_lab/discovery_write_tests.blood link_lab/i2p_tests.blood reconcile/slow_link_delivery_proof_tests.blood reconcile/slow_link_proof_tests.blood link_lab/discovery_restart_tests.blood link_lab/chunk_proof_tests.blood link_lab/mesh_proof_tests.blood discovery/lookup_tests.blood pair_protocol/offer_tests.blood link_lab/pair_session_tests.blood link_lab/iroh_job_tests.blood link_lab/publication_race_proof_tests.blood link_lab/publication_crash_tests.blood link_lab/offline_proof_tests.blood link_lab/protocol_tests.blood link_lab/inbox_proof_tests.blood workflow/reservation_tests.blood workflow/session_tests.blood sender_retry_tests.blood selected_exchange_tests.blood recovery_install_tests.blood writer_recovery_tests.blood durable_review_tests.blood revision_tests.blood selection_replay_tests.blood merge_laws_tests.blood conformance_tests.blood reconcile/split_proof_tests.blood storage/ownership_proof_tests.blood storage/recovery_proof_tests.blood workflow/interleaved_proof_tests.blood workflow/ack_proof_tests.blood workflow/recovery_model_tests.blood lease_lab/lease_proof_tests.blood --engine native`.
 A change to the model, its bounds or its observation function requires
 reviewing the associated claim. A partial exploration fails the proof tests.
 
@@ -10,7 +10,8 @@ reviewing the associated claim. A partial exploration fails the proof tests.
 
 | Claim | Domain and executable evidence |
 | --- | --- |
-| A fresh fixed-size SAM stream returns a reply only for a complete matching body. | [SAM proof](link_lab/i2p_tests.blood) exhausts 64 pairs and 384 bit flips for two ordered simulated streams, all cuts of a four-byte body and three corruptions. It assumes clean EOF, fixed framing and reliable writes. It does not model tunnel creation or anonymity. |
+| After withdrawal, a write already in flight may land. The stale attempt cannot send another piece, clear its successor’s slot or release the export. | [Write race](link_lab/discovery_write_tests.blood) exhausts 96 states and 668 edges for two attempts and two pieces. Three mutations caught. Serialized owners, unique attempt numbers, independent receiver review, fault-free MemFs and one short arrival per piece size representing incomplete delivery. The permission check is modeled. No live Iroh cancellation guarantee. |
+| A fresh fixed-size SAM stream returns a reply only for a complete matching body. A lost reply cannot confirm either stream. | [SAM proof](link_lab/i2p_tests.blood) exhausts 64 pairs and 384 bit flips for two ordered simulated streams, all cuts of a four-byte body and three corruptions. Eight pairs also reset the first stream after its successful reply write. Fixed framing, reliable writes, otherwise clean EOF. Excludes tunnel creation and anonymity. |
 | A stale lookup or withdrawn dial cannot emit the selected job after sender restart. | [Sender model](link_lab/discovery_restart_tests.blood) exhausts 128 cases and 896 edges with delayed replies, renewed approval, peer and path mismatch and receiver occupancy. One serialized owner, intact durable counter, truthful adapter and fault-free MemFs. [Flush faults](docs/discovery.md#sender-restart-and-withdrawal-after-dialing) sampled separately. No live cancellation claim. |
 | Two ordered turns suffice for exact union or unchanged refusal in the small model. | [Slow-link proofs](reconcile/slow_link_proof_tests.blood) each exhaust 1,296 states and 5,184 edges for two writers with two ticks each, widths 1 and 2, normal or always-matching hints. Frozen honest sender and distinct full digests. [Larger histories](docs/slow-link.md) are observations. |
 | Acknowledgement requires the saved union. Refusal preserves the exact peer snapshot. | [Framed delivery](reconcile/slow_link_delivery_proof_tests.blood) explores 208 nonempty sender histories with one writer, three slots, 48-byte pieces, restarts and one stream fault per attempt. 1,126 states and 4,284 edges. Honest frozen endpoints, atomic saves and distinct full digests. The premature acknowledgement mutation must fail. [Simulated restart drills](reconcile/slow_link_restart_tests.blood) use seeds 17 and 42. No liveness guarantee. |
@@ -92,6 +93,16 @@ associativity violation and a trace showing distinct outer operands.
 
 ## Other executable evidence
 
+* [Socket repair](reconcile/slow_link_socket_tests.blood) at base `f849c94`
+  uses the [shared codec](framing/codec.blood) over unnamed Unix sockets.
+  Two EOFs interrupt the last frame, after three length bytes and one byte
+  short of the end. A third stream restores the four-writer union.
+  The delivery proof checks every proper byte prefix of each frame at its
+  cut transitions. A decoder accepting short bodies failed after one step.
+  The socket test uses SimFs and one host process.
+* [SAM reset](link_lab/i2p_tests.blood) uses SimNet seed 0. A reset after
+  the receiver queues its checked reply leaves the sender uncertain.
+  Repeating the invented fixture is a separate driver decision.
 * A disposable Blood integration used the [workflow codec](workflow/frame.blood)
   for the offer, answer, repair frames and receipt. Host snapshots and the
   saved offer reopened before the repair. One writer with every fourth entry

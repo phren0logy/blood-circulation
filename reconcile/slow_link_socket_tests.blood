@@ -1,0 +1,118 @@
+namespace reconcile
+
+// One process drives both ends of an unnamed host socket. Keep writes small
+// enough to drain synchronously even when a frame exceeds the socket buffer.
+priv fn cross(tx: std.os.Fd, rx: std.os.Fd, text: str, cut: Option<u64> = .None) -> Option<str>
+    needs { std.sys.Net } fails { std.sys.IoError, framing.Invalid } {
+    let wire = framing.encode(text)?
+    let stop = cut ?? wire.len()
+    let received = std.bytes.Bytes.new()
+    while received.len() < stop {
+        let start = received.len()
+        let end = std.num.min(stop, start + if start < 4 { 1 } else { 4096 })
+        std.sys.Net.send(tx, wire[start..end])?
+        while received.len() < end {
+            let room = std.num.min(997, end - received.len())
+            if std.sys.Net.recv_upto(rx, mut received, room)? == 0 { fail framing.Invalid { reason: "early close" } }
+            if received.len() < wire.len() && framing.decode(received.view_of())?.is_some() {
+                fail framing.Invalid { reason: "early completion" }
+            }
+        }
+    }
+    if cut.is_some() {
+        std.sys.Net.shutdown_write(tx)?
+        if std.sys.Net.recv_upto(rx, mut received, 1)? != 0 { fail framing.Invalid { reason: "expected EOF" } }
+    }
+    framing.decode(received.view_of())?
+}
+
+@timeout(ms: 30000)
+test "socket cuts in the last repair frame leave the peer intact for a fresh stream" {
+    provide { std.sys.Net.Live, std.sys.Unix.Live, std.sim.SimDisk, std.sys.SimFs } {
+        let (source, peer) = slow_pair(4, 4000, .Pairs, 10)?
+        let before = peer.snapshot()
+        let expected = union_of(source, peer)?
+        first_turn(source, peer)?
+        for attempt in 0..3 {
+            let (a, b) = std.sys.Unix.pair()?
+            defer std.sys.Net.close_quiet(move a)
+            defer std.sys.Net.close_quiet(move b)
+            let sender = load_sender()?
+            let request = cross(a, b, std.json.encode(sender.offer))? ?? { fail NotFound {} }
+            let local = storage.load_snapshot(PEER_LOG)?
+            let opened = open_offer(request, 1, local, Shape {})?
+            let reply = cross(b, a, opened.reply)? ?? { fail NotFound {} }
+            let frames = plan_repair(sender, reply)? ?? { fail NotFound {} }
+            assert frames.len() == 3
+            let arrival = Arrival {}
+            for i in 0..frames.len() {
+                if i == 2 && attempt < 2 {
+                    let stop = if attempt == 0 { 3 } else { frames[i].len() + 3 }
+                    assert cross(a, b, frames[i], .Some(stop))?.is_none()
+                    break
+                }
+                let piece = cross(a, b, frames[i])? ?? { fail NotFound {} }
+                take_frame(mut arrival, opened, piece)?
+            }
+            if attempt < 2 {
+                assert (try commit_repair(opened, arrival, mut local)).is_err()
+                assert local.snapshot() == before && storage.load_snapshot(PEER_LOG)?.snapshot() == before
+                assert std.sys.Net.readable(a)? == 0
+            } else {
+                let ack = commit_repair(opened, arrival, mut local)?
+                storage.save_snapshot(PEER_LOG, local)?
+                let received = cross(b, a, ack)? ?? { fail NotFound {} }
+                assert is_stored(sender, received)
+                assert storage.load_snapshot(PEER_LOG)?.snapshot() == expected
+            }
+        }
+    }
+}
+
+// The only boundary available to the reader is the length on the wire.
+priv fn read_piece(rx: std.os.Fd) -> Option<str> needs { std.sys.Net } fails { std.sys.IoError, framing.Invalid } {
+    let buf = std.bytes.Bytes.new()
+    loop {
+        let end = framing.wire_size(buf.view_of())? ?? 4
+        if buf.len() == end { return framing.decode(buf.view_of())? }
+        let room = end - buf.len()
+        if std.sys.Net.recv_upto(rx, mut buf, room)? == 0 { return .None }
+    }
+}
+
+@timeout(ms: 10000)
+test "one socket write can carry a repair header, several pieces and a partial last frame" {
+    provide { std.sys.Net.Live, std.sys.Unix.Live } {
+        let (source, peer) = slow_pair(1, 64, .Quarter, 0)?
+        let before = peer.snapshot()
+        let expected = union_of(source, peer)?
+        let shape = Shape { piece: 48 }
+        let sender = freeze_sender(copy_of(source, 1)?, 9, 1, shape)?
+        let opened = open_offer(std.json.encode(sender.offer), 1, peer, shape)?
+        let frames = plan_repair(sender, opened.reply)? ?? { fail NotFound {} }
+        assert frames.len() > 3
+        let stream = std.bytes.Bytes.new()
+        for text in frames { stream.push_bytes(framing.encode(text)?) }
+        for cut in [1u64, 0] {
+            let (a, b) = std.sys.Unix.pair()?
+            defer std.sys.Net.close_quiet(move a)
+            defer std.sys.Net.close_quiet(move b)
+            std.sys.Net.send(a, stream.view_of()[0..stream.len() - cut])?
+            std.sys.Net.shutdown_write(a)?
+            let arrival = Arrival {}
+            for i in 0..frames.len() - cut {
+                let received = read_piece(b)? ?? { fail NotFound {} }
+                assert received == frames[i]
+                take_frame(mut arrival, opened, received)?
+            }
+            assert read_piece(b)?.is_none()
+            if cut == 1 {
+                assert (try commit_repair(opened, arrival, mut peer)).is_err()
+                assert peer.snapshot() == before
+            } else {
+                assert is_stored(sender, commit_repair(opened, arrival, mut peer)?)
+                assert peer.snapshot() == expected
+            }
+        }
+    }
+}

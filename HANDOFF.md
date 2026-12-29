@@ -16,6 +16,19 @@ labs passed separately. Dependency revisions remain locked.
 
 ## Current experiments
 
+Follow-up to `f849c94`, Blood 0.0.26. The [shared frame codec](framing/codec.blood)
+now serves the workflow and reconciliation tests. [Unix socket tests](reconcile/slow_link_socket_tests.blood)
+exercise fragmentation, several frames in one write and retry after EOF.
+One process drives both ends. The next integration question is how two
+independent workers retry or fall back to the exact planner after a cut.
+
+The [withdrawal model](docs/discovery.md#withdrawal-after-a-write-starts)
+allows an in-flight piece to land and blocks the stale attempt’s next
+write. The gate exists only in the model. [SAM reset tests](docs/i2p.md)
+show why a sender can remain uncertain even after the receiver has replied.
+No new public trials ran. Public I2P performance and physical power loss
+remain open.
+
 Three experiments based on `2718cbe` leave the consumer contract unchanged.
 
 - [Public Iroh discovery](docs/iroh.md#public-lookup-during-resumable-delivery)

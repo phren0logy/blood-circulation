@@ -25,10 +25,10 @@ A high tick never closes a gap.
 
 ## Frames and limits
 
-Every message is the text of one [workflow frame](../workflow/frame.blood),
-1 to 65,536 bytes of UTF-8 behind a four-byte length. That code is private
-to a package that depends on this one, so the experiment follows its limits
-without calling it.
+Every message is the text of one [frame](../framing/codec.blood),
+1 to 65,536 bytes of UTF-8 behind a four-byte length. The workflow and
+the experiment share one codec. It needs no host capabilities. The
+workflow still owns stdin and translates codec errors for its callers.
 
 The second turn is a header, then the entries cut into pieces. The header
 names the route, the offer id, the listed ticks and the total entry bytes.
@@ -140,10 +140,28 @@ collision in the full BLAKE3 digest. The delivery proof also assumes atomic
 saves and a caller that ends the turn at the first refusal. The proofs cover
 neither the thousand-event size nor real I/O.
 
+## Local stream check
+
+On base `f849c94` the [socket test](../reconcile/slow_link_socket_tests.blood)
+used Blood’s unnamed Unix socket pairs. One process drives both ends,
+writing the length one byte at a time and reading at most 997 bytes at
+once. The first two attempts lose the end of the last frame, once inside
+its length prefix and once inside the body. Neither sends a receipt or
+changes the peer. A fresh connection restores all 1,000 missing entries
+across four writers, saves to SimFs and returns the expected receipt.
+A second check sends a whole repair in a single socket write. The reader
+uses each length prefix to separate adjacent frames. Losing the last
+byte leaves the old replica intact. Repeating the full write succeeds.
+
+The delivery proof passes repair frames through this same codec. At every
+cut it checks that each proper byte prefix is incomplete. Returning a
+complete result for a short body broke the invariant in one
+step in a disposable mutation.
+
 ## Before adopting it
 
-- **Integration.** No worker sends these frames through real pipes or
-  sockets, and nothing drives the fallback to the planner.
+- **Integration.** No independent workers exchange these repairs yet.
+  The socket tests do not drive fallback to the planner.
 - **Transport.** These are application turns. Connection setup, loss and
   congestion control can add network round trips. No real or simulated
   slow link was measured, and neither was CPU time.
@@ -166,5 +184,5 @@ Observed on base `2718cbe` plus these files, Blood 0.0.26 (`9278c48e`),
 native engine, deterministic inputs and the SimFs seeds above.
 
 ```sh
-BLOOD_NO_VERDICT_CACHE=1 blood test reconcile/slow_link_tests.blood reconcile/slow_link_proof_tests.blood reconcile/slow_link_delivery_proof_tests.blood reconcile/slow_link_restart_tests.blood --engine native --show-output
+BLOOD_NO_VERDICT_CACHE=1 blood test reconcile/slow_link_socket_tests.blood reconcile/slow_link_tests.blood reconcile/slow_link_proof_tests.blood reconcile/slow_link_delivery_proof_tests.blood reconcile/slow_link_restart_tests.blood --engine native --show-output
 ```

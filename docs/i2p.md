@@ -182,14 +182,30 @@ namespace, directories, logs, ZIP and temporary binaries after the trial.
 ### Proved for bounded frames
 
 The [SAM proof](../link_lab/i2p_tests.blood) runs the actual receiver on
-two fresh ordered SimNet streams with seed 0, reliable writes and clean
-EOF. Only a complete matching fixed-size frame may earn a reply on each
-stream. A matching prefix at EOF returns its length. Changed bytes fail.
-For a four-byte frame, each stream takes any of five cut positions
-(including complete) or three corruptions. The locked `verify` package
-proved all 64 ordered pairs over 384 edges with exhaustion. A disposable
-mutation allowing replies to prefixes violated the invariant on an empty
-frame. Run the focused native tests above to repeat the proof.
+fresh ordered SimNet streams with seed 0. Only a complete matching
+fixed-size frame may earn a reply. A matching prefix at clean EOF returns
+its length. Changed bytes fail. With reliable writes, each of two streams
+takes any of five cuts of a four-byte frame (including complete) or three
+corruptions. The locked `verify` package exhausted 64 pairs and 384 edges.
+For the eight pairs starting with a complete match, the proof also repeats
+the pair with a reset after the first reply is queued. The sender must see
+`ECONNRESET`, and the next stream must pass its own frame check. These
+extra checks run within the same 64 states.
+
+**Observed in SimNet.** The 64 KiB test resets the stream after the receiver
+writes `checked fig` and before the sender reads it. The transfer fails.
+The sender cannot tell from that error whether the receiver checked the
+body. The test closes both sockets and explicitly sends the invented body
+from byte zero on a fresh pair. Success confirms only the second trial.
+Never infer that repeating an application operation is safe from this result.
+
+Removing the resets failed both the transfer assertion and the proof.
+An earlier mutation allowing replies to prefixes failed on an empty frame.
+Repeat just the reset test and proof without opening host sockets.
+
+```sh
+blood test link_lab/i2p_tests.blood --engine native -k 'SAM reset' -k 'SAM fresh stream'
+```
 
 The proof covers the frame check. Real routing and recovery are observations.
 One process controls both endpoints and checks one frame per stream.

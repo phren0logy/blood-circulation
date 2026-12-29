@@ -1,0 +1,37 @@
+namespace framing
+
+pub struct Invalid { reason: str }
+
+pub const LIMIT: u64 = 65536
+
+pub fn check_size(size: u64) fails { Invalid } {
+    if size == 0 || size > LIMIT {
+        fail Invalid { reason: "invalid frame size $size" }
+    }
+}
+
+pub fn encode(text: str) -> Vec<u8> fails { Invalid } {
+    check_size(text.len())?
+    let bytes = std.bytes.Bytes.with_capacity(4 + text.len())
+    bytes.push_u32_be(text.len().to_u32())
+    bytes.push_str(text)
+    std.bytes.Bytes.into_vec(move bytes)
+}
+
+// How many bytes to read through this frame, including the length word.
+pub fn wire_size(bytes: [u8]) -> Option<u64> fails { Invalid } {
+    if bytes.len() < 4 { return .None }
+    let size = std.bytes.load_u32_be(bytes, 0).to_u64()
+    check_size(size)?
+    .Some(4 + size)
+}
+
+pub fn decode(bytes: [u8]) -> Option<str> fails { Invalid } {
+    let .Some(end) = wire_size(bytes)? else { return .None }
+    if bytes.len() < end { return .None }
+    if bytes.len() > end { fail Invalid { reason: "trailing bytes after frame" } }
+    let text = std.text.from_utf8_slice(bytes[4..bytes.len()]) catch {
+        std.Malformed { .. } => { fail Invalid { reason: "invalid UTF-8 in frame" } }
+    }
+    .Some(move text)
+}

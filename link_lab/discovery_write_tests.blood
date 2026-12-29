@@ -1,0 +1,228 @@
+namespace link_lab
+
+// Withdrawal can race a piece already handed to the transport. Those bytes
+// cannot be recalled. They may arrive whole, short or not at all, and a whole
+// piece may still be checkpointed. The invariant is about everything after:
+// a stale attempt cannot start another write, free its successor's write slot
+// or release the export. Only an attempt with fresh permission can continue.
+//
+// The send gate below is a local model. Pieces go through the actual parts
+// send and put commands, checkpoint and release code on MemFs. Assumptions:
+// one serialized owner on each side, never reused attempt numbers, withdrawal
+// recorded before the next gate check, an independently retained review and
+// fault-free storage. A short arrival also stands for a lost one.
+@derive(Copy, Eq, Hash, Show)
+priv struct PieceSender { number: u64, writing: bool = false }
+
+@derive(Copy, Eq, Hash, Show)
+priv enum WriteMutant { Intact, KeepStarted, FreeAny, AssumeConsent }
+
+// Taking the slot is the last local decision before bytes leave.
+priv fn begin_piece(mut active: Option<PieceSender>, number: u64, mutant: WriteMutant) -> bool {
+    // The mutant lets attempt 1 rely on the permission it started with.
+    let stale = mutant == .KeepStarted && number == 1
+    let .Some(current) = active else { return stale }
+    if current.number != number { return stale }
+    if current.writing { return false }
+    active = .Some(PieceSender { number, writing: true })
+    true
+}
+
+priv fn finish_piece(mut active: Option<PieceSender>, number: u64, mutant: WriteMutant) {
+    let .Some(current) = active else { return }
+    if current.number == number || mutant == .FreeAny {
+        active = .Some(PieceSender { number: current.number })
+    }
+}
+
+// renewed, permitted and the two wires record what the environment did.
+// They are kept apart from the sender so the gate cannot vouch for itself.
+@derive(Copy, Eq, Hash, Show)
+priv struct WriteState {
+    sender: Option<PieceSender> = .Some(PieceSender { number: 1 })
+    renewed: bool = false
+    permitted: bool = true
+    old_wire: Option<u64> = .None
+    new_wire: Option<u64> = .None
+    first: bool = false
+    tail: bool = false
+    broken: bool = false
+}
+
+priv fn latest(s: WriteState) -> u64 { if s.renewed { 2 } else { 1 } }
+
+@derive(Copy, Eq, Hash, Show)
+priv enum WriteAction {
+    Withdraw
+    Renew
+    Write { number: u64, index: u64 }
+    Arrive { number: u64, whole: bool }
+}
+
+priv fn write_body() -> str { "${std.text.repeat("a", 65536)}tail" }
+
+priv fn write_piece(index: u64) -> str { if index == 0 { std.text.repeat("a", 65536) } else { "tail" } }
+
+priv fn write_plan() -> ChunkManifest {
+    ChunkManifest {
+        review: exact_decision(payload_digest(write_body())), length: 65540,
+        hashes: [payload_digest(write_piece(0)), payload_digest("tail")]
+    }
+}
+
+priv fn open_pieces(s: WriteState) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let _ = start_chunks("parts", write_plan())?
+    if s.first { std.sys.write_text("parts/0", write_piece(0))? }
+    if s.tail { std.sys.write_text("parts/1", "tail")? }
+    payload_digest(std.sys.Fs.read_text("parts/manifest")?)
+}
+
+priv fn send_step(s: WriteState, number: u64, index: u64, mutant: WriteMutant) -> WriteState
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Stdio.CaptureControl } fails { std.sys.IoError, std.Malformed } {
+    let next = s
+    let idle = if number == 1 { s.old_wire.is_none() } else { s.new_wire.is_none() }
+    let expected = s.permitted && number == latest(s) && idle
+    if begin_piece(mut next.sender, number, mutant) != expected { next.broken = true; return next }
+    if !expected { next.broken = next != s; return next }
+    let pin = open_pieces(s)?
+    let digest = payload_digest(write_body())
+    std.sys.Stdio.Capture.feed_text(write_body())
+    let code = parts_command(["parts","send","offline-01","source","target",digest,pin,"$index"])?
+    next.broken = code != 0 || std.sys.Stdio.Capture.stdout_text()? != write_piece(index)
+    if number == 1 { next.old_wire = .Some(index) } else { next.new_wire = .Some(index) }
+    next
+}
+
+priv fn arrive_step(s: WriteState, number: u64, index: u64, whole: bool, mutant: WriteMutant) -> WriteState
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Stdio.CaptureControl } fails { std.sys.IoError, std.Malformed } {
+    let next = s
+    let pin = open_pieces(s)?
+    let piece = write_piece(index)
+    std.sys.Stdio.Capture.feed_text(piece[0..if whole { piece.len() } else { piece.len() - 1 }])
+    let code = parts_command(["parts","put",pin,"parts","$index"])?
+    if whole && index == 0 { next.first = true }
+    if whole && index == 1 { next.tail = true }
+    let missing: Vec<u64> = []
+    if !next.first { missing.push(0) }
+    if !next.tail { missing.push(1) }
+    next.broken = code != (if whole { 0 } else { REFUSED }) ||
+        missing_chunks("parts", write_plan())? != .Some(missing) || std.sys.Fs.exists("out")?
+    if number == 1 { next.old_wire = .None } else { next.new_wire = .None }
+    finish_piece(mut next.sender, number, mutant)
+    next
+}
+
+// Complete pieces give no consent. A separate receiver decision still works.
+priv fn release_guarded(s: WriteState, mutant: WriteMutant) -> bool
+    needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let _ = open_pieces(s)?
+    let plan = write_plan()
+    let quiet = release_chunks("parts", plan, "out", { =>
+        if mutant == .AssumeConsent { .Some(plan.review.clone()) } else { .None }
+    })?
+    if quiet || std.sys.Fs.exists("out")? { return false }
+    let released = release_chunks("parts", plan, "out", { => .Some(plan.review.clone()) })?
+    if released != (s.first && s.tail) || std.sys.Fs.exists("out")? != released { return false }
+    !released || std.sys.Fs.read_text("out")? == write_body()
+}
+
+@derive(Copy)
+priv struct WriteRace { mutant: WriteMutant = .Intact }
+
+impl verify.Model<WriteState, WriteAction> for WriteRace {
+    fn init(_m: WriteRace, mut out: Vec<WriteState>) { out.push(WriteState {}) }
+    fn actions(_m: WriteRace, s: WriteState, mut out: Vec<WriteAction>) {
+        if s.broken { return }
+        if s.permitted { out.push(.Withdraw) } else if !s.renewed { out.push(.Renew) }
+        for number in [1u64, 2] {
+            for index in [0u64, 1] { out.push(.Write { number, index }) }
+            if (if number == 1 { s.old_wire } else { s.new_wire }).is_some() {
+                for whole in [false, true] { out.push(.Arrive { number, whole }) }
+            }
+        }
+    }
+    fn step(m: WriteRace, s: WriteState, a: WriteAction) -> Option<WriteState> {
+        let next = s
+        match a {
+            .Withdraw => {
+                next.sender = .None
+                next.permitted = false
+            },
+            .Renew => {
+                next.sender = .Some(PieceSender { number: 2 })
+                next.renewed = true
+                next.permitted = true
+            },
+            .Write { number, index } => {
+                next.broken = true
+                provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+                    next = send_step(s, number, index, m.mutant) ?? next
+                }
+            },
+            .Arrive { number, whole } => {
+                let .Some(index) = (if number == 1 { s.old_wire } else { s.new_wire }) else { return .None }
+                next.broken = true
+                provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+                    next = arrive_step(s, number, index, whole, m.mutant) ?? next
+                }
+            },
+        }
+        .Some(next)
+    }
+    fn check(m: WriteRace, s: WriteState, mut broken: Vec<verify.FailureId>) {
+        // The slot is busy exactly while the current attempt has bytes out.
+        let wire = if !s.renewed { s.old_wire } else { s.new_wire }
+        let sender: Option<PieceSender> = if s.permitted {
+            .Some(PieceSender { number: latest(s), writing: wire.is_some() })
+        } else { .None }
+        if s.broken { broken.push(verify.FailureId.invariant("write race", .Custom("only current permission starts a write"))) }
+        else if s.sender != sender { broken.push(verify.FailureId.invariant("write race", .Custom("only its own write frees a slot"))) }
+        provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+            if !(release_guarded(s, m.mutant) ?? false) {
+                broken.push(verify.FailureId.invariant("write race", .Custom("arrival never releases")))
+            }
+        }
+    }
+}
+
+test "withdrawal after a write starts stops every later write and release by that attempt" {
+    let proof = verify.spec<WriteRace, WriteState, WriteAction>(WriteRace {}).try_explore(verify.ExploreOptions {})
+    // Three wire states per started attempt and four checkpoints: 12 states
+    // each with attempt 1 permitted or withdrawn, 36 each with attempt 2.
+    proof.verdict.assert_proved()
+    assert proof.space.is_exhausted()
+    assert proof.space.states_len() == 96
+    assert proof.space.generated_edges() == 668
+}
+
+test "write race proof catches a stale write, a stolen slot and assumed consent" {
+    for (mutant, reason) in [
+        (WriteMutant.KeepStarted, "only current permission starts a write"),
+        (WriteMutant.FreeAny, "only its own write frees a slot"),
+        (WriteMutant.AssumeConsent, "arrival never releases"),
+    ] {
+        let drift = verify.spec<WriteRace, WriteState, WriteAction>(WriteRace { mutant }).try_explore(verify.ExploreOptions {})
+        verify.breaks(reason.clone(), drift.verdict, verify.BreakOptions {
+            op: .Some("write race"), kind: .Some(.Custom(reason.clone()))
+        }).assert_caught()
+    }
+}
+
+test "a withdrawn write still lands but only fresh permission sends the next piece" {
+    let m = WriteRace {}
+    let s = WriteState {}
+    let actions: Vec<WriteAction> = [
+        .Write { number: 1, index: 0 }, .Withdraw, .Arrive { number: 1, whole: true }, .Write { number: 1, index: 1 }
+    ]
+    for a in actions {
+        let .Some(next) = m.step(s, a) else { assert false; return }
+        s = next
+    }
+    assert s == WriteState { sender: .None, permitted: false, first: true }
+    let fresh: Vec<WriteAction> = [.Renew, .Write { number: 2, index: 1 }, .Arrive { number: 2, whole: true }]
+    for a in fresh {
+        let .Some(next) = m.step(s, a) else { assert false; return }
+        s = next
+    }
+    assert s == WriteState { sender: .Some(PieceSender { number: 2 }), renewed: true, first: true, tail: true }
+}

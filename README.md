@@ -165,8 +165,8 @@ data only.
   transfers on a private network. Each fresh stream carried the full 64 KiB
   from byte zero. This setup offers no anonymity.
 - [Slow-link reconciliation](docs/slow-link.md) repaired 1,000 missing
-  entries in two uninterrupted application turns. Separate restart tests
-  confirmed a partial repair leaves the saved replica unchanged.
+  entries in two uninterrupted application turns. [Unix socket tests](docs/slow-link.md#local-stream-check)
+  cover partial frames, adjacent messages and retry on a fresh stream.
 - [Finding a device's address](docs/discovery.md) covers optional checks on
   an address reply. In the [live renewal trial](docs/iroh.md#live-renewal-before-a-delayed-answer),
   an old answer was refused even after permission was granted again.

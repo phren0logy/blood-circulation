@@ -118,8 +118,8 @@ checked signed relay records separately from this direct-address model.
 The proof assumes one serialized owner, a private counter without rollback
 or corruption, truthful transport observations and fault-free storage.
 The test calls Blood's lookup and staging functions. It models the dial
-and restart locally. It covers neither a running Iroh endpoint nor a
-withdrawal racing a write already in progress.
+and restart locally. It does not cover a running Iroh endpoint. The
+[next section](#withdrawal-after-a-write-starts) models withdrawal during a write.
 
 Separate tests reopen a disposable host file and inject file and directory
 flush failures in SimFs. With crash seeds 0 through 63, the last issued
@@ -129,6 +129,45 @@ provide no physical power-loss guarantee.
 
 ```sh
 BLOOD_NO_VERDICT_CACHE=1 blood test link_lab/discovery_restart_tests.blood --engine native
+```
+
+### Withdrawal after a write starts
+
+Bytes already handed to the transport cannot be recalled. After withdrawal
+they may still arrive whole, short or not at all. The receiver does not
+learn of the withdrawal, so it can still save a whole piece that matches
+its reviewed plan. The model checks four consequences of withdrawal.
+
+* The stale attempt cannot send another piece.
+* Its late completion cannot free the write slot of a newer attempt.
+* Nothing it sent can release the export. Release needs a separate
+  decision by the receiver, even when every piece is present.
+* Sending again needs fresh permission and a new attempt number.
+
+The [write race proof](../link_lab/discovery_write_tests.blood) explores
+two attempts and a two-piece export of 65,540 bytes. Withdrawal and renewal
+can fall before, during or after each write. Both attempts can have bytes
+in flight together, for the same piece or different ones. Each write runs
+the actual `parts send` command and each arrival runs `parts put` against
+a checkpoint in MemFs. An arrival missing its last byte must be refused
+and leave the checkpoint unchanged. In every state the proof tries to
+release without a decision, then with one.
+
+Blood 0.0.26 exhausted 96 states and 668 edges. Three mutations each broke
+the intended invariant. They let the first attempt rely on its original
+permission, let any completion free the slot, or treated complete pieces
+as consent. A named regression follows one withdrawn write that lands,
+the refused next piece and the renewed attempt that finishes.
+
+The sender's permission check is a model inside the test. No Iroh adapter
+uses it yet. The proof assumes one serialized owner on each side, attempt
+numbers that never repeat, a withdrawal recorded before the next check,
+an independently retained review and fault-free storage. One short length
+stands for every partial or lost arrival. Stream resets, transport buffering,
+restart during a write and a live network race remain untested.
+
+```sh
+BLOOD_NO_VERDICT_CACHE=1 blood test link_lab/discovery_write_tests.blood --engine native
 ```
 
 ### Simulated delivery

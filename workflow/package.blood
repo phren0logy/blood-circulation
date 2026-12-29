@@ -9,6 +9,6 @@ Package {
         Dep { name: "coag.fit", caps: [.Fs], source: .Git { url: "https://github.com/elcoosp/coag.git", rev: "de60d4c096b4d5224091556265917881773c158a", path: "fit" } }
         Dep { name: "coag.report", caps: [.Fs], source: .Git { url: "https://github.com/elcoosp/coag.git", rev: "de60d4c096b4d5224091556265917881773c158a", path: "report" } }
     ]
-    deps: [Dep { name: "circulation" }, Dep { name: "reconcile" }, Dep { name: "storage", caps: [.Fs] }]
+    deps: [Dep { name: "framing" }, Dep { name: "circulation" }, Dep { name: "reconcile" }, Dep { name: "storage", caps: [.Fs] }]
     caps: [.Fs, .Process, .Env, .Stdio]
 }

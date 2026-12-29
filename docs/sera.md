@@ -11,7 +11,7 @@ second wire protocol.
 The [Blood tests](../lab/sera/probe/wire_tests.blood) encode and decode
 each fixture with all three codecs, compare every field and assert byte
 lengths. Add four bytes for the big-endian length prefix. The
-[frame limit](../workflow/frame.blood) applies to the body alone.
+[frame limit](../framing/codec.blood) applies to the body alone.
 
 | Fixture | std.json | Sera CBOR | Sera MessagePack |
 | --- | ---: | ---: | ---: |

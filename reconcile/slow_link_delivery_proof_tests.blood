@@ -91,6 +91,13 @@ priv fn stream(desk: Desk, turn: Turn, count: u64, go: Move) -> Option<Vec<str>>
         },
         .Cut => {
             if count == n { return .None }
+            // Every proper byte prefix must leave this frame incomplete.
+            // A codec error here breaks the model instead of counting as refusal.
+            let wire = framing.encode(frames[count]) ?? { fail Refused {} }
+            for end in 0..wire.len() {
+                let decoded = framing.decode(wire.view_of()[0..end]) ?? { fail Refused {} }
+                if decoded.is_some() { fail Refused {} }
+            }
             frames = frames.slice(0, count)
         },
         .Resume => {
@@ -125,7 +132,10 @@ priv fn deliver(turn: Turn, count: u64, go: Move, ack_first: bool) -> Option<Tur
     let stop = if clean { std.num.min(count + 1, frames.len()) } else { frames.len() }
     let refused = Turn { history: turn.history, held: turn.held, phase: .Refused { clean } }
     for i in 0..stop {
-        take_frame(mut arrival, desk.opened, frames[i]) catch { Refused { .. } => { return .Some(refused) } }
+        let wire = framing.encode(frames[i]) ?? { fail Refused {} }
+        let .Some(decoded) = framing.decode(wire) ?? { fail Refused {} } else { fail Refused {} }
+        if decoded != frames[i] { fail Refused {} }
+        take_frame(mut arrival, desk.opened, decoded) catch { Refused { .. } => { return .Some(refused) } }
     }
     if clean && count < frames.len() {
         return .Some(Turn { history: turn.history, held: turn.held, phase: .Taking { count: count + 1 } })

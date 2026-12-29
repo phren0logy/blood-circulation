@@ -9,7 +9,7 @@ namespace reconcile
 // Each message is the text of one frame, as in the workflow package: 1 to
 // 65,536 bytes of UTF-8 behind a four-byte length. The offer, the answer and
 // the repair header must each fit one frame. Entries may span many.
-priv const FRAME_BYTES: u64 = 65536
+priv const FRAME_BYTES: u64 = framing.LIMIT
 priv const DELIVERY_BYTES: u64 = 4194304
 
 // Tests shorten hints to force false matches and pieces to force many frames.

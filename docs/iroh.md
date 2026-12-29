@@ -496,7 +496,9 @@ also disclosed the length. The successful piece requests reported
 15,930 and 87,915 relay bytes respectively, including overhead, and zero
 direct bytes. A query already issued cannot be recalled. This exercise
 does not cover withdrawal racing the write itself, rollback of the
-counter, simultaneous senders or a public network outage.
+counter, simultaneous senders or a public network outage. The separate
+[write race model](discovery.md#withdrawal-after-a-write-starts) checks
+what a sender can still prevent once a piece is in flight.
 
 ### Fixture requirements
 

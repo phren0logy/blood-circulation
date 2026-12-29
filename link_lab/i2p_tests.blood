@@ -78,7 +78,8 @@ test "two-hop trial requires explicit publication and distinct valid ports befor
 }
 
 test "SAM requests two hops both ways and only the receiver publishes" {
-    provide { std.sys.Net.Live, std.sys.Clock.Live } {
+    provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv } {
+        std.sim.Env.seed(0)
         for publish in [false, true] {
             let (client, server) = std.sim.SimNet.pair()?
             defer std.sys.Net.close_quiet(move client)
@@ -99,7 +100,8 @@ test "SAM full-size fixture, cut and fresh stream use distinct indexed bytes" {
     assert body.view_of()[4095] == 255
     assert body.view_of()[4110] == 1 && body.view_of()[4111] == 0
     assert body.view_of()[65534] == 15 && body.view_of()[65535] == 255
-    provide { std.sys.Net.Live, std.sys.Clock.Live } {
+    provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv } {
+        std.sim.Env.seed(0)
         for cut in [true, false] {
             let (client, server) = std.sim.SimNet.pair()?
             defer std.sys.Net.close_quiet(move client)
@@ -113,10 +115,42 @@ test "SAM full-size fixture, cut and fresh stream use distinct indexed bytes" {
     }
 }
 
+// transfer sends the body with send_from. Reset only after the receiver's
+// complete reply has been queued, before the sender can read it.
+priv layer ResetAfterReply: std.sys.Net needs { std.sys.Net, std.sim.NetCtrl } {
+    fn send(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        assert bytes == std.bytes.of_str("checked fig\n").view_of()
+        std.sys.Net.send(fd, bytes)?
+        std.sim.NetCtrl.reset_socket(fd.borrow().raw_fd())?
+    }
+    ..
+}
+
+test "SAM reset after a checked body fails the transfer and a fresh trial needs its own reply" {
+    provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv } {
+        std.sim.Env.seed(0)
+        provide { ResetAfterReply } {
+            let (client, server) = std.sim.SimNet.pair()?
+            defer std.sys.Net.close_quiet(move client)
+            defer std.sys.Net.close_quiet(move server)
+            let result = try transfer(client, server, false)
+            assert result is .Err(e) && e.kind == std.sys.io_of(std.os.ECONNRESET, "").kind
+        }
+        assert std.sim.NetCtrl.open_socket_count() == 0
+        // Only the test driver chooses to repeat this disposable fixture.
+        let (client, server) = std.sim.SimNet.pair()?
+        defer std.sys.Net.close_quiet(move client)
+        defer std.sys.Net.close_quiet(move server)
+        assert transfer(client, server, false)?.starts_with("bytes=65536 transfer_us=")
+    }
+}
+
 // On each of two fresh, ordered simulated streams only a full matching frame
 // earns the reply. A matching prefix must report its length at clean EOF.
-// Enumerate all cuts in a four-byte frame and three corruptions per stream.
-priv fn frame_case(index: u64) -> bool needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+// A reset after the first reply write must leave the sender unconfirmed
+// and the second check independent. Enumerate all cuts and three corruptions.
+priv fn frame_case(index: u64, reset_reply: bool = false) -> bool
+    needs { std.sys.Net, std.sys.Clock, std.sim.NetCtrl } fails { std.sys.IoError } {
     let (client, server) = std.sim.SimNet.pair()?
     defer std.sys.Net.close_quiet(move client)
     defer std.sys.Net.close_quiet(move server)
@@ -124,6 +158,12 @@ priv fn frame_case(index: u64) -> bool needs { std.sys.Net, std.sys.Clock } fail
     std.sys.Net.send(client, std.bytes.of_str(inputs[index]).view_of())?
     std.sys.Net.shutdown_write(client)?
     let result = try receive_body(server, "abcd", std.time.Timer.start())
+    if reset_reply {
+        if !(result is .Ok(4)) || std.sys.Net.readable(client)? != "checked fig\n".len() { return false }
+        std.sim.NetCtrl.reset_socket(server.borrow().raw_fd())?
+        let reply = try sam_expect(client, "checked", "checked fig")
+        return reply is .Err(e) && e.kind == std.sys.io_of(std.os.ECONNRESET, "").kind
+    }
     std.sys.Net.shutdown_write(server)?
     if index == 4 {
         return result is .Ok(4) && sam_line(client, "reply")? == "checked fig"
@@ -146,10 +186,13 @@ impl verify.Model<u64, u64> for FrameCases {
     fn check(_m: FrameCases, bits: u64, mut broken: Vec<verify.FailureId>) {
         provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv } {
             std.sim.Env.seed(0)
-            for index in [bits & 7, bits >> 3] {
-                if !(frame_case(index) ?? false) {
-                    broken.push(verify.FailureId.invariant("SAM", .Custom("reply only to current complete frame")))
-                }
+            let first = bits & 7
+            let next = bits >> 3
+            if !(frame_case(first) ?? false) || !(frame_case(next) ?? false) {
+                broken.push(verify.FailureId.invariant("SAM", .Custom("reply only to current complete frame")))
+            }
+            if first == 4 && (!(frame_case(first, true) ?? false) || !(frame_case(next) ?? false)) {
+                broken.push(verify.FailureId.invariant("SAM", .Custom("lost reply cannot confirm either stream")))
             }
         }
     }

@@ -294,7 +294,7 @@ standard streams and closes each input at the end of one frame. Only the
 parent inspects both directories after exit. Separate directories exercise
 the file access convention without enforcing an OS sandbox.
 
-A [frame](../workflow/frame.blood) has a four-byte big-endian length and
+A [frame](../framing/codec.blood) has a four-byte big-endian length and
 1–65,536 bytes of UTF-8 JSON. Reject malformed, incomplete or trailing
 bytes. A [message](../workflow/protocol.blood) identifies a delivery or ACK
 and carries the exact ticket. This fixture uses writer 1 and peer 2. The
