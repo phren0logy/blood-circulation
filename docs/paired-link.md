@@ -193,6 +193,21 @@ timeout or lost output, inspect the directory before making another
 decision. A file may already be visible. Only receiver `accept` can
 confirm an identical existing file.
 
+In the [README illustration](../README.md), the sender stages `tags.txt`
+as `ready.pending`. A person moves that file privately. The receiver
+approves the reviewed contents and chooses `tags.txt`, where a different
+file already exists. Replaying this example with Circulation `ca8b68e`
+gave exit 3 from `accept` and left both originals byte-for-byte intact.
+Choose a fresh destination and review it before trying again.
+
+In a private offline desktop trial, [Marrow](https://github.com/phren0logy/blood-marrow/commit/afa3f8dbd34f235f71015df2cd698636ca0ab182)
+used Circulation `ca8b68e` and [Fibril](https://github.com/phren0logy/blood-fibril/commit/7499e3de3a4814d60209ec2919c5ef2e658fa290)
+to carry only the `radio` tag from an older note. Marrow required Ctrl+Enter
+then Y to stage it. Circulation refused the wrong recipient and released
+the exact bytes for the correct one. The recipient cancelled, then accepted
+in Fibril. The sender's selection stayed intact and the recipient's Inbox
+stayed empty. No note was copied.
+
 #### Release directly to a picker
 
 Use two disposable homes with one owner each and an invented tag.

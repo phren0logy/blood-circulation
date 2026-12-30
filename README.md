@@ -2,15 +2,16 @@
 
 <picture>
   <source media="(prefers-reduced-motion: reduce)" srcset="docs/media/circulation.png">
-  <img src="docs/media/circulation.webp" width="960" alt="The receiver saves piece 1 but its reply is lost. After both sides restart, the sender asks what is missing and sends only piece 2. The receiver reviews and saves trip-notes.txt separately. No app imports it.">
+  <img src="docs/media/circulation.webp" width="960" alt="The sender reviews tags.txt and stages a local file. A person moves it privately. The receiver approves saving it, but a different tags.txt already exists. Circulation leaves both originals unchanged. Nothing is imported.">
 </picture>
 
-[Watch with sound (MP4, 18 seconds, 1.4 MB)](docs/media/circulation.mp4?raw=true)
+[Watch with sound (MP4, 18 seconds, 1.2 MB)](docs/media/circulation.mp4?raw=true)
 
 This [Bloodshot](https://github.com/anomalyco/bloodshot) illustration uses
-invented data to show the [Iroh lab](docs/iroh.md#resume-one-reviewed-file).
-The receiver chooses whether to save the file. Your app decides whether
-to import it.
+invented data to show an [offline handoff](docs/paired-link.md#stage-from-an-application).
+`stage-file` prepares one reviewed file locally. You move it privately.
+The receiver decides whether to save it. Even with approval, Circulation
+won't overwrite a different file. Import is a separate choice in the app.
 
 Circulation helps devices catch up after working offline. Suppose you add
 items to a shopping list on your laptop and your phone. When the devices

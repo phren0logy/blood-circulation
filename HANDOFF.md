@@ -21,15 +21,16 @@ use `stage-file RUN FROM TO DIGEST NEW_ABSOLUTE_OUTPUT` with the current
 export on stdin and the digest retained at review. It shares the existing
 envelope and hard-link publication code. Only receiver release can confirm
 an existing file. Staging requires a fresh name and never sends anything.
-The README film still illustrates receiver release as a separate decision.
+The [README film](README.md) shows local staging, manual movement and
+receiver approval. Replaying it with `ca8b68e` returned 3 for a different
+existing `tags.txt` and preserved both originals.
 
 The [joint picker check](docs/paired-link.md#release-directly-to-a-picker)
 at `5e2a65a` used an actual Fibril picker export. Read the file at the
 path returned by a successful `--carry`. Circulation releases straight
 to the reviewed path. Fibril's `--receive` opens its own review. The
 new `handoff-check SOURCE DIGEST` workflow exercises transport in a
-temporary folder only. The README film still illustrates separate file
-release and makes no application acceptance claim.
+temporary folder only.
 
 The [offline caller guide](docs/paired-link.md#carry-a-marrow-or-fibril-file)
 records local checks with Circulation `e8868f2`, Marrow `bb3722b` and
@@ -46,7 +47,7 @@ From `b135240`, the [Iroh sender helper](docs/iroh.md#resume-one-reviewed-file)
 resumed the exact 67,691-byte Marrow export on direct loopback and through
 a private relay. The first receipt was lost after saving. Both endpoints
 restarted, reported only piece 2 missing and completed without resending
-piece 1. The README film illustrates that sequence. Keep the reviewed
+piece 1. Keep the reviewed
 pin outside the store. Use a fresh private output and separate acceptance.
 No application import, public connection or physical power cut was tested
 in this run.
