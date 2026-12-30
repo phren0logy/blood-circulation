@@ -183,6 +183,8 @@ only.
   reviewed UTF-8 text file of up to 4 MiB. The receiver must approve those exact
   bytes before it is released. No network connection is opened. See
   [how Marrow and Fibril preview a released file](docs/paired-link.md#carry-a-marrow-or-fibril-file).
+  A [local handoff check](docs/paired-link.md#release-directly-to-a-picker)
+  exercises refusal and retry before you release a file to the picker.
 - **[Resume a file transfer](docs/chunks.md).** Save checked pieces in
   a private folder and request only the missing ones. The same 4 MiB
   limit applies. A fresh receiver decision releases the complete file.

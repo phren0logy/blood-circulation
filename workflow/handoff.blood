@@ -1,0 +1,44 @@
+namespace workflow
+
+// Exercise the real CLI inside a disposable receiving directory. The caller
+// approves only this local check. No result can release into an app's home.
+priv fn check_handoff(exe: str, source: str, digest: str)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Failed, std.sys.IoError } {
+    let name = std.path.file_name(source) ?? { fail Failed { reason: "missing export name" } }
+    let raw = std.sys.Fs.read_regular_bounded_nofollow(source, 4194304)?
+    let data = raw.to_str() ?? { fail Failed { reason: "expected UTF-8" } }
+    if data.is_empty() || digest != std.enc.hex_32(std.hash.blake3(raw.view_of())) {
+        fail Failed { reason: "export differs from the approved bytes" }
+    }
+    let dir = std.r#test.TempDir.with_prefix("handoff")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let output = dir.join(name)?
+    let envelope = publication_step(exe, ["stage","picker-01","desk","laptop",digest.clone()], data)?
+    let accept: Vec<str> = ["accept","picker-01","desk","laptop",digest.clone(),output.clone()]
+    let wrong = accept.clone()
+    wrong[3] = "other"
+    let _ = publication_step(exe, move wrong, envelope, 3)?
+    let changed = accept.clone()
+    changed[4] = if digest == REVIEW { std.text.repeat("0",64) } else { REVIEW }
+    let _ = publication_step(exe, move changed, envelope, 3)?
+    if !std.sys.Fs.list(dir.path())?.is_empty() { fail Failed { reason: "refusal left a file" } }
+
+    let _ = publication_step(exe, accept.clone(), envelope)?
+    let id = std.sys.Fs.stat(output)?.file_id() ?? { fail Failed { reason: "missing release identity" } }
+    if read_data(output)? != data { fail Failed { reason: "release differs from export" } }
+    let _ = publication_step(exe, accept.clone(), envelope)?
+    if std.sys.Fs.stat(output)?.file_id() != .Some(id) || read_data(output)? != data {
+        fail Failed { reason: "retry replaced the released file" }
+    }
+    // Change only the disposable copy. A real receiver may already have edited it.
+    let edit = if data == "local change" { "another edit" } else { "local change" }
+    std.sys.write_text(output, edit)?
+    let edited = std.sys.Fs.stat(output)?.file_id()
+    let _ = publication_step(exe, move accept, envelope, 3)?
+    if edited.is_none() || std.sys.Fs.stat(output)?.file_id() != edited || read_data(output)? != edit ||
+        std.sys.Fs.list(dir.path())?.len() != 1 ||
+        std.sys.Fs.read_regular_bounded_nofollow(source,4194304)?.view_of() != raw.view_of() {
+        fail Failed { reason: "conflict disturbed the export or local edit" }
+    }
+    std.sys.Stdio.eprintln("Private handoff check passed: ${data.len()} bytes, wrong peer and digest refused, retry and local edit preserved.")
+}

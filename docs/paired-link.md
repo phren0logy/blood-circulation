@@ -165,6 +165,54 @@ Repeating each approved release preserved the file's identity and bytes.
 Neither trial imported data. An application decision still requires its
 own fresh review, even after a successful transport retry.
 
+#### Release directly to a picker
+
+Use two disposable homes with one owner each and an invented tag.
+The sender reviews the selected tag in the [Fibril picker](https://github.com/phren0logy/blood-fibril/blob/main/docs/picker.md#carry-a-tag-to-another-device)
+and writes a new file. Stop on cancellation. Use the verified absolute
+path of that file as `SOURCE`, never the picker's status text. Confirm
+its basename with the receiver independently. Choose `OUTPUT` in the
+receiving home with that same basename, such as
+`fibril-tags-83697ffb25e8.txt`. Use a new private path for `PENDING`
+outside both homes. Never use a live home or catalogue for this trial.
+
+From the Circulation checkout, use the [lab binary](#build-and-check-locally)
+to check the selected bytes against the sender's review.
+
+```sh
+"$LINK" offline-digest picker-01 < "${SOURCE:?}"
+```
+
+After confirming the digest, set `SENDER_REVIEW` to its 64 hex digits.
+The optional [handoff check](../workflow/handoff.blood) tests refusals,
+exact retry and preservation of a local edit in its own temporary folder.
+It discards the test copy. It never invokes Fibril.
+
+```sh
+blood run workflow.main -- handoff-check "$SOURCE" "${SENDER_REVIEW:?}"
+```
+
+To stage the file after approval, run the following once. Stop on any
+failure. The envelope is plaintext.
+
+```sh
+(umask 077 && set -C && "$LINK" stage picker-01 desk laptop "${SENDER_REVIEW:?}" < "${SOURCE:?}" > "${PENDING:?}")
+```
+
+On the receiving side independently confirm the run, both labels,
+payload digest and destination. Only after approval, supply the trusted
+digest as `RECEIVER_REVIEW` and release directly to the final path.
+
+```sh
+"$LINK" accept picker-01 desk laptop "${RECEIVER_REVIEW:?}" "${OUTPUT:?}" < "${PENDING:?}"
+```
+
+Only proceed on success and after checking the file against the review.
+An exact retry can confirm an existing file. A conflict leaves it alone.
+Use the picker's **Open tag file** action to review the released file.
+No copy or rename is needed. Fibril owns cancellation and acceptance.
+Use a fresh run ID consistently when repeating this example.
+
 #### Accept and replay a released tag file
 
 In a separate local trial, Circulation `0a10ad8` released one

@@ -117,6 +117,9 @@ priv fn publication(output: str = "") needs { std.sys.Env, std.sys.Process, std.
         digest: "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85"
     }
     stage_publication(trial, PAIR)?
+    let original = tmp.join("selected.txt")?
+    std.sys.write_text(original, std.text.repeat("a",4194304))?
+    check_handoff(trial.exe, original, "938390e9f94997129f1cb2c9fd211c6bbc1f7b71f928e0e8fa00f657bbe7cb9c")?
     stage_publication(other, "abc")?
     publication_race(trial, trial, tmp.join("same")?, "")?
     publication_race(trial, other, tmp.join("different")?, "")?
