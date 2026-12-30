@@ -1,5 +1,26 @@
 # Circulation handoff
 
+## Shutdown checkpoint · 2026-12-29 Pacific
+
+Circulation `227bd95` passed the uncached workflow on Blood 0.0.27
+(331 native tests, three VM tests, nine mutation checks, restart drills,
+lint and demo build). Only documentation changed since `e950c90`.
+Marrow reported its Linux desktop trial passed at `aa09650` with
+Circulation `e950c90` and Fibril `c086200`. Cancellation preserved the
+release and catalogue, a substituted export was refused and restoring
+the original allowed review again. Keep the independent digest for both
+`accept` and picker retries. See the [receiver guide](docs/paired-link.md#release-directly-to-a-picker).
+
+No unfinished local changes or known active delegates. No linked copy
+needs a push for this milestone. Physical power loss remains open by
+request. No live transfer needs resuming.
+
+After restart, check `git status -sb`, fetch origin and compare HEAD with
+`origin/main`. Follow [the compiler checklist](docs/upgrading.md), then
+run `blood pkg fetch --frozen` and `blood run workflow.main -- verify`
+before new development. Use fresh disposable data. The shutdown checkpoint
+records the preceding verification without repeating the full suite.
+
 The repository is `phren0logy/blood-circulation`, branch `main`. Use the latest
 official Blood release, including prereleases, from the workspace root. Read [AGENTS.md](AGENTS.md) first. All project
 code and automation use Blood. [package.lock](package.lock) pins Blood’s
