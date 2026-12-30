@@ -47,24 +47,12 @@ and current release numbers. Review before adding `--apply`. Remove
 any compiler pins the rewrite generates. Keep dependency locks, inspect
 their diffs and start with new disposable stores. Preserve unrelated work.
 
-## Refresh skills from the release
+## Check the installed skill
 
-Refresh only the compiler copy. Keep the adjacent
-[Circulation Blood skill](../.agents/skills/circulation-blood/SKILL.md)
-under local ownership and check its commands against the new release.
-
-Check for local changes first. Copy the entire matching release's
-`share/skill` into [.agents/skills/blood](../.agents/skills/blood/SKILL.md),
-including hidden files, examples, references and signatures. Remove obsolete
-skill files. Include the release root's LICENSE inside the skill directory.
-Never hand-edit the upstream copy. Check installed agent skills as well.
-
-```sh
-release="$HOME/.blood/default"
-cat .agents/skills/blood/.version
-diff -r -x LICENSE "$release/share/skill" .agents/skills/blood
-cmp "$release/LICENSE" .agents/skills/blood/LICENSE
-```
+Read the compiler's own skill using [AGENTS.md](../AGENTS.md). Check
+its version in each affected workspace. Review the commands in the
+[Circulation guide](../.agents/skills/circulation-blood/SKILL.md) after
+the upgrade. No compiler files or licenses need copying into the project.
 
 ## Verify
 

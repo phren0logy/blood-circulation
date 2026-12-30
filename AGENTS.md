@@ -1,8 +1,18 @@
-At the start of every task, including delegated work, read the
-[Circulation Blood skill](.agents/skills/circulation-blood/SKILL.md)
-and the [compiler skill](.agents/skills/blood/SKILL.md). The first is
-maintained here and the second is an exact upstream copy. For a release
-or compiler upgrade, check the official
+At task start and after a handoff, run `blood --version` in the target
+workspace. Read the matching release's `share/skill/SKILL.md` first.
+For managed installs use `~/.blood/toolchains/v<version>/share/skill/`.
+For standalone installs use the release directory. Check the skill's
+`.version` before relying on it, including under `~/.blood/default`.
+If missing or mismatched, report the gap and consult the active compiler's
+`blood guide` and `blood guide std`. Keep only project guidance here.
+
+Record the effective compiler with verification results. One coordinator
+per host handles upgrades. Parallel agents leave the default alone.
+If the build changes during a task, reload its skill and repeat affected
+checks before handing off. Never copy release files into a project skill.
+For this workspace read [the project guidance](.agents/skills/circulation-blood/SKILL.md).
+
+For a release or compiler upgrade, check the official
 [releases](https://github.com/anomalyco/blood/releases), including prereleases,
 and run `blood update --check` and `blood --version`. Use the newest
 published release as the machine default during that dedicated change.
@@ -10,21 +20,12 @@ Follow the [upgrade checklist](docs/upgrading.md) for that work.
 Leave root and lab workspaces unpinned. Do not override the default
 in scripts or CI. Document any exceptional hold, reason and removal condition.
 
-Compare the effective version with [.version](.agents/skills/blood/.version).
-Open the release's `share/skill/SKILL.md` under `~/.blood/default` or the
-standalone installation. Consult `~/.codex/skills/blood/SKILL.md` when
-available. Prefer the current release's skill and `blood guide`. Flag
-mismatches. Reviewers without Blood may use the repository skill for
-source review only.
-
 Before implementing a feature or helper, check the current standard library
 with `blood guide std`, `blood map --sig` and `blood show --docs`. Check
 `blood guide packages` for existing Blood packages too. Prefer provided
 tools wherever possible. Follow [the upgrade checklist](docs/upgrading.md)
 with each official release and look for local implementations
-the new release can replace. Refresh the entire repository skill and its
-upstream license with every compiler change. The installed Codex and Claude skills may
-follow the machine default. Verify the effective version independently.
+the new release can replace.
 
 When adopting or upgrading a third-party package, follow the
 [dependency checklist](docs/diagnostics.md#before-relying-on-a-package).
@@ -38,7 +39,6 @@ This Circulation workspace contains the `circulation` library, demo and verifica
 Run `blood guide` for syntax/laws, `blood guide std` for typed stdlib signatures, and `blood guide list` for all topics.
 Run `blood check` and `blood test --skip-tag desktop` after implementation edits.
 
-The upstream skill at https://github.com/anomalyco/blood/tree/HEAD/skills/blood may change between releases.
 Run `blood run workflow.main -- verify` on integrated implementation changes and before release. It includes lint, uncached tests and the CLI build. For prose alone use the local skill's documentation checks. Use disposable data. Start fresh after model changes. Do not add schema migration or compatibility code.
 
 ## Testing and verification

@@ -28,6 +28,31 @@ drives worker yields with replayable tapes. Keep real process kills
 in the ownership drill. Keep separate
 knowledge, simulation and agent projects outside the replication roadmap.
 
+## Future experiment — shared SQLite databases
+
+Could peers use ordinary SQL locally and exchange selected changes through
+Circulation? Leave this for a later trial with SQLite or a compatible
+engine. Each peer would keep its own database, indexes and caches. Compare
+sending logical changes with transferring a consistent snapshot for a new
+peer. Keep live database files out of folder sync.
+
+Explore a separate library that records changes, resumes replication and
+applies each transaction once even after replay. Circulation would carry
+opaque records over approved routes. The application would decide what
+may leave the device and how to handle conflicting edits.
+
+Try three kinds of data on a disposable OpenBoard board. One publisher
+could distribute configuration to many readers. Several peers could edit
+notes offline and preserve competing versions for review. Exclusive task
+claims would need one authority reachable at claim time. A disconnected
+peer could draft a change but could not promise the task to an agent.
+
+First sync a note and check that both peers can query it. Then drop the
+reply after the receiver commits, restart and retry over another route.
+Expect one note. Have two disconnected peers request the same task and
+reconnect. Only one should receive a grant, and both should keep their
+drafts. These are proposed checks for the experiment.
+
 ## Bloody Agents
 
 The most useful parts of [Bloody Agents](https://github.com/hlix-ai/bloody-agents/tree/8893b0de5cecb1c581b6eec5c31d0a33b2d65556)

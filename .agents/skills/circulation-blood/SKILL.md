@@ -5,8 +5,8 @@ description: Local Blood workflow for Circulation. Choose checks, diagnose compi
 
 # Working on Circulation
 
-Use the [compiler skill](../blood/SKILL.md) for the language. Keep local
-lessons here so refreshing the upstream copy leaves them intact.
+Use this guide for Circulation's handoffs and checks. Follow the compiler
+lookup in [AGENTS.md](../../../AGENTS.md) for Blood itself.
 
 ## Before changing anything
 
@@ -34,7 +34,7 @@ editing another agent's files.
 
 ## Explain a refusal or timeout
 
-Compare `blood --version`, the compiler skill's `.version` and the
+Compare `blood --version`, the installed skill's `.version` and the
 dependency revisions in `package.lock`. A package rejected before
 execution means no test ran. Report the incompatible versions. An
 isolated check using an already installed matching compiler can establish

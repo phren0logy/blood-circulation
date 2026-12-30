@@ -90,8 +90,7 @@ Partial or unknown outcomes must fail. Keep a single caller's checks in
 plain functions. If another interface needs them, share typed operations
 and named errors so both routes reject the same requests for the same reasons.
 
-Circulation ships no project skill or MCP server. Leave the vendored
-compiler skill intact. A future skill must state its scope and approval
+Circulation's local skill guides development. A future end-user skill must state its scope and approval
 steps, link this guide and show a verified refusal and recovery on the
 current release. It grants no access and must use the same command or tool.
 
