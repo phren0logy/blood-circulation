@@ -14,6 +14,22 @@ priv fn check_handoff(exe: str, source: str, digest: str)
     defer std.r#test.TempDir.close_quiet(move dir)
     let output = dir.join(name)?
     let envelope = publication_step(exe, ["stage","picker-01","desk","laptop",digest.clone()], data)?
+    // The picker caller supplies stdin after a separate review. A stale
+    // review must never leave even an empty pending file.
+    let staging = std.r#test.TempDir.with_prefix("stage")?
+    defer std.r#test.TempDir.close_quiet(move staging)
+    let pending = staging.join("pending")?
+    let stage: Vec<str> = ["stage-file","picker-01","desk","laptop",digest.clone(),pending.clone()]
+    let drift = if data == "abc" { "abd" } else { "abc" }
+    let _ = publication_step(exe, stage.clone(), drift, 3)?
+    if !std.sys.Fs.list(staging.path())?.is_empty() { fail Failed { reason: "stale review published a file" } }
+    if !publication_step(exe, stage.clone(), data)?.is_empty() { fail Failed { reason: "stage-file emitted output" } }
+    let staged_id = std.sys.Fs.stat(pending)?.file_id()
+    let _ = publication_step(exe, move stage, data, 3)?
+    let staged = read_data(pending)?
+    if staged_id.is_none() || std.sys.Fs.stat(pending)?.file_id() != staged_id || staged != envelope {
+        fail Failed { reason: "pending file changed or differs from stage" }
+    }
     let accept: Vec<str> = ["accept","picker-01","desk","laptop",digest.clone(),output.clone()]
     let wrong = accept.clone()
     wrong[3] = "other"
@@ -23,7 +39,7 @@ priv fn check_handoff(exe: str, source: str, digest: str)
     let _ = publication_step(exe, move changed, envelope, 3)?
     if !std.sys.Fs.list(dir.path())?.is_empty() { fail Failed { reason: "refusal left a file" } }
 
-    let _ = publication_step(exe, accept.clone(), envelope)?
+    let _ = publication_step(exe, accept.clone(), staged)?
     let id = std.sys.Fs.stat(output)?.file_id() ?? { fail Failed { reason: "missing release identity" } }
     if read_data(output)? != data { fail Failed { reason: "release differs from export" } }
     let _ = publication_step(exe, accept.clone(), envelope)?

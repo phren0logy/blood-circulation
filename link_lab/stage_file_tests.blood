@@ -1,0 +1,55 @@
+namespace link_lab
+
+// One frozen review and two attempts. Vary content, device labels and
+// the prior destination independently. Atomic no-replace links, no other
+// writers, no I/O faults. The expected envelope is a literal wire fixture.
+priv fn stage_file_case(bits: u64) -> bool
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Stdio.CaptureControl } fails { std.sys.IoError, std.Malformed } {
+    let digest = "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85"
+    let header = r#"{"run":"picker-01","sender":"desk","receiver":"laptop","digest":"6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85"}"#
+    let expected = "$header\nabc"
+    let prior = if bits & 2 == 0 { expected.clone() } else { "local" }
+    let occupied = bits & 1 != 0
+    if occupied { std.sys.write_text("/pending", prior)? }
+    let receiver = if bits & 4 == 0 { "laptop" } else { "desk" }
+    let args: Vec<str> = ["stage-file","picker-01","desk",receiver,digest,"/pending"]
+    let ok = !occupied && bits & 12 == 0
+    let final_bytes = if occupied { prior.clone() } else { expected.clone() }
+    for attempt in 0..2 {
+        let before: Option<std.sys.FileId> = if std.sys.Fs.exists("/pending")? { std.sys.Fs.stat("/pending")?.file_id() } else { .None }
+        std.sys.Stdio.Capture.feed_text(if bits & 8 == 0 { "abc" } else { "abd" })
+        let code = offline(args)?
+        if code != (if ok && attempt == 0 { 0 } else { 3 }) || !std.sys.Stdio.Capture.stdout_bytes().is_empty() { return false }
+        if std.sys.Fs.exists("/pending")? != (occupied || ok) { return false }
+        if occupied || ok {
+            if std.sys.Fs.read_text("/pending")? != final_bytes { return false }
+            if before.is_some() && std.sys.Fs.stat("/pending")?.file_id() != before { return false }
+        }
+    }
+    true
+}
+
+@derive(Copy)
+priv struct StageFiles {}
+
+impl verify.Model<u64,u64> for StageFiles {
+    fn init(_m: StageFiles, mut out: Vec<u64>) { out.push(0) }
+    fn actions(_m: StageFiles, _s: u64, mut out: Vec<u64>) {
+        for bit in 0..4 { out.push(bit) }
+    }
+    fn step(_m: StageFiles, s: u64, bit: u64) -> Option<u64> { .Some(s ^ (1 << bit)) }
+    fn check(_m: StageFiles, bits: u64, mut broken: Vec<verify.FailureId>) {
+        provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+            if !(stage_file_case(bits) ?? false) {
+                broken.push(verify.FailureId.invariant("stage-file", .Custom("only exact reviewed bytes at a fresh name")))
+            }
+        }
+    }
+}
+
+test "stage-file requires exact reviewed bytes and a fresh destination on every attempt" {
+    let result = verify.spec<StageFiles,u64,u64>(StageFiles {}).try_explore(verify.ExploreOptions {})
+    result.verdict.assert_proved()
+    assert result.space.is_exhausted()
+    assert result.space.states_len() == 16 && result.space.generated_edges() == 64
+}

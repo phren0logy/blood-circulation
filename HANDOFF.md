@@ -16,6 +16,13 @@ labs passed separately. Dependency revisions remain locked.
 
 ## Current experiments
 
+For [application staging](docs/paired-link.md#stage-from-an-application),
+use `stage-file RUN FROM TO DIGEST NEW_ABSOLUTE_OUTPUT` with the current
+export on stdin and the digest retained at review. It shares the existing
+envelope and hard-link publication code. Only receiver release can confirm
+an existing file. Staging requires a fresh name and never sends anything.
+The README film still illustrates receiver release as a separate decision.
+
 The [joint picker check](docs/paired-link.md#release-directly-to-a-picker)
 at `5e2a65a` used an actual Fibril picker export. Read the file at the
 path returned by a successful `--carry`. Circulation releases straight
@@ -195,7 +202,7 @@ blood run workflow.main -- verify
 The workflow bypasses verdict caching. It runs native cases, then the VM
 schedule and range tests over seeds 0 through 63, checks nine mutations, runs the
 restart and lease drills, lints and builds. The 2026-12-29 baseline is
-330 tests (327 native and three VM), with zero lint findings.
+331 tests (328 native and three VM), with zero lint findings.
 On this host Blood warns about a Clang 23.1.5 loop-vectorization issue at
 `-O2` and `-O3`. Use a corrected compiler before release benchmarking.
 

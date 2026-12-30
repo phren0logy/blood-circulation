@@ -11,7 +11,7 @@ offers three exercises. Start with the offline one, which needs no network.
 
 | Exercise | What success establishes |
 | --- | --- |
-| [Offline handoff](#offline-handoff) | `stage` writes a local envelope. With independent receiver approval, `accept` creates or confirms one exact file. Neither command opens a socket. |
+| [Offline handoff](#offline-handoff) | `stage-file` creates a new local envelope. `stage` streams the same envelope to stdout. With independent receiver approval, `accept` creates or confirms one exact file. None opens a socket. |
 | [Reviewed UDP export](#send-a-reviewed-export) | Two paired processes exercise replay on one approved route. Check both exits and compare the recovered bytes with the frozen review. |
 | [Synthetic UDP run](#run-locally) | Two or three processes exchange fixed test entries. Never use this mode for application data. |
 
@@ -165,6 +165,34 @@ Repeating each approved release preserved the file's identity and bytes.
 Neither trial imported data. An application decision still requires its
 own fresh review, even after a successful transport retry.
 
+#### Stage from an application
+
+Keep the verified absolute path from the picker. Read only that file,
+without following a final symlink. Run the trusted link binary directly
+with arguments and piped stdin. No shell or path re-entry is needed.
+
+1. Pass the selected bytes to `offline-digest RUN`. Require exit 0 and
+   exactly 64 lowercase hex digits on stdout. Retain this digest with the
+   run, sender, receiver and proposed private destination. Show the user
+   what will be staged and wait for explicit approval.
+2. Read the same file again. Pass its current bytes to
+   `stage-file RUN FROM TO DIGEST NEW_ABSOLUTE_OUTPUT` with the **original**
+   digest. Recomputing the approval here would silently accept changes.
+   Keep the application's smaller size limit. Circulation allows 1 byte
+   through 4 MiB of UTF-8, including line endings.
+3. Require exit 0 and empty stdout. The new file contains exactly what
+   `stage` would emit, including its header. Keep it private. Nothing has
+   been sent. File movement, receiver release and app import are separate
+   decisions.
+
+Use a stable private directory supporting hard links. The helper flushes a
+mode 0600 sibling, links it without replacement and syncs the directory.
+Exit 3 covers a changed payload or a taken name, even for identical bytes.
+An invalid output path such as a relative name returns 2. After exit 1,
+timeout or lost output, inspect the directory before making another
+decision. A file may already be visible. Only receiver `accept` can
+confirm an identical existing file.
+
 #### Release directly to a picker
 
 Use two disposable homes with one owner each and an invented tag.
@@ -207,7 +235,7 @@ To stage the file after approval, run the following once. Stop on any
 failure. The envelope is plaintext.
 
 ```sh
-(umask 077 && set -C && "$LINK" stage picker-01 desk laptop "${SENDER_REVIEW:?}" < "${SOURCE:?}" > "${PENDING:?}")
+"$LINK" stage-file picker-01 desk laptop "${SENDER_REVIEW:?}" "${PENDING:?}" < "${SOURCE:?}"
 ```
 
 On the receiving side independently confirm the run, both labels,

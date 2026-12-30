@@ -55,16 +55,24 @@ priv fn matches_release(path: str, data: str) -> bool needs { std.sys.Fs } fails
 priv fn release_offline(path: str, decision: Option<Decision>, staged: str, cut: str = "") -> bool
     needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     let .Some(data) = accepted_bytes(decision, staged) else { return false }
-    if !publish_reviewed(path, data, cut)? { return false }
+    publish_reviewed(path, data, .ConfirmExact, cut)?
+}
+
+@derive(Copy)
+priv enum ExistingFile { Refuse, ConfirmExact }
+
+priv fn publish_reviewed(path: str, data: str, existing: ExistingFile, cut: str) -> bool
+    needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if !link_reviewed(path, data, existing, cut)? { return false }
     // A retry can observe a link whose creator died before the directory flush.
     std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(std.path.parent(path) ?? "."))?
     true
 }
 
-priv fn publish_reviewed(path: str, data: str, cut: str) -> bool
+priv fn link_reviewed(path: str, data: str, existing: ExistingFile, cut: str) -> bool
     needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     // Confirm a lost result even when there is no room for another copy.
-    if std.sys.Fs.exists(path)? { return matches_release(path, data)? }
+    if std.sys.Fs.exists(path)? { return existing is .ConfirmExact && matches_release(path, data)? }
     let file = std.sys.AtomicFile.create(path, 384)?
     let (temp, fd) = std.sys.AtomicFile.into_parts(move file)
     defer { std.sys.Fs.remove_os(temp) ?? () }
@@ -83,7 +91,7 @@ priv fn publish_reviewed(path: str, data: str, cut: str) -> bool
     if cut == "R" && !cut_barrier(cut)? { return false }
     std.sys.Fs.link_os(temp, std.path.OsPath.from_str(path)) catch {
         // A destination created since the check still wins.
-        std.sys.IoError { kind: .Exists, .. } => { return matches_release(path, data)? },
+        std.sys.IoError { kind: .Exists, .. } => { return existing is .ConfirmExact && matches_release(path, data)? },
         _ => ?
     }
     if cut == "A" { return cut_barrier(cut)? }
@@ -92,12 +100,17 @@ priv fn publish_reviewed(path: str, data: str, cut: str) -> bool
 
 priv fn offline(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     let sending = args[0] == "stage"
+    let staging_file = args[0] == "stage-file"
     let cutting = args[0] == "--cut"
     if args.len() != (if sending { 5 } else if cutting { 8 } else { 6 }) { std.sys.Stdio.eprintln(HELP); return 2 }
     let d = Decision { run: args[1].clone(), sender: args[2].clone(), receiver: args[3].clone(), digest: args[4].clone() }
-    if sending {
+    if staging_file && !std.path.OsPath.from_str(args[5]).is_absolute() { return 2 }
+    if sending || staging_file {
         let data = read_export(OFFLINE_LIMIT)? ?? { return REFUSED }
         let staged = stage_offline(d, data) ?? { return REFUSED }
+        if staging_file {
+            return if publish_reviewed(args[5], staged, .Refuse, "")? { 0 } else { REFUSED }
+        }
         std.sys.Stdio.write_out(staged)?
         return 0
     }

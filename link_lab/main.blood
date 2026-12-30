@@ -217,7 +217,7 @@ priv const REFUSED: u8 = 3
 @derive(Copy)
 priv struct ReviewRefused {}
 
-priv const HELP: str = "usage: circulation-link iroh-help\n       circulation-link parts --help\n       circulation-link pair RUN FROM TO DIGEST PEER offline|direct|relay|direct+relay NEW_ABSOLUTE_DIR\n       circulation-link digest RUN\n       circulation-link offline-digest RUN\n       circulation-link stage RUN FROM TO DIGEST\n       circulation-link accept RUN FROM TO DIGEST OUTPUT\n       circulation-link hub|2|3 RUN HUB_IP:PORT SECOND_IP:PORT [THIRD_IP:PORT|BLAKE3]\nExit codes: 0 success, 1 I/O failure or incomplete exchange, 2 usage error, 3 review refused.\n"
+priv const HELP: str = "usage: circulation-link iroh-help\n       circulation-link parts --help\n       circulation-link pair RUN FROM TO DIGEST PEER offline|direct|relay|direct+relay NEW_ABSOLUTE_DIR\n       circulation-link digest RUN\n       circulation-link offline-digest RUN\n       circulation-link stage RUN FROM TO DIGEST\n       circulation-link stage-file RUN FROM TO DIGEST NEW_ABSOLUTE_OUTPUT\n       circulation-link accept RUN FROM TO DIGEST OUTPUT\n       circulation-link hub|2|3 RUN HUB_IP:PORT SECOND_IP:PORT [THIRD_IP:PORT|BLAKE3]\nExit codes: 0 success, 1 I/O failure or incomplete exchange, 2 usage error, 3 review refused.\n"
 
 priv fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Net } fails { std.sys.IoError, ReviewRefused } {
     let .Some(op) = args.get_view(0) else { std.sys.Stdio.eprintln(HELP); return 2 }
@@ -233,7 +233,7 @@ priv fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.
         "--iroh-test" => iroh_handler(args)?,
         "--iroh-approve-test" | "--iroh-withdraw-test" => local_job_decision(args)?,
         "--help" if args.len() == 1 => { std.sys.Stdio.write_out(HELP)?; 0 }
-        "stage" | "accept" | "--cut" => {
+        "stage" | "stage-file" | "accept" | "--cut" => {
             let code = offline(args)?
             if code == REFUSED { std.sys.Stdio.eprintln("offline handoff refused") }
             code
