@@ -16,6 +16,15 @@ labs passed separately. Dependency revisions remain locked.
 
 ## Current experiments
 
+From `b135240`, the [Iroh sender helper](docs/iroh.md#resume-one-reviewed-file)
+resumed the exact 67,691-byte Marrow export on direct loopback and through
+a private relay. The first receipt was lost after saving. Both endpoints
+restarted, reported only piece 2 missing and completed without resending
+piece 1. The README film illustrates that sequence. Keep the reviewed
+pin outside the store. Use a fresh private output and separate acceptance.
+No application import, public connection or physical power cut was tested
+in this run.
+
 At base `3cda921` on Blood 0.0.26, the [Fibril regression](clock_boundary_tests.blood)
 reproduced `InvalidSnapshot` after applying a batch at MAX−1 and appending.
 `Replica.append` now fails with `ClockExhausted` before mutation. Propagate

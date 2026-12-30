@@ -8,10 +8,11 @@ pub fn main() -> u8 fails { std.sys.IoError, std.Malformed } {
         let a = std.os.args()
         if a.len() != 6 { return 1 }
         let frame = std.sys.Stdio.read_all_bytes(65601)?
-        let args: Vec<str> = ["--iroh-parts-test"]
+        let args: Vec<str> = ["iroh-receive"]
         for arg in a { args.push(arg.clone()) }
         let result = link_command(args,frame.view_of())?
         if result.code != 0 { return 1 }
+        if frame.len() > 64 && std.sys.Fs.exists("${a[0]}.drop")? { return 1 }
         // The optional observer can delay a real receipt after the save.
         let hold = "${a[0]}.hold"
         if frame.len() > 64 && std.sys.Fs.exists(hold)? {
@@ -95,6 +96,70 @@ test "resumable Iroh parts survive both endpoint restarts" {
             }
             assert link_command(missing,"")?.out.to_str()? == "[]"
             assert link_command(accept,"")?.code == 0 && std.sys.Fs.read_text(path)? == data
+        }
+    }
+}
+
+@timeout(ms: 120000)
+test "Iroh sender helper resumes after the first save loses its reply" {
+    provide { std.sys.Host } {
+        let fixture = std.sys.Env.var("CIRC_RADIO")
+        let data = if fixture is .Some(file) { std.sys.Fs.read_text(file)? } else { "${std.text.repeat("a",65535)}øtail\r\n" }
+        let digest = std.enc.hex_32(std.hash.blake3(std.bytes.of_str(data)))
+        if fixture.is_some() {
+            assert data.len() == 67691 && digest == "82f9d6fbd8b4386334bf59fce7b6da25dba417babcea7d3a87442a372976e986"
+        }
+        let node_path = "${std.sys.Env.var("PWD") ?? ""}/$NODE"
+        for forced in [false,true] {
+            let t = std.r#test.TempDir.with_prefix("iroh-helper")?
+            defer std.r#test.TempDir.close_quiet(move t)
+            let l = lab(t.path())?
+            let dir = l.dir.clone()
+            let store = "$dir/pieces"
+            let path = "$dir/released"
+            let route = if forced { "relay" } else { "direct" }
+            let plan = link_command(["iroh-plan","resume-02",l.a.clone(),l.b.clone(),route.clone(),digest.clone()],data)?
+            assert plan.code == 0
+            let pin = std.enc.hex_32(std.hash.blake3(plan.out.view_of()))
+            assert link_command(["parts","start",pin.clone(),store.clone()],plan.out.view_of())?.code == 0
+            let r = relay(l,[])?
+            defer std.sys.IoChild.abort(move r)
+            let url = counters(l)?.relay
+            let extra: Vec<str> = if forced { ["--relay",url.clone(),"--relay-only"] } else { [] }
+            std.sys.write_text("$store.drop","")?
+            for cut in [true,false] {
+                let args: Vec<str> = ["serve","--key","$dir/b.key","--peers","$dir/b.peers","--socket","$dir/b.sock"]
+                for arg in extra { args.push(arg.clone()) }
+                for arg in ["--handler","../target/debug/parts-handler",store.clone(),pin.clone(),l.a.clone(),route.clone()] { args.push(arg.clone()) }
+                let b = launch(args,move .Null)?
+                defer std.sys.IoChild.abort(move b)
+                ready(dir,"b")?
+                let a = node(l,"a",extra.clone(),false)?
+                defer std.sys.IoChild.abort(move a)
+                if forced { online(dir,"b")?; online(dir,"a")? }
+                let send: Vec<str> = ["iroh-send","resume-02",l.a.clone(),l.b.clone(),route.clone(),digest.clone(),pin.clone(),node_path.clone(),"$dir/a.sock"]
+                if !forced { send.push(card(l,"b")?.addrs[0].clone()) }
+                assert link_command(send,"changed")?.code == 3
+                let wrong = send.clone()
+                for i in [2u64,3,6] {
+                    wrong[i] = std.text.repeat("a",64)
+                    assert link_command(wrong,data)?.code == 3
+                    wrong[i] = send[i].clone()
+                }
+                assert link_command(["parts","missing",pin.clone(),store.clone()],"")?.out.to_str()? == (if cut { "[0,1]" } else { "[1]" })
+                let sent = link_command(send,data)?
+                std.sys.Stdio.eprintln("$route cut=$cut exit=${sent.code} ${sent.err}")
+                assert sent.out.len() == 0 && sent.code == (if cut { 1 } else { 0 })
+                let missing = link_command(["parts","missing",pin.clone(),store.clone()],"")?
+                assert missing.out.to_str()? == (if cut { "[1]" } else { "[]" })
+                if cut { std.sys.Fs.remove("$store.drop")? }
+                assert !std.sys.Fs.exists(path)?
+            }
+            std.sys.write_text("$dir/occupied","keep")?
+            assert link_command(["parts","accept",pin.clone(),store.clone(),"$dir/occupied"],"")?.code == 3
+            assert std.sys.Fs.read_text("$dir/occupied")? == "keep"
+            assert link_command(["parts","accept",pin,store,path.clone()],"")?.code == 0
+            assert std.sys.Fs.read_text(path)? == data
         }
     }
 }

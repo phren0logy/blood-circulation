@@ -1,0 +1,79 @@
+namespace link_lab
+
+// One piece and a trusted transport. Record every query and put so an
+// unexpected retry fails even if it would eventually return success.
+priv layer ScriptedPieces(bits: u64): PieceLink needs { std.sys.Fs } {
+    fn exchange(args: Vec<str>, frame: [u8]) -> Option<str> fails { std.sys.IoError } {
+        let trace = std.sys.Fs.read_text("trace") ?? { return .None }
+        let query = frame == std.bytes.of_str(args[6]).view_of()
+        let put = frame == std.bytes.of_str("${args[6]}\x00abc").view_of()
+        let action = if query { "Q" } else if put { "P" } else { "!" }
+        std.sys.write_text("trace","$trace$action")?
+        if query && trace.is_empty() {
+            if bits & 1 != 0 { return .Some("[0,0]") }
+            return .Some(if bits & 2 != 0 { "[]" } else { "[0]" })
+        }
+        if put {
+            if bits & 4 != 0 { return .None }
+            if bits & 8 != 0 { return .Some("stale") }
+            return .Some(chunk_hash(frame))
+        }
+        .Some(if bits & 16 != 0 { "[0]" } else { "[]" })
+    }
+}
+
+priv fn sender_case(bits: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.write_text("trace","")?
+    let args: Vec<str> = ["","","","","","",std.text.repeat("a",64)]
+    let done = provide { ScriptedPieces(bits) } { send_missing(args,"abc",1)? }
+    let trace = std.sys.Fs.read_text("trace")?
+    if bits & 1 != 0 { return !done && trace == "Q" }
+    if bits & 2 != 0 { return done && trace == "Q" }
+    if bits & 12 != 0 { return !done && trace == "QP" }
+    done == (bits & 16 == 0) && trace == "QPQ"
+}
+
+@derive(Copy)
+priv struct SenderCases {}
+
+impl verify.Model<u64,u64> for SenderCases {
+    fn init(_m: SenderCases, mut out: Vec<u64>) { out.push(0) }
+    fn actions(_m: SenderCases, _s: u64, mut out: Vec<u64>) {
+        for bit in 0..5 { out.push(bit) }
+    }
+    fn step(_m: SenderCases, s: u64, bit: u64) -> Option<u64> { .Some(s ^ (1 << bit)) }
+    fn check(_m: SenderCases, bits: u64, mut broken: Vec<verify.FailureId>) {
+        provide { std.sys.MemFs } {
+            if !(sender_case(bits) ?? false) {
+                broken.push(verify.FailureId.invariant("Iroh", .Custom("stop on uncertainty and require an empty missing set")))
+            }
+        }
+    }
+}
+
+test "Iroh sender stops on uncertainty and only reports completion after an empty query" {
+    let proof = verify.spec<SenderCases,u64,u64>(SenderCases {}).try_explore(verify.ExploreOptions {})
+    proof.verdict.assert_proved()
+    assert proof.space.is_exhausted()
+    assert proof.space.states_len() == 32
+    assert proof.space.generated_edges() == 160
+}
+
+test "Iroh sender binds the route and exact export and rejects ambiguous replies" {
+    let args: Vec<str> = ["iroh-plan","resume-01",std.text.repeat("a",64),std.text.repeat("b",64),"direct",payload_digest("abc\n")]
+    let .Some(plan) = paired_plan(args,"abc\n") else { assert false; return }
+    assert paired_plan(args,"abc").is_none()
+    args[4] = "relay"
+    let .Some(other) = paired_plan(args,"abc\n") else { assert false; return }
+    assert plan.review.sender != other.review.sender && plan.review.receiver != other.review.receiver
+    args[2] = args[3].clone()
+    assert paired_plan(args,"abc\n").is_none()
+    for bad in ["[1,0]","[0,0]","[2]","[ 0]","[]\n","[-1]",""] {
+        assert checked_holes(bad,2).is_none()
+    }
+    assert checked_holes("[0,1]",2) == .Some([0u64,1])
+    let report = "{\"peer\":\"p\",\"path\":\"direct\",\"direct_bytes\":1,\"relay_bytes\":0}"
+    assert checked_route("p","direct",report)
+    assert !checked_route("p","relay",report)
+    assert !checked_route("q","direct",report)
+}

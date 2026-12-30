@@ -80,9 +80,11 @@ test "parts commands pin the reviewed plan across invocations and require explic
     }
 }
 
-test "help names the link executable in both command lists" {
-    for help in [HELP, PARTS_HELP] {
-        assert help.starts_with("usage: circulation-link parts ")
+test "help names the link executable in every command list" {
+    assert HELP.starts_with("usage: circulation-link iroh-help\n       circulation-link parts --help\n")
+    assert PARTS_HELP.starts_with("usage: circulation-link parts ")
+    assert IROH_HELP.starts_with("usage: circulation-link iroh-plan ")
+    for help in [HELP, PARTS_HELP, IROH_HELP] {
         for line in help.split("\n") {
             if line.starts_with(" ") { assert line.starts_with("       circulation-link ") }
         }

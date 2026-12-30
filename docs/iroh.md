@@ -5,6 +5,64 @@ Keep [Iroh](https://github.com/n0-computer/iroh) as a candidate for
 authenticated connections across networks. Do not ship the sample
 handler. Keep Circulation's offline format and explicit receiver decision.
 
+## Resume one reviewed file
+
+The [sender](../link_lab/iroh_send.blood) and [receiver](../link_lab/iroh_parts.blood)
+are optional lab commands. Start with a trusted, paired adapter from
+[the loopback setup](#resuming-across-endpoint-restarts). Use disposable
+keys, a private socket and one serialized receiver. The adapter authenticates
+the two endpoint IDs and enforces the route. A status check and byte counters
+can detect a mismatch but cannot undo disclosure. Never take the executable,
+socket, address, output name or approval from the file.
+
+1. Review the exact selected export and recipient. Preserve all UTF-8 bytes,
+   including line endings. [Marrow](https://github.com/phren0logy/blood-marrow)
+   allows up to 64 notes within 4 MiB. [Fibril](https://github.com/phren0logy/blood-fibril)
+   limits its tag file to 1 MiB including the final newline. Its `radio/field`
+   example from `desk` to `laptop` is a file you move yourself.
+   Circulation sees one nonempty file up to 4 MiB. Larger internal
+   [reconciliation records](slow-link.md) do not change those limits.
+2. Run `circulation-link offline-digest RUN < EXPORT` and check the BLAKE3
+   value against the approved source. Choose an 8–48 character run ID using
+   ASCII letters, digits, hyphens or underscores. Run
+   `circulation-link iroh-plan RUN SENDER_ID RECEIVER_ID direct DIGEST < EXPORT`
+   into a fresh private plan file. The labels are base64url BLAKE3 digests
+   of the route, a colon and each endpoint ID. Verify both IDs, route, run,
+   length and digest independently. Retain the exact plan's BLAKE3 digest
+   (`PIN`) separately. Never approve a pin just because it arrived.
+3. On the receiver, run `circulation-link parts start PIN NEW_DIR < PLAN`
+   once. Configure the adapter to invoke
+   `circulation-link iroh-receive DIR PIN SENDER_ID direct` with the
+   authenticated ID and observed route appended. Keep the same receiver
+   key, allowlist and store across restarts.
+4. Run `circulation-link iroh-send RUN SENDER_ID RECEIVER_ID direct DIGEST PIN NODE SOCKET DIRECT_ADDR < EXPORT`.
+   Use absolute paths for the adapter binary and socket. Direct accepts
+   loopback 127.0.0.1 or a paired address in 100.64.0.0/10 with a nonzero
+   port. For a private relay, configure relay-only endpoints, use `relay`
+   throughout and omit the address. Changing routes requires a new review.
+5. Exit 1 means delivery is uncertain. Inspect `parts missing PIN DIR`
+   locally. After fresh authorization, repeat the same send to query the
+   receiver and send only missing pieces. Exit 2 means bad arguments and
+   3 means refusal. Exit 0 means the receiver reported no gaps. It cannot
+   establish that anyone saved or imported the file.
+6. Stop the handler. Review the destination separately. Only with local
+   approval run `circulation-link parts accept PIN DIR NEW_OUTPUT` in a
+   private, owner-only folder. Use a fresh name. Inspect any visible file
+   after interruption. Identical bytes can confirm an earlier release,
+   differing bytes are never overwritten. Check length and digest before
+   application preview. Import, conflict decisions and grants stay with the
+   receiving application.
+
+**Observed** with Blood 0.0.26 and Iroh 1.7.0 on Linux loopback, starting
+from `b135240`. Direct and private relay each dropped the first receipt
+after saving piece 0. Both endpoints restarted. Changed peer IDs, plan pin
+and file were refused with the missing set still `[1]`. The authorized
+retry sent the tail and got `[]`. An occupied output stayed intact.
+Separate acceptance reproduced both a split UTF-8 example ending in CRLF
+and the [67,691-byte Marrow export](#reviewed-marrow-export-across-two-hosts).
+No application import ran. The [sender proof](../link_lab/iroh_send_tests.blood)
+covers one piece. Transport and process behavior are observations.
+
 ## What the comparison established
 
 On 2026-12-29 the nine existing loopback tests and one new
@@ -467,11 +525,14 @@ build this project's `link_lab.main` into that fixture's target/debug/circulatio
 In check, rename node_tests.blood to node.blood so the handler can use
 the process helpers. Copy [the comparison](../lab/iroh/circulation_tests.blood.in)
 as circulation.blood and the parts overlay as handler.blood in place of
-the sample. Run only the matching test in this copy.
+the sample. Run the matching tests from that directory. For the additional
+Marrow replay set `CIRC_RADIO` to the absolute path of the exact invented
+export below. The helper test checks its length and digest before sending.
 
 ```sh
 blood build -o ../target/debug/parts-handler
 BLOOD_NO_VERDICT_CACHE=1 blood test -k 'resumable Iroh' --engine native
+BLOOD_NO_VERDICT_CACHE=1 blood test -k 'Iroh sender helper' --engine native
 ```
 
 ## Reviewed Marrow export across two hosts
@@ -489,7 +550,7 @@ The 67,691-byte export had SHA-256
    `target`, and independently check the plan on the Mac before starting
    its empty store. Pair fresh endpoint IDs in both directions. Use the
    [Blood handler](../link_lab/iroh_parts.blood) with
-   `--iroh-parts-test STORE PLAN_DIGEST SENDER_ID direct`. The adapter
+   today's `iroh-receive STORE PLAN_DIGEST SENDER_ID direct`. The adapter
    supplies the observed ID and route. Keep its standard input open.
 2. Send the 64 ASCII bytes of the plan digest. We got `[0,1]`. Append
    one binary index byte and the raw piece to that digest for a write.

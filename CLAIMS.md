@@ -145,6 +145,13 @@ associativity violation and a trace showing distinct outer operands.
 * [Fleet simulation](docs/mesh.md) observed 25 simulated devices, 600
   outstanding lookups, withdrawal and a 30-day outage at seed 43. Coag
   sampled 16 plans with seed 42. This is separate from the two-writer proof.
+* **Proved** for the [Iroh sender](link_lab/iroh_send_tests.blood).
+  One piece, trusted adapter and honest missing set. Across 32 states
+  and 160 edges, the sender skips a saved piece, stops on duplicate indices
+  or a lost or stale receipt and reports completion only on an empty query.
+  The model checks the exact sequence of queries and puts. The
+  [restart trials](docs/iroh.md#resume-one-reviewed-file) observed two
+  pieces on loopback. Neither result guarantees release or application import.
 * **Proved** for the [Iroh piece handler](link_lab/iroh_parts_tests.blood).
   Only a matching peer, route, plan pin and piece earn a receipt. The
   32 configurations and 160 edges vary those four checks and prior save

@@ -1,0 +1,129 @@
+namespace link_lab
+
+priv const IROH_HELP: str = "usage: circulation-link iroh-plan RUN SENDER_ID RECEIVER_ID direct|relay DIGEST < EXPORT\n       circulation-link iroh-send RUN SENDER_ID RECEIVER_ID direct|relay DIGEST PLAN_DIGEST NODE SOCKET [DIRECT_ADDR] < EXPORT\n       circulation-link iroh-receive DIR PLAN_DIGEST SENDER_ID direct|relay OBSERVED_ID OBSERVED_ROUTE\nUse parts start with an independently reviewed plan. Only parts accept saves a file. No application import.\n"
+
+// Keep the complete route-bound digest within the existing 48-byte label.
+priv fn endpoint_label(route: str, id: str) -> str {
+    std.enc.base64_str(std.hash.blake3(std.bytes.of_str("$route:$id")), .UrlNoPad)
+}
+
+priv fn paired_plan(args: Vec<str>, data: str) -> Option<ChunkManifest> {
+    let route = args[4]
+    if (route != "direct" && route != "relay") || args[2] == args[3] ||
+        !pair_protocol.valid_peer(args[2]) || !pair_protocol.valid_peer(args[3]) { return .None }
+    freeze_chunks(Decision { run: args[1].clone(), sender: endpoint_label(route,args[2]),
+        receiver: endpoint_label(route,args[3]), digest: args[5].clone() },data)
+}
+
+@derive(std.Json)
+priv struct NodeCard { id: str, addrs: Vec<str>, relay: Option<str>, relay_connected: bool }
+
+@derive(std.Json)
+priv struct NodeReport { peer: str, path: str, direct_bytes: u64, relay_bytes: u64 }
+
+priv fn node_call(node: str, move args: Vec<str>, body: [u8]) -> std.sys.Output
+    needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(node)
+    cmd.args = move args
+    cmd.timeout_ns = 30000000000
+    let child = std.sys.spawn_io(cmd,std.sys.SpawnOptions.piped())?
+    child.write_all(body) catch {
+        std.sys.IoError { path, kind } => {
+            std.sys.IoChild.abort(move child)
+            fail std.sys.IoError { path, kind }
+        }
+    }
+    std.sys.IoChild.close(move child)?
+}
+
+priv fn route_ready(args: Vec<str>, status: str) -> bool {
+    let card = std.json.decode<NodeCard>(status) ?? { return false }
+    if card.id != args[2] { return false }
+    if args[4] == "direct" { return card.relay.is_none() && !card.addrs.is_empty() }
+    card.addrs.is_empty() && card.relay.is_some() && card.relay_connected
+}
+
+priv fn checked_route(peer: str, route: str, report: str) -> bool {
+    let seen = std.json.decode<NodeReport>(report) ?? { return false }
+    if seen.peer != peer || seen.path != route { return false }
+    if route == "direct" { return seen.direct_bytes > 0 && seen.relay_bytes == 0 }
+    route == "relay" && seen.relay_bytes > 0 && seen.direct_bytes == 0
+}
+
+// Only the private local adapter receives the endpoint address. Never echo
+// the adapter's output, which may contain private IDs and addresses.
+priv fn exchange_frame(args: Vec<str>, frame: [u8]) -> Option<str>
+    needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd: Vec<str> = ["send","--socket",args[8].clone(),"--peer",args[3].clone(),"--timeout","20"]
+    if args[4] == "direct" {
+        cmd.push("--addr")
+        cmd.push(args[9].clone())
+    }
+    let out = node_call(args[7],move cmd,frame)?
+    if out.status != (.Code { code: 0 }) || out.timed_out || !checked_route(args[3],args[4],out.stderr) { return .None }
+    .Some(move out.stdout)
+}
+
+priv fn checked_holes(text: str, count: u64) -> Option<Vec<u64>> {
+    if text.len() > 193 { return .None }
+    let indexes = std.json.decode<Vec<u64>>(text) ?? { return .None }
+    if std.json.encode(indexes) != text { return .None }
+    for i in 0..indexes.len() {
+        if indexes[i] >= count || (i > 0 && indexes[i-1] >= indexes[i]) { return .None }
+    }
+    .Some(move indexes)
+}
+
+priv service PieceLink { fn exchange(args: Vec<str>, frame: [u8]) -> Option<str> fails { std.sys.IoError }; }
+
+priv layer LivePieces: PieceLink needs { std.sys.Process } {
+    fn exchange(args: Vec<str>, frame: [u8]) -> Option<str> fails { std.sys.IoError } {
+        exchange_frame(args,frame)?
+    }
+}
+
+priv fn send_missing(args: Vec<str>, data: str, count: u64) -> bool
+    needs { PieceLink } fails { std.sys.IoError } {
+    let pin = std.bytes.of_str(args[6])
+    let answer = PieceLink.exchange(args,pin)? ?? { return false }
+    let missing = checked_holes(answer,count) ?? { return false }
+    if missing.is_empty() { return true }
+    let bytes = std.bytes.of_str(data)
+    for index in missing {
+        let start = index * CHUNK_BYTES
+        let frame = std.bytes.Bytes.new()
+        frame.push_bytes(pin)
+        frame.push_byte(index.to_u8())
+        frame.push_bytes(bytes[start..std.num.min(start+CHUNK_BYTES,bytes.len())])
+        let reply = PieceLink.exchange(args,frame.view_of())? ?? { return false }
+        if reply != chunk_hash(frame.view_of()) { return false }
+    }
+    PieceLink.exchange(args,pin)? == .Some("[]")
+}
+
+priv fn iroh_command(args: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    if args == ["iroh-help"] { std.sys.Stdio.write_out(IROH_HELP)?; return 0 }
+    let planning = args[0] == "iroh-plan"
+    if planning {
+        if args.len() != 6 { return 2 }
+    } else {
+        if args[0] != "iroh-send" || args.len() < 9 || !args[7].starts_with("/") || !args[8].starts_with("/") { return 2 }
+        if args[4] == "direct" {
+            if args.len() != 10 || endpoint(args[9]).is_none() { return 2 }
+        } else if args.len() != 9 { return 2 }
+    }
+    let data = read_export(OFFLINE_LIMIT)? ?? { return REFUSED }
+    let plan = paired_plan(args,data) ?? { return REFUSED }
+    let raw = manifest_bytes(plan) ?? { return REFUSED }
+    if planning { std.sys.Stdio.write_out(raw.view_of())?; return 0 }
+    if chunk_hash(raw.view_of()) != args[6] { return REFUSED }
+    let status = node_call(args[7],["status","--socket",args[8].clone()],"")?
+    if status.status != (.Code { code: 0 }) || status.timed_out || !route_ready(args,status.stdout) { return REFUSED }
+    let complete = provide { LivePieces } { send_missing(args,data,plan.hashes.len()) ?? false }
+    if !complete {
+        std.sys.Stdio.eprintln("Delivery uncertain. Check the receiver before a new authorized attempt.")
+        return 1
+    }
+    std.sys.Stdio.eprintln("Receiver reports all pieces present. Release unknown. No application import performed.")
+    0
+}

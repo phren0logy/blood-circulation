@@ -2,14 +2,15 @@
 
 <picture>
   <source media="(prefers-reduced-motion: reduce)" srcset="docs/media/circulation.png">
-  <img src="docs/media/circulation.webp" width="960" alt="Two offline shopping lists start with milk. The laptop adds bread and the phone adds eggs. They exchange the missing items. Bread arrives twice but appears once on each list.">
+  <img src="docs/media/circulation.webp" width="960" alt="The receiver saves piece 1 but its reply is lost. After both sides restart, the sender asks what is missing and sends only piece 2. The receiver reviews and saves trip-notes.txt separately. No app imports it.">
 </picture>
 
-[Watch with sound (MP4, 18 seconds, 1.5 MB)](docs/media/circulation.mp4?raw=true)
+[Watch with sound (MP4, 18 seconds, 1.4 MB)](docs/media/circulation.mp4?raw=true)
 
-This [Bloodshot](https://github.com/anomalyco/bloodshot) illustration shows
-how the library handles records. Your app chooses what to share and moves
-the data between devices.
+This [Bloodshot](https://github.com/anomalyco/bloodshot) illustration uses
+invented data to show the [Iroh lab](docs/iroh.md#resume-one-reviewed-file).
+The receiver chooses whether to save the file. Your app decides whether
+to import it.
 
 Circulation helps devices catch up after working offline. Suppose you add
 items to a shopping list on your laptop and your phone. When the devices

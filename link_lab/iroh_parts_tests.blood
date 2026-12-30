@@ -15,7 +15,7 @@ priv fn iroh_piece_case(bits: u64) -> bool
     if saved { std.sys.write_text("store/0","abc")? }
     let seen = if bits & 1 == 0 { peer.clone() } else { other.clone() }
     let route = if bits & 2 == 0 { "relay" } else { "direct" }
-    let args: Vec<str> = ["--iroh-parts-test","store",pin.clone(),peer,"relay",seen,route]
+    let args: Vec<str> = ["iroh-receive","store",pin.clone(),peer,"relay",seen,route]
     let frame = std.bytes.Bytes.new()
     frame.push_str(if bits & 4 == 0 { pin.clone() } else { other })
     frame.push_byte(0)
@@ -60,7 +60,7 @@ test "Iroh queries and truncated puts never publish or claim acceptance" {
     provide { std.sys.MemFs, std.sys.Stdio.Capture } {
         let peer = std.text.repeat("a",64)
         let pin = "f369f3e49d4afb76c995bca30747a529006d6562434ff63422c6399ad369c913"
-        let args: Vec<str> = ["--iroh-parts-test","store",pin.clone(),peer.clone(),"direct",peer,"direct"]
+        let args: Vec<str> = ["iroh-receive","store",pin.clone(),peer.clone(),"direct",peer,"direct"]
         let review = Decision { run: "parts-01", sender: "source", receiver: "target", digest: payload_digest("abc") }
         let .Some(plan) = freeze_chunks(review,"abc") else { assert false; return }
         assert start_chunks("store",plan)?
