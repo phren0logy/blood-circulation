@@ -3,16 +3,16 @@ namespace workflow
 // Canonical JSON escapes every embedded LF. One question still gets the full frame.
 priv const AUDIT_WIDTH: u64 = 128
 
-priv fn audit_frame(items: Vec<str>) -> str fails { Failed } {
+priv fn group_frame(items: Vec<str>) -> str fails { Failed } {
     let text = std.text.join(items, "\n")
     check_frame_size(text.len())?
     move text
 }
 
-priv fn audit_items(text: str) -> Vec<str> fails { Failed } {
+priv fn group_items(text: str, limit: u64 = AUDIT_WIDTH) -> Vec<str> fails { Failed } {
     check_frame_size(text.len())?
-    let items = std.text.splitn(text, "\n", AUDIT_WIDTH + 1)
-    if items.len() > AUDIT_WIDTH { fail Failed { reason: "too many audit questions" } }
+    let items = std.text.splitn(text, "\n", limit + 1)
+    if items.len() > limit { fail Failed { reason: "too many group members" } }
     move items
 }
 
@@ -33,13 +33,13 @@ priv fn ask_group(mut s: Sending) -> str fails { Failed, circulation.Collision }
         s.next += 1
         if size >= FRAME_LIMIT { break }
     }
-    audit_frame(requests)?
+    group_frame(requests)?
 }
 
 // Validate the entire ordered reply before changing any membership bit.
 // A collision stops delivery, even when other answers in the group match.
 priv fn accept_group_answers(mut s: Sending, text: str) -> bool fails { Failed } {
-    let answers = audit_items(text)?
+    let answers = group_items(text)?
     if answers.len() != s.asked.len() { fail Failed { reason: "wrong audit reply count" } }
     let found: Vec<bool> = []
     let conflict = false
@@ -60,7 +60,7 @@ priv fn accept_group_answers(mut s: Sending, text: str) -> bool fails { Failed }
 // A grouped request can only read the snapshot, never commit a batch.
 priv fn answer_group(r: Receiving, text: str) -> str fails { Failed } {
     let answers: Vec<str> = []
-    for item in audit_items(text)? {
+    for item in group_items(text)? {
         let answer = reconcile.respond(item, 1, r.view, r.index) ?? {
             answer_probe(item, r.view) catch {
                 circulation.Collision { .. } => {
@@ -72,5 +72,5 @@ priv fn answer_group(r: Receiving, text: str) -> str fails { Failed } {
         }
         answers.push(move answer)
     }
-    audit_frame(answers)?
+    group_frame(answers)?
 }

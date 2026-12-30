@@ -78,7 +78,7 @@ test "invalid batches fail without changing the replica" {
     let _ = take_request(mut r, control("exact", 1))?
     assert take_request(mut r, encode_probe("batch", good))? is .Commit
     let done = commit_request(mut r, mut peer)?
-    assert done.save && done.text == stored_batch(good)
+    assert done.save && done.text == .Some(stored_batch(good))
     assert peer.lines("doc") == log.lines("doc")
 }
 
@@ -98,4 +98,102 @@ test "batches fill frames and an oversized entry stops before delivery" {
     let huge = circulation.Replica.restore(ledger(1, 1, [Record { writer: 1, tick: 1, document: "doc", text: "x".repeat(65536) }]))?
     let packed: Option<Vec<Ticket>> = try pack(huge, [false], 1, PARCEL_ENTRIES)
     assert packed.is_none()
+}
+
+// Audit an empty peer, one entry per batch. Return the first delivery turn.
+priv fn delivery_window(count: u64, first: u64) -> (Sending, Receiving, Vec<str>) fails { Failed, circulation.Collision, circulation.InvalidSnapshot } {
+    let (log, peer) = exchange_pair(count, 0)?
+    let s = new_sending(log, first, true, 1)?
+    let r = new_receiving(peer)?
+    let opening = open_turn(mut s)?
+    let _ = take_request(mut r, opening[0])?
+    let turn: Vec<str> = [opening[1].clone()]
+    while s.phase is .Auditing {
+        let .Reply { text } = take_request(mut r, turn[0])? else { fail Failed { reason: "missing audit reply" } }
+        turn = next_turn(mut s, text)?
+    }
+    (move s, move r, move turn)
+}
+
+test "a full window ends at 64 and its delayed receipts cannot retire the tail" {
+    let (s, r, turn) = delivery_window(65, std.u64.MAX - 196)?
+    let disk = circulation.Replica.new(2)
+    assert turn.len() == 64
+    for i in 0..63 {
+        assert take_request(mut r, turn[i])? is .Commit
+        let part = commit_request(mut r, mut disk)?
+        assert part.save && part.text.is_none()
+    }
+    let before = disk.snapshot()
+    assert (try take_request(mut r, turn[63].replace("\"batch\"", "\"more\""))).is_err()
+    assert (try take_request(mut r, control("exact", 2))).is_err()
+    assert r.batch.is_none() && r.receipts.len() == 63 && disk.snapshot() == before
+    assert take_request(mut r, turn[63])? is .Commit
+    let result = commit_request(mut r, mut disk)?
+    let receipt = result.text ?? ""
+    let replies = group_items(receipt)?
+    assert result.save && replies.len() == 64 && r.receipts.is_empty()
+    let last = next_turn(mut s, receipt)?
+    assert last.len() == 1 && s.parcels.len() == 1 && s.ending == .Open
+    for stale in [receipt, replies[63].clone(), control("conflict", 1)] {
+        let accepted: Option<Vec<str>> = try next_turn(mut s, stale)
+        assert accepted.is_none()
+        assert s.parcels.len() == 1 && s.ending == .Open
+    }
+    assert take_request(mut r, last[0])? is .Commit
+    let tail = commit_request(mut r, mut disk)?
+    assert tail.save && disk.snapshot() == ledger(2, 65, records(65, "edit"))
+    assert next_turn(mut s, tail.text ?? "")?.is_empty() && s.ending == .Stored
+}
+
+// A same-key edit after the audit must stop saves at the first collision.
+// Ordered frames, one concurrent insertion, four possible positions. The
+// sender must verify the saved prefix and report conflict, never success.
+priv fn late_collision(at: u64) -> bool fails { Failed, circulation.Collision, circulation.InvalidSnapshot } {
+    let (s, r, turn) = delivery_window(4, 1)?
+    let entries = records(4, "edit")
+    entries[at].text = "local"
+    let disk = circulation.Replica.restore(ledger(2, at + 1, entries.slice(at, at + 1)))?
+    let reply: Option<str> = .None
+    for i in 0..turn.len() {
+        if reply.is_some() { return false }
+        match take_request(mut r, turn[i])? {
+            .Commit => {
+                if i > at { return false }
+                let result = commit_request(mut r, mut disk)?
+                if result.save != (i < at) { return false }
+                reply = move result.text
+            },
+            .Quiet => { if i <= at { return false } },
+            .Reply { text } => { reply = .Some(text.clone()) },
+        }
+    }
+    if disk.snapshot() != ledger(2, at + 1, entries.slice(0, at + 1)) { return false }
+    let .Some(text) = reply else { return false }
+    if group_items(text)?.len() != at + 1 { return false }
+    next_turn(mut s, text)?.is_empty() && s.ending == .Conflict
+}
+
+@derive(Copy)
+priv struct LateCollision {}
+
+impl verify.Model<u64, u64> for LateCollision {
+    fn init(_m: LateCollision, mut out: Vec<u64>) { out.push(0) }
+    fn actions(_m: LateCollision, _s: u64, mut out: Vec<u64>) {
+        out.push(1)
+        out.push(2)
+    }
+    fn step(_m: LateCollision, s: u64, bit: u64) -> Option<u64> { .Some(s ^ bit) }
+    fn check(_m: LateCollision, at: u64, mut broken: Vec<verify.FailureId>) {
+        if !(late_collision(at) ?? false) {
+            broken.push(verify.FailureId.invariant("collision", .Custom("late conflict stops the window at the saved prefix")))
+        }
+    }
+}
+
+test "a late collision drains the window without saving the suffix" {
+    let proof = verify.spec<LateCollision, u64, u64>(LateCollision {}).try_explore(verify.ExploreOptions {})
+    proof.verdict.assert_proved()
+    assert proof.space.is_exhausted()
+    assert proof.space.states_len() == 4 && proof.space.generated_edges() == 8
 }

@@ -14,6 +14,7 @@ priv enum Break {
 priv enum BreakAt {
     Frame { index: u64 }
     GroupReply
+    BatchRequest { number: u64 }
     BatchReply { number: u64 }
 }
 
@@ -26,6 +27,7 @@ priv struct Trace {
     queries: u64 = 0
     query_turns: u64 = 0
     batches: u64 = 0
+    delivery_turns: u64 = 0
     repair: bool = false
     exact: bool = false
 }
@@ -98,7 +100,12 @@ priv fn expects_reply(mut t: Trace, mut owed: u64, text: str) -> bool fails { Fa
         return false
     }
     if text.starts_with("{\"op\":\"exact\"") { t.exact = true; return false }
-    if text.starts_with("{\"op\":\"batch\"") { t.batches += 1; return true }
+    if text.starts_with("{\"op\":\"more\"") { t.batches += 1; return false }
+    if text.starts_with("{\"op\":\"batch\"") {
+        t.batches += 1
+        t.delivery_turns += 1
+        return true
+    }
     // Count both range questions and single-entry probes from the wire.
     if t.exact {
         let count = text.split("\n").len()
@@ -137,6 +144,7 @@ priv fn run_exchange(d: Desk, fault: Option<(BreakAt, Break)>, edit_at: Option<u
             let hit = match at {
                 .Frame { index } => index == t.frames,
                 .GroupReply => reply && t.exact && (unframe(wire)? ?? "").contains("\n"),
+                .BatchRequest { number } => !reply && t.batches + 1 == number && is_delivery(wire)?,
                 .BatchReply { number } => reply && t.batches == number,
             }
             if hit {
@@ -161,6 +169,11 @@ priv fn run_exchange(d: Desk, fault: Option<(BreakAt, Break)>, edit_at: Option<u
     receiver.close_stdin()
     exited(mut receiver, 0)?
     t
+}
+
+priv fn is_delivery(wire: [u8]) -> bool fails { Failed } {
+    let text = unframe(wire)? ?? ""
+    text.starts_with("{\"op\":\"more\"") || text.starts_with("{\"op\":\"batch\"")
 }
 
 // Expected files come from positions in the invented history. No merge or
@@ -243,19 +256,21 @@ priv fn oversized(exe: str, dir: str) needs { std.sys.Fs, std.sys.Process, std.s
     let clean = run_exchange(d, .None)?
     d.check("oversized fallback", d.expected(missing))?
     demand(!clean.repair && clean.exact, "expected a planner fallback")?
-    std.sys.Stdio.eprintln("exchange: 6000 entries, 5000 missing, ${clean.queries} exact planner questions in ${clean.query_turns} turns, ${clean.batches} delivery batches, ${clean.turns} total turns, ${clean.bytes} bytes")
-    // c38aa88 used one offer, one turn per question and one per delivery.
-    // Keep the same work and require at least a tenfold reduction in turns.
+    std.sys.Stdio.eprintln("exchange: 6000 entries, 5000 missing, ${clean.queries} exact planner questions in ${clean.query_turns} turns, ${clean.batches} delivery batches in ${clean.delivery_turns} turns, ${clean.turns} total turns, ${clean.frames} frames, ${clean.bytes} bytes")
     demand(clean.queries == 10013 && clean.batches == 154, "oversized audit or delivery count changed")?
-    demand(clean.turns == 1 + clean.query_turns + clean.batches, "unexpected fallback turn count")?
-    demand(clean.turns * 10 <= 10168, "oversized fallback did not cut turns tenfold")?
-    for how in [Break.Torn, Break.Lost] {
+    demand(clean.query_turns == 123 && clean.delivery_turns == 3 && clean.turns == 127, "unexpected fallback turn count")?
+    // Cut inside a window before any receipt, then tear or lose a whole
+    // window's acknowledgement after saving. Retry ids can change audit sizes.
+    for (at, how, kept) in [
+        (BreakAt.BatchRequest { number: 42 }, Break.Torn, 1312u64),
+        (BreakAt.BatchReply { number: 64 }, Break.Torn, 2048u64),
+        (BreakAt.BatchReply { number: 64 }, Break.Lost, 2048u64)
+    ] {
         std.sys.write_text(std.path.join(dir, "receiver/receiver"), old)?
-        // Longer ids on retries can change how many questions fit one frame.
-        let _ = run_exchange(d, .Some((.BatchReply { number: 41 }, how)))?
+        let _ = run_exchange(d, .Some((at, how)))?
         let saved = reopen(std.path.join(dir, "receiver/receiver"))?.entry_count()
-        demand(saved == 1000 + 1312, "wrong saved prefix after 41 batches")?
-        d.check("cut fallback", d.expected(missing.slice(0, saved - 1000)))?
+        demand(saved == 1000 + kept, "wrong saved prefix after delivery cut")?
+        d.check("cut fallback", d.expected(missing.slice(0, kept)))?
         let again = run_exchange(d, .None)?
         d.check("fallback restart", d.expected(missing))?
         demand(again.repair && !again.exact && again.turns == 2, "expected the rest to fit a repair")?

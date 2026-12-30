@@ -12,7 +12,7 @@ priv fn split_pair(first: u64) -> (Sending, Vec<str>) fails { Failed, circulatio
     let opening = open_turn(mut s)?
     let split = answer_group(r, opening[1])?
     let leaves = next_turn(mut s, split)?
-    let replies = audit_items(answer_group(r, leaves[0])?)?
+    let replies = group_items(answer_group(r, leaves[0])?)?
     if replies.len() != 2 { fail Failed { reason: "expected two leaves" } }
     (move s, move replies)
 }
@@ -25,33 +25,32 @@ priv fn ordered_answers(bits: u64) -> bool fails { Failed, circulation.Collision
         let options = [current[i].clone(), current[1-i].clone(), stale[i].clone(), "{"]
         candidate.push(options[(bits >> (2*i)) & 3].clone())
     }
-    let reply = audit_frame(candidate)?
+    let reply = group_frame(candidate)?
     if bits != 0 {
         let accepted: Option<Vec<str>> = try next_turn(mut s, reply)
         if accepted.is_some() { return false }
         if s.ending != .Open || !s.parcels.is_empty() || s.asked.len() != 2 { return false }
     }
-    let batch = next_turn(mut s, audit_frame(current)?)?
+    let batch = next_turn(mut s, group_frame(current)?)?
     let entries = records(2, "edit")
     let expected = Ticket { sender: 1, peer: 2, serial: 14, payload: ledger(1, 2, entries.slice(1, 2)) }
     batch == [encode_probe("batch", expected)]
 }
 
 @derive(Copy)
-priv struct ReplyPairs {}
+priv struct ReplyPairs { receipts: bool = false }
 
 impl verify.Model<u64, u64> for ReplyPairs {
     fn init(_m: ReplyPairs, mut out: Vec<u64>) { out.push(0) }
-    fn actions(_m: ReplyPairs, _s: u64, mut out: Vec<u64>) {
-        for bit in 0..4 { out.push(bit) }
+    fn actions(m: ReplyPairs, _s: u64, mut out: Vec<u64>) {
+        let width: u64 = if m.receipts { 6 } else { 4 }
+        for bit in 0..width { out.push(bit) }
     }
     fn step(_m: ReplyPairs, s: u64, bit: u64) -> Option<u64> { .Some(s ^ (1 << bit)) }
-    fn check(_m: ReplyPairs, bits: u64, mut broken: Vec<verify.FailureId>) {
-        if !(ordered_answers(bits) ?? false) {
+    fn check(m: ReplyPairs, bits: u64, mut broken: Vec<verify.FailureId>) {
+        let ok = if m.receipts { ordered_receipts(bits) ?? false } else { ordered_answers(bits) ?? false }
+        if !ok {
             broken.push(verify.FailureId.invariant("group", .Custom("only a complete ordered current group can advance")))
-        }
-        if !(ordered_receipts(bits) ?? false) {
-            broken.push(verify.FailureId.invariant("receipt", .Custom("only the current receipt can retire a parcel")))
         }
     }
 }
@@ -80,7 +79,7 @@ test "audit envelopes refuse missing extra and nested members without committing
         assert (try take_request(mut r, std.text.join([request.clone(), item.clone()], "\n"))).is_err()
         assert r.batch.is_none() && r.view.snapshot() == before
     }
-    assert (next_turn(mut s, audit_frame(replies)?)?).len() == 1
+    assert (next_turn(mut s, group_frame(replies)?)?).len() == 1
 }
 
 test "an individually legal leaf can exceed the grouped frame budget" {
@@ -99,7 +98,8 @@ test "an individually legal leaf can exceed the grouped frame budget" {
         assert turn[0].len() > FRAME_LIMIT / 2 && turn[0].len() <= FRAME_LIMIT
         turn = next_turn(mut s, answer_group(r, turn[0])?)?
     }
-    assert std.json.decode<Probe>(turn[0])?.op == "batch"
+    assert turn.len() == 2 && std.json.decode<Probe>(turn[0])?.op == "more"
+    assert std.json.decode<Probe>(turn[1])?.op == "batch"
 }
 
 test "group width limits split a wide audit without skipping entries" {
@@ -111,14 +111,15 @@ test "group width limits split a wide audit without skipping entries" {
     let request = opening[1].clone()
     let widest: u64 = 0
     let count: u64 = 0
-    while !request.starts_with("{\"op\":\"batch\"") {
-        let questions = audit_items(request)?
+    loop {
+        let questions = group_items(request)?
         widest = std.num.max(widest, questions.len())
         count += questions.len()
         let reply = answer_group(r, request)?
         assert request.len() <= FRAME_LIMIT && reply.len() <= FRAME_LIMIT
         let turn = next_turn(mut s, reply)?
-        assert turn.len() == 1
+        assert turn.len() == (if s.phase is .Delivering { 2 } else { 1 })
+        if s.phase is .Delivering { break }
         request = turn[0].clone()
     }
     assert widest == 128 && count == 1023
@@ -139,37 +140,45 @@ test "literal newlines and escaped separators stay in the selected entry" {
     assert take_request(mut r, batch[0])? is .Commit
     let result = commit_request(mut r, mut peer)?
     assert result.save && peer.snapshot() == ledger(2, 2, entries)
-    assert next_turn(mut s, result.text)?.is_empty() && s.ending == .Stored
+    assert next_turn(mut s, result.text ?? "")?.is_empty() && s.ending == .Stored
 }
 
-// Two single-entry parcels. At each position try the matching receipt,
-// a previous attempt's identical payload, the other parcel or an altered
-// digest. Refusal must leave exactly the same parcel ready for retry.
+// Only the exact ordered receipts retire the window. A rejected frame must
+// leave the original window retryable. Assume honest saves, fresh ids and
+// distinct digests. Two single-entry parcels, eight choices at each position.
 priv fn ordered_receipts(bits: u64) -> bool fails { Failed, circulation.Collision, circulation.InvalidSnapshot } {
-    let (log, peer) = exchange_pair(2, 0)?
-    let s = new_sending(log, 10, true, 1)?
-    let r = new_receiving(peer)?
-    let opening = open_turn(mut s)?
-    let leaves = next_turn(mut s, answer_group(r, opening[1])?)?
-    let turn = next_turn(mut s, answer_group(r, leaves[0])?)?
-    let entries = records(2,"edit")
-    let tickets: Vec<Ticket> = [Ticket { sender: 1, peer: 2, serial: 14+i, payload: ledger(1, i+1, entries.slice(i,i+1)) } for i in 0..2]
+    let (s, _r, turn) = delivery_window(2, 10)?
+    let entries = records(2, "edit")
+    let tickets: Vec<Ticket> = [Ticket { sender: 1, peer: 2, serial: 14 + i, payload: ledger(1, i + 1, entries.slice(i, i + 1)) } for i in 0..2]
+    if turn != [encode_probe("more", tickets[0]), encode_probe("batch", tickets[1])] { return false }
+    let current: Vec<str> = [stored_batch(tickets[0]), stored_batch(tickets[1])]
+    let candidate: Vec<str> = []
     for i in 0..2 {
-        let current = tickets[i]
-        if turn != [encode_probe("batch", current)] { return false }
-        let old = current.clone()
-        old.serial -= 9
-        let changed = current.clone()
-        changed.payload = "wrong"
-        let kind = (bits >> (2*i)) & 3
-        if kind != 0 {
-            let wrong = if kind == 1 { stored_batch(old) } else if kind == 2 { stored_batch(tickets[1-i]) } else { stored_batch(changed) }
-            let accepted: Option<Vec<str>> = try next_turn(mut s, wrong)
-            if accepted.is_some() || s.ending != .Open || s.parcels.len() != 2-i { return false }
+        let ticket = tickets[i].clone()
+        match (bits >> (3*i)) & 7 {
+            0 => candidate.push(current[i].clone()),
+            1 => { ticket.serial -= 9; candidate.push(stored_batch(ticket)) },
+            2 => candidate.push(current[1-i].clone()),
+            3 => { ticket.payload = "wrong"; candidate.push(stored_batch(ticket)) },
+            4 => {},
+            5 => { candidate.push(current[i].clone()); candidate.push(current[i].clone()) },
+            6 => { ticket.peer = 3; candidate.push(stored_batch(ticket)) },
+            _ => candidate.push("{"),
         }
-        turn = next_turn(mut s, stored_batch(current))?
     }
-    turn.is_empty() && s.ending == .Stored
+    if bits != 0 {
+        let pending = s.parcels.clone()
+        let accepted: Option<Vec<str>> = try next_turn(mut s, std.text.join(candidate, "\n"))
+        if accepted.is_some() || s.ending != .Open || s.parcels != pending { return false }
+    }
+    next_turn(mut s, group_frame(current)?)?.is_empty() && s.ending == .Stored && s.parcels.is_empty()
+}
+
+test "only complete ordered receipts can retire a delivery window" {
+    let proof = verify.spec<ReplyPairs, u64, u64>(ReplyPairs { receipts: true }).try_explore(verify.ExploreOptions {})
+    proof.verdict.assert_proved()
+    assert proof.space.is_exhausted()
+    assert proof.space.states_len() == 64 && proof.space.generated_edges() == 384
 }
 
 test "a stale receipt must not discard a pending parcel" {

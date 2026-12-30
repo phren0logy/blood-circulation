@@ -73,8 +73,9 @@ directories. They share only a pair of pipes and the frame codec.
   sends an `exact` marker and runs the planner. It finishes the whole audit
   before delivering, so a conflict found there leaves the peer unchanged.
 - The planner's missing entries travel in batches of up to 256 entries and
-  one frame. Each is saved and acknowledged before the next. A restart
-  keeps them, and the smaller gap may then fit a two-turn repair.
+  one frame. The sender pipelines up to 64 batches per turn. The receiver
+  saves each separately and returns their receipts together. A restart
+  keeps every saved batch, and the smaller gap may fit a two-turn repair.
 - A conflict ends the session with exit code 8. A broken link gives 3 and a
   planner reply that does not match its question gives 5.
 
@@ -86,8 +87,9 @@ after every attempt and runs inside `verify`:
 |---|---|
 | 20,000 entries, every fourth missing, 10 peer edits | 2 turns, 9 frames, 340,812 bytes |
 | Same, 12 cuts at offer, answer, header, first and last piece and acknowledgement | Old file, or the union once saved. A restart takes 2 turns, or 1 after the save |
-| 6,000 entries of about 1,000 bytes, last 5,000 missing, over the 4 MiB limit | Planner finished in 278 turns, 154 batches and 19,075,834 bytes |
-| Same, two separate cuts at the reply to the 41st batch | 1,312 entries kept. The rest took one two-turn repair |
+| 6,000 entries of about 1,000 bytes, last 5,000 missing, over the 4 MiB limit | 127 turns, 154 batches, 406 frames and 19,075,230 bytes |
+| Same, last byte of batch 42 lost before any delivery reply | 1,312 new entries kept. The rest took one two-turn repair |
+| Same, first window's reply torn or lost entirely | 2,048 new entries kept in both runs. The rest took one two-turn repair |
 | 400 entries, peer imports a key the sender lacks after its answer | Repair refused, planner finished in 15 turns |
 | Same import, last byte of the first grouped answer lost | Peer kept the import, no delivery began and restart took two turns |
 | 400 entries, one with different text | Conflict, no batch sent, peer file unchanged |
@@ -112,27 +114,42 @@ windows before adding any children. Replaying answers one by one would
 let a split redirect the next answer to a child. Delivery starts only
 after the entire audit succeeds.
 
-On the same oversized history as `c38aa88`, both runs asked 10,013
-questions and saved 154 batches. Grouping cut audit turns from 10,013 to
-123. Including the initial offer, total turns fell from 10,168 to 278
-and framed traffic fell from 19,135,174 to 19,075,834 bytes. The drill
-requires at least a tenfold turn reduction and checks the original counts.
-The cut targets the actual 41st batch reply because longer IDs after
-restart can change the number of questions fitting a frame.
+## Pipelining delivery receipts
 
-The sender checks the current batch ID and digest before removing that
-batch from memory. An older receipt for identical bytes cannot confirm a
-retry. The worker exits on bad evidence. A fresh process rechecks the
-saved history. The [receipt regression](../workflow/audit_group_tests.blood)
-also exercises a caller that retains the same state machine. Before the
-fix, rejecting a stale receipt discarded its outstanding batch in memory.
-The disk worker exited at that point, so the test demonstrates an
-in-memory error only.
+Each window contains at most 4 MiB of frame bodies. The [sender](../workflow/exchange.blood)
+marks every batch except the last with `more` and ends the window with
+`batch`. The receiver reads and saves one batch at a time. It returns one
+frame containing the individual receipts in order, separated by LF. The
+receiver waits until the sender has finished writing the window to reply.
+
+The sender checks the whole list, including each route, fresh ID and full
+BLAKE3 digest of the payload, before removing any pending batch. A missing,
+repeated, stale or reordered receipt leaves the whole window outstanding.
+The worker exits on bad evidence. A fresh attempt audits the saved history
+with new IDs. An older receipt for identical bytes cannot confirm a retry.
+
+A local edit can still introduce a conflict between the audit and a save.
+The receiver keeps earlier saves, reads the remaining frames without
+applying them and replies with the saved prefix's receipts followed by
+the conflicting ID. The sender verifies the prefix and reports conflict.
+A failed save ends the process without sending the buffered receipts.
+
+The drill checks the same 10,013 questions and 154 batches on the oversized
+history. Totals include the initial offer. The three delivery windows hold
+64, 64 and 26 batches. The cut targets a batch number because longer IDs
+after restart can change the number of questions fitting a frame.
+
+| Worker version | Audit turns | Delivery turns | Total turns | Framed bytes |
+|---|---:|---:|---:|---:|
+| Serial (`c38aa88`) | 10,013 | 154 | 10,168 | 19,135,174 |
+| Grouped audit (`09345ac`) | 123 | 154 | 278 | 19,075,834 |
+| Grouped audit and pipelined delivery | 123 | 3 | 127 | 19,075,230 |
 
 The [local benchmark](../workflow/exchange_costs.blood) forces exact mode
 on 600 entries with a 100-entry prefix and the same 1,000-byte padding.
 It measures framing and in-memory commits with setup outside the timer.
-Blood 0.0.26 on Linux reported 17.19 versus 14.69 ms median per iteration,
+Before delivery pipelining, Blood 0.0.26 on Linux reported 17.19 versus
+14.69 ms median per iteration,
 78,311,845 versus 76,661,362 cumulative heap bytes and 6,385,664 versus
 6,443,008 bytes peak process RSS, serial then grouped. A separate
 `blood profile --alloc --release` including setup showed the opposite
@@ -208,12 +225,25 @@ their place on sparse ticks with few gaps. 128 is a compromise.
   histories of one writer with three ticks and six cases per entry. An
   attempt may start with the offer or the planner, lose the link before any
   message or on either side of a save, and see the peer import one key the
-  sender lacks. It exhausts 680 states and 20,306 edges. Grouping removed
-  1,876 cut and import edges because siblings now share a turn. The state count was
-  also derived by hand. Every uncut attempt without a conflict ends with the
-  saved union. A conflict never delivers anything. A cut keeps earlier
+  sender lacks. It exhausts 680 states and 20,255 edges. Sharing delivery
+  replies removed 51 cut and import edges. Each save still has its own cuts.
+  The state count was also derived by hand. Every uncut attempt without a
+  conflict ends with the saved union. A conflict present at the audit
+  prevents all delivery. A cut keeps earlier
   deliveries and adds only whole sender entries. A control that acknowledges
   before saving is caught.
+- **Receipt validation proved within bounds.** The [receipt proof](../workflow/audit_group_tests.blood)
+  exhausts 64 states and 384 edges. Each of two single-entry batches gets
+  a current, stale, swapped, altered, missing, repeated, misrouted or
+  malformed receipt. Only the complete current pair retires the window.
+  After rejection, that pair still succeeds. A separate 65-batch test
+  checks the window limit and a delayed first reply at the next window.
+- **Late conflicts proved within bounds.** The [collision proof](../workflow/exchange_tests.blood)
+  exhausts four states and eight edges. An independent insert conflicts
+  at each possible position in a four-batch window after the audit.
+  Only the prefix before the conflict is saved. In disposable copies,
+  checking only the first receipt broke the receipt proof and continuing
+  to commit after a collision broke the collision proof.
 - **Worker mutations.** In a disposable copy, treating a refused repair as
   stored, reporting a conflict as absent and dropping the last batch each
   failed the proof. A worker that skipped the save and one that committed
@@ -264,8 +294,8 @@ step in a disposable mutation.
 - **Integration.** The workers are fixed to sender 1 and peer 2 and
   disposable files. They save no sender receipt and are not connected to
   the outbox, discovery or any network link.
-- **Fallback speed.** The planner still waits for each delivery receipt.
-  Delivery now accounts for 154 of 278 turns in the oversized case.
+- **Fallback speed.** The audit still accounts for 123 of 127 turns in
+  the oversized case. Pipelining leaves the number of saves unchanged.
 - **Large entries.** The planner cannot carry an entry whose escaped message
   exceeds one 65,536-byte frame. The exchange then stops with an error.
 - **Transport.** These are application turns. Connection setup, loss and
@@ -288,7 +318,8 @@ step in a disposable mutation.
 
 Observed on base `2718cbe` plus these files, Blood 0.0.26 (`9278c48e`),
 native engine, deterministic inputs and the SimFs seeds above. The process
-drill and its proof were extended on base `c38aa88` for grouped audits.
+drill and its proof were extended on base `c38aa88` for grouped audits
+and on `09345ac` for pipelined delivery, both with Blood 0.0.26.
 
 ```sh
 BLOOD_NO_VERDICT_CACHE=1 blood test reconcile/slow_link_socket_tests.blood reconcile/slow_link_tests.blood reconcile/slow_link_proof_tests.blood reconcile/slow_link_delivery_proof_tests.blood reconcile/slow_link_restart_tests.blood workflow/exchange_tests.blood workflow/exchange_proof_tests.blood --engine native --show-output

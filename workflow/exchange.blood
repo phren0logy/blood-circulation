@@ -80,7 +80,32 @@ priv fn Sending.deliver(mut s: Sending) -> Vec<str> {
         s.ending = .Stored
         return []
     }
-    [encode_probe("batch", s.parcels[s.parcels.len() - 1])]
+    let n = std.num.min(s.parcels.len(), DELIVERY_WIDTH)
+    let turn: Vec<str> = []
+    for i in 0..n {
+        let op = if i + 1 == n { "batch" } else { "more" }
+        turn.push(encode_probe(op, s.parcels[s.parcels.len() - 1 - i]))
+    }
+    move turn
+}
+
+// A window holds at most 4 MiB of frame bodies. "more" is shorter
+// than "batch", so pack's one-frame check covers either position.
+priv const DELIVERY_WIDTH: u64 = 64
+
+// A conflict can terminate a verified prefix, never confirm the window.
+// Validate everything before releasing even the first outstanding parcel.
+priv fn Sending.accept_receipts(mut s: Sending, text: str) -> bool fails { Failed } {
+    let n = std.num.min(s.parcels.len(), DELIVERY_WIDTH)
+    let replies = group_items(text, n)?
+    for i in 0..replies.len() {
+        let sent = s.parcels[s.parcels.len() - 1 - i]
+        if i + 1 == replies.len() && replies[i] == control("conflict", sent.serial) { return false }
+        if replies[i] != stored_batch(sent) { fail Failed { reason: "reply does not match batch" } }
+    }
+    if replies.len() != n { fail Failed { reason: "missing delivery receipts" } }
+    s.parcels.truncate(s.parcels.len() - n)
+    true
 }
 
 // One reply in, the next turn out. An empty turn means the attempt ended.
@@ -108,11 +133,7 @@ priv fn next_turn(mut s: Sending, text: str) -> Vec<str> fails { Failed, circula
             s.ask()?
         },
         .Delivering => {
-            if s.parcels.is_empty() { fail Failed { reason: "reply without a batch" } }
-            let sent = s.parcels[s.parcels.len() - 1]
-            if text == control("conflict", sent.serial) { return s.conflict() }
-            if text != stored_batch(sent) { fail Failed { reason: "reply does not match batch" } }
-            s.parcels.truncate(s.parcels.len() - 1)
+            if !s.accept_receipts(text)? { return s.conflict() }
             s.deliver()
         },
         .Ended => { fail Failed { reason: "reply after the exchange ended" } },
@@ -158,7 +179,7 @@ priv fn pack(log: circulation.Replica, kept: [bool], first: u64, limit: u64) -> 
 }
 
 @derive(Copy)
-priv enum TakePhase { Waiting, Taking, Discarding, Exact }
+priv enum TakePhase { Waiting, Taking, Discarding, Exact, Draining }
 
 priv enum Taken {
     Quiet
@@ -167,7 +188,7 @@ priv enum Taken {
     Commit
 }
 
-priv struct Commit { text: str, save: bool }
+priv struct Commit { text: Option<str>, save: bool }
 
 priv struct Receiving {
     // What the last reload held. It only answers questions. Commits always
@@ -176,6 +197,8 @@ priv struct Receiving {
     index: circulation.WriterIndex
     fast: Option<reconcile.RepairReceiver> = .None
     batch: Option<Ticket> = .None
+    more: bool = false
+    receipts: Vec<str> = []
     phase: TakePhase = .Waiting
 }
 
@@ -185,7 +208,7 @@ priv fn new_receiving(view: circulation.Replica) -> Receiving fails { Failed } {
 }
 
 priv fn take_request(mut r: Receiving, text: str) -> Taken fails { Failed } {
-    if r.phase is .Exact { return r.exact(text)? }
+    if r.phase is .Exact || r.phase is .Draining { return r.exact(text)? }
     if is_marker(text) {
         r.fast = .None
         r.phase = .Exact
@@ -209,7 +232,7 @@ priv fn take_request(mut r: Receiving, text: str) -> Taken fails { Failed } {
         },
         // The sender is still writing the repair it planned.
         .Discarding => .Quiet,
-        .Exact => .Quiet,
+        .Exact | .Draining => .Quiet,
     }
 }
 
@@ -225,18 +248,45 @@ priv fn is_marker(text: str) -> bool {
 }
 
 priv fn Receiving.exact(mut r: Receiving, text: str) -> Taken fails { Failed } {
-    if !text.starts_with("{\"op\":\"batch\"") { return .Reply { text: answer_group(r, text)? } }
+    if r.phase is .Draining && r.receipts.is_empty() { fail Failed { reason: "delivery after conflict" } }
+    let more = text.starts_with("{\"op\":\"more\"")
+    if !more && !text.starts_with("{\"op\":\"batch\"") {
+        if !r.receipts.is_empty() { fail Failed { reason: "audit inside delivery window" } }
+        return .Reply { text: answer_group(r, text)? }
+    }
     let query = std.json.decode<Probe>(text) ?? { fail Failed { reason: "invalid exchange request" } }
     let ticket = Ticket { sender: query.from, peer: query.to, serial: query.id, payload: query.body.clone() }
-    if ticket.sender != 1 || ticket.peer != 2 || ticket.serial == 0 || encode_probe("batch", ticket) != text {
+    if ticket.sender != 1 || ticket.peer != 2 || ticket.serial == 0 || encode_probe(query.op, ticket) != text {
         fail Failed { reason: "invalid exchange batch" }
     }
+    // After a late collision the sender is still writing. Drain to the
+    // window boundary without committing any suffix or blocking its pipe.
+    if r.phase is .Draining {
+        if more { return .Quiet }
+        return .Reply { text: r.finish_receipts()? }
+    }
+    if more && r.receipts.len() + 1 >= DELIVERY_WIDTH { fail Failed { reason: "delivery window too long" } }
+    r.more = more
     r.batch = .Some(move ticket)
     .Commit
 }
 
-// The caller holds the storage lock and passes the latest saved replica. It
-// saves when told to, before it sends the text. A refusal changes nothing.
+priv fn Receiving.finish_receipts(mut r: Receiving) -> str fails { Failed } {
+    let reply = group_frame(r.receipts)?
+    r.receipts.clear()
+    move reply
+}
+
+priv fn Receiving.receipt(mut r: Receiving, move text: str, save: bool) -> Commit fails { Failed } {
+    r.receipts.push(move text)
+    if !save { r.phase = .Draining }
+    let reply: Option<str> = if r.more { .None } else { .Some(r.finish_receipts()?) }
+    Commit { text: move reply, save }
+}
+
+// The caller holds the storage lock and passes the latest saved replica.
+// Save before sending a reply or reading another batch. A failed save
+// aborts the attempt, discarding every buffered receipt.
 priv fn commit_request(mut r: Receiving, mut local: circulation.Replica) -> Commit fails { Failed } {
     if local.writer_id() != 2 { fail Failed { reason: "wrong exchange peer" } }
     if r.batch.take() is .Some(ticket) {
@@ -245,15 +295,15 @@ priv fn commit_request(mut r: Receiving, mut local: circulation.Replica) -> Comm
             fail Failed { reason: "invalid exchange batch" }
         }
         let _ = local.receive(delivery) catch {
-            circulation.Collision { .. } => { return Commit { text: control("conflict", ticket.serial), save: false } }
+            circulation.Collision { .. } => { return r.receipt(control("conflict", ticket.serial), false)? }
         }
-        return Commit { text: stored_batch(ticket), save: true }
+        return r.receipt(stored_batch(ticket), true)?
     }
     let ack: Option<str> = if r.fast is .Some(fast) { fast.commit(mut local) } else { .None }
-    if ack is .Some(text) { return Commit { text: text.clone(), save: true } }
+    if ack.is_some() { return Commit { text: move ack, save: true } }
     // Answer the exact questions from this newer replica.
     r.view = local.clone()
     r.index = circulation.WriterIndex.new(local)
     let _ = r.refuse()
-    Commit { text: control("refused", 0), save: false }
+    Commit { text: .Some(control("refused", 0)), save: false }
 }

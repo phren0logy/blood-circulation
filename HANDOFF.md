@@ -61,8 +61,10 @@ selected in full. Never point them at a mixed private application store.
 The [20,000-entry drill](docs/slow-link.md#independent-processes) repaired
 5,000 gaps in two turns. On base `c38aa88`, [grouping exact questions](docs/slow-link.md#batching-exact-questions)
 reduced the oversized case from 10,168 turns to 278. All 10,013 questions
-still precede delivery. The 154 separate delivery receipts now account
-for more than half the turns. The serial outbox audit is unchanged.
+still precede delivery. [Pipelining](docs/slow-link.md#pipelining-delivery-receipts)
+then reduced the total to 127 turns. The receiver saves 154 batches
+independently and replies in three groups. A torn or lost first group
+kept 2,048 new entries. The serial outbox audit is unchanged.
 The [receipt regression](workflow/audit_group_tests.blood) reproduced
 loss of an in-memory pending parcel after a stale reply. The caller now
 checks the receipt before retiring that parcel. The worker still ends

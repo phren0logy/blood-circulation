@@ -17,7 +17,7 @@ priv fn exact_exchange(log: circulation.Replica, peer: circulation.Replica, grou
                 .Commit => {
                     let ack = commit_request(mut r, mut local)?
                     demand(ack.save, "refused benchmark delivery")?
-                    reply = .Some(move ack.text)
+                    reply = move ack.text
                 },
             }
         }

@@ -63,7 +63,7 @@ priv fn exchange_sender() -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Fail
 }
 
 // The lock covers one reopen, merge and save. It is never held while waiting
-// for the link, so local edits can land between any two turns.
+// for the link, so local edits can land between batches in the same turn.
 priv fn exchange_receiver() -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Failed, std.sys.IoError } {
     let r = new_receiving(witness_view()?)?
     let input = new_inbox()
@@ -77,14 +77,13 @@ priv fn exchange_receiver() -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Fa
             .Quiet => {},
             .Reply { text: reply } => { std.sys.Stdio.write_out(frame(reply)?)? },
             .Commit => {
-                let reply = commit_exchange(mut r)?
-                std.sys.Stdio.write_out(frame(reply)?)?
+                if commit_exchange(mut r)? is .Some(reply) { std.sys.Stdio.write_out(frame(reply)?)? }
             },
         }
     }
 }
 
-priv fn commit_exchange(mut r: Receiving) -> str needs { std.sys.Fs } fails { Failed, std.sys.IoError } {
+priv fn commit_exchange(mut r: Receiving) -> Option<str> needs { std.sys.Fs } fails { Failed, std.sys.IoError } {
     let owner = storage.acquire("state")?
     defer owner.release()
     let local = reopen("receiver")?

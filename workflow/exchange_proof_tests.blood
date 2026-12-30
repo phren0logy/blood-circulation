@@ -130,7 +130,7 @@ priv fn attempt(x: Exchange, go: Attempt, ack_first: bool) -> Outcome fails { Fa
                     out.events += 1
                     if save && !ack_first { disk = local.snapshot() }
                     if reply.is_some() { fail Failed { reason: "two replies in one turn" } }
-                    reply = .Some(answer.clone())
+                    reply = move answer
                 },
             }
         }
@@ -228,8 +228,9 @@ test "cuts restarts and fallback end in the saved union or an untouched conflict
     // these sum to 256. The 152 with a conflict have a + 1 open and a + 1
     // refused states, 424 in all.
     assert result.space.states_len() == 256 + 424
-    // Grouped siblings share a request and reply, removing 1,876 cut and import edges.
-    assert result.space.generated_edges() == 20306
+    // Each batch still has its own save and cuts. Shared delivery replies
+    // remove 51 cut and import edges from the grouped-audit model.
+    assert result.space.generated_edges() == 20255
 }
 
 test "an exchange that acknowledges before saving is caught" {

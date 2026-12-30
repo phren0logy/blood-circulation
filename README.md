@@ -200,7 +200,9 @@ only.
   separate stores. When a repair is too large or a concurrent edit makes
   it stale, the sender checks the history in smaller ranges before sending
   batches. [Grouping the questions](docs/slow-link.md#batching-exact-questions)
-  reduced the oversized trial from 10,168 turns to 278. A restart uses
+  reduced the oversized trial from 10,168 turns to 278.
+  [Grouping receipts](docs/slow-link.md#pipelining-delivery-receipts)
+  brought it down to 127 while preserving all 154 saves. A restart uses
   the entries already saved.
 - [Finding a device's address](docs/discovery.md) covers optional checks on
   an address reply. In the [live renewal trial](docs/iroh.md#live-renewal-before-a-delayed-answer),
