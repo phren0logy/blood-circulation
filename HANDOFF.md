@@ -21,8 +21,11 @@ records local checks with Circulation `e8868f2`, Marrow `bb3722b` and
 Fibril `6cc2cc4`. Feed the actual export into `stage`. Fibril's `--send`
 prints a status line and writes the selected tags to a new file. Releasing
 either app's file twice retained its identity and left application state
-alone. Marrow owns import and Fibril owns tag acceptance. No new API
-or adapter was needed.
+alone. In a [separate local replay](docs/paired-link.md#accept-and-replay-a-released-tag-file),
+Fibril `647245b` accepted the file released by Circulation `0a10ad8`, refused
+the old code after a local edit and preserved that edit on fresh acceptance.
+Marrow owns import and Fibril owns tag acceptance. No new API or adapter
+was needed.
 
 From `b135240`, the [Iroh sender helper](docs/iroh.md#resume-one-reviewed-file)
 resumed the exact 67,691-byte Marrow export on direct loopback and through

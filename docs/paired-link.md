@@ -165,6 +165,32 @@ Repeating each approved release preserved the file's identity and bytes.
 Neither trial imported data. An application decision still requires its
 own fresh review, even after a successful transport retry.
 
+#### Accept and replay a released tag file
+
+In a separate local trial, Circulation `0a10ad8` released one
+[Fibril](https://github.com/phren0logy/blood-fibril/tree/647245b15adfa672e5adfedf23cdef6410ad1a1a)
+tag file. Both roles ran on one Linux host with disposable catalogues,
+Blood 0.0.26 and the same Fibril CLI build (`647245b`, binary SHA-256
+prefix `da176432ea96`). The names `desk` and `laptop` were labels.
+Run `radio-02` preserved all 310 bytes, including the final newline.
+
+1. After Circulation's file release, the receiver ran
+   `fibril --receive LAPTOP < released.txt`. It showed `new tag radio/field`
+   and left the catalogue unchanged. A wrong code exited 5 without a write.
+2. After reviewing that change, the receiver ran
+   `fibril --accept LAPTOP CODE < released.txt` using the receiver's own
+   code. Fibril reported `saved`. The receiver then assigned `radio/field`
+   to a local item already tagged `rations` and added the alias `walkie`.
+3. Reusing the previous code exited 5 and preserved the edits. A fresh
+   `--receive` reported `nothing new`. With separate approval and the
+   new code, `--accept` reported `saved`. The catalogue matched its
+   post-edit bytes exactly. The item retained both tags.
+
+The released file still matched the sender's file after replay. Its SHA-256
+was `2bc5aea7c99d0f7dd04f4a955293620bca38bdf7834513f75fcd46e5efd837e1`.
+This identifies one observed file. New catalogues have different writer IDs.
+Circulation never supplied an application approval code.
+
 ### Marrow profile caller
 
 **Observed locally** with [Marrow](https://github.com/phren0logy/blood-marrow/blob/82ffb0f/docs/transfer.md)
