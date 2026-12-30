@@ -134,7 +134,18 @@ that file before anyone decides whether to apply it. In the examples,
 `DESK` and `LAPTOP` are absolute paths to separate Fibril catalogues.
 `B` is the absolute path to the receiving Marrow profile.
 
-| Step | [Marrow](https://github.com/phren0logy/blood-marrow/blob/bb3722bc9ce27cfd18d68a967bcdc7b33b8aaf17/docs/transfer.md) | [Fibril](https://github.com/phren0logy/blood-fibril/blob/6cc2cc44ab9b1ba12fa2e77a88b118f9fa0f1da8/docs/cli.md#carry-tags-to-another-device) |
+**Create a fresh Fibril export.** Older files could include the ID of the
+first item tagged. Fibril `eb8a709` separates tag creation from assignment
+and rejects the old 310-byte example below. Start with fresh disposable
+catalogues and review a new export. Circulation preserves the bytes it gets.
+
+In local run `radio-03` with Blood 0.0.26, Fibril `eb8a709` wrote a 292-byte
+`radio/field` file. Circulation `c2b0d79` staged it with `stage-file`.
+Two approved releases preserved all bytes, mode 0600 and the same inode.
+Fibril previewed one new tag, saved it on separate approval and reported
+`nothing new` on replay. The size describes this run only.
+
+| Step | [Marrow](https://github.com/phren0logy/blood-marrow/blob/bb3722bc9ce27cfd18d68a967bcdc7b33b8aaf17/docs/transfer.md) | [Fibril](https://github.com/phren0logy/blood-fibril/blob/eb8a709bd5b925ece48fe2a77e10a2b10957963e/docs/cli.md#carry-tags-to-another-device) |
 | --- | --- | --- |
 | Review and write | Use `preview-export` and `export` for the selected Inbox IDs and receiving account. | Run `fibril --share DESK radio/field`, then `fibril --send DESK CODE tags.txt radio/field` with the reviewed code. |
 | Input to Circulation | The new `.json` bundle, up to 64 notes and 4 MiB. Keep the preview private. | The new `tags.txt`, up to 1 MiB including the final LF. Standard output only reports the filename. |
@@ -270,7 +281,8 @@ or rename. The receiver can cancel or explicitly approve in Fibril.
 The transport digest cannot authorize that decision.
 Use a fresh run ID consistently when repeating this example.
 
-**Observed in private Linux windows** with Blood 0.0.26, Circulation
+**Historical picker trial with the old export.** In private Linux windows
+we tested Blood 0.0.26, Circulation
 `5e2a65a` and a Fibril candidate based on `106090d` (picker SHA-256 prefix
 `2d0bcf566584`, CLI `b240c5dc1579`). The picker wrote one `radio/field`
 export. The handoff check passed on that file. A wrong receiver exited 3
@@ -287,7 +299,7 @@ two disposable homes, no network or live profiles.
 
 #### Accept and replay a released tag file
 
-In a separate local trial, Circulation `0a10ad8` released one
+In a separate historical trial with the old export, Circulation `0a10ad8` released one
 [Fibril](https://github.com/phren0logy/blood-fibril/tree/647245b15adfa672e5adfedf23cdef6410ad1a1a)
 tag file. Both roles ran on one Linux host with disposable catalogues,
 Blood 0.0.26 and the same Fibril CLI build (`647245b`, binary SHA-256

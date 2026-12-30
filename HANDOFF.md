@@ -16,6 +16,11 @@ labs passed separately. Dependency revisions remain locked.
 
 ## Current experiments
 
+Use a fresh [Fibril tag export](docs/paired-link.md#carry-a-marrow-or-fibril-file)
+from `eb8a709` or later. Earlier exports could expose an item ID. The
+310-byte picker examples are historical. Run `radio-03` verified the new
+CLI export through staging, release, acceptance and replay.
+
 For [application staging](docs/paired-link.md#stage-from-an-application),
 use `stage-file RUN FROM TO DIGEST NEW_ABSOLUTE_OUTPUT` with the current
 export on stdin and the digest retained at review. It shares the existing
