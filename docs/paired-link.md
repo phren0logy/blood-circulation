@@ -168,10 +168,21 @@ own fresh review, even after a successful transport retry.
 #### Release directly to a picker
 
 Use two disposable homes with one owner each and an invented tag.
-The sender reviews the selected tag in the [Fibril picker](https://github.com/phren0logy/blood-fibril/blob/main/docs/picker.md#carry-a-tag-to-another-device)
-and writes a new file. Stop on cancellation. Use the verified absolute
-path of that file as `SOURCE`, never the picker's status text. Confirm
-its basename with the receiver independently. Choose `OUTPUT` in the
+There are two ways to obtain the path of the reviewed export.
+
+- **From a saved draft**, the candidate command
+  `fibril-picker DESK --carry DRAFT_ID` lets the sender review one tag.
+  On exit 0, stdout gives the absolute path of the new file. Verify that
+  path against the review and use it as `SOURCE`. Read the bytes from
+  the file. Never pipe the path itself into Circulation.
+- **In the [ordinary picker](https://github.com/phren0logy/blood-fibril/blob/main/docs/picker.md#carry-a-tag-to-another-device)**,
+  highlight one tag, press Ctrl+S or Command+S, review and choose
+  **Write file**. Use the path shown in the review as `SOURCE`.
+  The separate CLI command `fibril --send` prints a status line and
+  writes the file named in its arguments.
+
+Stop on any nonzero exit, including cancellation. Confirm the basename
+with the receiver independently. Choose `OUTPUT` in the
 receiving home with that same basename, such as
 `fibril-tags-83697ffb25e8.txt`. Use a new private path for `PENDING`
 outside both homes. Never use a live home or catalogue for this trial.
@@ -209,9 +220,27 @@ digest as `RECEIVER_REVIEW` and release directly to the final path.
 
 Only proceed on success and after checking the file against the review.
 An exact retry can confirm an existing file. A conflict leaves it alone.
-Use the picker's **Open tag file** action to review the released file.
-No copy or rename is needed. Fibril owns cancellation and acceptance.
+The candidate command `fibril-picker LAPTOP --receive "$OUTPUT"` opens
+the released file directly for review. In the ordinary picker, use
+**Open tag file** and select the preserved name. Neither needs a copy
+or rename. The receiver can cancel or explicitly approve in Fibril.
+The transport digest cannot authorize that decision.
 Use a fresh run ID consistently when repeating this example.
+
+**Observed in private Linux windows** with Blood 0.0.26, Circulation
+`5e2a65a` and a Fibril candidate based on `106090d` (picker SHA-256 prefix
+`2d0bcf566584`, CLI `b240c5dc1579`). The picker wrote one `radio/field`
+export. The handoff check passed on that file. A wrong receiver exited 3
+without creating the destination. Release and retry kept the same file
+identity, name, mode 0600 and all 310 bytes. The SHA-256 after replay was
+`ddbb30161e1a1e7ec0e531d6608857b7d48bec309adb24ad6d237c465949da9c`.
+
+Fibril opened the released path. Escape exited 2 with no catalogue change.
+Changing a test copy during review prevented saving. A catalogue edit
+invalidated an open review. Fresh approval with Ctrl+Enter succeeded.
+After a local assignment and the alias `walkie`, replay showed
+`nothing new` and left the edited catalogue byte-identical. One host,
+two disposable homes, no network or live profiles.
 
 #### Accept and replay a released tag file
 

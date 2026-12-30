@@ -16,6 +16,14 @@ labs passed separately. Dependency revisions remain locked.
 
 ## Current experiments
 
+The [joint picker check](docs/paired-link.md#release-directly-to-a-picker)
+at `5e2a65a` used an actual Fibril picker export. Read the file at the
+path returned by a successful `--carry`. Circulation releases straight
+to the reviewed path. Fibril's `--receive` opens its own review. The
+new `handoff-check SOURCE DIGEST` workflow exercises transport in a
+temporary folder only. The README film still illustrates separate file
+release and makes no application acceptance claim.
+
 The [offline caller guide](docs/paired-link.md#carry-a-marrow-or-fibril-file)
 records local checks with Circulation `e8868f2`, Marrow `bb3722b` and
 Fibril `6cc2cc4`. Feed the actual export into `stage`. Fibril's `--send`
