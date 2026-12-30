@@ -215,6 +215,24 @@ before repeating `accept`. Supply the receiver's current approval again,
 even if the file already matches. Publication establishes neither power-loss
 durability on physical hardware nor application acceptance.
 
+**If you edited a note after importing it into Marrow**, first check
+which copy changed. Circulation only checks the released file.
+
+- **You edited the Inbox copy.** Keep your edit. If the file still matches,
+  a newly approved `accept` can confirm it without touching the Inbox.
+  A duplicate delivery alone is no reason to import again. If you do
+  review the same snapshot in Marrow, look for **Keep local** and check
+  the local ID and revision. If you edited the note during review, reopen
+  the review before deciding.
+- **You edited the released file.** Circulation refuses to replace it.
+  Preserve the file and the original envelope. Compare the two before
+  deciding whether to approve a separate release to a fresh path.
+  A new path does not resolve a conflicting note in Marrow.
+
+The [file replay test](../link_lab/offline_tests.blood) and
+[Marrow’s desktop review model at 82ffb0f](https://github.com/phren0logy/blood-marrow/blob/82ffb0f718d2b966ec69aa95b9453ab426626388/marrow/visual_transfer_tests.blood)
+check these decisions separately. The desktop app leaves delivery to the user.
+
 The publisher flushes its own temporary file with `.Stable` and closes
 it before linking. It flushes the parent directory before reporting
 success, including when confirming matching bytes. A directory flush
