@@ -63,18 +63,27 @@ priv fn sam_token(line: str, prefix: str) -> Option<str> {
 
 priv fn sam_session(fd: std.os.Fd, id: str, publish: bool = false, hops: u8 = 0) -> str
     needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
-    let hidden = if publish { "false" } else { "true" }
-    sam_write(fd, "SESSION CREATE STYLE=STREAM ID=$id DESTINATION=TRANSIENT SIGNATURE_TYPE=7 i2cp.dontPublishLeaseSet=$hidden inbound.length=$hops outbound.length=$hops")?
     // SESSION STATUS carries private material. Use only NAME=ME to address peers.
-    if sam_token(sam_line(fd, "create $id")?, "SESSION STATUS RESULT=OK DESTINATION=") is .None {
+    let _ = sam_create(fd, id, "TRANSIENT", publish, hops)?
+    sam_name(fd, id)?
+}
+
+// Returns the private destination keys. Never print them or write them to disk.
+priv fn sam_create(fd: std.os.Fd, id: str, keys: str, publish: bool, hops: u8) -> str
+    needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let hidden = if publish { "false" } else { "true" }
+    sam_write(fd, "SESSION CREATE STYLE=STREAM ID=$id DESTINATION=$keys SIGNATURE_TYPE=7 i2cp.dontPublishLeaseSet=$hidden inbound.length=$hops outbound.length=$hops")?
+    sam_token(sam_line(fd, "create $id")?, "SESSION STATUS RESULT=OK DESTINATION=") ?? {
         fail std.sys.io_of(std.os.EINVAL, "create $id")
     }
+}
+
+priv fn sam_name(fd: std.os.Fd, id: str) -> str
+    needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
     sam_write(fd, "NAMING LOOKUP NAME=ME")?
-    let reply = sam_line(fd, "lookup $id")?
-    let .Some(dest) = sam_token(reply, "NAMING REPLY RESULT=OK NAME=ME VALUE=") else {
+    sam_token(sam_line(fd, "lookup $id")?, "NAMING REPLY RESULT=OK NAME=ME VALUE=") ?? {
         fail std.sys.io_of(std.os.EINVAL, "lookup $id")
     }
-    move dest
 }
 
 @derive(Copy)
@@ -97,42 +106,60 @@ priv fn trial_args(args: Vec<str>) -> Option<Trial> {
     .Some(Trial { port: port, target: target, publish: publish, recovery: recovery })
 }
 
+// Both ends of one application stream, opened from this process.
+priv linear struct Pair { incoming: std.os.Fd, outgoing: std.os.Fd }
+
+priv fn close_pair(move p: Pair) needs { std.sys.Net } {
+    let Pair { incoming, outgoing } = move p
+    std.sys.Net.close_quiet(move outgoing)
+    std.sys.Net.close_quiet(move incoming)
+}
+
+// Returns only after the receiver sees the expected sender. No body sent yet.
+priv fn open_pair(trial: Trial, sender: str, receiver: str) -> Pair
+    needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let incoming = sam_open(trial.target)?
+    errdefer std.sys.Net.close_quiet(move incoming)
+    sam_write(incoming, "STREAM ACCEPT ID=circulationB SILENT=false")?
+    sam_expect(incoming, "accept", "STREAM STATUS RESULT=OK")?
+    let outgoing = sam_open(trial.port)?
+    errdefer std.sys.Net.close_quiet(move outgoing)
+    sam_write(outgoing, "STREAM CONNECT ID=circulationA DESTINATION=$receiver SILENT=false")?
+    check_connect(sam_line(outgoing, "connect")?)?
+    sam_expect(incoming, "peer", sender)?
+    Pair { incoming: move incoming, outgoing: move outgoing }
+}
+
 @derive(Copy)
 priv enum Exchange { Lines, Transfer, Interrupt }
 
 priv fn sam_stream(trial: Trial, sender: str, receiver: str, exchange: Exchange) -> str
     needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
     let timer = std.time.Timer.start()
-    let incoming = sam_open(trial.target)?
-    defer std.sys.Net.close_quiet(move incoming)
-    sam_write(incoming, "STREAM ACCEPT ID=circulationB SILENT=false")?
-    sam_expect(incoming, "accept", "STREAM STATUS RESULT=OK")?
-    let outgoing = sam_open(trial.port)?
-    defer std.sys.Net.close_quiet(move outgoing)
-    sam_write(outgoing, "STREAM CONNECT ID=circulationA DESTINATION=$receiver SILENT=false")?
-    let status = sam_line(outgoing, "connect")?
-    check_connect(status)?
-    sam_expect(incoming, "peer", sender)?
+    let pair = open_pair(trial, sender, receiver)?
+    defer close_pair(move pair)
     let open_ms = timer.elapsed_ms()
     if exchange is .Interrupt {
-        return transfer(outgoing, incoming, true)?
+        return transfer(pair.outgoing, pair.incoming, true)?
     }
     let round = std.time.Timer.start()
-    sam_write(outgoing, "invented plum")?
-    sam_expect(incoming, "request", "invented plum")?
-    sam_write(incoming, "invented pear")?
-    sam_expect(outgoing, "reply", "invented pear")?
+    sam_write(pair.outgoing, "invented plum")?
+    sam_expect(pair.incoming, "request", "invented plum")?
+    sam_write(pair.incoming, "invented pear")?
+    sam_expect(pair.outgoing, "reply", "invented pear")?
     let rtt_us = round.elapsed_ns() / 1000
     if exchange is .Lines { return "SAM transient stream round trip passed" }
-    let bulk = transfer(outgoing, incoming, false)?
+    let bulk = transfer(pair.outgoing, pair.incoming, false)?
     "open_ms=$open_ms rtt_us=$rtt_us $bulk"
 }
+
+priv const REFUSED: str = "connect CANT_REACH_PEER (no payload sent on this stream)"
 
 // A status may contain router-provided details. Only report fixed labels.
 priv fn check_connect(status: str) fails { std.sys.IoError } {
     let miss = "STREAM STATUS RESULT=CANT_REACH_PEER"
     if status == miss || status.starts_with("$miss ") {
-        fail std.sys.io_of(std.os.EIO, "connect CANT_REACH_PEER (no payload sent on this stream)")
+        fail std.sys.io_of(std.os.EIO, REFUSED)
     }
     if status != "STREAM STATUS RESULT=OK" {
         fail std.sys.io_of(std.os.EINVAL, "connect (no payload sent on this stream)")
@@ -175,5 +202,8 @@ priv fn run_trial(args: Vec<str>) -> u8 needs { std.sys.Net, std.sys.Clock, std.
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host } { run_trial(std.os.args()) }
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() > 0 && args[0] == "--isolated-outage-drill" { run_outage(args) } else { run_trial(args) }
+    }
 }

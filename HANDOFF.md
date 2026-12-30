@@ -16,6 +16,15 @@ labs passed separately. Dependency revisions remain locked.
 
 ## Current experiments
 
+The [I2P outage drill](link_lab/i2p_outage.blood) interrupts the
+invented 64 KiB stream after checking 4 KiB. It runs one fault per
+isolated Linux lab. A SAM connect response alone cannot establish
+recovery. Require a fresh stream with a complete checked body and
+reply. The [admission tests](link_lab/i2p_outage_tests.blood) cover
+the PID, loopback and empty-directory checks. A normal host invocation
+also refused before creating files. Keep router data disposable and
+private. This experiment never releases files or imports notes.
+
 At `09345ac`, [Linux to Mac](docs/iroh.md#reviewed-marrow-export-across-two-hosts)
 resumed a reviewed Marrow export over Iroh after sender termination
 and an incidental receiver restart. Only the missing first piece was

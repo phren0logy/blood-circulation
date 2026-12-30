@@ -1,0 +1,78 @@
+namespace link_lab.i2p
+
+test "outage drill accepts only routers 13 and 14 in either order and a bounded outage" {
+    let flag = "--isolated-outage-drill"
+    let link = Case { break_sender: false, fault: .Link, renew: false }
+    assert outage_args("$flag p d 13 14 660 receiver-link".split(" ")) == .Some((13, 14, 660000, link))
+    let crash = Case { break_sender: true, fault: .Crash, renew: false }
+    assert outage_args("$flag p d 14 13 0 sender-crash".split(" ")) == .Some((14, 13, 0, crash))
+    let c = "receiver-crash"
+    for bad in [
+        "$flag", "p d 13 14 5 $c", "$flag p d 13 14 5", "$flag p d 13 13 5 $c", "$flag p d 1 26 5 $c",
+        "$flag p d 14 14 5 $c", "$flag p d 18446744073709551615 28 5 $c",
+        "$flag p d 13 18446744073709551615 5 $c", "$flag p d x 14 5 $c", "$flag p d 13 14 3601 $c",
+        "$flag p d 13 14 x $c", "$flag p d 13 14 18446744073709551615 $c", "$flag p d 13 14 5 $c extra",
+        "$flag p d 13 14 5 all",
+    ] {
+        assert outage_args(bad.split(" ")).is_none()
+    }
+}
+
+priv const LO_TABLE: str = "Inter-| Receive | Transmit\n face |bytes |bytes\n    lo: 0 0\n"
+
+test "outage drill refuses a shared PID, extra interface or used directory without changes" {
+    // Each case breaks one condition. The last control passes them all.
+    let cases: Vec<(str, str, bool, str)> = [
+        ("812 (i2p) S 1", LO_TABLE.clone(), false, "refusing: not PID 1 with a private /proc"),
+        ("11 (i2p) S 1", LO_TABLE.clone(), false, "refusing: not PID 1 with a private /proc"),
+        ("", LO_TABLE.clone(), false, "refusing: not PID 1 with a private /proc"),
+        ("1 (i2p) S 0", "${LO_TABLE}  eth0: 0 0\n", false, "refusing: interfaces besides loopback"),
+        ("1 (i2p) S 0", LO_TABLE.replace("lo:", "eth0:"), false, "refusing: interfaces besides loopback"),
+        ("1 (i2p) S 0", "", false, "refusing: interfaces besides loopback"),
+        ("1 (i2p) S 0", LO_TABLE.clone(), true, "refusing: lab directory is not empty"),
+        ("1 (i2p) S 0", LO_TABLE.clone(), false, ""),
+    ]
+    for (stat, table, used, want) in cases {
+        provide { std.sys.MemFs } {
+            for dir in ["/proc/self", "/proc/net", "/lab"] { std.sys.Fs.make_dir_all(dir)? }
+            std.sys.write_text("/proc/self/stat", stat)?
+            std.sys.write_text("/proc/net/dev", table)?
+            if used { std.sys.write_text("/lab/keep", "invented plum")? }
+            let got = try admit("/lab")
+            if want.is_empty() { assert got is .Ok(_) } else { assert got is .Err(e) && e.path == want }
+            assert std.sys.Fs.list("/lab")?.len() == (if used { 1 } else { 0 })
+            if used { assert std.sys.Fs.read_text("/lab/keep")? == "invented plum" }
+        }
+    }
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/proc/self")?
+        std.sys.Fs.make_dir_all("/proc/net")?
+        std.sys.write_text("/proc/self/stat", "1 (i2p) S 0")?
+        std.sys.write_text("/proc/net/dev", LO_TABLE)?
+        assert (try admit("/missing")) is .Err(_)
+        assert !std.sys.Fs.exists("/missing")?
+    }
+}
+
+test "outage probe retries a refused connect but stops for good once a body is written" {
+    assert before_body("peer") && before_body(REFUSED)
+    assert !before_body("body") && !before_body("wrong body") && !before_body("checked")
+    provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv } {
+        std.sim.Env.seed(0)
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let hello = "HELLO REPLY RESULT=OK VERSION=3.1\n"
+        let ok = "STREAM STATUS RESULT=OK\n"
+        // The bridge resets the second stream after its checked reply is
+        // queued. It traps on a fifth dial, which a third attempt would need.
+        let replies = "$hello$ok${hello}STREAM STATUS RESULT=CANT_REACH_PEER\n$hello$ok$hello${ok}sender\n"
+        provide { TrialBridge(listener, replies) } {
+            let trial = Trial { port: 17613, target: 17614, publish: true, recovery: true }
+            let clock = std.time.Timer.start()
+            let result = try await_transfer(trial, "sender", "receiver", 60000)
+            assert result is .Err(e) && e.path == "body outcome unknown. Check with the receiver before retrying. No release or import performed."
+            assert clock.elapsed_ms() >= 2000
+        }
+        assert std.sim.NetCtrl.open_socket_count() == 1
+    }
+}
