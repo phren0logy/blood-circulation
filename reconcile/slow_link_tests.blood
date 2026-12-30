@@ -339,7 +339,7 @@ test "a thousand large events cross in many full frames within the second turn" 
 test "pieces fill frames, rejoin exactly and never split a character" {
     for (length, count) in [(1u64, 1u64), (65535, 1), (65536, 1), (65537, 2), (131072, 2), (131073, 3)] {
         let text = "a".repeat(length)
-        let cut = pieces(text, 65536)?
+        let cut = framing.pieces(text, 65536)?
         assert cut.len() == count
         let whole = ""
         for piece in cut {
@@ -351,12 +351,12 @@ test "pieces fill frames, rejoin exactly and never split a character" {
     for (character, first) in [("é", 65535u64), ("€", 65535), ("😀", 65533)] {
         let pad = if character.len() == 4 { 65533 } else { 65535 }
         let text = "${"a".repeat(pad)}${character}b"
-        let cut = pieces(text, 65536)?
+        let cut = framing.pieces(text, 65536)?
         assert cut.len() == 2 && cut[0].len() == first
         assert "${cut[0]}${cut[1]}" == text
     }
-    assert (try pieces("a", 3)).is_err()
-    assert (try pieces("a", 65537)).is_err()
+    assert (try framing.pieces("a", 3)).is_err()
+    assert (try framing.pieces("a", 65537)).is_err()
 }
 
 test "malformed streams are refused before they reach the replica" {

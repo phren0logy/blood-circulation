@@ -10,6 +10,7 @@ priv fn split_pair(first: u64) -> (Sending, Vec<str>) fails { Failed, circulatio
     let s = new_sending(log, first, true)?
     let r = new_receiving(peer)?
     let opening = open_turn(mut s)?
+    let _ = take_request(mut r, opening[0])?
     let split = answer_group(r, opening[1])?
     let leaves = next_turn(mut s, split)?
     let replies = group_items(answer_group(r, leaves[0])?)?
@@ -73,7 +74,7 @@ test "audit envelopes refuse missing extra and nested members without committing
         let accepted: Option<Vec<str>> = try next_turn(mut s, text)
         assert accepted.is_none()
     }
-    let request = question_request(s.asked[0])?
+    let request = s.asked[0].request()
     let body = encode_probe("batch", Ticket { sender: 1, peer: 2, serial: 8, payload: s.log.snapshot() })
     for item in [body, control("exact", 1), std.json.encode<Vec<str>>([request.clone(), request.clone()])] {
         assert (try take_request(mut r, std.text.join([request.clone(), item.clone()], "\n"))).is_err()
@@ -82,32 +83,29 @@ test "audit envelopes refuse missing extra and nested members without committing
     assert (next_turn(mut s, group_frame(replies)?)?).len() == 1
 }
 
-test "an individually legal leaf can exceed the grouped frame budget" {
-    let all = records(2, "x".repeat(33000))
+test "exact leaves for large entries stay together without sending their contents" {
+    let all = records(2, "x".repeat(70000))
     let log = circulation.Replica.restore(ledger(1, 2, all))?
-    let peer = circulation.Replica.new(2)
+    let peer = circulation.Replica.restore(ledger(2, 1, all.slice(0, 1)))?
     let r = new_receiving(peer)?
     let s = new_sending(log, 1, true)?
     let opening = open_turn(mut s)?
+    let _ = take_request(mut r, opening[0])?
     let turn = next_turn(mut s, answer_group(r, opening[1])?)?
-    for i in 0..2 {
-        assert turn.len() == 1 && !turn[0].contains("\n")
-        let query = std.json.decode<Probe>(turn[0])?
-        assert query.op == "ask" && query.id == 3 + i
-        assert query.body == ledger(1, i + 1, all.slice(i, i+1))
-        assert turn[0].len() > FRAME_LIMIT / 2 && turn[0].len() <= FRAME_LIMIT
-        turn = next_turn(mut s, answer_group(r, turn[0])?)?
-    }
-    assert turn.len() == 2 && std.json.decode<Probe>(turn[0])?.op == "more"
-    assert std.json.decode<Probe>(turn[1])?.op == "batch"
+    assert turn.len() == 1 && turn[0].len() < 512 && group_items(turn[0])?.len() == 2
+    let answers = group_items(answer_group(r, turn[0])?)?
+    assert answers[0].contains("writer_equal") && answers[1].contains("writer_empty")
 }
 
 test "group width limits split a wide audit without skipping entries" {
-    let (log, peer) = exchange_pair(512, 0)?
+    let all = records(512, "edit")
+    let log = circulation.Replica.restore(ledger(1, 512, all))?
+    let peer = circulation.Replica.restore(ledger(2, 512, [r.clone() for r in all if r.tick % 2 == 0]))?
     let r = new_receiving(peer)?
     for width in [0u64,129] { assert (try new_sending(log, 1, true, 1, width)).is_err() }
     let s = new_sending(log, 1, true)?
     let opening = open_turn(mut s)?
+    let _ = take_request(mut r, opening[0])?
     let request = opening[1].clone()
     let widest: u64 = 0
     let count: u64 = 0
@@ -118,7 +116,7 @@ test "group width limits split a wide audit without skipping entries" {
         let reply = answer_group(r, request)?
         assert request.len() <= FRAME_LIMIT && reply.len() <= FRAME_LIMIT
         let turn = next_turn(mut s, reply)?
-        assert turn.len() == (if s.phase is .Delivering { 2 } else { 1 })
+        assert turn.len() == 1
         if s.phase is .Delivering { break }
         request = turn[0].clone()
     }
@@ -133,10 +131,10 @@ test "literal newlines and escaped separators stay in the selected entry" {
     let r = new_receiving(peer)?
     let s = new_sending(log, 1, true)?
     let opening = open_turn(mut s)?
+    let _ = take_request(mut r, opening[0])?
     let leaves = next_turn(mut s, answer_group(r, opening[1])?)?
     assert leaves[0].split("\n").len() == 2
     let batch = next_turn(mut s, answer_group(r, leaves[0])?)?
-    let _ = take_request(mut r, opening[0])?
     assert take_request(mut r, batch[0])? is .Commit
     let result = commit_request(mut r, mut peer)?
     assert result.save && peer.snapshot() == ledger(2, 2, entries)
@@ -149,7 +147,7 @@ test "literal newlines and escaped separators stay in the selected entry" {
 priv fn ordered_receipts(bits: u64) -> bool fails { Failed, circulation.Collision, circulation.InvalidSnapshot } {
     let (s, _r, turn) = delivery_window(2, 10)?
     let entries = records(2, "edit")
-    let tickets: Vec<Ticket> = [Ticket { sender: 1, peer: 2, serial: 14 + i, payload: ledger(1, i + 1, entries.slice(i, i + 1)) } for i in 0..2]
+    let tickets: Vec<Ticket> = [Ticket { sender: 1, peer: 2, serial: 12 + i, payload: ledger(1, i + 1, entries.slice(i, i + 1)) } for i in 0..2]
     if turn != [encode_probe("more", tickets[0]), encode_probe("batch", tickets[1])] { return false }
     let current: Vec<str> = [stored_batch(tickets[0]), stored_batch(tickets[1])]
     let candidate: Vec<str> = []

@@ -228,9 +228,9 @@ test "cuts restarts and fallback end in the saved union or an untouched conflict
     // these sum to 256. The 152 with a conflict have a + 1 open and a + 1
     // refused states, 424 in all.
     assert result.space.states_len() == 256 + 424
-    // Each batch still has its own save and cuts. Shared delivery replies
-    // remove 51 cut and import edges from the grouped-audit model.
-    assert result.space.generated_edges() == 20255
+    // Empty writer intervals terminate without asking their children.
+    // Those shorter attempts remove 79 cut and import edges.
+    assert result.space.generated_edges() == 20176
 }
 
 test "an exchange that acknowledges before saving is caught" {

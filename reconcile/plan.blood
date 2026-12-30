@@ -7,7 +7,8 @@ pub struct Window {
     pub by_writer: bool = false
 }
 
-// Only an exact leaf can establish absence. The optional full-log check
+// A mismatch still needs subdivision unless the peer checked that no key
+// at all lies in the requested interval. The optional full-log check
 // sits above the writer trees and can discharge all of them at once.
 pub struct Plan {
     priv pending: Vec<Window>
@@ -59,24 +60,33 @@ pub fn Plan.frontier(p: Plan, limit: u64) -> Vec<Window> {
     Vec.from_fn(std.num.min(limit, count)) { i => p.pending[count - 1 - i] }
 }
 
+@derive(Copy, Eq)
+pub enum Finding { Equal, Different, Empty }
+
 pub fn Plan.answer(mut p: Plan, found: bool) fails { NotFound } {
+    p.resolve(if found { .Equal } else { .Different })?
+}
+
+priv fn Plan.resolve(mut p: Plan, finding: Finding) fails { NotFound } {
     if p.whole {
         p.whole = false
-        if found {
+        if finding != .Different {
             p.pending.clear()
-            for i in 0..p.kept.len() { p.kept[i] = true }
+            if finding == .Equal {
+                for i in 0..p.kept.len() { p.kept[i] = true }
+            }
         }
         return
     }
     let w = p.pending.pop()?
-    p.settle(w, found)?
+    p.settle(w, finding)?
 }
 
 // Answers the first found.len() frontier windows together. A length the
 // frontier cannot have fails before anything changes.
-pub fn Plan.answer_many(mut p: Plan, found: [bool]) fails { NotFound } {
+pub fn Plan.answer_many(mut p: Plan, found: [Finding]) fails { NotFound } {
     let count = found.len()
-    if count == 1 { return p.answer(found[0])? }
+    if count == 1 { return p.resolve(found[0])? }
     if count == 0 || p.whole || count > p.pending.len() { fail NotFound {} }
     let asked = p.frontier(count)
     // Remove every answered window before a split can cover one of them.
@@ -89,13 +99,13 @@ pub fn Plan.answer_many(mut p: Plan, found: [bool]) fails { NotFound } {
 }
 
 // Records the answer for a window already removed from pending.
-priv fn Plan.settle(mut p: Plan, w: Window, found: bool) fails { NotFound } {
-    if found {
+priv fn Plan.settle(mut p: Plan, w: Window, finding: Finding) fails { NotFound } {
+    if finding == .Equal {
         for i in w.start..w.end {
             let original = p.original(i)?
             p.kept[original] = true
         }
-    } else if w.end - w.start > 1 {
+    } else if finding == .Different && w.end - w.start > 1 {
         let mid = w.end - right_width(w.end - w.start)
         p.pending.push(Window { start: mid, end: w.end, by_writer: w.by_writer })
         p.pending.push(Window { start: w.start, end: mid, by_writer: w.by_writer })

@@ -16,16 +16,16 @@ priv fn group_items(text: str, limit: u64 = AUDIT_WIDTH) -> Vec<str> fails { Fai
     move items
 }
 
-priv fn ask_group(mut s: Sending) -> str fails { Failed, circulation.Collision } {
+priv fn ask_group(mut s: Sending) -> str fails { Failed } {
     let requests: Vec<str> = []
     // Reserve the growth from writer to
-    // writer_equal or writer_split. Exact replies never grow.
+    // writer_equal, writer_empty or writer_split.
     let size: u64 = 0
     for w in s.plan.frontier(s.width) {
-        let q = question(s.log, s.index, s.plan, w, s.next)?
-        let text = question_request(q)?
+        let q = reconcile.Summary.audit(s.log, s.index, 2, s.next, w) ?? { fail Failed { reason: "invalid audit range" } }
+        let text = q.request()
         size += text.len()
-        if w.by_writer && w.end - w.start > 1 { size += 6 }
+        if w.by_writer || w.end - w.start == 1 { size += 6 }
         if size > FRAME_LIMIT { break }
         size += 1 // LF before another question
         requests.push(move text)
@@ -41,15 +41,13 @@ priv fn ask_group(mut s: Sending) -> str fails { Failed, circulation.Collision }
 priv fn accept_group_answers(mut s: Sending, text: str) -> bool fails { Failed } {
     let answers = group_items(text)?
     if answers.len() != s.asked.len() { fail Failed { reason: "wrong audit reply count" } }
-    let found: Vec<bool> = []
+    let found: Vec<reconcile.Finding> = []
     let conflict = false
     for i in 0..answers.len() {
-        let q = s.asked[i]
-        if q is .Exact(ticket) && answers[i] == control("conflict", ticket.serial) {
-            conflict = true
-            continue
+        let answer = s.asked[i].finding(answers[i]) catch {
+            circulation.Collision { .. } => { conflict = true; continue }
         }
-        found.push(question_result(q, answers[i])?)
+        found.push(answer ?? { fail Failed { reason: "answer does not match audit question" } })
     }
     if conflict { return false }
     s.plan.answer_many(found) ?? { fail Failed { reason: "unexpected audit answers" } }
@@ -59,17 +57,10 @@ priv fn accept_group_answers(mut s: Sending, text: str) -> bool fails { Failed }
 
 // A grouped request can only read the snapshot, never commit a batch.
 priv fn answer_group(r: Receiving, text: str) -> str fails { Failed } {
+    let .Some(keys) = r.keys else { fail Failed { reason: "missing audit view" } }
     let answers: Vec<str> = []
     for item in group_items(text)? {
-        let answer = reconcile.respond(item, 1, r.view, r.index) ?? {
-            answer_probe(item, r.view) catch {
-                circulation.Collision { .. } => {
-                    let query = std.json.decode<Probe>(item) ?? { fail Failed { reason: "invalid probe" } }
-                    control("conflict", query.id)
-                },
-                _ => ?
-            }
-        }
+        let answer = keys.answer(item, 1, r.view) ?? { fail Failed { reason: "invalid audit question" } }
         answers.push(move answer)
     }
     group_frame(answers)?

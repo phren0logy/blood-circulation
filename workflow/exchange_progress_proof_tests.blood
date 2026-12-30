@@ -1,0 +1,365 @@
+namespace workflow
+
+// Interleave the real exchange, delivery and audit bookkeeping of one sender
+// directory. The model below decides every file independently. Each step
+// writes the files a state describes, calls the implementation on MemFs and
+// compares all of them again, including after a refusal or a cut write.
+//
+// Bounds: up to three equal-text sender edits, three sessions with at most
+// two waiting at once, one peer rollback of its lowest entry, and a process
+// death on either side of each progress write. Assumes serialized owners,
+// atomic replacement, intact query counter, a truthful peer and distinct
+// digests. A reply describes the peer when it was sent, not afterwards.
+priv const PROGRESS_ENTRIES: u64 = 3
+
+@derive(Copy, Eq, Hash)
+priv enum Role { Exchange, Delivery, Audit }
+
+@derive(Copy, Eq, Hash)
+priv enum Stage { Idle, Asked, Answered }
+
+// frozen is the exchanged log, the ticket payload or the audited receipt.
+// held is what the peer had when it answered. Slots are bit masks.
+@derive(Copy, Eq, Hash)
+priv struct Wait {
+    role: Role = .Exchange
+    stage: Stage = .Idle
+    frozen: u64 = 0
+    held: u64 = 0
+    serial: u64 = 0
+    first: u64 = 0
+    last: u64 = 0
+}
+
+@derive(Eq, Hash)
+priv struct Books {
+    entries: u64 = 1
+    peer: u64 = 0
+    receipt: u64 = 0
+    receipt_file: bool = false
+    // Zero means no outbox.
+    serial: u64 = 0
+    ticket: u64 = 0
+    confirmed: bool = false
+    last: u64 = 0
+    opened: u64 = 0
+    lost: bool = false
+    left: Wait = Wait {}
+    right: Wait = Wait {}
+    sound: bool = true
+}
+
+@derive(Copy, Eq)
+priv enum BooksFile { Outbox, Receipt }
+
+priv fn BooksFile.path(f: BooksFile) -> str { if f == .Outbox { "outbox" } else { "receipt" } }
+
+@derive(Copy, Eq)
+priv enum BooksMove {
+    Append
+    Lose
+    Open { left: bool, role: Role }
+    // The peer saves everything the session carries and its answer arrives.
+    Answer { left: bool }
+    // The link breaks after the peer saved one missing entry.
+    Break { left: bool }
+    Finish { left: bool }
+    // Die on one side of replacing one file while finishing.
+    Die { left: bool, file: BooksFile, after: bool }
+}
+
+@derive(Copy, Eq)
+priv enum BooksDefect { None, IgnoresOrder, SkipsAnswer }
+
+@derive(Copy)
+priv struct BooksModel { defect: BooksDefect = .None }
+
+priv fn all_slots(count: u64) -> u64 { (1 << count) - 1 }
+
+priv fn lowest(mask: u64, count: u64) -> u64 {
+    let out: u64 = 0
+    let taken: u64 = 0
+    for i in 0..PROGRESS_ENTRIES {
+        if taken < count && mask & (1 << i) != 0 { out += 1 << i; taken += 1 }
+    }
+    out
+}
+
+priv fn slots_text(id: u64, mask: u64) -> str {
+    let entries: Vec<Record> = [Record { writer: 1, tick: i + 1, document: "doc", text: "same" } for i in 0..PROGRESS_ENTRIES if mask & (1 << i) != 0]
+    let clock = if entries.is_empty() { 0 } else { entries[entries.len() - 1].tick }
+    ledger(id, clock, entries)
+}
+
+priv fn slots_ticket(serial: u64, mask: u64) -> Ticket {
+    Ticket { sender: 1, peer: 2, serial, payload: slots_text(1, mask) }
+}
+
+priv fn Books.wait(b: Books, left: bool) -> Wait { if left { b.left } else { b.right } }
+
+priv fn Books.with_wait(b: Books, left: bool, w: Wait) -> Books {
+    let next = b.clone()
+    if left { next.left = w } else { next.right = w }
+    next
+}
+
+priv fn Books.files(b: Books) -> Vec<(str, Option<str>)> {
+    let receipt: Option<str> = if b.receipt_file { .Some(std.json.encode(storage.Receipt { peer: 2, snapshot: slots_text(1, b.receipt) })) } else { .None }
+    let outbox: Option<str> = if b.serial != 0 { .Some(std.json.encode(Outbox { ticket: slots_ticket(b.serial, b.ticket), confirmed: b.confirmed })) } else { .None }
+    let queries: Option<str> = if b.last != 0 { .Some(std.json.encode(QueryWatermark { last: b.last })) } else { .None }
+    [("sender", .Some(slots_text(1, all_slots(b.entries)))), ("receiver", .Some(slots_text(2, b.peer))), ("receipt", move receipt), ("outbox", move outbox), ("queries", move queries)]
+}
+
+priv fn Books.write(b: Books) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for (path, data) in b.files() {
+        if data is .Some(text) { std.sys.write_text(path, text)? }
+    }
+}
+
+priv fn Books.matches(b: Books) -> bool needs { std.sys.Fs } fails { Failed, std.sys.IoError } {
+    for (path, data) in b.files() {
+        let saved: Option<str> = if std.sys.Fs.exists(path)? { .Some(read_data(path)?) } else { .None }
+        if saved != data { return false }
+    }
+    true
+}
+
+// Which ticket a delivery sends next, from the retry rule alone.
+priv fn Books.next_ticket(b: Books) -> Option<(u64, u64)> {
+    let covered = b.confirmed || b.ticket & b.receipt == b.ticket
+    if b.serial != 0 && !covered { return .Some((b.serial, b.ticket)) }
+    let missing = all_slots(b.entries) ^ b.receipt
+    if missing == 0 { return .None }
+    .Some((b.serial + 1, lowest(missing, 2)))
+}
+
+priv fn open_books(b: Books, left: bool, role: Role) -> Option<Books> needs { std.sys.Fs } fails { Failed, std.sys.IoError, circulation.Collision, circulation.InvalidLimit } {
+    let next = b.clone()
+    next.opened += 1
+    let w = Wait { role, stage: .Asked }
+    match role {
+        .Exchange => {
+            w.frozen = all_slots(b.entries)
+            next.last = b.last + 3 * b.entries + 1
+            w.first = b.last + 1
+            w.last = next.last
+            let (log, first, last) = begin_exchange()?
+            next.sound = log.snapshot() == slots_text(1, w.frozen) && first == w.first && last == w.last
+        },
+        .Delivery => {
+            let .Some((serial, mask)) = b.next_ticket() else { return .None }
+            if serial != b.serial { next.serial = serial; next.ticket = mask; next.confirmed = false }
+            next.last = b.last + 1
+            w.frozen = mask
+            w.serial = serial
+            w.last = next.last
+            let .Some((ticket, last)) = begin_delivery()? else { next.sound = false; return .Some(next) }
+            next.sound = ticket == slots_ticket(serial, mask) && last == w.last
+        },
+        .Audit => {
+            // An empty receipt has nothing to audit.
+            if b.receipt == 0 { return .None }
+            let count: u64 = 0
+            for i in 0..PROGRESS_ENTRIES { if b.receipt & (1 << i) != 0 { count += 1 } }
+            next.last = b.last + 2 * count - 1
+            w.frozen = b.receipt
+            w.last = next.last
+            let (prior, first, budget) = begin_audit()?
+            next.sound = prior.snapshot() == slots_text(1, w.frozen) && first - 1 + budget == w.last
+        },
+    }
+    .Some(next.with_wait(left, w))
+}
+
+priv fn answer_books(b: Books, left: bool) -> Books needs { std.sys.Fs } fails { Failed, std.sys.IoError, circulation.Collision, circulation.InvalidSnapshot } {
+    let next = b.clone()
+    let w = b.wait(left)
+    match w.role {
+        .Exchange => {
+            next.peer = b.peer | w.frozen
+            let peer = reopen("receiver")?
+            let ending = exchange_with(circulation.Replica.restore(slots_text(1, w.frozen))?, w.first, mut peer)?
+            next.sound = ending == .Stored
+            storage.save_snapshot("receiver", peer)?
+        },
+        .Delivery => {
+            next.peer = b.peer | w.frozen
+            let ticket = slots_ticket(w.serial, w.frozen)
+            next.sound = commit_message(encode_message("delivery", ticket))? == encode_message("ack", ticket)
+        },
+        .Audit => {},
+    }
+    w.stage = .Answered
+    w.held = next.peer
+    next.with_wait(left, w)
+}
+
+// The whole effect of finishing, or a cut around one of its writes. None
+// means the planned write never happens.
+priv fn finish_books(b: Books, left: bool, cut: Option<(BooksFile, bool)>, defect: BooksDefect) -> Option<Books> needs { std.sys.Fs } fails { Failed, std.sys.IoError, circulation.Collision, circulation.InvalidLimit, circulation.InvalidSnapshot } {
+    let w = b.wait(left)
+    let current = w.last == b.last
+    let next = b.with_wait(left, Wait {})
+    let writes: Vec<BooksFile> = []
+    let done = next.clone()
+    let checkpoint = next.clone()
+    if current {
+        match w.role {
+            .Exchange => {
+                if b.receipt != w.frozen {
+                    if b.serial == 0 {
+                        writes.push(.Outbox)
+                        checkpoint.serial = 1
+                        checkpoint.ticket = 1
+                        checkpoint.confirmed = true
+                    }
+                    writes.push(.Receipt)
+                    done = checkpoint.clone()
+                    done.receipt = w.frozen
+                }
+            },
+            .Delivery => {
+                writes.push(.Receipt)
+                done.receipt = b.receipt | w.frozen
+            },
+            .Audit => {
+                let kept = w.frozen & w.held
+                if kept != b.receipt {
+                    // Confirmation outlives the evidence the prune removes.
+                    if b.confirmed || b.ticket & b.receipt == b.ticket {
+                        writes.push(.Outbox)
+                        checkpoint.confirmed = true
+                    }
+                    writes.push(.Receipt)
+                    done = checkpoint.clone()
+                    done.receipt = kept
+                }
+            },
+        }
+    }
+    if writes.contains(.Receipt) { done.receipt_file = true }
+    if cut is .Some((file, after)) {
+        if !writes.contains(file) { return .None }
+        done = if file == .Outbox { if after { checkpoint.clone() } else { next.clone() } } else if after { done.clone() } else { checkpoint.clone() }
+    }
+    // An accepted result may only claim what its own answer established.
+    let claimed = if w.role == .Audit { 0 } else { w.frozen }
+    if current && claimed & w.held != claimed { done.sound = false }
+    let last = if defect == .IgnoresOrder && w.role == .Exchange { b.last } else { w.last }
+    if cut is .Some((file, after)) {
+        let died = try {
+            provide { SenderCut(file.path(), after) } { let _ = finish_wait(w, last)? }
+            false
+        } catch { std.sys.IoError { kind: .TimedOut, path } => path == file.path(), _ => ? }
+        if !died { done.sound = false }
+    } else if finish_wait(w, last)? != current { done.sound = false }
+    .Some(done)
+}
+
+// True when the implementation accepted the answer.
+priv fn finish_wait(w: Wait, last: u64) -> bool needs { std.sys.Fs } fails { Failed, std.sys.IoError, circulation.Collision, circulation.InvalidLimit, circulation.InvalidSnapshot } {
+    match w.role {
+        .Exchange => finish_exchange(circulation.Replica.restore(slots_text(1, w.frozen))?, last)? == 0,
+        .Delivery => {
+            let ticket = slots_ticket(w.serial, w.frozen)
+            try {
+                finish_delivery(ticket, last, encode_message("ack", ticket))?
+                true
+            } catch { WrongAck {} => false, _ => ? }
+        },
+        .Audit => finish_audit(last, circulation.Replica.restore(slots_text(1, w.frozen))?, circulation.Replica.restore(slots_text(1, w.frozen & w.held))?)? == 0,
+    }
+}
+
+priv fn move_books(m: BooksModel, b: Books, a: BooksMove) -> Option<Books> needs { std.sys.Fs } fails { Failed, std.sys.IoError, circulation.Collision, circulation.InvalidLimit, circulation.InvalidSnapshot } {
+    b.write()?
+    let result: Option<Books> = match a {
+        .Append => {
+            let source = reopen("sender")?
+            source.append("doc", "same") ?? { fail Failed { reason: "replica clock exhausted" } }
+            storage.save_snapshot("sender", source)?
+            let next = b.clone()
+            next.entries += 1
+            .Some(next)
+        },
+        .Lose => {
+            let next = b.clone()
+            next.peer = b.peer ^ lowest(b.peer, 1)
+            next.lost = true
+            std.sys.write_text("receiver", slots_text(2, next.peer))?
+            .Some(next)
+        },
+        .Open { left, role } => open_books(b, left, role)?,
+        .Answer { left } => .Some(answer_books(b, left)?),
+        .Break { left } => {
+            let next = b.with_wait(left, Wait {})
+            let w = b.wait(left)
+            next.peer = b.peer | lowest(w.frozen & (w.frozen ^ b.peer), 1)
+            std.sys.write_text("receiver", slots_text(2, next.peer))?
+            .Some(next)
+        },
+        .Finish { left } => finish_books(b, left, .None, m.defect)?,
+        .Die { left, file, after } => finish_books(b, left, .Some((file, after)), m.defect)?,
+    }
+    let .Some(next) = result else { return .None }
+    if !next.matches()? { next.sound = false }
+    .Some(next)
+}
+
+impl verify.Model<Books, BooksMove> for BooksModel {
+    fn init(_m: BooksModel, mut out: Vec<Books>) { out.push(Books {}) }
+    fn actions(m: BooksModel, b: Books, mut out: Vec<BooksMove>) {
+        if b.entries < PROGRESS_ENTRIES { out.push(.Append) }
+        if !b.lost && b.peer != 0 { out.push(.Lose) }
+        for left in [true, false] {
+            let w = b.wait(left)
+            if w.stage == .Idle {
+                // Fill the left slot first. The two are interchangeable.
+                if b.opened < 3 && (left || b.left.stage != .Idle) {
+                    for role in [Role.Exchange, .Delivery, .Audit] { out.push(.Open { left, role }) }
+                }
+                continue
+            }
+            if w.stage == .Asked {
+                out.push(.Answer { left })
+                if w.role != .Audit { out.push(.Break { left }) }
+            }
+            if w.stage == .Answered || (m.defect == .SkipsAnswer && w.role == .Exchange) {
+                out.push(.Finish { left })
+                for file in [BooksFile.Outbox, .Receipt] {
+                    for after in [false, true] { out.push(.Die { left, file, after }) }
+                }
+            }
+        }
+    }
+    fn step(m: BooksModel, b: Books, a: BooksMove) -> Option<Books> {
+        provide { std.sys.MemFs } {
+            move_books(m, b, a) ?? {
+                let broken = b.clone()
+                broken.sound = false
+                .Some(broken)
+            }
+        }
+    }
+    fn check(_m: BooksModel, b: Books, mut broken: Vec<verify.FailureId>) {
+        // A receipt covers only local entries and always has a serial beside it.
+        let known = b.receipt & all_slots(b.entries) == b.receipt && (b.receipt == 0 || b.serial != 0)
+        if !b.sound || !known { broken.push(verify.FailureId.invariant("progress", .Custom("receipt follows the newest verified answer"))) }
+    }
+}
+
+test "only the newest stored exchange advances progress across overlap rollback and cut writes" {
+    let result = verify.spec<BooksModel, Books, BooksMove>(BooksModel {}).try_explore(verify.ExploreOptions {})
+    result.verdict.assert_proved()
+    assert result.space.is_exhausted()
+    // Observed counts, not derived by hand. Review any change.
+    assert result.space.states_len() == 22342
+    assert result.space.generated_edges() == 71673
+}
+
+test "accepting a superseded result or an unanswered exchange is caught" {
+    for defect in [BooksDefect.IgnoresOrder, .SkipsAnswer] {
+        let result = verify.spec<BooksModel, Books, BooksMove>(BooksModel { defect }).try_explore(verify.ExploreOptions {})
+        verify.breaks("exchange progress", result.verdict, verify.BreakOptions {}).assert_caught()
+    }
+}

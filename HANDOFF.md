@@ -91,9 +91,14 @@ The [20,000-entry drill](docs/slow-link.md#independent-processes) repaired
 5,000 gaps in two turns. On base `c38aa88`, [grouping exact questions](docs/slow-link.md#batching-exact-questions)
 reduced the oversized case from 10,168 turns to 278. All 10,013 questions
 still precede delivery. [Pipelining](docs/slow-link.md#pipelining-delivery-receipts)
-then reduced the total to 127 turns. The receiver saves 154 batches
-independently and replies in three groups. A torn or lost first group
-kept 2,048 new entries. The serial outbox audit is unchanged.
+then reduced the total to 127 turns. From `b135240`, the peer can confirm
+an entire writer interval is empty. This leaves 27 questions in 14 audit
+turns and 18 turns overall. The receiver saves 154 batches independently
+and replies in three groups. A torn or lost first group kept 2,048 new
+entries. The workers stream a single encoded entry up to 8 MiB and
+[record progress](docs/exchange-progress.md) only for the newest reservation
+after it confirms the frozen log. The standalone outbox still requires a
+single frame. Application export limits are unchanged.
 The [receipt regression](workflow/audit_group_tests.blood) reproduced
 loss of an in-memory pending parcel after a stale reply. The caller now
 checks the receipt before retiring that parcel. The worker still ends
@@ -171,7 +176,7 @@ blood run workflow.main -- verify
 The workflow bypasses verdict caching. It runs native cases, then the VM
 schedule and range tests over seeds 0 through 63, checks nine mutations, runs the
 restart and lease drills, lints and builds. The 2026-12-29 baseline is
-257 tests (254 native and three VM), with zero lint findings.
+330 tests (327 native and three VM), with zero lint findings.
 On this host Blood warns about a Clang 23.1.5 loop-vectorization issue at
 `-O2` and `-O3`. Use a corrected compiler before release benchmarking.
 

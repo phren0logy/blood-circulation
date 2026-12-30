@@ -56,7 +56,7 @@ again. A retry adds turns. The two-turn figure is for an uninterrupted run.
 The peer must save its replica before it sends the acknowledgement. If the
 acknowledgement is lost, the reopened peer already holds the union and a
 replay changes nothing. The [simulated caller](../reconcile/slow_link_restart_tests.blood)
-works this way. The process workers save less, as described next.
+works this way. The process workers start a fresh exchange on restart.
 
 ## Independent processes
 
@@ -65,17 +65,19 @@ works this way. The process workers save less, as described next.
 directories. They share only a pair of pipes and the frame codec.
 
 - The sender loads its log and reserves fresh ids in one locked step.
-  A restart begins again with a new offer, so no offer is saved.
+  A restart begins again with a new offer. Only a complete exchange can
+  [confirm the frozen log for the outbox](exchange-progress.md).
 - The receiver answers from one view of its log. Each commit takes the lock,
   reopens the latest replica, merges, saves and unlocks before replying.
   The lock is never held while waiting for the link.
 - On any refusal, or when the log cannot be offered in one frame, the sender
   sends an `exact` marker and runs the planner. It finishes the whole audit
   before delivering, so a conflict found there leaves the peer unchanged.
-- The planner's missing entries travel in batches of up to 256 entries and
-  one frame. The sender pipelines up to 64 batches per turn. The receiver
-  saves each separately and returns their receipts together. A restart
-  keeps every saved batch, and the smaller gap may fit a two-turn repair.
+- Ordinary batches hold up to 256 entries in one frame. The sender
+  pipelines up to 64 batches per turn. The receiver saves each separately
+  and returns their receipts together. An entry too large for one frame
+  gets [a turn of its own](#streaming-one-entry). A restart keeps every
+  saved batch, and the smaller gap may fit a two-turn repair.
 - A conflict ends the session with exit code 8. A broken link gives 3 and a
   planner reply that does not match its question gives 5.
 
@@ -87,9 +89,12 @@ after every attempt and runs inside `verify`:
 |---|---|
 | 20,000 entries, every fourth missing, 10 peer edits | 2 turns, 9 frames, 340,812 bytes |
 | Same, 12 cuts at offer, answer, header, first and last piece and acknowledgement | Old file, or the union once saved. A restart takes 2 turns, or 1 after the save |
-| 6,000 entries of about 1,000 bytes, last 5,000 missing, over the 4 MiB limit | 127 turns, 154 batches, 406 frames and 19,075,230 bytes |
+| 6,000 entries of about 1,000 bytes, last 5,000 missing, over the 4 MiB limit | 18 turns, 154 batches, 188 frames and 5,391,252 bytes |
 | Same, last byte of batch 42 lost before any delivery reply | 1,312 new entries kept. The rest took one two-turn repair |
 | Same, first window's reply torn or lost entirely | 2,048 new entries kept in both runs. The rest took one two-turn repair |
+| One entry with 4,200,002 bytes of UTF-8 text | 3 turns, 72 frames and 4,201,369 bytes |
+| Same, middle piece torn or final receipt lost | Torn piece left the old file and retry took 3 turns. Lost receipt left the union and retry took 1 turn |
+| Same key with different contents at the peer | Conflict before delivery, peer file unchanged |
 | 400 entries, peer imports a key the sender lacks after its answer | Repair refused, planner finished in 15 turns |
 | Same import, last byte of the first grouped answer lost | Peer kept the import, no delivery began and restart took two turns |
 | 400 entries, one with different text | Conflict, no batch sent, peer file unchanged |
@@ -107,6 +112,15 @@ It reserves six extra bytes for each writer range reply. The existing
 canonical JSON messages share a frame with one LF between messages.
 JSON escapes embedded line breaks. An array of JSON strings also worked
 but double escaping added 741,966 bytes over the serial baseline.
+
+For a writer range the peer looks up the first key at or after the lower
+bound in its [frozen index](../reconcile/slow_link.blood). If that key is
+outside the inclusive range or belongs to a later writer, or there is no
+such key, the entire interval is empty. A high tick alone says nothing
+about earlier gaps. A nonempty range with a different digest still splits.
+At one entry the request carries the writer, tick and full digest. The
+same key with a different digest is a conflict. Neither question nor
+answer carries the entry text.
 
 The [sender](../workflow/audit_group.blood) checks every answer against
 its position and fresh ID before advancing. It removes all answered
@@ -134,16 +148,17 @@ applying them and replies with the saved prefix's receipts followed by
 the conflicting ID. The sender verifies the prefix and reports conflict.
 A failed save ends the process without sending the buffered receipts.
 
-The drill checks the same 10,013 questions and 154 batches on the oversized
-history. Totals include the initial offer. The three delivery windows hold
-64, 64 and 26 batches. The cut targets a batch number because longer IDs
-after restart can change the number of questions fitting a frame.
+The drill checks 27 questions and 154 batches on the oversized history.
+Only ranges crossing the gap boundary need further questions in this
+history. Totals include the initial offer. The three delivery windows
+hold 64, 64 and 26 batches.
 
 | Worker version | Audit turns | Delivery turns | Total turns | Framed bytes |
 |---|---:|---:|---:|---:|
 | Serial (`c38aa88`) | 10,013 | 154 | 10,168 | 19,135,174 |
 | Grouped audit (`09345ac`) | 123 | 154 | 278 | 19,075,834 |
-| Grouped audit and pipelined delivery | 123 | 3 | 127 | 19,075,230 |
+| Grouped audit and pipelined delivery (`b135240`) | 123 | 3 | 127 | 19,075,230 |
+| Skip empty writer ranges, compare single-entry digests | 14 | 3 | 18 | 5,391,252 |
 
 The [local benchmark](../workflow/exchange_costs.blood) forces exact mode
 on 600 entries with a 100-entry prefix and the same 1,000-byte padding.
@@ -155,6 +170,25 @@ Before delivery pipelining, Blood 0.0.26 on Linux reported 17.19 versus
 `blood profile --alloc --release` including setup showed the opposite
 timing order. Load varied and Clang 23.1.5 warned about optimization.
 No local speedup is established. Retained data was not measured.
+
+## Streaming one entry
+
+When the escaped delivery would exceed one frame, the sender finishes any
+preceding window first. A separate `entry` header carries the route, fresh
+ID, snapshot byte count and full BLAKE3 digest. The canonical one-entry
+snapshot follows in raw UTF-8 pieces using the [same size and character
+checks](../framing/codec.blood) as the fast repair. Its limit is 8 MiB
+including JSON overhead, at most 129 pieces plus the header. The sender
+checks all missing batches before sending any. A larger missing entry
+stops the attempt before delivery.
+
+The receiver keeps incomplete bytes in memory. It verifies the digest and
+requires exactly one canonical sender entry before merging into the latest
+replica. Only a successful save earns the ordinary batch receipt. A cut
+before the last piece loses the partial stream. A cut after the save leaves
+the whole entry available to the next audit. An earlier batch can persist
+even if a later entry fails. The limit bounds one snapshot on the wire.
+Both processes also hold logs and working copies in memory.
 
 ## Observed costs
 
@@ -225,13 +259,29 @@ their place on sparse ticks with few gaps. 128 is a compromise.
   histories of one writer with three ticks and six cases per entry. An
   attempt may start with the offer or the planner, lose the link before any
   message or on either side of a save, and see the peer import one key the
-  sender lacks. It exhausts 680 states and 20,255 edges. Sharing delivery
-  replies removed 51 cut and import edges. Each save still has its own cuts.
+  sender lacks. It exhausts 680 states and 20,176 edges. Ending empty
+  intervals early removed 79 cut and import edges from the previous
+  20,255. Each save still has its own cuts.
   The state count was also derived by hand. Every uncut attempt without a
   conflict ends with the saved union. A conflict present at the audit
   prevents all delivery. A cut keeps earlier
   deliveries and adds only whole sender entries. A control that acknowledges
   before saving is caught.
+- **Writer gaps proved within bounds.** The [writer proof](../workflow/exchange_tests.blood)
+  exhausts 81 states and 324 edges for two writers sharing two ticks.
+  Each key is missing, equal or has a different document at the peer.
+  The sender prepares exactly the missing entries in log order or refuses
+  before any delivery on conflict. Excluding the upper tick from the
+  empty-range check broke the proof in one step.
+- **Single-entry streams proved within bounds.** The [stream proof](../workflow/exchange_tests.blood)
+  exhausts 85 states and 84 edges. It tries every sequence of zero through
+  three pieces drawn from three real pieces and a same-size substitution.
+  Each sequence runs with and without a late conflict. Only the intact
+  ordered entry without a conflict can save and earn a receipt. This
+  assumes a trusted header and a caller stopping at the first error.
+  Skipping the digest check broke the proof in three steps. Separate tests
+  exercise the 8 MiB boundary, invalid headers, multiple entries in a
+  stream and normal delivery windows on either side.
 - **Receipt validation proved within bounds.** The [receipt proof](../workflow/audit_group_tests.blood)
   exhausts 64 states and 384 edges. Each of two single-entry batches gets
   a current, stale, swapped, altered, missing, repeated, misrouted or
@@ -292,12 +342,14 @@ step in a disposable mutation.
 ## Before adopting it
 
 - **Integration.** The workers are fixed to sender 1 and peer 2 and
-  disposable files. They save no sender receipt and are not connected to
-  the outbox, discovery or any network link.
-- **Fallback speed.** The audit still accounts for 123 of 127 turns in
-  the oversized case. Pipelining leaves the number of saves unchanged.
-- **Large entries.** The planner cannot carry an entry whose escaped message
-  exceeds one 65,536-byte frame. The exchange then stops with an error.
+  disposable files. They share sender progress with the outbox. Discovery
+  and network links remain separate.
+- **Fallback speed.** The audit still accounts for 14 of 18 turns in the
+  oversized case. Interleaved gaps can still require a question for every
+  individual key. Pipelining leaves the number of saves unchanged.
+- **Large entries.** A missing one-entry snapshot above 8 MiB stops the
+  exchange. The standalone outbox and its serial audit keep their own
+  one-frame limits.
 - **Transport.** These are application turns. Connection setup, loss and
   congestion control can add network round trips. No real or simulated
   slow link was measured, and neither was CPU time.
@@ -306,11 +358,12 @@ step in a disposable mutation.
   turn whenever there is a gap.
 - **Many writers.** Each writer needs its own block, so a log of singleton
   writers sends one hint per entry.
-- **Durability.** The process drill kills at frame boundaries, not inside a
-  file save. Overlapping old and new sessions and power loss were not tested.
-- **Interrupted deliveries.** Received pieces are not kept, so a link that
-  drops often resends up to 4 MiB each time. The [chunk checkpoint](chunks.md)
-  is an existing way to keep them.
+- **Durability.** The process drill cuts frames and kills workers outside
+  file saves. The [sender drill](exchange-progress.md) overlaps sessions.
+  Neither drill establishes power-loss durability.
+- **Interrupted deliveries.** A retry can resend a 4 MiB repair or an
+  8 MiB entry. The workers discard partial streams on restart. The
+  [chunk checkpoint](chunks.md) is a separate way to keep pieces.
 - **Larger gaps.** Beyond the limits the caller needs the planner. One
   uninterrupted session never splits a repair to return to two turns.
 
@@ -319,7 +372,9 @@ step in a disposable mutation.
 Observed on base `2718cbe` plus these files, Blood 0.0.26 (`9278c48e`),
 native engine, deterministic inputs and the SimFs seeds above. The process
 drill and its proof were extended on base `c38aa88` for grouped audits
-and on `09345ac` for pipelined delivery, both with Blood 0.0.26.
+and on `09345ac` for pipelined delivery. Empty ranges, streamed entries
+and durable sender progress were checked on base `b135240` with Blood
+0.0.26 (`9278c48e`). All process fixtures are deterministic.
 
 ```sh
 BLOOD_NO_VERDICT_CACHE=1 blood test reconcile/slow_link_socket_tests.blood reconcile/slow_link_tests.blood reconcile/slow_link_proof_tests.blood reconcile/slow_link_delivery_proof_tests.blood reconcile/slow_link_restart_tests.blood workflow/exchange_tests.blood workflow/exchange_proof_tests.blood --engine native --show-output

@@ -1,7 +1,7 @@
 namespace reconcile
 
 // The packet and reply bind the range to the route and a fresh query id.
-// A mismatch is only a request for subdivision.
+// A range mismatch asks for subdivision. A singleton mismatch is a conflict.
 @derive(std.Json)
 pub struct Summary {
     priv op: str
@@ -27,6 +27,29 @@ pub fn Summary.indexed(source: circulation.Replica, index: circulation.WriterInd
 
 pub fn Summary.request(s: Summary) -> str {
     std.json.encode(s)
+}
+
+// A singleton always names one writer, even in the global tree. A split
+// on this question means that key exists with different contents.
+pub fn Summary.audit(source: circulation.Replica, index: circulation.WriterIndex, peer: u64, id: u64, window: Window) -> Summary fails { NotFound } {
+    if window.end <= window.start || id == 0 { fail NotFound {} }
+    if window.end - window.start > 1 { return Summary.indexed(source, index, peer, id, window)? }
+    let span = if window.by_writer { index.span(source, window.start, window.end) } else { source.span(window.start, window.end) }
+    Summary { op: "writer", sender: source.writer_id(), peer, id, span: span ?? { fail NotFound {} } }
+}
+
+priv fn empty_reply(s: Summary) -> str {
+    let answer = s.clone()
+    answer.op = "writer_empty"
+    std.json.encode(answer)
+}
+
+pub fn Summary.finding(s: Summary, data: str) -> Option<Finding> fails { circulation.Collision } {
+    if s.op == "writer" && data == empty_reply(s) { return .Some(.Empty) }
+    let .Some(equal) = s.result(data) else { return .None }
+    if equal { return .Some(.Equal) }
+    if s.span.count == 1 { fail circulation.Collision { writer: s.span.first_writer, tick: s.span.first_tick } }
+    .Some(.Different)
 }
 
 priv fn reply(s: Summary, equal: bool) -> str {

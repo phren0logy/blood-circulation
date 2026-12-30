@@ -18,7 +18,6 @@ priv enum BreakAt {
     BatchReply { number: u64 }
 }
 
-@derive(Copy)
 priv struct Trace {
     // Replies from the receiver, one per application turn.
     turns: u64 = 0
@@ -28,6 +27,7 @@ priv struct Trace {
     query_turns: u64 = 0
     batches: u64 = 0
     delivery_turns: u64 = 0
+    streamed: u64 = 0
     repair: bool = false
     exact: bool = false
 }
@@ -85,17 +85,18 @@ priv fn cut_link(mut sender: std.sys.IoChild, mut receiver: std.sys.IoChild, how
     }
 }
 
-// A repair has one reply for the whole sequence. The exact marker has none.
+// A repair or streamed entry has one reply. The exact marker has none.
 priv fn expects_reply(mut t: Trace, mut owed: u64, text: str) -> bool fails { Failed } {
     if owed > 0 {
-        if text.len() > owed { fail Failed { reason: "repair exceeds announced size" } }
+        if text.len() > owed { fail Failed { reason: "stream exceeds announced size" } }
         owed -= text.len()
         return owed == 0
     }
-    if text.starts_with("{\"op\":\"repair\"") {
-        t.repair = true
+    if text.starts_with("{\"op\":\"repair\"") || text.starts_with("{\"op\":\"entry\"") {
+        if text.starts_with("{\"op\":\"repair\"") { t.repair = true }
+        else { t.streamed += 1; t.batches += 1; t.delivery_turns += 1 }
         owed = (try { std.json.Cursor.new(std.bytes.of_str(text)).field("size")?.as_u64()? } catch {
-            std.json.Bad { .. } => { fail Failed { reason: "invalid repair header" } }
+            std.json.Bad { .. } => { fail Failed { reason: "invalid stream header" } }
         })
         return false
     }
@@ -126,7 +127,7 @@ priv fn run_exchange(d: Desk, fault: Option<(BreakAt, Break)>, edit_at: Option<u
     let from_sender = new_inbox()
     let from_receiver = new_inbox()
     let t = Trace {}
-    // Bytes of the current repair still to come before the receiver replies.
+    // Bytes left in the current stream before the receiver replies.
     let owed: u64 = 0
     let reply = false
     loop {
@@ -257,8 +258,8 @@ priv fn oversized(exe: str, dir: str) needs { std.sys.Fs, std.sys.Process, std.s
     d.check("oversized fallback", d.expected(missing))?
     demand(!clean.repair && clean.exact, "expected a planner fallback")?
     std.sys.Stdio.eprintln("exchange: 6000 entries, 5000 missing, ${clean.queries} exact planner questions in ${clean.query_turns} turns, ${clean.batches} delivery batches in ${clean.delivery_turns} turns, ${clean.turns} total turns, ${clean.frames} frames, ${clean.bytes} bytes")
-    demand(clean.queries == 10013 && clean.batches == 154, "oversized audit or delivery count changed")?
-    demand(clean.query_turns == 123 && clean.delivery_turns == 3 && clean.turns == 127, "unexpected fallback turn count")?
+    demand(clean.queries == 27 && clean.batches == 154, "oversized audit or delivery count changed")?
+    demand(clean.query_turns == 14 && clean.delivery_turns == 3 && clean.turns == 18, "unexpected fallback turn count")?
     // Cut inside a window before any receipt, then tear or lose a whole
     // window's acknowledgement after saving. Retry ids can change audit sizes.
     for (at, how, kept) in [
@@ -276,6 +277,35 @@ priv fn oversized(exe: str, dir: str) needs { std.sys.Fs, std.sys.Process, std.s
         demand(again.repair && !again.exact && again.turns == 2, "expected the rest to fit a repair")?
         std.sys.Stdio.eprintln("exchange: restart kept ${saved - 1000} delivered entries and repaired the rest in ${again.turns} turns")
     }
+}
+
+// The sender cannot fit this single snapshot in a repair. Check a torn
+// middle piece before any save and a lost acknowledgement after the save.
+priv fn oversized_entry(exe: str, dir: str) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Failed, std.sys.IoError } {
+    let all = records(1, "λ🙂".repeat(700000))
+    let d = open_desk(exe, dir, move all, [])?
+    let union = d.expected(d.records)
+    let clean = run_exchange(d, .None)?
+    d.check("streamed entry", union)?
+    demand(clean.exact && !clean.repair && clean.streamed == 1 && clean.turns == 3 && clean.frames == 72, "expected one large entry in its own turn")?
+    std.sys.Stdio.eprintln("exchange: one oversized entry, ${clean.turns} turns, ${clean.frames} frames, ${clean.bytes} bytes")
+    let old = d.expected([])
+    for (at, how) in [(35u64, Break.Torn), (clean.frames - 1, Break.Lost)] {
+        std.sys.write_text(std.path.join(dir, "receiver/receiver"), old)?
+        let cut = run_exchange(d, .Some((.Frame { index: at }, how)))?
+        demand(cut.streamed == 1, "expected to interrupt a streamed entry")?
+        if how == .Torn { d.check("torn entry", old)? } else { d.check("lost receipt", union)? }
+        let again = run_exchange(d, .None)?
+        d.check("stream restart", union)?
+        demand(again.turns == (if how == .Torn { 3 } else { 1 }), "wrong restart after stream cut")?
+    }
+    let other = records(1, "different")
+    let changed = d.expected(other)
+    std.sys.write_text(std.path.join(dir, "receiver/receiver"), changed)?
+    let conflict = run_exchange(d, .None, .None, "", CONFLICT)?
+    demand(conflict.exact && conflict.batches == 0, "large conflict escaped audit")?
+    d.check("stream conflict", changed)?
+    std.sys.Stdio.eprintln("exchange: torn large entry, lost receipt and conflicting key checked")
 }
 
 // The peer imports a key the sender lacks after answering the offer. The
@@ -320,6 +350,8 @@ priv fn exchange_drill(exe: str) needs { std.sys.Env, std.sys.Fs, std.sys.Proces
     defer std.r#test.TempDir.close_quiet(move tmp)
     cut_repairs(exe, tmp.join("cuts")?)?
     oversized(exe, tmp.join("oversized")?)?
+    oversized_entry(exe, tmp.join("entry")?)?
     stale_repair(exe, tmp.join("stale")?)?
     conflicting(exe, tmp.join("conflict")?)?
+    exchange_progress_drill(exe, tmp.join("progress")?)?
 }

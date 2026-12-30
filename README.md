@@ -212,8 +212,12 @@ only.
   batches. [Grouping the questions](docs/slow-link.md#batching-exact-questions)
   reduced the oversized trial from 10,168 turns to 278.
   [Grouping receipts](docs/slow-link.md#pipelining-delivery-receipts)
-  brought it down to 127 while preserving all 154 saves. A restart uses
-  the entries already saved.
+  brought it down to 127. Skipping ranges the receiver confirmed were
+  empty brought it to **18 turns** with all 154 saves. The workers can
+  [stream one record](docs/slow-link.md#streaming-one-entry) up to 8 MiB
+  encoded. After a complete exchange, the [outbox](docs/exchange-progress.md)
+  remembers what the peer confirmed. Edits made during the exchange wait
+  for the next delivery.
 - [Finding a device's address](docs/discovery.md) covers optional checks on
   an address reply. In the [live renewal trial](docs/iroh.md#live-renewal-before-a-delayed-answer),
   an old answer was refused even after permission was granted again.

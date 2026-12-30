@@ -1,0 +1,136 @@
+namespace workflow
+
+priv fn exchange_with(log: circulation.Replica, first: u64, mut peer: circulation.Replica) -> Ending fails { Failed, circulation.Collision } {
+    let said: Vec<str> = []
+    record_exchange(log, first, mut peer, mut said)?
+}
+
+// Drive the real machines over the frame codec and keep the peer's replies.
+priv fn record_exchange(log: circulation.Replica, first: u64, mut peer: circulation.Replica, mut said: Vec<str>) -> Ending fails { Failed, circulation.Collision } {
+    let s = new_sending(log, first, false)?
+    let r = new_receiving(peer)?
+    let turn = open_turn(mut s)?
+    while !turn.is_empty() {
+        let reply: Option<str> = .None
+        for text in turn {
+            match take_request(mut r, unframe(frame(text)?)? ?? "")? {
+                .Quiet => {},
+                .Reply { text: answer } => { reply = .Some(answer.clone()) },
+                .Commit => { reply = (commit_request(mut r, mut peer)?).text },
+            }
+        }
+        let .Some(answer) = reply else { fail Failed { reason: "turn without a reply" } }
+        turn = next_turn(mut s, answer)?
+        said.push(answer.clone())
+    }
+    s.ending
+}
+
+priv fn progress_files() -> Vec<str> needs { std.sys.Fs } fails { Failed, std.sys.IoError } {
+    let out: Vec<str> = []
+    for path in ["sender", "receipt", "outbox", "queries"] {
+        out.push(if std.sys.Fs.exists(path)? { read_data(path)? } else { "absent" })
+    }
+    move out
+}
+
+test "a stored exchange confirms the frozen log and leaves a concurrent append pending" {
+    provide { std.sys.MemFs } {
+        let all = records(4, "edit")
+        std.sys.write_text("sender", ledger(1, 3, all.slice(0, 3)))?
+        let (log, first, last) = begin_exchange()?
+        assert first == 1 && last == 10
+        let peer = circulation.Replica.new(2)
+        assert exchange_with(log, first, mut peer)? == .Stored
+        std.sys.write_text("sender", ledger(1, 4, all))?
+        assert finish_exchange(log, last)? == 0
+        assert progress("receipt", 2)?.snapshot() == ledger(1, 3, all.slice(0, 3))
+        let next = next_outbox_ticket()?
+        assert next == Ticket { sender: 1, peer: 2, serial: 2, payload: ledger(1, 4, all.slice(3, 4)) }
+    }
+}
+
+test "a stored exchange retires a pending ticket and refuses its delayed ACK" {
+    provide { std.sys.MemFs } {
+        let all = records(4, "edit")
+        std.sys.write_text("sender", ledger(1, 4, all))?
+        let .Some((ticket, generation)) = begin_delivery()? else { assert false; return }
+        let (log, first, last) = begin_exchange()?
+        let peer = circulation.Replica.new(2)
+        assert exchange_with(log, first, mut peer)? == .Stored
+        assert finish_exchange(log, last)? == 0
+        assert outbox_ticket("outbox")? == ticket
+        assert outgoing()?.is_none()
+        let before = progress_files()?
+        let refused = try {
+            finish_delivery(ticket, generation, encode_message("ack", ticket))?
+            false
+        } catch { WrongAck {} => true, _ => ? }
+        assert refused && progress_files()? == before
+    }
+}
+
+test "an exchange confirms an entry too large for an outbox frame" {
+    provide { std.sys.MemFs } {
+        let huge: Vec<Record> = [Record { writer: 1, tick: 1, document: "doc", text: "x".repeat(FRAME_LIMIT + 1) }]
+        std.sys.write_text("sender", ledger(1, 1, huge))?
+        assert outbox_refused()?
+        let (log, first, last) = begin_exchange()?
+        let peer = circulation.Replica.new(2)
+        assert exchange_with(log, first, mut peer)? == .Stored
+        assert finish_exchange(log, last)? == 0
+        assert outgoing()?.is_none()
+        assert progress("receipt", 2)?.snapshot() == ledger(1, 1, huge)
+    }
+}
+
+test "a sender behind its receipt or without its outbox is refused before reserving ids" {
+    provide { std.sys.MemFs } {
+        let all = records(2, "edit")
+        std.sys.write_text("sender", ledger(1, 2, all))?
+        let (log, _, last) = begin_exchange()?
+        assert finish_exchange(log, last)? == 0
+        let saved = read_data("outbox")?
+        for damage in ["sender", "outbox"] {
+            if damage == "sender" { std.sys.write_text("sender", ledger(1, 1, all.slice(0, 1)))? }
+            else { std.sys.Fs.remove("outbox")? }
+            let before = progress_files()?
+            let refused = try { let _ = begin_exchange()?; false } catch { Failed { .. } => true, _ => ? }
+            assert refused
+            // The same damage during the wait refuses the result.
+            let late = try { let _ = finish_exchange(log, last)?; false } catch { Failed { .. } => true, _ => ? }
+            assert late && progress_files()? == before
+            std.sys.write_text("sender", ledger(1, 2, all))?
+            std.sys.write_text("outbox", saved)?
+        }
+        assert finish_exchange(log, last)? == 0
+    }
+}
+
+test "conflict broken link and bad evidence leave sender progress untouched" {
+    let all = records(3, "edit")
+    let changed = all.clone()
+    changed[1].text = "different"
+    let peer = circulation.Replica.restore(ledger(2, 3, changed))?
+    for (reply, code) in [("conflict", CONFLICT), ("", DISCONNECTED), ("{", INVALID_EVIDENCE)] {
+        provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+            std.sys.write_text("sender", ledger(1, 3, all))?
+            save_outbox(Ticket { sender: 1, peer: 2, serial: 1, payload: ledger(1, 1, all.slice(0, 1)) }, false)?
+            save_receipt("receipt", 2, circulation.Replica.restore(ledger(1, 1, all.slice(0, 1)))?)?
+            std.sys.write_text("queries", "{\"last\":7}")?
+            let before = progress_files()?
+            if reply == "conflict" {
+                // The peer's real answers to the ids this run will use.
+                let said: Vec<str> = []
+                assert record_exchange(reopen("sender")?, 8, mut peer, mut said)? == .Conflict
+                for text in said { std.sys.Stdio.Capture.feed(frame(text)?) }
+            } else if reply == "{" {
+                // A bad offer reply falls back. A bad planner reply ends it.
+                for _ in 0..2 { std.sys.Stdio.Capture.feed(frame(reply)?) }
+            }
+            assert exchange_sender()? == code
+            let after = progress_files()?
+            assert after[0..3] == before[0..3] && after[3] == "{\"last\":17}"
+        }
+    }
+}

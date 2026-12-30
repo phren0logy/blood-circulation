@@ -82,7 +82,7 @@ test "invalid batches fail without changing the replica" {
     assert peer.lines("doc") == log.lines("doc")
 }
 
-test "batches fill frames and an oversized entry stops before delivery" {
+test "ordinary batches fit frames and only a singleton may stream up to eight MiB" {
     let all = records(300, "x".repeat(1000))
     let log = circulation.Replica.restore(ledger(1, 300, all))?
     let batches = pack(log, Vec.filled(300, false), 7, PARCEL_ENTRIES)?
@@ -95,24 +95,24 @@ test "batches fill frames and an oversized entry stops before delivery" {
         next += part.entry_count()
     }
     assert next == 300
-    let huge = circulation.Replica.restore(ledger(1, 1, [Record { writer: 1, tick: 1, document: "doc", text: "x".repeat(65536) }]))?
-    let packed: Option<Vec<Ticket>> = try pack(huge, [false], 1, PARCEL_ENTRIES)
-    assert packed.is_none()
+    let single = records(1, "")
+    single[0].text = "x".repeat(ENTRY_LIMIT - ledger(1, 1, single).len() + single[0].text.len())
+    let huge = circulation.Replica.restore(ledger(1, 1, single))?
+    let packed = pack(huge, [false], 1, PARCEL_ENTRIES)?
+    assert packed.len() == 1 && packed[0].payload.len() == ENTRY_LIMIT
+    let turn = stream_entry(packed[0])?
+    assert turn.len() == 129
+    for text in turn { assert text.len() <= FRAME_LIMIT }
+    single[0].text.push("x")
+    let too_large = circulation.Replica.restore(ledger(1, 1, single))?
+    let refused: Option<Vec<Ticket>> = try pack(too_large, [false], 1, PARCEL_ENTRIES)
+    assert refused.is_none()
 }
 
 // Audit an empty peer, one entry per batch. Return the first delivery turn.
 priv fn delivery_window(count: u64, first: u64) -> (Sending, Receiving, Vec<str>) fails { Failed, circulation.Collision, circulation.InvalidSnapshot } {
     let (log, peer) = exchange_pair(count, 0)?
-    let s = new_sending(log, first, true, 1)?
-    let r = new_receiving(peer)?
-    let opening = open_turn(mut s)?
-    let _ = take_request(mut r, opening[0])?
-    let turn: Vec<str> = [opening[1].clone()]
-    while s.phase is .Auditing {
-        let .Reply { text } = take_request(mut r, turn[0])? else { fail Failed { reason: "missing audit reply" } }
-        turn = next_turn(mut s, text)?
-    }
-    (move s, move r, move turn)
+    audited(log, peer, first)?
 }
 
 test "a full window ends at 64 and its delayed receipts cannot retire the tail" {
@@ -196,4 +196,221 @@ test "a late collision drains the window without saving the suffix" {
     proof.verdict.assert_proved()
     assert proof.space.is_exhausted()
     assert proof.space.states_len() == 4 && proof.space.generated_edges() == 8
+}
+
+// Drive a complete exact audit before inspecting delivery turns.
+priv fn audited(log: circulation.Replica, peer: circulation.Replica, first: u64 = 1) -> (Sending, Receiving, Vec<str>) fails { Failed, circulation.Collision } {
+    let s = new_sending(log, first, true, 1)?
+    let r = new_receiving(peer)?
+    let opening = open_turn(mut s)?
+    let _ = take_request(mut r, opening[0])?
+    let turn: Vec<str> = [opening[1].clone()]
+    while s.phase is .Auditing {
+        let .Reply { text } = take_request(mut r, turn[0])? else { fail Failed { reason: "missing audit reply" } }
+        turn = next_turn(mut s, text)?
+    }
+    (move s, move r, move turn)
+}
+
+test "a streamed entry separates ordinary windows and earns one fresh receipt" {
+    let all = records(5, "edit")
+    all[2].text = "🙂".repeat(18000)
+    let log = circulation.Replica.restore(ledger(1, 5, all))?
+    let disk = circulation.Replica.new(2)
+    let (s, r, turn) = audited(log, disk)?
+    let stale = ""
+    for (n, count) in [(2u64, 2u64), (3u64, 3u64), (2u64, 5u64)] {
+        assert turn.len() == n
+        let answer: Option<str> = .None
+        for text in turn {
+            assert answer.is_none() && text.len() <= FRAME_LIMIT
+            match take_request(mut r, text)? {
+                .Quiet => { assert count == 3 && disk.entry_count() == 2 },
+                .Commit => {
+                    let result = commit_request(mut r, mut disk)?
+                    assert result.save
+                    answer = move result.text
+                },
+                .Reply { .. } => { assert false },
+            }
+        }
+        assert disk.snapshot() == ledger(2, count, all.slice(0, count))
+        let receipt = answer ?? ""
+        assert group_items(receipt)?.len() == (if count == 3 { 1 } else { 2 })
+        let pending = s.parcels.len()
+        let refused: Option<Vec<str>> = try next_turn(mut s, stale)
+        assert refused.is_none() && s.ending == .Open && s.parcels.len() == pending
+        turn = next_turn(mut s, receipt)?
+        stale = move receipt
+    }
+    assert turn.is_empty() && s.ending == .Stored
+}
+
+test "the last byte of a batch frame determines when to stream" {
+    let entry = records(1, "")
+    entry[0].text = ""
+    let base = Ticket { sender: 1, peer: 2, serial: 3, payload: ledger(1, 1, entry) }
+    let room = FRAME_LIMIT - encode_probe("batch", base).len()
+    for extra in 0..2 {
+        entry[0].text = "x".repeat(room + extra)
+        let log = circulation.Replica.restore(ledger(1, 1, entry))?
+        let disk = circulation.Replica.new(2)
+        let (s, r, turn) = audited(log, disk)?
+        assert turn.len() == 1 + extra
+        if extra == 0 { assert turn[0].len() == FRAME_LIMIT }
+        else {
+            assert turn[1].len() < FRAME_LIMIT
+            assert take_request(mut r, turn[0])? is .Quiet
+        }
+        assert take_request(mut r, turn[extra])? is .Commit
+        let result = commit_request(mut r, mut disk)?
+        assert result.save && disk.snapshot() == ledger(2, 1, entry)
+        assert next_turn(mut s, result.text ?? "")?.is_empty() && s.ending == .Stored
+    }
+}
+
+test "a bad stream header or multi-entry stream never changes disk" {
+    let (log, disk) = exchange_pair(2, 0)?
+    let before = disk.snapshot()
+    let turn = stream_entry(Ticket { sender: 1, peer: 2, serial: 9, payload: log.snapshot() })?
+    let r = new_receiving(disk)?
+    let _ = take_request(mut r, control("exact", 1))?
+    let head = std.json.decode<StreamHead>(turn[0])?
+    for (from, to, id, size) in [(2u64,2u64,9u64,1u64), (1,3,9,1), (1,2,0,1), (1,2,9,0), (1,2,9,ENTRY_LIMIT + 1)] {
+        let bad = StreamHead { op: "entry", from, to, id, size, digest: head.digest.clone() }
+        assert (try take_request(mut r, std.json.encode(bad))).is_err()
+        assert r.stream.is_none() && r.batch.is_none() && disk.snapshot() == before
+    }
+    assert take_request(mut r, turn[0])? is .Quiet
+    assert take_request(mut r, turn[1])? is .Commit
+    assert (try commit_request(mut r, mut disk)).is_err()
+    assert r.receipts.is_empty() && disk.snapshot() == before
+}
+
+// Only the complete ordered entry may change disk and receive a receipt.
+// Assume a trusted sender and header, distinct full digests and an atomic
+// save before reply. Cover every prefix through three frames, each picked
+// from the three genuine pieces and a same-size substitution. Repeat with
+// a late local collision. Stop at the first refusal as the worker does.
+@derive(Copy)
+priv struct Streams {}
+
+priv fn stream_prefix(code: u64, late: bool) -> bool fails { Failed, circulation.Collision, circulation.InvalidSnapshot } {
+    let text = "a".repeat(65536)
+    text.push("b".repeat(65536))
+    let entry = records(1, text)
+    let log = circulation.Replica.restore(ledger(1, 1, entry))?
+    let disk = circulation.Replica.new(2)
+    let (s, r, turn) = audited(log, disk)?
+    if turn.len() != 4 || !(take_request(mut r, turn[0])? is .Quiet) { return false }
+    if late { disk = circulation.Replica.restore(ledger(2, 1, records(1, "local")))? }
+    let before = disk.snapshot()
+    let path: Vec<u64> = []
+    let n = code
+    while n > 1 { path.push(n % 4); n /= 4 }
+    path.reverse()
+    let correct = path == [0u64, 1, 2]
+    for i in 0..path.len() {
+        let choice = path[i]
+        let piece = if choice == 3 { "c".repeat(65536) } else { turn[choice + 1].clone() }
+        let wire = unframe(frame(piece)?)? ?? { return false }
+        let result = take_request(mut r, wire) catch {
+            Failed { .. } => { return !correct && disk.snapshot() == before && s.ending == .Open && r.receipts.is_empty() }
+        }
+        match result {
+            .Quiet => {},
+            .Reply { .. } => { return false },
+            .Commit => {
+                if !correct || i != 2 { return false }
+                let saved = commit_request(mut r, mut disk)?
+                if saved.save == late || disk.snapshot() != (if late { before.clone() } else { ledger(2, 1, entry) }) { return false }
+                let .Some(text) = saved.text else { return false }
+                return next_turn(mut s, text)?.is_empty() && s.ending == (if late { Ending.Conflict } else { Ending.Stored })
+            },
+        }
+    }
+    path.len() < 3 && disk.snapshot() == before && s.ending == .Open && r.receipts.is_empty()
+}
+
+impl verify.Model<u64, u64> for Streams {
+    fn init(_m: Streams, mut out: Vec<u64>) { out.push(1) }
+    fn actions(_m: Streams, code: u64, mut out: Vec<u64>) {
+        if code < 64 { for i in 0..4 { out.push(i) } }
+    }
+    fn step(_m: Streams, code: u64, i: u64) -> Option<u64> { .Some(4 * code + i) }
+    fn check(_m: Streams, code: u64, mut broken: Vec<verify.FailureId>) {
+        for late in [false, true] {
+            if !(stream_prefix(code, late) ?? false) {
+                broken.push(verify.FailureId.invariant("stream", .Custom("only one intact collision-free entry can be saved and acknowledged")))
+            }
+        }
+    }
+}
+
+test "a cut swapped repeated or changed piece cannot commit a streamed entry" {
+    let proof = verify.spec<Streams, u64, u64>(Streams {}).try_explore(verify.ExploreOptions {})
+    proof.verdict.assert_proved()
+    assert proof.space.is_exhausted()
+    assert proof.space.states_len() == 85 && proof.space.generated_edges() == 84
+}
+
+// On frozen logs and distinct digests, a writer range can be called empty
+// only if no peer key lies inside it. Two writers share both tick numbers.
+// Vary each peer slot independently among absent, equal and conflicting.
+// Inspect the actual parcels before any delivery can mask a missed conflict.
+@derive(Copy)
+priv struct WriterGaps {}
+
+priv fn checked_gaps(code: u64) -> bool fails { Failed, circulation.Collision, circulation.InvalidSnapshot } {
+    let entries: Vec<Record> = []
+    let held: Vec<Record> = []
+    let missing: Vec<str> = []
+    let conflict = false
+    let n = code
+    for tick in [1u64, 3] {
+        for writer in [1u64, 3] {
+            let event = Record { writer, tick, document: "doc", text: "same" }
+            entries.push(event.clone())
+            if n % 3 == 0 { missing.push(ledger(1, tick, [move event])) }
+            else {
+                if n % 3 == 2 { event.document = "different"; conflict = true }
+                held.push(move event)
+            }
+            n /= 3
+        }
+    }
+    let clock = if held.is_empty() { 0 } else { held[held.len() - 1].tick }
+    let log = circulation.Replica.restore(ledger(1, 3, entries))?
+    let peer = circulation.Replica.restore(ledger(2, clock, held))?
+    let (s, _r, turn) = audited(log, peer)?
+    if conflict { return s.ending == .Conflict && turn.is_empty() && s.parcels.is_empty() }
+    if missing.is_empty() { return s.ending == .Stored && turn.is_empty() }
+    if s.ending != .Open || turn.len() != missing.len() { return false }
+    for i in 0..turn.len() {
+        let batch = std.json.decode<Probe>(turn[i]) ?? { return false }
+        if batch.body != missing[i] { return false }
+    }
+    true
+}
+
+impl verify.Model<u64, u64> for WriterGaps {
+    fn init(_m: WriterGaps, mut out: Vec<u64>) { out.push(0) }
+    fn actions(_m: WriterGaps, _code: u64, mut out: Vec<u64>) {
+        for place in [1u64, 3, 9, 27] { out.push(place) }
+    }
+    fn step(_m: WriterGaps, code: u64, place: u64) -> Option<u64> {
+        .Some(if code / place % 3 == 2 { code - 2 * place } else { code + place })
+    }
+    fn check(_m: WriterGaps, code: u64, mut broken: Vec<verify.FailureId>) {
+        if !(checked_gaps(code) ?? false) {
+            broken.push(verify.FailureId.invariant("gaps", .Custom("deliver only missing keys or stop before any conflicting delivery")))
+        }
+    }
+}
+
+test "empty writer intervals neither hide conflicts nor skip missing entries" {
+    let proof = verify.spec<WriterGaps, u64, u64>(WriterGaps {}).try_explore(verify.ExploreOptions {})
+    proof.verdict.assert_proved()
+    assert proof.space.is_exhausted()
+    assert proof.space.states_len() == 81 && proof.space.generated_edges() == 324
 }

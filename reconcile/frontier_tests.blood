@@ -209,7 +209,8 @@ impl verify.Sut<Marks, Reply> for Planner {
             .ExtraIgnored => found.truncate(sut.plan.frontier(a.count).len()),
         }
         let serial = sut.plan.clone()
-        sut.plan.answer_many(found) ?? { fail verify.Refused {} }
+        let findings: Vec<Finding> = [if yes { Finding.Equal } else { Finding.Different } for yes in found]
+        sut.plan.answer_many(findings) ?? { fail verify.Refused {} }
         if a.count == 1 {
             serial.answer(found[0]) ?? { fail verify.Refused {} }
             if !same_plan(serial, sut.plan) { fail verify.Refused {} }
@@ -335,21 +336,21 @@ test "the oracle rejects serial replay, reversed replies and ignored extras" {
 
 test "a batch leaves its splits leftmost first and refuses impossible lengths" {
     let plan = Plan.new(8)
-    plan.answer_many([false])?
-    plan.answer_many([false, false])?
+    plan.answer_many([.Different])?
+    plan.answer_many([.Different, .Different])?
     let expected: Vec<Window> = [Window { start: 0, end: 2 }, Window { start: 2, end: 4 }, Window { start: 4, end: 6 }, Window { start: 6, end: 8 }]
     assert same_windows(plan.frontier(9), expected)
     assert same_windows(plan.frontier(2), expected.slice(0, 2))
     assert plan.frontier(0).is_empty()
     let before = plan.clone()
     for count in [0u64, 5, 64] {
-        let refused = try { plan.answer_many(Vec.filled(count, true))?; false } catch { NotFound {} => true }
+        let refused = try { plan.answer_many(Vec.filled(count, Finding.Equal))?; false } catch { NotFound {} => true }
         assert refused
         assert same_plan(plan, before)
     }
-    plan.answer_many([true, false])?
+    plan.answer_many([.Equal, .Different])?
     let rest: Vec<Window> = [Window { start: 2, end: 3 }, Window { start: 3, end: 4 }, Window { start: 4, end: 6 }, Window { start: 6, end: 8 }]
     assert same_windows(plan.frontier(9), rest)
-    plan.answer_many([true, false, true, true])?
+    plan.answer_many([.Equal, .Different, .Equal, .Equal])?
     assert Plan.finish(move plan) == .Some([true, true, true, false, true, true, true, true])
 }

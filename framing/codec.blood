@@ -35,3 +35,26 @@ pub fn decode(bytes: [u8]) -> Option<str> fails { Invalid } {
     }
     .Some(move text)
 }
+
+// Cut at character boundaries, because every frame must be valid UTF-8. A
+// piece is at most three bytes short of the limit, except the last.
+pub fn pieces(text: str, limit: u64) -> Vec<str> fails { Invalid } {
+    if limit < 4 || limit > LIMIT { fail Invalid { reason: "invalid piece size" } }
+    let out: Vec<str> = []
+    let start: u64 = 0
+    while start < text.len() {
+        let end = text.floor_char_boundary(std.num.min(start + limit, text.len()))
+        out.push(text[start..end].clone())
+        start = end
+    }
+    out
+}
+
+// Only the last piece may be short. Reject before retaining any bytes.
+pub fn append_piece(mut entries: str, data: str, size: u64, limit: u64) fails { Invalid } {
+    if limit < 4 || limit > LIMIT || entries.len() >= size { fail Invalid { reason: "invalid piece bounds" } }
+    let room = size - entries.len()
+    if data.is_empty() || data.len() > room || data.len() > limit ||
+        (data.len() < room && data.len() + 3 < limit) { fail Invalid { reason: "invalid piece length" } }
+    entries.push(data)
+}

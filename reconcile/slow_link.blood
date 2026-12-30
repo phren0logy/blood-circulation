@@ -80,10 +80,10 @@ priv struct Key {
 }
 
 // Keys grouped by writer, with each key's position in the log.
-priv struct Keys {
-    index: circulation.WriterIndex
-    order: Vec<u64>
-    at: Vec<Key>
+pub struct Keys {
+    priv index: circulation.WriterIndex
+    priv order: Vec<u64>
+    priv at: Vec<Key>
 }
 
 priv fn Keys.new(local: circulation.Replica) -> Keys fails { Refused } {
@@ -114,6 +114,25 @@ priv fn Keys.first_from(k: Keys, writer: u64, tick: u64) -> u64 {
         if key.writer < writer || (key.writer == writer && key.tick < tick) { low = mid + 1 } else { high = mid }
     }
     low
+}
+
+// Answer from the same frozen snapshot that supplied the key index.
+pub fn Keys.for_audit(target: circulation.Replica) -> Option<Keys> {
+    .Some(Keys.new(target) ?? { return .None })
+}
+
+pub fn Keys.answer(keys: Keys, data: str, sender: u64, target: circulation.Replica) -> Option<str> {
+    let s = std.json.decode<Summary>(data) ?? { return .None }
+    if s.op != "writer" { return respond(data, sender, target, keys.index) }
+    let span = s.span
+    if s.id == 0 || s.sender != sender || s.peer != target.writer_id() || s.request() != data ||
+        span.first_writer != span.last_writer || span.first_tick > span.last_tick ||
+        span.count == 0 || (span.count == 1) != (span.first_tick == span.last_tick) { return .None }
+    let i = keys.first_from(span.first_writer, span.first_tick)
+    if i == keys.at.len() || keys.at[i].writer != span.first_writer || keys.at[i].tick > span.last_tick {
+        return .Some(empty_reply(s))
+    }
+    .Some(reply(s, keys.index.matches_span(target, span)))
 }
 
 priv fn encode_ticks(first: u64, ticks: [u64]) -> Vec<u64> {
@@ -153,20 +172,6 @@ priv fn decode_ticks(block: Block, runs: [u64], mut left: u64) -> Set<u64> fails
         }
     }
     ticks
-}
-
-// Cut at character boundaries, because every frame must be valid UTF-8. A
-// piece is at most three bytes short of the limit, except the last.
-priv fn pieces(text: str, limit: u64) -> Vec<str> fails { Refused } {
-    if limit < 4 || limit > FRAME_BYTES { fail Refused {} }
-    let out: Vec<str> = []
-    let start: u64 = 0
-    while start < text.len() {
-        let end = text.floor_char_boundary(std.num.min(start + limit, text.len()))
-        out.push(text[start..end].clone())
-        start = end
-    }
-    out
 }
 
 priv struct SlowSender {
@@ -236,7 +241,8 @@ priv fn plan_repair(s: SlowSender, data: str) -> Option<Vec<str>> fails { Refuse
     let head = std.json.encode(Repair { op: "repair", from: s.offer.from, to: s.offer.to, id: s.offer.id, size: entries.len(), skip: move skip })
     if head.len() > FRAME_BYTES { fail Refused {} }
     let frames: Vec<str> = [move head]
-    for piece in pieces(entries, s.shape.piece)? { frames.push(piece.clone()) }
+    let parts = framing.pieces(entries, s.shape.piece) ?? { fail Refused {} }
+    for piece in parts { frames.push(piece.clone()) }
     .Some(move frames)
 }
 
@@ -310,11 +316,7 @@ priv fn take_frame(mut a: Arrival, opened: Opened, data: str) fails { Refused } 
         a.repair = .Some(move repair)
         return
     }
-    let room = size - a.entries.len()
-    // Only the last piece may be short, which bounds the number of frames.
-    if data.is_empty() || data.len() > room || data.len() > opened.shape.piece ||
-        (data.len() < room && data.len() + 3 < opened.shape.piece) { fail Refused {} }
-    a.entries.push(data)
+    framing.append_piece(mut a.entries, data, size, opened.shape.piece) ?? { fail Refused {} }
 }
 
 // Merge into a trial copy first and commit only what the digest covers.

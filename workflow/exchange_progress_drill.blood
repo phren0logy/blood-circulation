@@ -1,0 +1,98 @@
+namespace workflow
+
+// Real processes, real files. Exchange, outbox delivery and audit workers
+// share one sender directory and must agree on what the peer confirmed.
+// Compare all four data files after every worker has exited.
+priv fn check_progress(d: Desk, label: str, held: Vec<Record>, confirmed: Vec<Record>, ticket: Ticket) needs { std.sys.Fs } fails { Failed, std.sys.IoError } {
+    let dir = d.root.dir
+    let last = d.records[d.records.len() - 1].tick
+    if read_data(std.path.join(dir, "sender/sender"))? != ledger(1, last, d.records) { fail Failed { reason: "$label changed the sender log" } }
+    if read_data(std.path.join(dir, "receiver/receiver"))? != ledger(2, held[held.len() - 1].tick, held) { fail Failed { reason: "$label left the wrong receiver log" } }
+    let clock = if confirmed.is_empty() { 0 } else { confirmed[confirmed.len() - 1].tick }
+    if progress(std.path.join(dir, "sender/receipt"), 2)?.snapshot() != ledger(1, clock, confirmed) { fail Failed { reason: "$label left the wrong receipt" } }
+    if outbox_ticket(std.path.join(dir, "sender/outbox"))? != ticket { fail Failed { reason: "$label left the wrong outbox ticket" } }
+}
+
+// Answer a sender's offer from an up-to-date peer, but let other work happen
+// in the sender directory before the answer arrives.
+@derive(Copy, Eq)
+priv enum Meanwhile { Append, Exchange }
+
+priv fn held_exchange(mut d: Desk, how: Meanwhile, added: Record, code: u8) needs { std.sys.Process, std.sys.Fs } fails { Failed, std.sys.IoError } {
+    let sender = exchange_child(d.root, "sender")?
+    defer std.sys.IoChild.abort(move sender)
+    let receiver = exchange_child(d.root, "receiver")?
+    defer std.sys.IoChild.abort(move receiver)
+    let asked = new_inbox()
+    let answered = new_inbox()
+    let offer = next_output(mut sender, mut asked)? ?? { fail Failed { reason: "expected an offer" } }
+    receiver.write_all(offer)?
+    let reply = next_output(mut receiver, mut answered)? ?? { fail Failed { reason: "expected an answer" } }
+    if how == .Exchange {
+        let newer = run_exchange(d, .None)?
+        demand(newer.turns == 1, "expected the newer exchange to find equal logs")?
+    } else {
+        // The held session must not own the lock while it waits.
+        let owner = storage.acquire(std.path.join(d.root.dir, "sender/state"))?
+        defer owner.release()
+        d.records.push(added.clone())
+        std.sys.write_text(std.path.join(d.root.dir, "sender/sender"), ledger(1, added.tick, d.records))?
+    }
+    sender.write_all(reply)?
+    exited(mut sender, code)?
+    receiver.close_stdin()
+    exited(mut receiver, 0)?
+}
+
+priv fn exchange_progress_drill(exe: str, dir: str) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Failed, std.sys.IoError } {
+    let all = records(400, "edit")
+    let before = [r.clone() for r in all if r.tick % 4 != 1]
+    let d = open_desk(exe, dir, all.clone(), before.clone())?
+    let old = read_data(std.path.join(dir, "receiver/receiver"))?
+    let receipt = std.path.join(dir, "sender/receipt")
+
+    // Kill a delivery after it publishes its ticket, before the peer sees it.
+    let first = Ticket { sender: 1, peer: 2, serial: 1, payload: ledger(1, 2, all.slice(0, 2)) }
+    let pending = pipe_child(d.root, "sender")?
+    defer std.sys.IoChild.abort(move pending)
+    let _ = packet(mut pending, "delivery", first)?
+    terminate(mut pending, "sender", "delivery")?
+
+    // The peer saved the union, but its sender died before hearing so.
+    let clean = run_exchange(d, .None)?
+    check_progress(d, "clean exchange", all, all, first)?
+    std.sys.Fs.remove(receipt)?
+    std.sys.write_text(std.path.join(dir, "receiver/receiver"), old)?
+    let _ = run_exchange(d, .Some((.Frame { index: clean.frames - 1 }, .Lost)))?
+    demand(!std.sys.Fs.exists(receipt)?, "an interrupted exchange published a receipt")?
+    check_progress(d, "lost exchange receipt", all, [], first)?
+    let again = run_exchange(d, .None)?
+    demand(again.turns == 1, "expected the restart to find equal logs")?
+    check_progress(d, "exchange restart", all, all, first)?
+    quiet(d.root)?
+    check_progress(d, "quiet outbox", all, all, first)?
+    std.sys.Stdio.eprintln("progress: exchange restart confirmed 400 entries and retired the killed delivery")
+
+    // An append during the wait stays pending for the outbox.
+    let late = Record { writer: 1, tick: 401, document: "doc", text: "late" }
+    held_exchange(mut d, .Append, late, 0)?
+    check_progress(d, "concurrent append", all, all, first)?
+    let tail = Ticket { sender: 1, peer: 2, serial: 2, payload: ledger(1, 401, [late.clone()]) }
+    let _ = relay(d.root, tail, .Complete, [])?
+    check_progress(d, "outbox tail", d.records, d.records, tail)?
+    std.sys.Stdio.eprintln("progress: append during an exchange went out under serial 2")
+
+    // A newer session finished first, so the held answer changes nothing.
+    held_exchange(mut d, .Exchange, late, INVALID_EVIDENCE)?
+    check_progress(d, "superseded exchange", d.records, d.records, tail)?
+
+    // The peer rolls back below its receipt. Refuse to claim repair until
+    // the exchange finishes, then leave nothing for the outbox.
+    std.sys.write_text(std.path.join(dir, "receiver/receiver"), old)?
+    let _ = run_exchange(d, .Some((.Frame { index: 2 }, .Torn)))?
+    check_progress(d, "cut rollback repair", before, d.records, tail)?
+    let _ = run_exchange(d, .None)?
+    check_progress(d, "rollback repair", d.records, d.records, tail)?
+    quiet(d.root)?
+    std.sys.Stdio.eprintln("progress: superseded answer refused, peer rollback repaired after a cut")
+}

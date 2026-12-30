@@ -31,18 +31,9 @@ priv fn next_input(mut b: Inbox) -> Option<str> needs { std.sys.Stdio } fails { 
     }
 }
 
-// Freeze the log and reserve fresh ids together. An interrupted attempt
-// burns its ids, so no reply to it can match a later question.
-priv fn begin_exchange() -> (circulation.Replica, u64) needs { std.sys.Fs } fails { Failed, std.sys.IoError } {
-    let owner = storage.acquire("state")?
-    defer owner.release()
-    let log = reopen("sender")?
-    let first = reserve_queries(exchange_budget(log.entry_count())?)?
-    (move log, first)
-}
-
-priv fn exchange_sender() -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Failed, std.sys.IoError, circulation.Collision } {
-    let (log, first) = begin_exchange()?
+// The lock covers the freeze and the final receipt, never a wait for the link.
+priv fn exchange_sender() -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Failed, std.sys.IoError, circulation.Collision, circulation.InvalidLimit } {
+    let (log, first, last) = begin_exchange()?
     if log.entry_count() == 0 { return 0 }
     let s = new_sending(log, first, false)?
     let input = new_inbox()
@@ -59,7 +50,11 @@ priv fn exchange_sender() -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Fail
             _ => ?
         }
     }
-    if s.ending == .Conflict { CONFLICT } else { 0 }
+    match s.ending {
+        .Stored => finish_exchange(log, last)?,
+        .Conflict => CONFLICT,
+        .Open => { fail Failed { reason: "exchange ended without a result" } },
+    }
 }
 
 // The lock covers one reopen, merge and save. It is never held while waiting

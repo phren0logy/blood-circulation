@@ -1,0 +1,46 @@
+namespace workflow
+
+// A Stored ending says the peer held every entry of the frozen log when it
+// replied. That is the same kind of evidence as a complete audit, so it
+// follows the same rule: only the newest reservation may change progress.
+
+// Check saved progress before the peer sees anything. Then freeze the log and
+// reserve fresh ids together. An interrupted attempt burns its ids, so no
+// reply to it can match a later question. Returns the log, the first id and
+// the last one.
+priv fn begin_exchange() -> (circulation.Replica, u64, u64) needs { std.sys.Fs } fails { Failed, std.sys.IoError, circulation.Collision, circulation.InvalidLimit } {
+    let owner = storage.acquire("state")?
+    defer owner.release()
+    let log = reopen("sender")?
+    let _ = checked_outbox(log, progress("receipt", 2)?)?
+    let budget = exchange_budget(log.entry_count())?
+    let first = reserve_queries(budget)?
+    (move log, first, first - 1 + budget)
+}
+
+// Call only after the exchange of this frozen log ended as Stored. Entries
+// appended since then stay unconfirmed. A pending ticket needs no rewrite,
+// because the receipt now covers its payload.
+priv fn finish_exchange(frozen: circulation.Replica, last: u64) -> u8 needs { std.sys.Fs } fails { Failed, std.sys.IoError, circulation.Collision, circulation.InvalidLimit } {
+    let owner = storage.acquire("state")?
+    defer owner.release()
+    if last_query()? != last { return INVALID_EVIDENCE }
+    let source = reopen("sender")?
+    let prior = progress("receipt", 2)?
+    let saved = checked_outbox(source, prior)?
+    if frozen.writer_id() != 1 || frozen.entry_count() == 0 ||
+        !frozen.batches_for(source, 2)?.is_empty() || !prior.batches_for(frozen, 2)?.is_empty() {
+        fail Failed { reason: "exchanged log does not match local history" }
+    }
+    if prior.entry_count() == frozen.entry_count() { return 0 }
+    // A receipt needs a retired serial beside it. Without an outbox, spend
+    // the first one on an entry the peer has just confirmed. If the receipt
+    // write then fails, the next ticket still gets a fresh serial.
+    if saved.is_none() {
+        let one = circulation.Replica.new(1)
+        let _ = one.apply(frozen.entry_batch(0) ?? { fail Failed { reason: "empty exchange log" } })?
+        save_outbox(Ticket { sender: 1, peer: 2, serial: 1, payload: one.snapshot() }, true)?
+    }
+    save_receipt("receipt", 2, frozen)?
+    0
+}

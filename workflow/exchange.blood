@@ -14,9 +14,10 @@ priv struct Sending {
     index: circulation.WriterIndex
     fast: Option<reconcile.RepairSender>
     plan: reconcile.Plan
-    asked: Vec<Question> = []
+    asked: Vec<reconcile.Summary> = []
     width: u64
     parcels: Vec<Ticket> = []
+    outstanding: u64 = 0
     // Most entries in one fallback batch.
     limit: u64
     // The offer or fallback id. Later questions and parcels count up from it.
@@ -71,32 +72,58 @@ priv fn Sending.ask(mut s: Sending) -> Vec<str> fails { Failed, circulation.Coll
     s.parcels = pack(s.log, kept, s.next, s.limit)?
     s.parcels.reverse()
     s.phase = .Delivering
-    s.deliver()
+    s.deliver()?
 }
 
-priv fn Sending.deliver(mut s: Sending) -> Vec<str> {
+priv fn Sending.deliver(mut s: Sending) -> Vec<str> fails { Failed } {
+    s.outstanding = 0
     if s.parcels.is_empty() {
         s.phase = .Ended
         s.ending = .Stored
         return []
     }
-    let n = std.num.min(s.parcels.len(), DELIVERY_WIDTH)
     let turn: Vec<str> = []
-    for i in 0..n {
-        let op = if i + 1 == n { "batch" } else { "more" }
-        turn.push(encode_probe(op, s.parcels[s.parcels.len() - 1 - i]))
+    for i in 0..std.num.min(s.parcels.len(), DELIVERY_WIDTH) {
+        let sent = s.parcels[s.parcels.len() - 1 - i]
+        // The final "batch" opcode needs one more byte than "more".
+        let text = if sent.payload.len() > FRAME_LIMIT { "" } else { encode_probe("more", sent) }
+        if text.is_empty() || text.len() >= FRAME_LIMIT {
+            // A streamed entry owns its turn. End any preceding window first.
+            if i != 0 { break }
+            s.outstanding = 1
+            return stream_entry(sent)?
+        }
+        turn.push(move text)
+        s.outstanding += 1
     }
+    turn[s.outstanding - 1] = encode_probe("batch", s.parcels[s.parcels.len() - s.outstanding])
     move turn
 }
 
-// A window holds at most 4 MiB of frame bodies. "more" is shorter
-// than "batch", so pack's one-frame check covers either position.
+// An ordinary window holds at most 4 MiB of frame bodies. A lone entry
+// can exceed even the fast repair limit, up to 8 MiB of canonical snapshot.
 priv const DELIVERY_WIDTH: u64 = 64
+priv const ENTRY_LIMIT: u64 = 8388608
+
+@derive(std.Json)
+priv struct StreamHead { op: str, from: u64, to: u64, id: u64, size: u64, digest: str }
+
+priv fn batch_digest(payload: str) -> str {
+    std.enc.hex_32(std.hash.blake3(std.bytes.of_str(payload)))
+}
+
+priv fn stream_entry(sent: Ticket) -> Vec<str> fails { Failed } {
+    let head = StreamHead { op: "entry", from: sent.sender, to: sent.peer, id: sent.serial,
+        size: sent.payload.len(), digest: batch_digest(sent.payload) }
+    let turn = framing.pieces(sent.payload, FRAME_LIMIT) catch { framing.Invalid { reason } => { fail Failed { reason } } }
+    turn.insert(0, std.json.encode(head)) ?? { fail Failed { reason: "missing entry header" } }
+    move turn
+}
 
 // A conflict can terminate a verified prefix, never confirm the window.
 // Validate everything before releasing even the first outstanding parcel.
 priv fn Sending.accept_receipts(mut s: Sending, text: str) -> bool fails { Failed } {
-    let n = std.num.min(s.parcels.len(), DELIVERY_WIDTH)
+    let n = s.outstanding
     let replies = group_items(text, n)?
     for i in 0..replies.len() {
         let sent = s.parcels[s.parcels.len() - 1 - i]
@@ -134,7 +161,7 @@ priv fn next_turn(mut s: Sending, text: str) -> Vec<str> fails { Failed, circula
         },
         .Delivering => {
             if !s.accept_receipts(text)? { return s.conflict() }
-            s.deliver()
+            s.deliver()?
         },
         .Ended => { fail Failed { reason: "reply after the exchange ended" } },
     }
@@ -147,13 +174,13 @@ priv fn Sending.conflict(mut s: Sending) -> Vec<str> {
 }
 
 priv fn stored_batch(ticket: Ticket) -> str {
-    let digest = std.enc.hex_32(std.hash.blake3(std.bytes.of_str(ticket.payload)))
+    let digest = batch_digest(ticket.payload)
     encode_probe("stored", Ticket { sender: ticket.sender, peer: ticket.peer, serial: ticket.serial, payload: digest })
 }
 
 priv const PARCEL_ENTRIES: u64 = 256
 
-// Halve a batch until its message fits one frame.
+// Halve until the message fits one frame or only one entry remains.
 priv fn pack(log: circulation.Replica, kept: [bool], first: u64, limit: u64) -> Vec<Ticket> fails { Failed, circulation.Collision } {
     let missing = [i for i in 0..kept.len() if !kept[i]]
     let out: Vec<Ticket> = []
@@ -166,11 +193,11 @@ priv fn pack(log: circulation.Replica, kept: [bool], first: u64, limit: u64) -> 
             for i in missing.slice(start, start + count) { mask[i] = true }
             let _ = body.apply(log.selected(mask) ?? { fail Failed { reason: "exchange log changed" } })?
             let ticket = Ticket { sender: 1, peer: 2, serial: first + out.len(), payload: body.snapshot() }
-            if encode_probe("batch", ticket).len() <= FRAME_LIMIT {
+            if count == 1 && ticket.payload.len() > ENTRY_LIMIT { fail Failed { reason: "entry exceeds stream limit" } }
+            if count == 1 || (ticket.payload.len() <= FRAME_LIMIT && encode_probe("batch", ticket).len() <= FRAME_LIMIT) {
                 out.push(move ticket)
                 break
             }
-            if count == 1 { fail Failed { reason: "entry does not fit one frame" } }
             count /= 2
         }
         start += count
@@ -194,9 +221,11 @@ priv struct Receiving {
     // What the last reload held. It only answers questions. Commits always
     // use the latest saved replica, which may have gained local edits.
     view: circulation.Replica
-    index: circulation.WriterIndex
+    keys: Option<reconcile.Keys> = .None
     fast: Option<reconcile.RepairReceiver> = .None
     batch: Option<Ticket> = .None
+    stream: Option<StreamHead> = .None
+    pieces: str = ""
     more: bool = false
     receipts: Vec<str> = []
     phase: TakePhase = .Waiting
@@ -204,13 +233,14 @@ priv struct Receiving {
 
 priv fn new_receiving(view: circulation.Replica) -> Receiving fails { Failed } {
     if view.writer_id() != 2 { fail Failed { reason: "wrong exchange peer" } }
-    Receiving { view: view.clone(), index: circulation.WriterIndex.new(view) }
+    Receiving { view: view.clone() }
 }
 
 priv fn take_request(mut r: Receiving, text: str) -> Taken fails { Failed } {
     if r.phase is .Exact || r.phase is .Draining { return r.exact(text)? }
     if is_marker(text) {
         r.fast = .None
+        r.keys = reconcile.Keys.for_audit(r.view)
         r.phase = .Exact
         return .Quiet
     }
@@ -248,7 +278,27 @@ priv fn is_marker(text: str) -> bool {
 }
 
 priv fn Receiving.exact(mut r: Receiving, text: str) -> Taken fails { Failed } {
+    check_frame_size(text.len())?
+    if r.stream is .Some(head) {
+        framing.append_piece(mut r.pieces, text, head.size, FRAME_LIMIT) catch {
+            framing.Invalid { reason } => { fail Failed { reason } }
+        }
+        if r.pieces.len() < head.size { return .Quiet }
+        if batch_digest(r.pieces) != head.digest { fail Failed { reason: "changed entry stream" } }
+        r.batch = .Some(Ticket { sender: head.from, peer: head.to, serial: head.id, payload: std.mem.take(mut r.pieces) })
+        return .Commit
+    }
     if r.phase is .Draining && r.receipts.is_empty() { fail Failed { reason: "delivery after conflict" } }
+    if text.starts_with("{\"op\":\"entry\"") {
+        let head = std.json.decode<StreamHead>(text) ?? { fail Failed { reason: "invalid entry header" } }
+        if !r.receipts.is_empty() || head.from != 1 || head.to != 2 || head.id == 0 || head.size == 0 ||
+            head.size > ENTRY_LIMIT || head.digest.len() != 64 || std.json.encode(head) != text {
+            fail Failed { reason: "invalid entry header" }
+        }
+        r.more = false
+        r.stream = .Some(move head)
+        return .Quiet
+    }
     let more = text.starts_with("{\"op\":\"more\"")
     if !more && !text.starts_with("{\"op\":\"batch\"") {
         if !r.receipts.is_empty() { fail Failed { reason: "audit inside delivery window" } }
@@ -291,7 +341,8 @@ priv fn commit_request(mut r: Receiving, mut local: circulation.Replica) -> Comm
     if local.writer_id() != 2 { fail Failed { reason: "wrong exchange peer" } }
     if r.batch.take() is .Some(ticket) {
         let delivery = circulation.Replica.restore(ticket.payload) ?? { fail Failed { reason: "invalid exchange batch" } }
-        if delivery.writer_id() != 1 || delivery.entry_count() == 0 || delivery.snapshot() != ticket.payload {
+        if delivery.writer_id() != 1 || delivery.entry_count() == 0 || delivery.snapshot() != ticket.payload ||
+            (r.stream.take().is_some() && delivery.entry_count() != 1) {
             fail Failed { reason: "invalid exchange batch" }
         }
         let _ = local.receive(delivery) catch {
@@ -303,7 +354,6 @@ priv fn commit_request(mut r: Receiving, mut local: circulation.Replica) -> Comm
     if ack.is_some() { return Commit { text: move ack, save: true } }
     // Answer the exact questions from this newer replica.
     r.view = local.clone()
-    r.index = circulation.WriterIndex.new(local)
     let _ = r.refuse()
     Commit { text: .Some(control("refused", 0)), save: false }
 }
