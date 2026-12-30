@@ -107,6 +107,20 @@ byte equality and report any unavailable or differing copies.
 
 ## Pre-release design review
 
+At significant feature milestones and before release, compare the
+[README film](README.md) with the current workflow. Refresh it when a
+key capability deserves showing or the story could mislead a newcomer.
+Keep the verified film when the workflow and story still match.
+
+Use Bloodshot to tell one short story with invented data verified against
+the library. Label illustrations clearly and distinguish application
+actions from library behavior. Keep editable sources private. Check that
+the looping WebP reads well muted, the reduced-motion PNG and alt text
+convey the outcome, and the linked MP4 plays with original sound.
+After verifying a refresh, commit and push promptly. Compare the files
+served by GitHub with the local originals and share the README and direct
+MP4 links.
+
 At milestones and before release, run `bandage --fail-on never` and
 `bandage complexity --fail-on never` on the project and each lab workspace.
 Use a source-only copy that excludes private inputs and downloaded code.
