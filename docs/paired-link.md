@@ -422,25 +422,53 @@ the independent review. Sender and receiver reported 296 bytes.
 | Reviewed BLAKE3 | `d9085cb279e70c267f5a9ed6377b740698546d3d0880849228f63dc8fe584d71` |
 | Observed SHA-256 on both hosts | `8ce26c7cd58ac9f97cf0379c28cfdafa733860ccda8a30726c4a643e06f1277e` |
 
-For a new approved trial, build in a private disposable Marrow checkout
-on each host. Set `MARROW="$PWD/marrow-transfer"` at that checkout's root
-and run `blood build cli.transfer.main -o "$MARROW"`. In a fresh private
-sender directory, run `"$MARROW" export "$PWD/selected.json"`. Review the file and
-use the paired commands above with a fresh run ID. After both processes
-exit zero, pass the same absolute path to the received file to both
-applications. Check each application’s exit independently. The original
+#### Repeat the fixed two-note example
+
+Use these commands only for the invented 296-byte array above. Marrow’s
+bare `export` creates that fixture in a disposable store. Its `receive`
+and Fibril’s `received` check that exact example. Neither takes a profile.
+
+For drafts you choose, follow [Marrow’s reviewed Inbox snapshots](https://github.com/phren0logy/blood-marrow/blob/d855b364ed0f424591ba3cebe32cff96cb0ed7fc/docs/transfer.md)
+instead. That workflow uses `--profile` and a versioned object. The sender
+reviews and approves the export. The recipient independently previews and
+approves import. Do not feed that object to either fixture checker.
+Delivery alone grants no access and resolves no conflicting edits.
+
+For the fixed trial, build in a private disposable Marrow checkout on each
+host. Set `MARROW="$PWD/marrow-transfer"` at that checkout's root and run
+`blood build cli.transfer.main --opt 1 -o "$MARROW"`. In a fresh private
+sender directory, run `"$MARROW" export "$PWD/selected.json"` with a new path.
+Stop on failure. Both parties must independently approve the exact bytes,
+recipient, purpose, route and fresh run ID before using the
+[paired commands](#send-a-reviewed-export). The recorded digests above
+are historical evidence only.
+
+Check both exits, the rename and the final bytes against the independent
+review. Stop on any discrepancy. With receiver approval for the local
+checks, set `received` in the hub's working directory using the actual
+run directory below. Keep that absolute path when changing directories.
+Check each command’s exit separately. Never use `received.partial`.
+
+The original
 [local retrieval check](https://github.com/phren0logy/blood-fibril/tree/35ed9d645d054ee3cea1e693b228f80424004544)
-used Fibril revision `35ed9d6`. The commands below use
-[Fibril revision `273be88`](https://github.com/phren0logy/blood-fibril/tree/273be880c14c22e66cdd7ebe70be1fb9701bd7d3).
-Its receiving workflow runs `./build/fibril` and returns 0 on acceptance or 1 on refusal.
+used Fibril revision `35ed9d6`. The later
+[Fibril revision `273be88`](https://github.com/phren0logy/blood-fibril/tree/273be880c14c22e66cdd7ebe70be1fb9701bd7d3)
+used `./build/fibril` as below.
 
 ```sh
-received="$PWD/reviewed-run-01/received.json"
+received="$PWD/${RUN:?set RUN to the approved run directory name}/received.json"
 "${MARROW:?}" receive "$received"
-# From the Fibril root, keeping the same received variable
-blood build cli.main --opt 1 -o build/fibril
+# After success, from a disposable Fibril root in the same shell
+mkdir -p build &&
+blood build cli.main --opt 1 -o build/fibril &&
 blood run workflow.main -- received "$received"
 ```
+
+Local check with Blood 0.0.26, Marrow `d855b36` and Fibril `3528e66` on
+Linux. Both commands exited 0 for the original export and 1 for a copy
+with one newline appended. Marrow’s “Draft 1 needs review” is expected
+on success. Replay preserved both edits. Fibril verified that revocation
+survived restart and replay. This check used no paired transfer.
 
 [Marrow’s receiving evidence](https://github.com/phren0logy/blood-marrow/blob/c135f31b4d0658267534f1531fb6793ed3b7a4c5/CLAIMS.md#L454-L464)
 records unchanged replay after a local edit and refusal of a competing
