@@ -235,11 +235,27 @@ There are two ways to obtain the path of the reviewed export.
   The separate CLI command `fibril --send` prints a status line and
   writes the file named in its arguments.
 
-Stop on any nonzero exit, including cancellation. Confirm the basename
-with the receiver independently. Choose `OUTPUT` in the
-receiving home with that same basename, such as
-`fibril-tags-83697ffb25e8.txt`. Use a new private path for `PENDING`
-outside both homes. Never use a live home or catalogue for this trial.
+Stop on any nonzero exit, including cancellation. Agree on the exact
+absolute `OUTPUT` path independently. The envelope carries no filename.
+For this shell trial use a new private path for `PENDING` outside both
+homes. Never use a live home or catalogue for this trial.
+
+**Choose how the recipient will open the file.**
+
+- For [manual browsing](https://github.com/phren0logy/blood-fibril/blob/c086200bba12e08baaed42004534ec45a243ed5f/docs/picker.md#carry-a-tag-to-another-device),
+  keep the original name such as `fibril-tags-83697ffb25e8.txt` in the
+  receiving home. The picker's file list looks for `fibril-tags-*.txt`.
+  Browsing alone cannot check the digest retained at release.
+- For an application handoff, open the approved path directly with
+  `--receive PATH DIGEST`. Any basename works. Marrow's receiver design
+  uses `<run>.pending` as input and `<run>.tags` in the receiving home as
+  output. Its run is 16 lowercase hex digits. The shell example below
+  uses `picker-01`, which works with Circulation alone. Renaming that
+  pending file cannot change the run in its header.
+
+The tag export may contain up to 1,048,576 bytes. The general envelope
+reader allows 4,194,561 bytes including the header and LF. A successful
+release says nothing about whether Fibril can import the contents.
 
 From the Circulation checkout, use the [lab binary](#build-and-check-locally)
 to check the selected bytes against the sender's review.
@@ -273,8 +289,11 @@ digest as `RECEIVER_REVIEW` and release directly to the final path.
 ```
 
 Require exit 0 and empty stdout before opening the picker. On failure,
-stop. Inspect the destination after an uncertain result. An exact retry
-can confirm an existing file. A conflict leaves it alone.
+stop. Inspect the destination after an uncertain result. With renewed
+approval, an exact `accept` retry can confirm matching bytes after a
+directory sync. A conflict leaves the destination alone. Once release
+succeeds, cancelling Fibril leaves the file in place. To review again,
+repeat only the picker command with the same path and approved digest.
 
 Pass the same absolute path and **the digest retained at receiver
 approval** to the [Fibril picker](https://github.com/phren0logy/blood-fibril/blob/c086200bba12e08baaed42004534ec45a243ed5f/docs/picker.md#from-another-program).
