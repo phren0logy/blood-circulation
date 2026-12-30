@@ -73,7 +73,7 @@ priv fn restart_case(bits: u64) -> bool fails { Collision, InvalidSnapshot, NotF
     let approval = reviewed_scope(original, 3, freeze_exchange(original, approved)?)
     let decision = reviewed_scope(original, 3, freeze_exchange(original, accepted)?)
     let peer = Replica.new(3)
-    peer.append("local", "before")
+    peer.append("local", "before") ?? { assert false }
     let _ = peer.apply(freeze_exchange(original, prior)?)?
     if committed { let _ = peer.apply(freeze_exchange(original, approved)?)? }
 
@@ -81,10 +81,10 @@ priv fn restart_case(bits: u64) -> bool fails { Collision, InvalidSnapshot, NotF
     let source = Replica.new(2)
     let _ = source.apply(original.selected([retained & 1 != 0, true, retained & 2 != 0])?)?
     let early = Replica.new(1)
-    early.append("private", "earlier")
+    early.append("private", "earlier") ?? { assert false }
     let _ = source.receive(early)?
-    if retained == 3 { source.append("private", "later") }
-    peer.append("local", "after")
+    if retained == 3 { source.append("private", "later") ?? { assert false } }
+    peer.append("local", "after") ?? { assert false }
     let sender = Replica.restore(source.snapshot())?
     let receiver = Replica.restore(peer.snapshot())?
     if accepted_replay(sender, 3, approval, .None).is_some() { return false }
@@ -145,7 +145,7 @@ test "selected sender rebuild follows rollback after an earlier empty plan" {
     let selected = freeze_exchange(source, 3)?
     let approval = reviewed_scope(source, 3, selected)
     let peer = Replica.new(3)
-    peer.append("local", "keep")
+    peer.append("local", "keep")?
     assert peer.apply(source.entry_batch(2)?)? == 1
     let checkpoint = peer.snapshot()
     assert peer.apply(selected)? == 1
@@ -174,7 +174,7 @@ test "an approved replay heals rollback between membership check and delivery" {
     let selected = freeze_exchange(source, 3)?
     let approval = reviewed_scope(source, 3, selected)
     let peer = Replica.new(3)
-    peer.append("local", "keep")
+    peer.append("local", "keep")?
     let checkpoint = peer.snapshot()
     assert peer.apply(source.entry_batch(0)?)? == 1
     let .Some(optimized) = rebuild_selected(source, peer, approval)? else { assert false; return }

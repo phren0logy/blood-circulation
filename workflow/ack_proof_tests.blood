@@ -94,7 +94,7 @@ priv struct AckLink {
 
 priv fn ack_source() -> circulation.Replica {
     let source = circulation.Replica.new(1)
-    for i in 0..4 { source.append("$i", "same") }
+    for i in 0..4 { source.append("$i", "same") ?? { assert false } }
     source
 }
 

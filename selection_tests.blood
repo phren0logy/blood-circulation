@@ -2,7 +2,7 @@ namespace circulation
 
 test "selection rejects short and long masks without changing the source" {
     let source = Replica.new(2)
-    for line in ["p", "q", "r"] { source.append("list", line) }
+    for line in ["p", "q", "r"] { source.append("list", line)? }
     let before = source.snapshot()
     for width in [0u64, 1, 2, 4] {
         let rejected = try {

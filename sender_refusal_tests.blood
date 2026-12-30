@@ -3,7 +3,7 @@ namespace circulation
 // Writer 1 approves ticks 1 and 3 for writer 2. Tick 2 stays private.
 priv fn sender_source() -> Replica {
     let source = Replica.new(1)
-    for text in ["first", "private", "last"] { source.append("note", text) }
+    for text in ["first", "private", "last"] { source.append("note", text) ?? { assert false } }
     source
 }
 
@@ -84,7 +84,7 @@ test "sender approval reports a divergent approved key at the peer" {
     for index in [0u64, 2] {
         for (document, text) in [("other", source.entries[index].text.clone()), ("note", "changed")] {
             let fork = Replica.new(1)
-            for _ in 0..3 { fork.append(document, text) }
+            for _ in 0..3 { fork.append(document, text)? }
             let peer = Replica.new(2)
             assert peer.apply(fork.entry_batch(index)?)? == 1
             let refused = try {
@@ -99,9 +99,9 @@ test "sender approval reports a divergent approved key at the peer" {
 test "private conflict does not block the approved subset or widen it" {
     let source = sender_source()
     let approval = sender_approval(source)?
-    source.append("note", "written after approval")
+    source.append("note", "written after approval")?
     let fork = Replica.new(1)
-    for _ in 0..2 { fork.append("note", "peer version") }
+    for _ in 0..2 { fork.append("note", "peer version")? }
     let peer = Replica.new(2)
     assert peer.apply(fork.entry_batch(1)?)? == 1
 
@@ -141,7 +141,7 @@ test "missing reviewed history stops reconstruction before checking a peer confl
     let partial = Replica.new(1)
     assert partial.apply(source.entry_batch(0)?)? == 1
     let fork = Replica.new(1)
-    fork.append("note", "conflict")
+    fork.append("note", "conflict")?
     let peer = Replica.new(2)
     assert peer.receive(fork)? == 1
     assert rebuild_selected(partial, peer, approval)?.is_none()

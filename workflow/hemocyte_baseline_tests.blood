@@ -36,7 +36,7 @@ test "Hemocyte file baseline measures interrupted delivery, retry and late ackno
         let total = FileTraffic {}
         provide { MeasureWrites(meter.share()) } {
             let sender = reopen("sender")?
-            sender.append("a", "same")
+            sender.append("a", "same")?
             storage.save_snapshot("sender", sender)?
             assert measure_phase(meter, mut total, "source edit") == FileTraffic { writes: 1, bytes: 81 }
             let first = next_outbox_ticket()?

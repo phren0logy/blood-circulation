@@ -3,8 +3,8 @@ namespace workflow
 test "acknowledgements can reverse order and repeat without confirming a later append" {
     let source = circulation.Replica.new(1)
     let target = circulation.Replica.new(2)
-    source.append("a", "same")
-    source.append("b", "same")
+    source.append("a", "same")?
+    source.append("b", "same")?
     let batches = source.batches_for(target, 1)?
     let head = circulation.Replica.new(1)
     let tail = circulation.Replica.new(1)
@@ -13,7 +13,7 @@ test "acknowledgements can reverse order and repeat without confirming a later a
     let first = Ticket { sender: 1, peer: 2, serial: 11, payload: head.snapshot() }
     let second = Ticket { sender: 1, peer: 2, serial: 12, payload: tail.snapshot() }
     let expected = source.snapshot()
-    source.append("a", "unconfirmed")
+    source.append("a", "unconfirmed")?
     assert target.receive(source)? == 3
 
     let empty = circulation.Replica.new(1)
@@ -36,10 +36,10 @@ test "acknowledgements can reverse order and repeat without confirming a later a
 
 test "acknowledgements require matching endpoints serial and immutable payload" {
     let source = circulation.Replica.new(1)
-    source.append("a", "first")
+    source.append("a", "first")?
     let ticket = Ticket { sender: 1, peer: 2, serial: 7, payload: source.snapshot() }
     let prior = source.clone()
-    source.append("b", "later")
+    source.append("b", "later")?
     let target = circulation.Replica.new(2)
     let other = circulation.Replica.new(3)
     assert target.receive(source)? == 2
@@ -65,9 +65,9 @@ test "acknowledgements require matching endpoints serial and immutable payload" 
 
 test "acknowledgements reject invalid deliveries and incomplete sender or receiver state" {
     let source = circulation.Replica.new(1)
-    source.append("a", "first")
+    source.append("a", "first")?
     let before = source.clone()
-    source.append("b", "second")
+    source.append("b", "second")?
     let target = circulation.Replica.new(2)
     assert target.receive(source)? == 2
     let prior = circulation.Replica.new(1)

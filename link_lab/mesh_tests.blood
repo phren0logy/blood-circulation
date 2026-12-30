@@ -80,7 +80,7 @@ priv fn mesh_round(receiver: u64, seed: u64) -> bool
     let before = log.snapshot()
     let writer: u64 = if receiver == 1 { 2 } else { 1 }
     let conflict = circulation.Replica.new(writer)
-    conflict.append("shared","different")
+    conflict.append("shared","different") ?? { assert false }
     let .Err(collision) = try log.receive(conflict) else { return false }
     collision.writer == writer && collision.tick == 1 && log.snapshot() == before
 }

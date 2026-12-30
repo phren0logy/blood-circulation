@@ -4,9 +4,9 @@ test "delivery order and replay do not change the list" {
     let a = Replica.new(1)
     let b = Replica.new(2)
     let c = Replica.new(3)
-    a.append("list", "Milk")
-    b.append("list", "Bread")
-    c.append("list", "Eggs")
+    a.append("list", "Milk")?
+    b.append("list", "Bread")?
+    c.append("list", "Eggs")?
     assert b.receive(c)? == 1
     assert b.receive(a)? == 1
     assert a.receive(b)? == 2
@@ -21,11 +21,11 @@ test "delivery order and replay do not change the list" {
 test "an append follows observed entries even for a smaller writer ID" {
     let a = Replica.new(1)
     let b = Replica.new(2)
-    b.append("list", "tea")
-    b.append("list", "coffee")
+    b.append("list", "tea")?
+    b.append("list", "coffee")?
     assert a.receive(b)? == 2
-    a.append("list", "tea")
-    a.append("elsewhere", "🍵")
+    a.append("list", "tea")?
+    a.append("elsewhere", "🍵")?
     assert b.receive(a)? == 2
     assert std.text.join(b.lines("list"), ",") == "tea,coffee,tea"
     assert b.lines("elsewhere")[0] == "🍵"
@@ -36,11 +36,11 @@ test "a collision rolls back even earlier valid entries" {
     let seed = Replica.new(1)
     let left = Replica.new(2)
     let right = Replica.new(2)
-    seed.append("list", "start")
+    seed.append("list", "start")?
     assert left.receive(seed)? == 1
-    right.append("list", "unseen")
-    left.append("list", "one")
-    right.append("list", "two")
+    right.append("list", "unseen")?
+    left.append("list", "one")?
+    right.append("list", "two")?
     let result = try left.receive(right)
     assert result.is_err()
     assert std.text.join(left.lines("list"), ",") == "start,one"
@@ -48,7 +48,7 @@ test "a collision rolls back even earlier valid entries" {
 
 test "every subset of three batches can resume after reverse delivery" {
     let sender = Replica.new(1)
-    for line in ["a", "b", "c", "d", "e"] { sender.append("list", line) }
+    for line in ["a", "b", "c", "d", "e"] { sender.append("list", line)? }
     for mask in 0..8 {
         let target = Replica.new(2)
         let outgoing = sender.batches_for(target, 2)?
@@ -74,12 +74,12 @@ test "every subset of three batches can resume after reverse delivery" {
 test "in-flight batches stay stable while both writers append" {
     let sender = Replica.new(2)
     let target = Replica.new(1)
-    sender.append("doc", "first")
-    sender.append("doc", "second")
+    sender.append("doc", "first")?
+    sender.append("doc", "second")?
     let snapshot = sender.batches_for(target, 1)?
-    sender.append("doc", "later")
+    sender.append("doc", "later")?
     assert target.apply(snapshot[1])? == 1
-    target.append("doc", "local")
+    target.append("doc", "local")?
     assert target.apply(snapshot[0])? == 1
     assert std.text.join(target.lines("doc"), ",") == "first,second,local"
     let retry = sender.batches_for(target, 1)?
@@ -92,7 +92,7 @@ test "in-flight batches stay stable while both writers append" {
 test "invalid limits and conflicting IDs are rejected even after planning" {
     let sender = Replica.new(2)
     let target = Replica.new(2)
-    sender.append("doc", "a")
+    sender.append("doc", "a")?
     let invalid = try {
         let _ = sender.batches_for(target, 0)?
         false
@@ -102,7 +102,7 @@ test "invalid limits and conflicting IDs are rejected even after planning" {
     }
     assert invalid
     let snapshot = sender.batches_for(target, 1)?
-    target.append("doc", "b")
+    target.append("doc", "b")?
     let collision = try {
         let _ = sender.batches_for(target, 1)?
         false
@@ -118,11 +118,11 @@ test "invalid limits and conflicting IDs are rejected even after planning" {
 
 test "a stale receipt retains only matching entries across gaps" {
     let receipt = Replica.new(1)
-    receipt.append("a", "same")
-    receipt.append("b", "middle")
-    receipt.append("a", "same")
+    receipt.append("a", "same")?
+    receipt.append("b", "middle")?
+    receipt.append("a", "same")?
     let peer = Replica.new(2)
-    peer.append("a", "same")
+    peer.append("a", "same")?
     let packets = receipt.batches_for(peer, 1)?
     assert peer.apply(packets[2])? == 1
     assert peer.apply(packets[0])? == 1
@@ -134,6 +134,6 @@ test "a stale receipt retains only matching entries across gaps" {
     assert peer.apply(repair[0])? == 1
     assert peer.lines("b") == ["middle"]
     let conflict = Replica.new(1)
-    conflict.append("b", "same")
+    conflict.append("b", "same")?
     assert (try receipt.shared_entries(conflict)).is_err()
 }

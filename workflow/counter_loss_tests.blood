@@ -2,7 +2,7 @@ namespace workflow
 
 priv fn lose_pending_counter() -> (Ticket, u64) needs { std.sys.Fs } fails { Failed, std.sys.IoError, circulation.Collision, circulation.InvalidLimit } {
     let source = circulation.Replica.new(1)
-    source.append("a", "first")
+    source.append("a", "first") ?? { assert false }
     storage.save_snapshot("sender", source)?
     let pending = begin_delivery()? ?? { fail Failed { reason: "expected a pending delivery" } }
     std.sys.Fs.remove("queries")?
@@ -11,7 +11,7 @@ priv fn lose_pending_counter() -> (Ticket, u64) needs { std.sys.Fs } fails { Fai
 
 priv fn lose_counter_with_receipt() needs { std.sys.Fs } fails { Failed, std.sys.IoError, circulation.Collision, circulation.InvalidLimit } {
     let source = circulation.Replica.new(1)
-    source.append("a", "first")
+    source.append("a", "first") ?? { assert false }
     storage.save_snapshot("sender", source)?
     let _ = begin_audit()?
     // An empty receipt after rollback still records prior activity.
@@ -72,13 +72,13 @@ test "audit refuses a lost query counter with only an empty receipt" {
 test "counter loss leaves confirmed progress untouched by delayed replies and new attempts" {
     provide { std.sys.MemFs } {
         let source = circulation.Replica.new(1)
-        source.append("a", "confirmed")
+        source.append("a", "confirmed")?
         storage.save_snapshot("sender", source)?
         let .Some((first, id)) = begin_delivery()? else { assert false; return }
         finish_delivery(first, id, encode_message("ack", first))?
         let (prior, query, count) = begin_audit()?
         assert count == 1
-        source.append("a", "pending")
+        source.append("a", "pending")?
         storage.save_snapshot("sender", source)?
         let .Some((tail, generation)) = begin_delivery()? else { assert false; return }
         let saved = std.sys.Fs.read("receipt")?

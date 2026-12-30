@@ -179,7 +179,7 @@ impl verify.Sut<LeaseState, LeaseStep> for LeaseLink {
             .Commit { attempt } => {
                 // Every attempt sends the same frozen entry.
                 let sent = circulation.Replica.new(1)
-                sent.append("job-1", "payload")
+                sent.append("job-1", "payload") ?? { assert false }
                 let _ = link.target.receive(sent) ?? { fail verify.Refused {} }
                 link.issued = link.issued | attempt_bit(attempt)
             },

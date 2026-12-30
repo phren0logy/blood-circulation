@@ -211,7 +211,7 @@ impl verify.Sut<LinkState, LinkStep> for LinkHub {
             },
             .Conflict { sender } => {
                 let peer = circulation.Replica.new(sender)
-                peer.append("shared", "conflict-$sender")
+                peer.append("shared", "conflict-$sender") ?? { assert false }
                 let _ = hub.log.receive(peer) ?? { fail verify.Refused {} }
             },
             .Save => if hub.defect != .SkipsSave { hub.disk = hub.log.snapshot() },
@@ -303,7 +303,7 @@ test "wrong senders and altered offers leave the hub unchanged" {
 test "a conflicting entry refuses its offer without blocking the other sender" {
     let log = local_log(Review {}, 1)
     let peer = circulation.Replica.new(2)
-    peer.append("shared", "conflict-2")
+    peer.append("shared", "conflict-2")?
     assert log.receive(peer)? == 1
     assert accept_offer(Review {}, mut log, 2, offer(Review {}, 2)) == .None
     assert log.snapshot() == wire_hub(LinkSlots { two: .Conflicting })

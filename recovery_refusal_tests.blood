@@ -13,11 +13,11 @@ test "recovery refuses the backup writer even without entries" {
 test "recovery refuses a writer visible only in imported history" {
     provide { std.sys.MemFs } {
         let source = Replica.new(7)
-        source.append("trail", "oak")
+        source.append("trail", "oak")?
         let peer = Replica.new(9)
-        peer.append("trail", "pine")
+        peer.append("trail", "pine")?
         assert source.receive(peer)? == 1
-        source.append("trail", "elm")
+        source.append("trail", "elm")?
         let saved = source.snapshot()
         std.sys.write_text("backup", saved)?
         assert install_history("backup", "active", 9, .Reserved)? == .Reused
@@ -45,7 +45,7 @@ test "recovery refuses unrelated history even under the requested writer" {
         std.sys.write_text("backup", saved)?
         for writer in [9u64, 8] {
             let unrelated = Replica.new(writer)
-            unrelated.append("trail", "birch")
+            unrelated.append("trail", "birch")?
             let before = unrelated.snapshot()
             std.sys.write_text("active", before)?
             assert install_history("backup", "active", 8, .Reserved)? == .Occupied

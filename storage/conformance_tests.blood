@@ -22,12 +22,12 @@ priv fn check_files(snapshot: str, receipt: str) needs { std.sys.Fs, std.r#test.
 
 priv fn storage_contract() needs { std.sys.Fs, std.r#test.Asserts } fails { Error, std.sys.IoError } {
     let source = circulation.Replica.new(17)
-    source.append("article", "old")
+    source.append("article", "old") ?? { assert false }
     for target in ["snapshot", "receipt"] {
         for after in [false, true] {
             publish(source)?
             let old = source.snapshot()
-            source.append("article", "λ\n\"quoted\"")
+            source.append("article", "λ\n\"quoted\"") ?? { assert false }
             let next = source.snapshot()
             assert old != next
             let interrupted = try {

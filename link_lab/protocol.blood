@@ -45,8 +45,8 @@ priv fn edit(review: Review, id: u64) -> str {
 
 priv fn local_log(review: Review, id: u64) -> circulation.Replica {
     let log = circulation.Replica.new(id)
-    log.append("shared", edit(review, id))
-    log.append("private", "local-$id")
+    assert (try log.append("shared", edit(review, id))) is .Ok(_)
+    assert (try log.append("private", "local-$id")) is .Ok(_)
     move log
 }
 

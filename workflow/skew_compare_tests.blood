@@ -36,7 +36,7 @@ test "one interleaved peer edit takes fewer global queries on the same skewed se
     provide { std.sys.SystemStdio } {
         let (prior, _equal) = skew_pair(128, .Equal)?
         let peer = circulation.Replica.new(2)
-        peer.append("doc", "peer")
+        peer.append("doc", "peer")?
         assert peer.receive(prior)? == 256
         compare_skew("one extra", prior, peer, 256, 130, 17)?
     }

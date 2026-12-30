@@ -90,7 +90,7 @@ priv fn overlap(exe: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.
     let sender = tmp.join("sender")?
     let receiver = tmp.join("receiver")?
     let source = reopen(sender)?
-    source.append("a", "in flight")
+    source.append("a", "in flight") ?? { fail Failed { reason: "replica clock exhausted" } }
     std.sys.write_text(sender, source.snapshot())?
 
     commit_delivery(mut receive_second, second)?

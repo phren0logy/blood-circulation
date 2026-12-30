@@ -139,7 +139,7 @@ priv struct Link {
 
 priv fn advance(mut src: Endpoint, mut dst: Endpoint, step: Step) fails { verify.Refused } {
     match step {
-        .Write => src.node.append("a", "item"),
+        .Write => src.node.append("a", "item") ?? { assert false },
         .Send => {
             src.outbound = src.node.batches_for(dst.node, 1) ?? { fail verify.Refused {} }
             if src.outbound.len() != 1 || src.outbound[0].len() != 1 { fail verify.Refused {} }

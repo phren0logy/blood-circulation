@@ -7,11 +7,11 @@ test "two frozen selections survive independent disk cuts and intervening local 
         for cuts in 0..4 {
             let paths = [tmp.join("left-$cuts")?, tmp.join("right-$cuts")?]
             let left = Replica.new(1)
-            left.append("note", "left shared")
-            left.append("note", "left private")
+            left.append("note", "left shared")?
+            left.append("note", "left private")?
             let right = Replica.new(2)
-            right.append("note", "right private")
-            right.append("note", "right shared")
+            right.append("note", "right private")?
+            right.append("note", "right shared")?
             publish_disk_replica(paths[0], left)?
             publish_disk_replica(paths[1], right)?
 
@@ -43,7 +43,7 @@ test "two frozen selections survive independent disk cuts and intervening local 
                 if after[i] { visible.push(shared[i].clone()) }
                 assert local.writer_id() == i + 1 && local.clock == 2
                 assert inspect(local.entries) == ordered(visible)
-                local.append("note", "later $i")
+                local.append("note", "later $i")?
                 publish_disk_replica(paths[i], local)?
             }
 

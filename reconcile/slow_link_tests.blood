@@ -23,12 +23,12 @@ priv fn slow_pair(writers: u64, count: u64, gaps: Gaps, extras: u64) -> (circula
     let source = circulation.Replica.new(1)
     for writer in 1..=writers {
         let author = circulation.Replica.new(writer)
-        for i in 0..count / writers { author.append("doc", "writer $writer edit $i") }
+        for i in 0..count / writers { author.append("doc", "writer $writer edit $i") ?? { assert false } }
         let _ = source.receive(author)?
     }
     let kept = [!lost(gaps, i) for i in 0..count]
     let peer = circulation.Replica.new(9)
-    for _ in 0..extras { peer.append("doc", "peer") }
+    for _ in 0..extras { peer.append("doc", "peer") ?? { assert false } }
     let _ = peer.apply(source.selected(kept)?)?
     (move source, move peer)
 }
@@ -214,7 +214,7 @@ test "a high tick does not hide an earlier gap" {
 test "different contents under a held key are refused without a partial import" {
     let source = history(40)
     let other = circulation.Replica.new(1)
-    for _ in 0..3 { other.append("doc", "different") }
+    for _ in 0..3 { other.append("doc", "different")? }
     let peer = circulation.Replica.new(9)
     let _ = peer.receive(other)?
     let before = peer.snapshot()
@@ -260,7 +260,7 @@ test "messages are bound to their route, id and offer" {
     assert (try accept(opened, [resized(head, empty.len())?, move empty], mut peer)).is_err()
     // An entry outside the offer is not covered by its digest.
     let extended = copy_of(source, 1)?
-    extended.append("doc", "unoffered")
+    extended.append("doc", "unoffered")?
     let extra = extended.snapshot()
     assert (try accept(opened, [resized(head, extra.len())?, move extra], mut peer)).is_err()
     assert peer.snapshot() == before
@@ -319,7 +319,7 @@ test "block width changes the bytes but not the result or the turns" {
 test "a thousand large events cross in many full frames within the second turn" {
     // Two-byte characters, so a cut at 65,536 can fall inside one.
     let source = circulation.Replica.new(1)
-    for i in 0..1200 { source.append("doc", "$i ${"é".repeat(500)}") }
+    for i in 0..1200 { source.append("doc", "$i ${"é".repeat(500)}")? }
     let peer = circulation.Replica.new(9)
     let _ = peer.apply(source.selected([i % 6 == 0 for i in 0..1200])?)?
     assert peer.entry_count() == 200
@@ -445,7 +445,7 @@ test "messages beyond their limits fall back with the peer unchanged" {
     let crowd = circulation.Replica.new(1)
     for writer in 1..=2000 {
         let author = circulation.Replica.new(writer)
-        author.append("doc", "a")
+        author.append("doc", "a")?
         let _ = crowd.receive(author)?
     }
     assert (try freeze_sender(move crowd, 9, 1, Shape {})).is_err()
@@ -473,7 +473,7 @@ test "messages beyond their limits fall back with the peer unchanged" {
 test "a short answer cannot claim an enormous run" {
     let source = circulation.Replica.new(1)
     let far = circulation.Replica.new(1)
-    far.append("doc", "first")
+    far.append("doc", "first")?
     let _ = source.receive(far)?
     let sender = freeze_sender(move source, 9, 1, Shape {})?
     sender.offer.blocks[0].b = 1000000000000

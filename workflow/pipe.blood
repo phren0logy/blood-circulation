@@ -175,7 +175,7 @@ priv fn pipe_drill(exe: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, s
     let _ = relay(root, first, .Header, [])?
     p.check(first, 2, 0, 0)?
     let source = reopen(path)?
-    source.append("a", "offline")
+    source.append("a", "offline") ?? { fail Failed { reason: "replica clock exhausted" } }
     std.sys.write_text(path, source.snapshot())?
     let _ = relay(root, first, .Body, [])?
     p.check(first, 3, 0, 0)?

@@ -10,7 +10,7 @@ priv fn skew_pair(ticks: u64, scenario: SkewCase) -> (circulation.Replica, circu
     let (prior, peer) = cost_pair(ticks, extras, scenario == .ProlificGap)?
     for i in 0..ticks {
         let writer = circulation.Replica.new(i + 3)
-        writer.append("doc", "edit")
+        assert (try writer.append("doc", "edit")) is .Ok(_)
         let _ = prior.receive(writer)?
         if scenario != .SingletonGap || i != ticks / 2 { let _ = peer.receive(writer)? }
     }

@@ -110,7 +110,7 @@ test "opaque exports require the same bytes at input, offer and recovery" {
         assert reviewed_input(digest, changed).is_none()
         assert reviewed_offer(stale, frozen).is_none()
         assert recovered_review(stale, saved).is_none()
-        hub.append("private", "extra")
+        hub.append("private", "extra")?
         assert recovered_review(digest, hub).is_none()
     }
 }

@@ -20,7 +20,7 @@ priv fn subset(p: Prefix, id: u64, minimum: u64) -> str {
 
 test "three deliveries and acknowledgements cover all 90 legal orders" {
     let source = circulation.Replica.new(1)
-    for i in 0..3 { source.append("list", "item $i") }
+    for i in 0..3 { source.append("list", "item $i")? }
     let batches = source.batches_for(circulation.Replica.new(2), 1)?
     assert batches.len() == 3
     let tickets: Vec<Ticket> = []

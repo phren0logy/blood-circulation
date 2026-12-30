@@ -4,11 +4,11 @@ namespace circulation
 priv fn prepare_sender(sender: str, receiver: str, approval: str) -> Batch
     needs { std.sys.Fs } fails { std.sys.IoError, NotFound } {
     let source = Replica.new(2)
-    source.append("journal", "first approved")
-    source.append("journal", "sender private")
-    source.append("journal", "last approved")
+    source.append("journal", "first approved") ?? { assert false }
+    source.append("journal", "sender private") ?? { assert false }
+    source.append("journal", "last approved") ?? { assert false }
     let peer = Replica.new(3)
-    peer.append("journal", "receiver private")
+    peer.append("journal", "receiver private") ?? { assert false }
     publish_disk_replica(sender, source)?
     publish_disk_replica(receiver, peer)?
     let packet = source.selected([true, false, true])?
@@ -44,13 +44,13 @@ test "sender reopens a durable approval and retries only missing entries after p
                 defer owner.release()
                 let local = read_disk_replica(path)?
                 if path == sender {
-                    local.append("journal", "sender later")
+                    local.append("journal", "sender later")?
                     let earlier = Replica.new(1)
-                    earlier.append("journal", "late import")
+                    earlier.append("journal", "late import")?
                     assert local.receive(earlier)? == 1
                 } else {
                     assert inspect(local.entries) == visible
-                    local.append("journal", "receiver later")
+                    local.append("journal", "receiver later")?
                 }
                 publish_disk_replica(path, local)?
             }
@@ -61,9 +61,9 @@ test "sender reopens a durable approval and retries only missing entries after p
             // The receiver reviews the original immutable IDs independently.
             // Reopening either endpoint must never imply consent to retry.
             let reviewed = Replica.new(2)
-            reviewed.append("journal", "first approved")
-            reviewed.append("journal", "unseen gap")
-            reviewed.append("journal", "last approved")
+            reviewed.append("journal", "first approved")?
+            reviewed.append("journal", "unseen gap")?
+            reviewed.append("journal", "last approved")?
             let decision = reviewed_scope(reviewed, 3, reviewed.selected([true, false, true])?)
             let partial = reviewed_scope(reviewed, 3, reviewed.entry_batch(0)?)
             assert accepted_replay(source, 3, scope, .None).is_none()

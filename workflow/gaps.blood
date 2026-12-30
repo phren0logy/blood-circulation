@@ -73,7 +73,7 @@ priv fn gaps(exe: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys
     interrupt(worker, "receiver", "A")?
     offline(h, 5, [0,3,4,5], [3,4])?
     let source = reopen(sender)?
-    source.append("a", "in flight")
+    source.append("a", "in flight") ?? { fail Failed { reason: "replica clock exhausted" } }
     std.sys.write_text(sender, source.snapshot())?
     interrupt(worker, "sender", "R")?
     offline(h, 6, [0,3,4,5], [3,4])?

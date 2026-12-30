@@ -162,8 +162,8 @@ priv fn scenario(exe: str, stop: str) needs { std.sys.Env, std.sys.Fs, std.sys.P
     if retry.apply(batch[0])? != (if committed { 0 } else { 2 }) || retry.snapshot() != complete {
         fail Failed { reason: "retry failed at $stop" }
     }
-    source.append("a", "left")
-    target.append("b", "right")
+    source.append("a", "left") ?? { fail Failed { reason: "replica clock exhausted" } }
+    target.append("b", "right") ?? { fail Failed { reason: "replica clock exhausted" } }
     let left = Record { writer: 1, tick: 3, document: "a", text: "left" }
     let tick: u64 = if committed { 3 } else { 2 }
     let right = Record { writer: 2, tick, document: "b", text: "right" }

@@ -3,7 +3,7 @@ namespace storage
 test "receipts bind both caller-selected endpoints" {
     provide { std.sys.MemFs } {
         let source = circulation.Replica.new(17)
-        source.append("article", "λ")
+        source.append("article", "λ")?
         save_receipt("receipt", 23, source)?
         for sender in [17u64, 23] {
             for peer in [17u64, 23] {

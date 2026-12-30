@@ -2,7 +2,7 @@ namespace reconcile
 
 priv fn history(count: u64) -> circulation.Replica {
     let source = circulation.Replica.new(1)
-    for _ in 0..count { source.append("doc", "repeat") }
+    for _ in 0..count { source.append("doc", "repeat") ?? { assert false } }
     source
 }
 
@@ -105,7 +105,7 @@ test "writer evidence cannot answer a global query with the same keys and serial
     let source = history(3)
     let index = circulation.WriterIndex.new(source)
     let target = circulation.Replica.new(2)
-    target.append("doc", "local")
+    target.append("doc", "local")?
     let _ = target.receive(source)?
     let peer = circulation.WriterIndex.new(target)
     let global = Summary.new(source, 2, 1, Window { start: 0, end: 3 })?

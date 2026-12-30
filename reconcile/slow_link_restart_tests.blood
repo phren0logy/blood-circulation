@@ -111,7 +111,7 @@ test "a changed sender log or damaged saved offer cannot resume" {
     let request = std.json.encode(freeze_sender(copy_of(source, 1)?, 9, 1, Shape {})?.offer)
     let _ = resume_sender(copy_of(source, 1)?, request, Shape {})?
     let grown = copy_of(source, 1)?
-    grown.append("doc", "later")
+    grown.append("doc", "later")?
     assert (try resume_sender(copy_of(grown, 1)?, request, Shape {})).is_err()
     assert (try resume_sender(copy_of(source, 2)?, request, Shape {})).is_err()
     assert (try resume_sender(copy_of(source, 1)?, request, Shape { width: 64 })).is_err()
@@ -136,7 +136,7 @@ test "edits made between turns survive and do not disturb the repair" {
     let .Some(frames) = plan_repair(sender, opened.reply)? else { assert false; return }
     // The peer's own edits lie outside the sender's blocks.
     let edited = copy_of(peer, 9)?
-    edited.append("doc", "between turns")
+    edited.append("doc", "between turns")?
     let expected = union_of(source, edited)?
     assert is_stored(sender, accept(opened, frames, mut edited)?)
     assert edited.snapshot() == expected

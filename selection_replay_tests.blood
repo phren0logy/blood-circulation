@@ -9,13 +9,13 @@ priv struct SelectedReplay {}
 
 priv fn replay_matches(bits: u64) -> bool fails { Collision, NotFound, InvalidSnapshot } {
     let source = Replica.new(2)
-    source.append("ref", "tag")
-    source.append("other", "remove")
-    source.append("ref", "tag")
+    source.append("ref", "tag") ?? { assert false }
+    source.append("other", "remove") ?? { assert false }
+    source.append("ref", "tag") ?? { assert false }
     let mask = [bits & 1 != 0, bits & 2 != 0, bits & 4 != 0]
     let held = source.selected(mask)?
     let target = Replica.new(3)
-    target.append("local", "edit")
+    target.append("local", "edit") ?? { assert false }
     let added: u64 = 0
     let selected_count: u64 = 0
     for i in 0..3 {
@@ -27,7 +27,7 @@ priv fn replay_matches(bits: u64) -> bool fails { Collision, NotFound, InvalidSn
 
     // A lower writer inserts before the selected positions after capture.
     let early = Replica.new(1)
-    early.append("other", "late arrival")
+    early.append("other", "late arrival") ?? { assert false }
     let _ = source.receive(early)?
     let relay = Replica.new(4)
     if held.len() != selected_count || relay.apply(held)? != selected_count { return false }
@@ -87,10 +87,10 @@ test "frozen selection survives reordered source, relay, restart and direct repl
 
 test "selected collision rejects both routes without importing a prefix or advancing the clock" {
     let source = Replica.new(2)
-    source.append("ref", "new")
-    source.append("other", "excluded")
-    source.append("ref", "remove")
-    source.append("ref", "later")
+    source.append("ref", "new")?
+    source.append("other", "excluded")?
+    source.append("ref", "remove")?
+    source.append("ref", "later")?
     let held = source.selected([true, false, true, true])?
     let relay = Replica.new(4)
     assert relay.apply(held)? == 3
@@ -99,7 +99,7 @@ test "selected collision rejects both routes without importing a prefix or advan
     // both the prefix at tick 1 and the clock-advancing suffix at tick 4.
     for (document, text) in [("other", "remove"), ("ref", "different")] {
         let fork = Replica.new(2)
-        for _ in 0..3 { fork.append(document, text) }
+        for _ in 0..3 { fork.append(document, text)? }
         let target = Replica.new(3)
         assert target.apply(fork.entry_batch(2)?)? == 1
         let before = target.snapshot()
@@ -114,7 +114,7 @@ test "selected collision rejects both routes without importing a prefix or advan
             false
         } catch { Collision { writer, tick } => writer == 2 && tick == 3 }
         assert retried && reopened.snapshot() == before
-        reopened.append("local", "next")
+        reopened.append("local", "next")?
         assert reopened.entry_count() == 2 && reopened.entries[1].tick == 4
         // A fresh selection omits the conflicting key. It may fill the
         // earlier gap without replacing the receiver's version or local edit.
@@ -139,10 +139,10 @@ priv struct SelectedConflict {}
 
 priv fn conflict_case(case_id: u64) -> bool fails { Collision, NotFound, InvalidSnapshot } {
     let source = Replica.new(2)
-    for text in ["p", "q", "r"] { source.append("list", text) }
+    for text in ["p", "q", "r"] { source.append("list", text) ?? { assert false } }
     let mask = [case_id & 1 != 0, case_id & 2 != 0, case_id & 4 != 0]
     let held = source.selected(mask)?
-    source.append("list", "after selection")
+    source.append("list", "after selection") ?? { assert false }
     let route = case_id / 16
     let relay = Replica.new(4)
     if route > 0 { let _ = relay.apply(held)? }

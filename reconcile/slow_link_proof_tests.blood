@@ -34,8 +34,8 @@ priv fn build_case(state: u64, slots: u64, writers: u64) -> Case fails { NotFoun
         let first = circulation.Replica.new(1 + slot % writers)
         let second = circulation.Replica.new(1 + slot % writers)
         for _ in 0..=slot / writers {
-            first.append("doc", "a")
-            second.append("doc", "b")
+            first.append("doc", "a") ?? { assert false }
+            second.append("doc", "b") ?? { assert false }
         }
         let a = first.entry_batch(slot / writers)?
         let b = second.entry_batch(slot / writers)?

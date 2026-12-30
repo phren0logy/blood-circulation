@@ -47,7 +47,7 @@ test "Circulation and Fibrine add-only merges match set union for all 256 ordere
     for writer in 1..=2 {
         let author = circulation.Replica.new(writer)
         for event in events {
-            if event.writer == writer { author.append(event.document, event.text) }
+            if event.writer == writer { author.append(event.document, event.text)? }
         }
         for packet in author.batches_for(circulation.Replica.new(3), 1)? {
             packets.push(packet.clone())

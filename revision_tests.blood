@@ -12,7 +12,7 @@ priv struct Revision {
 }
 
 priv fn record_revision(mut log: Replica, parents: Vec<VersionKey>, body: RevisionBody) {
-    log.append("note", std.json.encode(Revision { parents: parents.clone(), body: body.clone() }))
+    log.append("note", std.json.encode(Revision { parents: parents.clone(), body: body.clone() })) ?? { assert false }
 }
 
 // Missing ancestry makes the view incomplete, even if another branch

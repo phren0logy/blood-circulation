@@ -52,9 +52,9 @@ priv fn measure_plan(prior: circulation.Replica, peer: circulation.Replica, grou
 priv fn cost_pair(width: u64, extras: u64, gap: bool) -> (circulation.Replica, circulation.Replica) fails { circulation.Collision, NotFound } {
     let prior = circulation.Replica.new(1)
     let peer = circulation.Replica.new(2)
-    for _ in 0..extras { peer.append("doc", "peer") }
+    for _ in 0..extras { assert (try peer.append("doc", "peer")) is .Ok(_) }
     for i in 0..width {
-        prior.append("doc", "edit")
+        assert (try prior.append("doc", "edit")) is .Ok(_)
         if !gap || i != width / 2 - 1 { let _ = peer.apply(prior.entry_batch(i)?)? }
     }
     (move prior, move peer)

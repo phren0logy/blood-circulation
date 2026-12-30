@@ -6,11 +6,11 @@ priv fn writer_pair(writers: u64, ticks: u64, extras: u64, holes: Vec<u64>) -> (
     let prior = circulation.Replica.new(1)
     for i in 0..writers {
         let writer = circulation.Replica.new(if i == 0 { 1 } else { i + 2 })
-        for _ in 0..ticks { writer.append("doc", "edit") }
+        for _ in 0..ticks { assert (try writer.append("doc", "edit")) is .Ok(_) }
         let _ = prior.receive(writer)?
     }
     let peer = circulation.Replica.new(2)
-    for _ in 0..extras { peer.append("doc", "peer") }
+    for _ in 0..extras { assert (try peer.append("doc", "peer")) is .Ok(_) }
     for i in 0..prior.entry_count() {
         if !holes.contains(i) { let _ = peer.apply(prior.entry_batch(i)?)? }
     }

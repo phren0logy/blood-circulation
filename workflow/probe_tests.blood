@@ -41,7 +41,7 @@ test "probe wire form and both replies echo every field" {
 test "probe distinguishes writers with equal ticks and text" {
     let ticket = probe_ticket(1, protocol_records()[0])
     let target = circulation.Replica.new(2)
-    target.append("a", "first")
+    target.append("a", "first")?
     assert !present(ticket, answer_probe(probe(ticket)?, target)?)?
     assert target.receive(circulation.Replica.restore(ticket.payload)?)? == 1
     assert present(ticket, answer_probe(probe(ticket)?, target)?)?

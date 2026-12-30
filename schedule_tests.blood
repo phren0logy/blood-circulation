@@ -77,7 +77,7 @@ priv fn Trial.write(mut s: Trial, i: u64, doc: str, text: str) needs { std.r#tes
     s.trace.push(" write $i $r")
     s.authored.push(r.clone())
     s.books[i].include(r)
-    s.nodes[i].append(doc, text)
+    s.nodes[i].append(doc, text) ?? { assert false }
     s.check()
 }
 
@@ -232,13 +232,13 @@ test "rejected prefix and higher suffix leave the clock unchanged" {
     for full in [true, false] {
         for doc in ["a", "b"] {
             let src = Replica.new(2)
-            for line in ["prefix", "middle", "suffix"] { src.append("a", line) }
+            for line in ["prefix", "middle", "suffix"] { src.append("a", line)? }
             let dst = Replica.new(2)
             let plan = src.batches_for(dst, 3)?
             let other = Replica.new(1)
-            other.append("a", "base")
+            other.append("a", "base")?
             assert dst.receive(other)? == 1
-            dst.append(doc, if doc == "a" { "different" } else { "middle" })
+            dst.append(doc, if doc == "a" { "different" } else { "middle" })?
             let original = inspect(dst.entries)
             let rejected = try {
                 if full { let _ = dst.receive(src)? } else { let _ = dst.apply(plan[0])? }
@@ -249,7 +249,7 @@ test "rejected prefix and higher suffix leave the clock unchanged" {
             assert rejected
             assert inspect(dst.entries) == original
             assert dst.clock == 2
-            dst.append("a", "after")
+            dst.append("a", "after")?
             assert dst.entries[2].tick == 3
         }
     }

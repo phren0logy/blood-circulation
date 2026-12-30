@@ -33,7 +33,12 @@ pub fn Replica.entry_count(local: Replica) -> u64 {
     local.entries.len()
 }
 
-pub fn Replica.append(mut local: Replica, document: str, text: str) {
+@derive(Copy)
+pub struct ClockExhausted {}
+
+// MAX is invalid in a snapshot. Keep the last readable clock unchanged.
+pub fn Replica.append(mut local: Replica, document: str, text: str) fails { ClockExhausted } {
+    if local.clock >= std.u64.MAX - 1 { fail ClockExhausted {} }
     local.clock += 1
     local.entries.push(Entry {
         writer: local.id

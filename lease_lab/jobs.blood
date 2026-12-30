@@ -8,7 +8,7 @@ priv struct Reply { job: i64, attempt: i64, payload: str }
 
 priv fn edit() -> str {
     let source = circulation.Replica.new(1)
-    source.append("a", "same")
+    assert (try source.append("a", "same")) is .Ok(_)
     source.snapshot()
 }
 

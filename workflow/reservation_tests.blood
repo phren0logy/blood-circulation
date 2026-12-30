@@ -15,7 +15,7 @@ priv layer SenderCut(file: str, after: bool): std.sys.Fs needs { std.sys.Fs } {
 
 priv fn first_attempt(bits: u64) -> bool needs { std.sys.Fs } fails { Failed, std.sys.IoError, circulation.Collision, circulation.InvalidLimit } {
     let source = circulation.Replica.new(1)
-    source.append("a", "one")
+    source.append("a", "one") ?? { assert false }
     storage.save_snapshot("sender", source)?
     let first = source.snapshot()
     let after = bits & 1 != 0
@@ -29,7 +29,7 @@ priv fn first_attempt(bits: u64) -> bool needs { std.sys.Fs } fails { Failed, st
     let reserved = publishing || after
     if !cut || std.sys.Fs.exists("outbox")? != published || std.sys.Fs.exists("queries")? != reserved { return false }
     if bits & 4 != 0 {
-        source.append("b", "later")
+        source.append("b", "later") ?? { assert false }
         storage.save_snapshot("sender", source)?
     }
     let .Some((ticket, id)) = begin_delivery()? else { return false }

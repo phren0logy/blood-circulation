@@ -3,7 +3,7 @@ namespace workflow
 test "a delayed matching ACK cannot undo a completed rollback audit" {
     provide { std.sys.MemFs } {
         let source = circulation.Replica.new(1)
-        source.append("a", "first")
+        source.append("a", "first")?
         storage.save_snapshot("sender", source)?
         let .Some((pending, generation)) = begin_delivery()? else { assert false; return }
         let reply = encode_message("ack", pending)
@@ -25,7 +25,7 @@ test "a delayed matching ACK cannot undo a completed rollback audit" {
 test "an older negative audit cannot prune after a newer audit kept identical progress" {
     provide { std.sys.MemFs } {
         let source = circulation.Replica.new(1)
-        source.append("a", "first")
+        source.append("a", "first")?
         storage.save_snapshot("sender", source)?
         let .Some((pending, generation)) = begin_delivery()? else { assert false; return }
         finish_delivery(pending, generation, encode_message("ack", pending))?
@@ -41,12 +41,12 @@ test "an older negative audit cannot prune after a newer audit kept identical pr
 test "an intervening audit invalidates the delayed ACK of a still pending tail" {
     provide { std.sys.MemFs } {
         let source = circulation.Replica.new(1)
-        source.append("a", "first")
+        source.append("a", "first")?
         storage.save_snapshot("sender", source)?
         let .Some((first, generation)) = begin_delivery()? else { assert false; return }
         finish_delivery(first, generation, encode_message("ack", first))?
         let prior = source.clone()
-        source.append("a", "tail")
+        source.append("a", "tail")?
         storage.save_snapshot("sender", source)?
         let .Some((tail, generation)) = begin_delivery()? else { assert false; return }
         let (_, last, _) = begin_audit()?
@@ -72,13 +72,13 @@ priv struct SessionOrder {}
 
 priv fn session_order(bits: u64) -> bool needs { std.sys.Fs } fails { Failed, WrongAck, std.sys.IoError, circulation.Collision, circulation.InvalidLimit } {
     let source = circulation.Replica.new(1)
-    source.append("a", "one")
-    source.append("a", "two")
+    source.append("a", "one") ?? { assert false }
+    source.append("a", "two") ?? { assert false }
     let prior = source.clone()
     storage.save_snapshot("sender", source)?
     let .Some((initial, generation)) = begin_delivery()? else { return false }
     finish_delivery(initial, generation, encode_message("ack", initial))?
-    source.append("a", "three")
+    source.append("a", "three") ?? { assert false }
     storage.save_snapshot("sender", source)?
     let expected = source.clone()
     let ticket = next_outbox_ticket()?
@@ -97,7 +97,7 @@ priv fn session_order(bits: u64) -> bool needs { std.sys.Fs } fails { Failed, Wr
     }
     if ids[0] >= ids[1] { return false }
     if bits & 8 != 0 {
-        source.append("a", "four")
+        source.append("a", "four") ?? { assert false }
         storage.save_snapshot("sender", source)?
     }
     let empty = circulation.Replica.new(1)
@@ -145,7 +145,7 @@ test "only the newest session can commit across intervening writes and abandoned
 test "an empty audit supersedes a waiting first delivery without losing its ticket" {
     provide { std.sys.MemFs } {
         let source = circulation.Replica.new(1)
-        source.append("a", "first")
+        source.append("a", "first")?
         storage.save_snapshot("sender", source)?
         let .Some((pending, id)) = begin_delivery()? else { assert false; return }
         let (prior, _, _) = begin_audit()?

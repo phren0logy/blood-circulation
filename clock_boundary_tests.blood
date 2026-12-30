@@ -1,0 +1,68 @@
+namespace circulation
+
+test "last tick after selected snapshot delivery must remain restorable" {
+    let raw = r#"{"id":0,"clock":18446744073709551614,"entries":[{"writer":7,"tick":18446744073709551614,"document":"tags","text":"example"}]}"#
+    let source = Replica.restore(raw)?
+    let target = Replica.new(9)
+    let batches = source.batches_for(target, 1)?
+    assert batches.len() == 1
+    assert target.apply(batches[0])? == 1
+    assert Replica.restore(target.snapshot())?.snapshot() == target.snapshot()
+    let before = target.snapshot()
+    assert (try target.append("tags","new")) is .Err(ClockExhausted {})
+    assert target.snapshot() == before
+    assert Replica.restore(target.snapshot())?.snapshot() == target.snapshot()
+}
+
+// A valid log can use its last tick exactly once. After reopening, every
+// refused write preserves the readable snapshot. One remote entry, two
+// starting clocks, and either whole-log or single-batch delivery.
+priv fn boundary(bits: u64) -> bool fails { InvalidSnapshot, InvalidLimit, Collision, ClockExhausted } {
+    let last: u64 = 18446744073709551614
+    let can_write = (bits & 1) == 0
+    let tick = if can_write { last - 1 } else { last }
+    let source = Replica.restore("{\"id\":7,\"clock\":$tick,\"entries\":[{\"writer\":7,\"tick\":$tick,\"document\":\"tags\",\"text\":\"first\"}]}")?
+    let local = Replica.new(9)
+    if bits < 2 {
+        if local.receive(source)? != 1 { return false }
+    } else {
+        let batches = source.batches_for(local, 1)?
+        if batches.len() != 1 || local.apply(batches[0])? != 1 { return false }
+    }
+    if can_write {
+        local.append("tags", "last")?
+        if local.lines("tags") != ["first", "last"] { return false }
+    }
+    if local.clock != last { return false }
+    let frozen = local.snapshot()
+    let reopened = Replica.restore(frozen)?
+    for _ in 0..2 {
+        if !((try reopened.append("tags", "extra")) is .Err(ClockExhausted {})) { return false }
+        if reopened.snapshot() != frozen { return false }
+    }
+    Replica.restore(reopened.snapshot())?.snapshot() == frozen
+}
+
+@derive(Copy)
+priv struct ClockCases {}
+
+impl verify.Model<u64, u64> for ClockCases {
+    fn init(_m: ClockCases, mut out: Vec<u64>) { out.push(0) }
+    fn actions(_m: ClockCases, _s: u64, mut out: Vec<u64>) {
+        out.push(1)
+        out.push(2)
+    }
+    fn step(_m: ClockCases, s: u64, mask: u64) -> Option<u64> { .Some(s ^ mask) }
+    fn check(_m: ClockCases, s: u64, mut broken: Vec<verify.FailureId>) {
+        if !(boundary(s) ?? false) {
+            broken.push(verify.FailureId.invariant("clock", .Custom("last safe append and unchanged refusal")))
+        }
+    }
+}
+
+test "last safe append and exhausted refusal survive restore" {
+    let proof = verify.spec<ClockCases, u64, u64>(ClockCases {}).try_explore(verify.ExploreOptions {})
+    proof.verdict.assert_proved()
+    assert proof.space.is_exhausted()
+    assert proof.space.states_len() == 4 && proof.space.generated_edges() == 8
+}

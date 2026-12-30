@@ -6,16 +6,16 @@ test "outbox retries the saved ticket across appends and keeps its serial throug
         std.sys.write_text("sender", sender.snapshot())?
         assert outgoing()?.is_none()
         assert !std.sys.Fs.exists("outbox")?
-        sender.append("a", "same")
+        sender.append("a", "same")?
         std.sys.write_text("sender", sender.snapshot())?
         let first = Ticket { sender: 1, peer: 2, serial: 1, payload: sender.snapshot() }
         assert outgoing()? == .Some(first.clone())
         assert outbox_ticket("outbox")? == first
 
         let confirmed = sender.clone()
-        sender.append("a", "same")
-        sender.append("b", "later")
-        sender.append("a", "last")
+        sender.append("a", "same")?
+        sender.append("b", "later")?
+        sender.append("a", "last")?
         std.sys.write_text("sender", sender.snapshot())?
         assert outgoing()? == .Some(first.clone())
         assert outbox_ticket("outbox")? == first
@@ -34,7 +34,7 @@ test "outbox retries the saved ticket across appends and keeps its serial throug
         save_receipt("receipt", 2, confirmed)?
         assert outgoing()?.is_none()
         assert outbox_ticket("outbox")? == third
-        sender.append("b", "after restart")
+        sender.append("b", "after restart")?
         std.sys.write_text("sender", sender.snapshot())?
         assert next_outbox_ticket()?.serial == 4
         assert !std.sys.Fs.exists("receiver")?
@@ -49,10 +49,10 @@ test "outbox rejects misplaced stale or invalid state without replacement" {
     provide { std.sys.MemFs } {
         let empty = circulation.Replica.new(1)
         let sender = empty.clone()
-        sender.append("a", "first")
+        sender.append("a", "first")?
         let first = sender.clone()
-        sender.append("a", "second")
-        sender.append("a", "third")
+        sender.append("a", "second")?
+        sender.append("a", "third")?
         std.sys.write_text("sender", sender.snapshot())?
         let old = Ticket { sender: 1, peer: 2, serial: 1, payload: first.snapshot() }
         let foreign = old.clone()
@@ -96,11 +96,11 @@ priv fn outbox_refused() -> bool needs { std.sys.Fs } fails { std.sys.IoError, c
 test "outbox write failure leaves the last serial available for retry" {
     provide { std.sim.SimDisk, std.sys.SimFs } {
         let sender = circulation.Replica.new(1)
-        sender.append("a", "first")
+        sender.append("a", "first")?
         std.sys.write_text("sender", sender.snapshot())?
         let first = next_outbox_ticket()?
         save_receipt("receipt", 2, sender)?
-        sender.append("a", "next")
+        sender.append("a", "next")?
         std.sys.write_text("sender", sender.snapshot())?
         std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 1 })
         let failed = try {
@@ -123,9 +123,9 @@ test "outbox splits a large pair and refuses an oversized entry without advancin
     provide { std.sys.MemFs } {
         let source = circulation.Replica.new(1)
         let large = std.text.repeat("λ", 16500)
-        source.append("a", large)
+        source.append("a", large)?
         let first = source.clone()
-        source.append("b", large)
+        source.append("b", large)?
         std.sys.write_text("sender", source.snapshot())?
         let ticket = next_outbox_ticket()?
         assert ticket.payload == first.snapshot()
@@ -136,7 +136,7 @@ test "outbox splits a large pair and refuses an oversized entry without advancin
         assert tail.entry_count() == 1
         assert tail.lines("b") == [large]
         save_receipt("receipt", 2, source)?
-        source.append("c", std.text.repeat("x", FRAME_LIMIT))
+        source.append("c", std.text.repeat("x", FRAME_LIMIT))?
         std.sys.write_text("sender", source.snapshot())?
         assert outbox_refused()?
         assert outbox_ticket("outbox")? == second
@@ -146,9 +146,9 @@ test "outbox splits a large pair and refuses an oversized entry without advancin
 test "outbox repairs only the gap below a surviving confirmed entry with a fresh serial" {
     provide { std.sys.MemFs } {
         let source = circulation.Replica.new(1)
-        source.append("a", "lost")
+        source.append("a", "lost")?
         let lost = source.clone()
-        source.append("a", "survives")
+        source.append("a", "survives")?
         std.sys.write_text("sender", source.snapshot())?
         assert next_outbox_ticket()?.payload == source.snapshot()
         save_receipt("receipt", 2, source)?
@@ -166,12 +166,12 @@ test "outbox repairs only the gap below a surviving confirmed entry with a fresh
 test "outbox preserves an unacknowledged delivery when an earlier receipt rolls back" {
     provide { std.sys.MemFs } {
         let source = circulation.Replica.new(1)
-        source.append("a", "old")
+        source.append("a", "old")?
         std.sys.write_text("sender", source.snapshot())?
         let _ = next_outbox_ticket()?
         let prior = source.clone()
         save_receipt("receipt", 2, prior)?
-        source.append("a", "pending")
+        source.append("a", "pending")?
         std.sys.write_text("sender", source.snapshot())?
         let pending = next_outbox_ticket()?
         reconcile_receipt(prior, circulation.Replica.new(1))?
@@ -183,7 +183,7 @@ test "outbox preserves an unacknowledged delivery when an earlier receipt rolls 
 test "outbox checkpoint survives a failed receipt prune and repeated audit" {
     provide { std.sim.SimDisk, std.sys.SimFs } {
         let source = circulation.Replica.new(1)
-        source.append("a", "one")
+        source.append("a", "one")?
         std.sys.write_text("sender", source.snapshot())?
         let first = next_outbox_ticket()?
         save_receipt("receipt", 2, source)?
@@ -209,7 +209,7 @@ test "outbox checkpoint survives a failed receipt prune and repeated audit" {
 test "outbox refuses exhausted serial after full rollback" {
     provide { std.sys.MemFs } {
         let source = circulation.Replica.new(1)
-        source.append("a", "one")
+        source.append("a", "one")?
         std.sys.write_text("sender", source.snapshot())?
         let last = Ticket { sender: 1, peer: 2, serial: std.u64.MAX, payload: source.snapshot() }
         save_outbox(last, false)?
@@ -224,12 +224,12 @@ test "outbox rejects stale audits and claims outside prior progress without chec
     provide { std.sys.MemFs } {
         let empty = circulation.Replica.new(1)
         let source = empty.clone()
-        source.append("a", "confirmed")
+        source.append("a", "confirmed")?
         let prior = source.clone()
         std.sys.write_text("sender", source.snapshot())?
         let _ = next_outbox_ticket()?
         save_receipt("receipt", 2, prior)?
-        source.append("a", "unconfirmed")
+        source.append("a", "unconfirmed")?
         std.sys.write_text("sender", source.snapshot())?
         for kept in [source, circulation.Replica.new(2)] {
             assert audit_refused(prior, kept)?
@@ -253,17 +253,17 @@ priv fn audit_refused(prior: circulation.Replica, kept: circulation.Replica) -> 
 test "outbox reserves enough frame space to repair under the longest serial" {
     provide { std.sys.MemFs } {
         let sample = circulation.Replica.new(1)
-        sample.append("a", "")
+        sample.append("a", "")?
         let ticket = Ticket { sender: 1, peer: 2, serial: std.u64.MAX, payload: sample.snapshot() }
         let room = FRAME_LIMIT - encode_message("delivery", ticket).len()
         let too_big = circulation.Replica.new(1)
-        too_big.append("a", std.text.repeat("x", room + 1))
+        too_big.append("a", std.text.repeat("x", room + 1))?
         std.sys.write_text("sender", too_big.snapshot())?
         assert outbox_refused()?
         assert !std.sys.Fs.exists("outbox")?
 
         let source = circulation.Replica.new(1)
-        source.append("a", std.text.repeat("x", room))
+        source.append("a", std.text.repeat("x", room))?
         std.sys.write_text("sender", source.snapshot())?
         let original = next_outbox_ticket()?
         assert original.serial == 1

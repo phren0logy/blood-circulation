@@ -15,10 +15,10 @@ priv fn micros(ns: u64) -> str {
     "${ns / 1000}.${(ns % 1000) / 100}"
 }
 
-priv fn build(count: u64, width: u64) -> circulation.Replica {
+priv fn build(count: u64, width: u64) -> circulation.Replica fails { circulation.ClockExhausted } {
     let local = circulation.Replica.new(1)
     let text = "x".repeat(width)
-    for i in 0..count { local.append("shared", "$i $text") }
+    for i in 0..count { local.append("shared", "$i $text")? }
     local
 }
 
@@ -65,13 +65,13 @@ priv fn report(name: str, s: Samples) needs { std.sys.Stdio } fails { std.sys.Io
     std.sys.Stdio.write_out("$name | ${micros(median(s.flat))} | ${micros(median(s.tree))} | ${micros(median(s.engine))} | ${median(s.runs)}\n")?
 }
 
-priv fn campaign(count: u64, width: u64, shape: Shape, audit: bool) needs { std.sys.Fs, std.sys.Stdio } fails { cicatrix.core.Error, std.json.Bad, std.sys.IoError, NotFound, circulation.Collision, circulation.InvalidSnapshot } {
+priv fn campaign(count: u64, width: u64, shape: Shape, audit: bool) needs { std.sys.Fs, std.sys.Stdio } fails { circulation.ClockExhausted, cicatrix.core.Error, std.json.Bad, std.sys.IoError, NotFound, circulation.Collision, circulation.InvalidSnapshot } {
     let kind = match shape { .Flat => "flat", .Tree => "tree" }
     let demand = if audit { "audit" } else { "root" }
     let label = "$count | $width | $kind | $demand"
-    let local = build(count, width)
+    let local = build(count, width)?
     let peer = circulation.Replica.new(2)
-    for i in 0..count { peer.append("shared", "remote $i") }
+    for i in 0..count { peer.append("shared", "remote $i")? }
     let rt = open()?
     defer close(move rt)
     let old: Vec<Vec<u8>> = []
@@ -83,7 +83,7 @@ priv fn campaign(count: u64, width: u64, shape: Shape, audit: bool) needs { std.
     let append = Samples {}
     for i in 0..EDITS {
         saved.push(local.snapshot())
-        local.append("shared", "edit $i")
+        local.append("shared", "edit $i")?
         step(mut rt, shape, local, mut old, audit, mut append)?
     }
     report("$label | append", append)?
@@ -106,8 +106,8 @@ priv fn campaign(count: u64, width: u64, shape: Shape, audit: bool) needs { std.
 
 // Replaces the same entry repeatedly and holds nothing else, so growth is
 // what the engine retains. Query the root after each edit.
-priv fn retention(count: u64, shape: Shape) needs { std.sys.Fs, std.sys.Stdio } fails { cicatrix.core.Error, std.json.Bad, std.sys.IoError } {
-    let log = frames(build(count, 32))?
+priv fn retention(count: u64, shape: Shape) needs { std.sys.Fs, std.sys.Stdio } fails { circulation.ClockExhausted, cicatrix.core.Error, std.json.Bad, std.sys.IoError } {
+    let log = frames(build(count, 32)?)?
     let rt = open()?
     defer close(move rt)
     apply(mut rt, changes([], log))?
@@ -123,7 +123,7 @@ priv fn retention(count: u64, shape: Shape) needs { std.sys.Fs, std.sys.Stdio } 
     }
 }
 
-pub fn main() fails { cicatrix.core.Error, std.json.Bad, std.sys.IoError, std.Malformed, std.Overflow, NotFound, circulation.Collision, circulation.InvalidSnapshot } {
+pub fn main() fails { circulation.ClockExhausted, cicatrix.core.Error, std.json.Bad, std.sys.IoError, std.Malformed, std.Overflow, NotFound, circulation.Collision, circulation.InvalidSnapshot } {
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
         let args = std.os.args()
         // One configuration per process keeps the memory readings independent.

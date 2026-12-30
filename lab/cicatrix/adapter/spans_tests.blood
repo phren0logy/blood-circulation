@@ -29,7 +29,7 @@ test "every planner window equals a fresh rebuild after appends, inserts and rol
         let rt = open()?
         defer close(move rt)
         let peer = circulation.Replica.new(2)
-        for i in 0..40 { peer.append("shared", "remote $i") }
+        for i in 0..40 { peer.append("shared", "remote $i")? }
         let local = circulation.Replica.new(1)
         let saved = local.snapshot()
         let old: Vec<Vec<u8>> = []
@@ -42,7 +42,7 @@ test "every planner window equals a fresh rebuild after appends, inserts and rol
             } else if choice == 1 {
                 saved = local.snapshot()
             } else if choice < 5 {
-                local.append("shared", "local $step")
+                local.append("shared", "local $step")?
             } else {
                 let _ = local.apply(peer.entry_batch(random.range_u64(0, 40))?)?
             }
@@ -67,9 +67,9 @@ test "without tombstones a rolled back range is still served" {
         let rt = open()?
         defer close(move rt)
         let local = circulation.Replica.new(1)
-        for i in 0..4 { local.append("shared", "$i") }
+        for i in 0..4 { local.append("shared", "$i")? }
         let saved = local.snapshot()
-        local.append("shared", "lost")
+        local.append("shared", "lost")?
         let full = frames(local)?
         apply(mut rt, changes([], full))?
         let before = digests(rt, .Flat, [(0, 5)])?
@@ -87,7 +87,7 @@ test "one changed entry re-executes one flat span or one tree path" {
             let rt = open()?
             defer close(move rt)
             let local = circulation.Replica.new(1)
-            for i in 0..64 { local.append("shared", "$i") }
+            for i in 0..64 { local.append("shared", "$i")? }
             let log = frames(local)?
             apply(mut rt, changes([], log))?
             let _ = digests(rt, shape, [(0, 64)])?

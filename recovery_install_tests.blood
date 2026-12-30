@@ -37,7 +37,7 @@ test "retry after publication never replaces a later edit" {
         defer std.r#test.TempDir.close_quiet(move tmp)
         let backup = tmp.join("backup")?
         let source = Replica.new(7)
-        source.append("trail", "oak")
+        source.append("trail", "oak")?
         publish_disk_replica(backup, source)?
         for i in 0..2 {
             let target = tmp.join("target-$i")?
@@ -63,7 +63,7 @@ test "retry after publication never replaces a later edit" {
             assert install_history(backup, target, 8, .Reserved)? == .Ready
             let next = read_disk_replica(target)?
             assert next.writer_id() == 8 && next.lines("trail") == ["oak"]
-            next.append("trail", "pine")
+            next.append("trail", "pine")?
             publish_disk_replica(target, next)?
             assert install_history(backup, target, 8, .Reserved)? == .Occupied
             assert std.sys.Fs.read_text(target)? == next.snapshot()
@@ -100,7 +100,7 @@ priv fn install_case(bits: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoE
     if first.writer != 7 || first.tick != 1 || first.document != "trail" || first.text != "oak" { return false }
     let scenario = bits >> 1
     if scenario == 1 || scenario == 2 {
-        log.append("trail", "pine")
+        log.append("trail", "pine") ?? { assert false }
         publish_disk_replica("active", log)?
     }
     if scenario == 3 { std.sys.Fs.remove("active")? }

@@ -16,6 +16,12 @@ labs passed separately. Dependency revisions remain locked.
 
 ## Current experiments
 
+At base `3cda921` on Blood 0.0.26, the [Fibril regression](clock_boundary_tests.blood)
+reproduced `InvalidSnapshot` after applying a batch at MAX−1 and appending.
+`Replica.append` now fails with `ClockExhausted` before mutation. Propagate
+the failure before changing application state. The snapshot format is
+unchanged. Applications still own admission limits for imported clocks.
+
 The [I2P outage drill](link_lab/i2p_outage.blood) interrupts the
 invented 64 KiB stream after checking 4 KiB. It runs one fault per
 isolated Linux lab. A SAM connect response alone cannot establish

@@ -223,7 +223,7 @@ priv fn planner(layout: Layout, counts: Vec<u64>, fault: Fault) -> Planner fails
     let source = circulation.Replica.new(9)
     for writer in 0..counts.len() {
         let author = circulation.Replica.new(writer + 1)
-        for _ in 0..counts[writer] { author.append("doc", "repeat") }
+        for _ in 0..counts[writer] { author.append("doc", "repeat") ?? { assert false } }
         let _ = source.receive(author)?
     }
     Planner { layout: layout.clone(), index: circulation.WriterIndex.new(source), plan: Plan.new(0), fault }

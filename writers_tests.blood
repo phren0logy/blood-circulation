@@ -154,7 +154,7 @@ test "writer index rejects a changed log length" {
     let local = written_log([written(1, 1, "a"), written(1, 2, "b"), written(2, 1, "c")])
     let index = WriterIndex.new(local)
     let .Some(span) = index.span(local, 0, 2) else { assert false; return }
-    local.append("d", "new")
+    local.append("d", "new")?
     assert index.span(local, 0, 2).is_none()
     assert !index.matches_span(local, span)
     let empty = Replica.new(99)

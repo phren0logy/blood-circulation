@@ -4,8 +4,8 @@ test "snapshot requires identity and a clock matching the ordered log" {
     assert (try Replica.restore(r"{}")).is_err()
     assert (try Replica.restore("{\"clock\":0,\"entries\":[]}")).is_err()
     let original = Replica.new(7)
-    original.append("a", "line\nλ")
-    original.append("b", "line\nλ")
+    original.append("a", "line\nλ")?
+    original.append("b", "line\nλ")?
     let data = original.snapshot()
     let restored = Replica.restore(data)?
     assert restored.snapshot() == data

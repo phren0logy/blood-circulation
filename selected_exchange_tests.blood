@@ -26,9 +26,9 @@ priv struct SelectedExchange {}
 
 priv fn exchange_source(id: u64) -> Replica {
     let log = Replica.new(id)
-    log.append("shared", "same")
-    log.append("private", "only-$id")
-    log.append("shared", "same")
+    log.append("shared", "same") ?? { assert false }
+    log.append("private", "only-$id") ?? { assert false }
+    log.append("shared", "same") ?? { assert false }
     move log
 }
 
@@ -87,7 +87,7 @@ priv fn exchange_case(bits: u64) -> bool needs { std.sys.Fs } fails { std.sys.Io
         let log = read_disk_replica(paths[i])?
         let visible: u64 = if survived { picks[peer] } else { 0 }
         if !exact_exchange(log, i + 1, visible, false)? { return false }
-        log.append("private", "late-${i + 1}")
+        log.append("private", "late-${i + 1}") ?? { assert false }
         publish_disk_replica(paths[i], log)?
     }
     let first = bits >> 6
