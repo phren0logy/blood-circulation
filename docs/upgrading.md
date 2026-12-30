@@ -1,6 +1,6 @@
 # Following Blood releases
 
-Before work and again before publishing, check the official
+Before a compiler upgrade and again before releasing, check the official
 [release list](https://github.com/anomalyco/blood/releases), including
 prereleases. Use the newest published release immediately. Exclude drafts
 and branch snapshots. Keep the root and all lab workspaces free of
@@ -48,6 +48,10 @@ any compiler pins the rewrite generates. Keep dependency locks, inspect
 their diffs and start with new disposable stores. Preserve unrelated work.
 
 ## Refresh skills from the release
+
+Refresh only the compiler copy. Keep the adjacent
+[Circulation Blood skill](../.agents/skills/circulation-blood/SKILL.md)
+under local ownership and check its commands against the new release.
 
 Check for local changes first. Copy the entire matching release's
 `share/skill` into [.agents/skills/blood](../.agents/skills/blood/SKILL.md),

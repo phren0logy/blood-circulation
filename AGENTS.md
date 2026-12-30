@@ -1,10 +1,12 @@
-At the start of every task in this repository, load the Blood skill before
-planning, reviewing or editing. This applies to subagents too. Open the
-[repository skill](.agents/skills/blood/SKILL.md). Check the official
+At the start of every task, including delegated work, read the
+[Circulation Blood skill](.agents/skills/circulation-blood/SKILL.md)
+and the [compiler skill](.agents/skills/blood/SKILL.md). The first is
+maintained here and the second is an exact upstream copy. For a release
+or compiler upgrade, check the official
 [releases](https://github.com/anomalyco/blood/releases), including prereleases,
 and run `blood update --check` and `blood --version`. Use the newest
-published release immediately as the machine default. Follow the
-[upgrade checklist](docs/upgrading.md) before work and at release.
+published release as the machine default during that dedicated change.
+Follow the [upgrade checklist](docs/upgrading.md) for that work.
 Leave root and lab workspaces unpinned. Do not override the default
 in scripts or CI. Document any exceptional hold, reason and removal condition.
 
@@ -34,10 +36,10 @@ Use Circulation for the project and lowercase commands such as
 
 This Circulation workspace contains the `circulation` library, demo and verification workflow.
 Run `blood guide` for syntax/laws, `blood guide std` for typed stdlib signatures, and `blood guide list` for all topics.
-Run `blood check` and `blood test --skip-tag desktop` after edits.
+Run `blood check` and `blood test --skip-tag desktop` after implementation edits.
 
 The upstream skill at https://github.com/anomalyco/blood/tree/HEAD/skills/blood may change between releases.
-Run `blood run workflow.main -- verify` before finishing. It includes lint, uncached tests and the CLI build. Use disposable data. Start fresh after model changes. Do not add schema migration or compatibility code.
+Run `blood run workflow.main -- verify` on integrated implementation changes and before release. It includes lint, uncached tests and the CLI build. For prose alone use the local skill's documentation checks. Use disposable data. Start fresh after model changes. Do not add schema migration or compatibility code.
 
 ## Testing and verification
 
