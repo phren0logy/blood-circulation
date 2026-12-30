@@ -126,6 +126,28 @@ plays both sides, so one digest serves for both. In a real handoff, the
 receiver must get it separately from the file, as described next. Return to the checkout with `cd -` before deleting the
 `LAB` folder when you finish.
 
+### Marrow profile caller
+
+**Observed locally** with [Marrow](https://github.com/phren0logy/blood-marrow/blob/82ffb0f/docs/transfer.md)
+at `82ffb0f` and Circulation at `09345ac`, Blood 0.0.26. We created
+two disposable profiles and selected one invented Inbox note for the
+second account. The sender reviewed `preview-export`, passed that exact
+review to `export` and compared the resulting file with the approved
+bundle. Only the bundle went through the offline commands above.
+
+The receiving side used its own decision to release a new absolute
+`.json` path. Marrow's `preview-import` returned the same bundle and
+the recipient's `status` stayed byte-identical. Separate controls
+refused a mismatched receiver label before publication and a bundle
+for a different account at preview. Both returned 3. No import ran.
+
+An application can keep the files in a private working directory and
+pipe the staged bytes between processes. Keep the trusted review
+separate. Labels identify the handoff, and Marrow checks the destination
+account. Neither substitutes for verifying the origin or deciding to
+import. The [two-host Iroh trial](iroh.md#reviewed-marrow-export-across-two-hosts)
+used a synthetic destination and ended at file release.
+
 ### Hand off between two people
 
 Use a fresh private directory with one owner on a filesystem that supports
