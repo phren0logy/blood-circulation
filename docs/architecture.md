@@ -189,34 +189,26 @@ After a lost acknowledgement, ask the coordinator by work key before
 relying on it. A transfer receipt cannot answer that question. Text in
 the scan cannot authorize a worker, a rental or a change to the case.
 
-## Shared trial across applications
+## Replacing a transfer implementation
 
-Use an invented three-page, 5 MiB binary scan. On page 2 two boxes
-are labelled “Yes”. The upper box is marked. The lower box is empty.
-An empty box does not mean “No”. The application preserves both positions.
+For the proposed handoff, pause the old sender and receiver before
+resuming either role elsewhere. Preserve each transfer ID and binding,
+the frozen source or durable staged bytes for that role, the piece plan,
+verified ranges, attempt history, staging status, retention limits and
+saved acknowledgments. Preserve closed transfers and reject stale attempts.
+Verify available bytes and recheck current permissions before resuming.
+Missing state never authorizes a second delivery or a claim of completion.
 
-1. Record two independent case arrivals, blue and green, with identical
-   bytes. Exclude blue offline. Select green alone and pin its revision.
-   Green includes a separate continuation sheet.
-   The laptop sends the scan and sheet under separate transfer IDs. Both arrival records remain
-   distinct and the copy creates no third arrival.
-2. Lose the scan's staging reply and interrupt the sheet. Restart, approve a different route,
-   verify the same office device and query the original transfer ID on
-   a new attempt. Resume the sheet under its own ID. The caller waits for both files. Submit the original work key twice
-   and verify one durable commitment from the office before relying on
-   it overnight. Expire staging and verify the queue still has its input.
-3. Assign the work. Lose the response to an approved overnight rental
-   launch. Restart and cancel. Keep the launch outcome unknown and issue
-   no second launch. Locate the rental by its original effect ID with
-   the provider. Confirm shutdown separately and preserve any charges.
-4. Revise green before the result returns. Keep the result tied to the
-   earlier revision as history where retention is allowed. Never apply it automatically. Leave revised green and excluded blue
-   untouched. An expert may save and sign with unresolved findings. No transfer status establishes an arrival, an answer on
-   the form, a work decision, a rental outcome or human approval.
+Try replacing the receiver after its reply is lost. A fresh status query
+must recover the same completed transfer. Replace the sender during a
+second transfer. Keep the original piece boundaries and resume only
+missing pieces. Refuse an incomplete handoff and preserve the original
+store. The caller remains responsible for grouping files and holding
+them beyond staging.
 
 ## Conformance scenario for the proposed package
 
-Test each carrier separately from the application trial. Use an opaque
+Test each carrier independently. Use an opaque
 5 MiB fixture with zero bytes and invalid UTF-8. Compare the exported
 and recovered bytes independently. No scan reader or work queue is needed.
 
