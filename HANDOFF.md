@@ -22,7 +22,7 @@ They retain replay and negative controls but no longer guide sampling
 with saved coverage. Keep old local corpora private and unused.
 
 On 0.0.27 the cold fetch and offline frozen checks passed. The uncached
-workflow passed 330 native tests and three VM tests at seeds 0 through 63,
+workflow passed 331 native tests and three VM tests at seeds 0 through 63,
 caught nine mutations and completed the real restart and lease drills.
 Lint was clean. The demo built with the Clang 23.1.5 warning for optimization
 levels 2 and 3. [Oath](docs/oath.md) still covers only its older image.
@@ -40,14 +40,18 @@ use `stage-file RUN FROM TO DIGEST NEW_ABSOLUTE_OUTPUT` with the current
 export on stdin and the digest retained at review. It shares the existing
 envelope and hard-link publication code. Only receiver release can confirm
 an existing file. Staging requires a fresh name and never sends anything.
+After a staging error inspect the destination. The [flush proof](link_lab/publication_crash_tests.blood)
+checks both sides of each sync. Seeds 0–63 exercised retained and missing
+envelopes in SimDisk. Physical power loss remains open.
 The [README film](README.md) shows local staging, manual movement and
 receiver approval. Replaying it with `ca8b68e` returned 3 for a different
 existing `tags.txt` and preserved both originals.
 
 For [picker handoff](docs/paired-link.md#release-directly-to-a-picker),
 retain the receiver's approved output path and BLAKE3 digest through
-`accept` and Fibril's `--receive PATH DIGEST`. Never fall back to the
-path alone. Run `swap-001` showed that an in-place edit can preserve
+`accept` and `fibril-picker HOME --receive PATH DIGEST` (Fibril `c086200`).
+Never fall back to a path alone or the standalone stdin CLI.
+Run `swap-001` showed that an in-place edit can preserve
 both size and file identity. The `handoff-check SOURCE DIGEST` workflow
 now tests this case on a private copy. Fibril owns the separate review.
 

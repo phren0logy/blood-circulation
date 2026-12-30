@@ -224,7 +224,7 @@ stayed empty. No note was copied.
 Use two disposable homes with one owner each and an invented tag.
 There are two ways to obtain the path of the reviewed export.
 
-- **From a saved draft**, the candidate command
+- **From a saved draft**, the command
   `fibril-picker DESK --carry DRAFT_ID` lets the sender review one tag.
   On exit 0, stdout gives the absolute path of the new file. Verify that
   path against the review and use it as `SOURCE`. Read the bytes from
@@ -277,7 +277,7 @@ stop. Inspect the destination after an uncertain result. An exact retry
 can confirm an existing file. A conflict leaves it alone.
 
 Pass the same absolute path and **the digest retained at receiver
-approval** to a [picker with digest support](https://github.com/phren0logy/blood-fibril/blob/main/docs/picker.md).
+approval** to the [Fibril picker](https://github.com/phren0logy/blood-fibril/blob/c086200bba12e08baaed42004534ec45a243ed5f/docs/picker.md#from-another-program).
 The recipient need not type the path again.
 
 ```sh
@@ -286,7 +286,10 @@ fibril-picker "${LAPTOP:?}" --receive "${OUTPUT:?}" "${RECEIVER_REVIEW:?}"
 
 Fibril checks the bytes it reads before offering them for review. Never
 derive the expected digest from the released path or retry without it.
-A path-only preview can show a different file. The recipient still
+A path-only preview can show a different file. Keep this handoff in the
+picker. The standalone `fibril --receive` and `fibril --accept` commands
+read stdin without a digest and the latter checks a short code. The
+picker compares the entire reviewed text again at approval. The recipient still
 chooses whether to accept the tags in Fibril. Use a fresh run ID for
 each new handoff.
 
@@ -295,14 +298,13 @@ Circulation `969b4e2` released a real Fibril `b0711d1` export of
 `radio/field`. We wrote a second valid export of `radio/other` in place.
 Both were 289 bytes and the file identity stayed the same. A manual CLI
 preview showed the second tag. A release retry returned 3 and preserved
-the edit. In a disposable native test, the candidate picker with the
+the edit. In a disposable native test, the picker with the
 original digest offered no preview or acceptance for the replacement.
 Restoring the first export and retrying showed `radio/field`. Replacing
 it again during review blocked approval. After restoration and cancellation
 the catalogue was byte-identical. This exercised picker logic without a
-desktop session. The tested Fibril changes on `b0711d1` had SHA-256
-prefixes `3fb77fac7846` for picker carry, `bd5b78b3c05e` for picker state
-and `b360bfb49c32` for catalogue sharing.
+desktop session. The tested picker carry, picker state and catalogue
+sharing sources matched Fibril `c086200` byte for byte.
 
 **CLI observation on Blood 0.0.27.** In disposable run `radio-04`, we
 rebuilt Fibril `eb8a709` with refreshed manifests and used Circulation's
@@ -552,6 +554,14 @@ one payload on Blood 0.0.26 with a separately retained review and envelope.
 Another 64 seeds cut power in SimDisk after a failed directory flush
 with an 8 KiB body. Both absence and an intact release occurred. Fresh
 acceptance recovered the exact file through a second simulated crash.
+
+On Blood 0.0.27 the sender drill cut SimDisk at the same point for seeds
+0–63 with an 8 KiB body. Some envelopes survived intact and others were
+absent. A fresh staging attempt refused every retained envelope with exit
+3 and preserved its file identity. When the name was free, the new staging
+succeeded and survived a second simulated crash. Changing the sender to
+confirm identical files in a disposable copy broke the flush proof after
+one transition.
 
 ### Guest restart and physical power
 

@@ -41,6 +41,43 @@ priv fn flush_case(bits: u64) -> bool needs { std.sys.Fs, std.sys.Stdio } fails 
     release_offline("released", .Some(d), envelope)? && std.sys.Fs.read_text("released")? == data
 }
 
+// Unlike release, staging must refuse even an identical visible file.
+// A caller retains the approved source separately. No competing writers.
+priv fn stage_attempt(data: str) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Stdio.CaptureControl } fails { std.sys.IoError } {
+    std.sys.Stdio.Capture.feed_text(data)
+    offline(["stage-file", "offline-01", "source", "target", payload_digest(data), "/pending"])?
+}
+
+priv fn interrupted_stage(bits: u64, data: str) -> bool
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Stdio.CaptureControl } fails { std.sys.IoError, std.Malformed } {
+    let directory = bits & 1 != 0
+    let after = bits & 2 != 0
+    let interrupted = try {
+        provide { ReleaseFault(directory, after) } { let _ = stage_attempt(data)? }
+        false
+    } catch {
+        std.sys.IoError { kind: .TimedOut, path } => path == (if directory { "directory" } else { "file" }),
+        _ => ?
+    }
+    if !interrupted || !std.sys.Stdio.Capture.stdout_bytes().is_empty() ||
+        std.sys.Fs.exists("/pending")? != directory { return false }
+    if !directory { return true }
+    let envelope = stage_offline(exact_decision(payload_digest(data)), data) ?? { return false }
+    std.sys.Fs.read_text("/pending")? == envelope
+}
+
+priv fn stage_retry(data: str, occupied: bool) -> bool
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Stdio.CaptureControl } fails { std.sys.IoError, std.Malformed } {
+    let digest = payload_digest(data)
+    let envelope = stage_offline(exact_decision(digest), data) ?? { return false }
+    let id: Option<std.sys.FileId> = if occupied { std.sys.Fs.stat("/pending")?.file_id() } else { .None }
+    let code = stage_attempt(data)?
+    code == (if occupied { 3 } else { 0 }) && std.sys.Stdio.Capture.stdout_bytes().is_empty() &&
+        std.sys.Fs.read_text("/pending")? == envelope &&
+        (!occupied || (id.is_some() && std.sys.Fs.stat("/pending")?.file_id() == id))
+}
+
 @derive(Copy)
 priv struct FlushCases {}
 
@@ -53,6 +90,12 @@ impl verify.Model<u64, u64> for FlushCases {
     fn step(_m: FlushCases, s: u64, bit: u64) -> Option<u64> { .Some(s ^ (1 << bit)) }
     fn check(_m: FlushCases, s: u64, mut broken: Vec<verify.FailureId>) {
         provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Stdio.Capture } {
+            let data = "reviewed opaque export"
+            if !(interrupted_stage(s, data) ?? false) || !(stage_retry(data, s & 1 != 0) ?? false) {
+                broken.push(verify.FailureId.invariant("stage-file", .Custom("uncertain flush")))
+            }
+        }
+        provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Stdio.Capture } {
             if !(flush_case(s) ?? false) {
                 broken.push(verify.FailureId.invariant("release", .Custom("uncertain flush")))
             }
@@ -60,7 +103,7 @@ impl verify.Model<u64, u64> for FlushCases {
     }
 }
 
-test "offline confirmation requires both flushes even after an uncertain result" {
+test "offline staging and release require both flushes and differ on retry" {
     let proof = verify.spec<FlushCases, u64, u64>(FlushCases {}).try_explore(verify.ExploreOptions {})
     proof.verdict.assert_proved()
     assert proof.space.is_exhausted()
@@ -120,6 +163,29 @@ test "offline interrupted directory flush recovers absent or whole across simula
             assert release_offline("released", .Some(d.clone()), envelope)?
             std.sim.Disk.crash(seed)
             assert std.sys.Fs.read_text("released")? == data
+        }
+    }
+    assert present > 0 && present < 64
+}
+
+test "offline staging after a simulated crash refuses retained envelopes and recreates missing ones" {
+    let data = std.text.repeat("1234567\n", 1024)
+    let envelope = stage_offline(exact_decision(payload_digest(data)), data) ?? ""
+    let present: u64 = 0
+    for seed in 0..64 {
+        provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Stdio.Capture } {
+            assert interrupted_stage(1, data)?
+            std.sim.Disk.crash(seed)
+            let retained = std.sys.Fs.exists("/pending")?
+            if retained {
+                present += 1
+                assert std.sys.Fs.read_text("/pending")? == envelope
+            }
+            assert stage_retry(data, retained)?
+            if !retained {
+                std.sim.Disk.crash(seed)
+                assert std.sys.Fs.read_text("/pending")? == envelope
+            }
         }
     }
     assert present > 0 && present < 64
