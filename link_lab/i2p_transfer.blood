@@ -12,9 +12,11 @@ priv fn fixture() -> std.bytes.Bytes {
 
 // A short count requires a matching prefix followed by EOF. Only a complete
 // fixed-size frame earns the reply, even when a previous stream was good.
-priv fn receive_body(fd: std.os.Fd, expected: [u8], timer: std.time.Timer) -> u64
+// The outage drill has already read a prefix from this same stream.
+// Recheck it along with the remaining bytes before issuing a reply.
+priv fn receive_rest(fd: std.os.Fd, mut buf: std.bytes.Bytes, expected: [u8], timer: std.time.Timer) -> u64
     needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
-    let buf = std.bytes.Bytes.with_capacity(expected.len())
+    if buf.len() > expected.len() { fail std.sys.io_of(std.os.EINVAL, "wrong body") }
     while buf.len() < expected.len() {
         let room = expected.len() - buf.len()
         if sam_read(fd, mut buf, room, timer, "body")? == 0 { break }
@@ -56,7 +58,8 @@ priv fn transfer_body(outgoing: std.os.Fd, incoming: std.os.Fd, interrupt: bool)
     let timer = std.time.Timer.start()
     send_body(outgoing, body, timer)?
     if interrupt { std.sys.Net.shutdown_write(outgoing)? }
-    let n = receive_body(incoming, expected.view_of(), timer)?
+    let buf = std.bytes.Bytes.with_capacity(expected.len())
+    let n = receive_rest(incoming, mut buf, expected.view_of(), timer)?
     if n != body.len() { fail std.sys.io_of(std.os.EIO, "unexpected length") }
     if interrupt { return "interrupted_bytes=$n eof=true" }
     sam_expect(outgoing, "checked", "checked fig")?

@@ -161,19 +161,44 @@ test "SAM reset after a checked body fails the transfer and a fresh trial needs 
     }
 }
 
+test "an overfull SAM buffer cannot earn a reply" {
+    provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv } {
+        std.sim.Env.seed(0)
+        let (client, server) = std.sim.SimNet.pair()?
+        defer std.sys.Net.close_quiet(move client)
+        defer std.sys.Net.close_quiet(move server)
+        let prefix = std.bytes.Bytes.from_vec(std.bytes.of_str("abcde"))
+        let result = try receive_rest(server, mut prefix, "abcd", std.time.Timer.start())
+        assert result is .Err(e) && e.path == "wrong body"
+        assert std.sys.Net.readable(client)? == 0
+    }
+}
+
 // On each of two fresh, ordered simulated streams only a full matching frame
 // earns the reply. A matching prefix must report its length at clean EOF.
 // A reset after the first reply write must leave the sender unconfirmed
-// and the second check independent. Enumerate all cuts and three corruptions.
+// and the second check independent. Enumerate all cuts and three corruptions,
+// with every possible division between already buffered and unread bytes.
 priv fn frame_case(index: u64, reset_reply: bool = false) -> bool
+    needs { std.sys.Net, std.sys.Clock, std.sim.NetCtrl } fails { std.sys.IoError } {
+    let inputs = ["", "a", "ab", "abc", "abcd", "ax", "Abcd", "abcX"]
+    let bytes = std.bytes.of_str(inputs[index])
+    for split in 0..=bytes.len() {
+        if !check_split(index, bytes.view_of(), split, reset_reply)? { return false }
+    }
+    true
+}
+
+priv fn check_split(index: u64, input: [u8], split: u64, reset_reply: bool) -> bool
     needs { std.sys.Net, std.sys.Clock, std.sim.NetCtrl } fails { std.sys.IoError } {
     let (client, server) = std.sim.SimNet.pair()?
     defer std.sys.Net.close_quiet(move client)
     defer std.sys.Net.close_quiet(move server)
-    let inputs = ["", "a", "ab", "abc", "abcd", "ax", "Abcd", "abcX"]
-    std.sys.Net.send(client, std.bytes.of_str(inputs[index]).view_of())?
+    let prefix = std.bytes.Bytes.new()
+    prefix.push_bytes(input[0..split])
+    std.sys.Net.send(client, input[split..input.len()])?
     std.sys.Net.shutdown_write(client)?
-    let result = try receive_body(server, "abcd", std.time.Timer.start())
+    let result = try receive_rest(server, mut prefix, "abcd", std.time.Timer.start())
     if reset_reply {
         if !(result is .Ok(4)) || std.sys.Net.readable(client)? != "checked fig\n".len() { return false }
         std.sim.NetCtrl.reset_socket(server.borrow().raw_fd())?

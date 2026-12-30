@@ -217,7 +217,12 @@ corruptions. The locked `verify` package exhausted 64 pairs and 384 edges.
 For the eight pairs starting with a complete match, the proof also repeats
 the pair with a reset after the first reply is queued. The sender must see
 `ECONNRESET`, and the next stream must pass its own frame check. These
-extra checks run within the same 64 states.
+extra checks run within the same 64 states. Each input runs with every
+possible split between bytes read earlier on that stream and bytes still
+in the socket. Both the ordinary transfer and the outage drill check the
+entire buffer. In a disposable copy, comparing only the unread suffix
+violated the reply invariant after two steps. An overfull buffer has a
+separate refusal test.
 
 The [caller regression](../link_lab/i2p_tests.blood) scripts the SAM
 handshake in SimNet, then uses the real command path and transfer code.
