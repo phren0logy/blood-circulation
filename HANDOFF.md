@@ -30,6 +30,11 @@ reply. The [admission tests](link_lab/i2p_outage_tests.blood) cover
 the PID, loopback and empty-directory checks. A normal host invocation
 also refused before creating files. Keep router data disposable and
 private. This experiment never releases files or imports notes.
+All [ten isolated runs](docs/i2p.md#router-restart-and-long-outages)
+recovered. After a quick receiver restart, renewing the sender session
+took 25–43 seconds versus 453–462 seconds with the original session.
+The sender cannot infer delivery from a successful local write.
+Public I2P recovery and independent hosts remain untested.
 
 At `09345ac`, [Linux to Mac](docs/iroh.md#reviewed-marrow-export-across-two-hosts)
 resumed a reviewed Marrow export over Iroh after sender termination

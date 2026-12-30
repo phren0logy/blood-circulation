@@ -156,6 +156,11 @@ associativity violation and a trace showing distinct outer operands.
   over Tailscale with one incidental receiver restart. Wrong review refused,
   exact local release matched. No application import or power-loss claim.
 * [Iroh loopback](docs/iroh.md#resuming-across-endpoint-restarts) carried two pieces over direct and private relay paths after endpoint restart.
+* [I2P outage recovery](docs/i2p.md#router-restart-and-long-outages)
+  succeeded in ten isolated runs on one host. Each interrupted stream
+  stopped at 4 KiB. A fresh stream carried 64 KiB after repair. A retained
+  sender session took about 7½ minutes after a quick receiver restart.
+  One observation per case and direction, no recovery deadline proved.
 * [Public I2P](docs/i2p.md#public-i2p-trial) had one failed lookup and one
   successful recovery on two routers on one host. The latter checked
   4,096 bytes before EOF and all 65,536 bytes on a new stream.

@@ -94,7 +94,7 @@ library.
 ```sh
 blood new sync_demo
 cd sync_demo
-blood pkg add github:phren0logy/blood-circulation@b86ec998d9ac41a7dd94657a63dd83b40b455048 --name circulation
+blood pkg add github:phren0logy/blood-circulation@8490103e237381ca772c859871d30b8ebffe31e6 --name circulation
 ```
 
 Replace the generated `main.blood` with this. The laptop shares two shopping
@@ -103,11 +103,11 @@ entries and keeps an invented diary entry to itself.
 ```blood
 namespace sync_demo
 
-pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError, NotFound, circulation.Collision } {
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError, NotFound, circulation.ClockExhausted, circulation.Collision } {
     let laptop = circulation.Replica.new(1)
-    laptop.append("shopping", "Bread")
-    laptop.append("diary", "Private entry")
-    laptop.append("shopping", "Milk")
+    laptop.append("shopping", "Bread")?
+    laptop.append("diary", "Private entry")?
+    laptop.append("shopping", "Milk")?
 
     // One choice per record, oldest first. The diary entry stays behind.
     let reviewed = laptop.selected([true, false, true])?
@@ -132,6 +132,13 @@ diary entries 0
 A `Replica` is one copy of the history. A copy that creates records is a
 **writer**. The other copy in an exchange is its **peer**. Give each writer
 its own number. Never assign that number to another writer.
+
+`append` can fail with `circulation.ClockExhausted`. The largest storable
+tick is `u64.MAX - 1`. At that tick the history remains readable and
+an attempted append leaves it unchanged. An imported entry can take a
+replica straight to that limit. When accepting outside files, enforce
+your application's clock limit before merging. Retrying the same write
+cannot create room for another tick.
 
 ## Choose what to replicate
 
@@ -194,7 +201,9 @@ only.
   programs. The trial failed its first
   lookup. With fresh destinations in the reverse direction, it detected
   EOF at 4,096 bytes and verified a new 64 KiB stream from byte zero.
-  Both routers ran on one host. Anonymity was not tested.
+  [Ten private trials](docs/i2p.md#router-restart-and-long-outages)
+  also recovered from router crashes and link outages. All tests ran
+  on one host. Anonymity was not tested.
 - [Slow-link reconciliation](docs/slow-link.md) looks for missing records with
   fewer back-and-forth messages. It runs two workers with
   separate stores. When a repair is too large or a concurrent edit makes

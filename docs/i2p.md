@@ -31,6 +31,7 @@ See the [public trial](#public-i2p-trial) for timing and limits.
 destination tunnels exchanged 64 KiB of invented data, detected a stream
 cut after 4 KiB and repeated the full transfer over a new stream.
 See the [measurements and reproduction steps](#two-hop-recovery).
+Ten later runs recovered after [router crashes and 11-minute outages](#router-restart-and-long-outages).
 
 **Single-router control.** Two transient destinations opened and
 the receiver registered a stream accept. The sender's connect returned
@@ -250,6 +251,96 @@ One process controls both endpoints and checks one frame per stream.
 This drill says nothing about bytes beyond a full frame, router crashes,
 resuming from an offset, application delivery, authorization, reviewed
 exports, persistence or anonymity.
+
+## Router restart and long outages
+
+The [outage drill](../link_lab/i2p_outage.blood) tests router loss on the
+same kind of 14-router private network as the two-hop trial. Each run
+starts a fresh lab, checks a baseline transfer, then breaks one side after
+the receiver has read 4,096 bytes. A crash is SIGKILL followed by a new
+process in the same router directory. A link outage removes the router's
+only address from loopback while the router and its SAM sessions stay up.
+
+The drill keeps destination keys in memory and reuses them after a restart,
+so both sides return under the same destination. The checked transfer after
+each repair starts from byte zero on a new stream.
+
+### Observed on 2026-12-29
+
+Ten runs on one Linux host, one per cell, each in its own namespace. Up to
+ten labs ran at once beside unrelated work. Blood 0.0.26 (`9278c48e`, dev build), i2pd
+3.0.0. Every run recovered. Times run from the start of the repair to the
+checked 64 KiB reply, in seconds. They include router start and session
+setup. For the held session after a short crash they are mostly waiting.
+Every fault had already lasted 81 to 91 seconds while the broken stream ended.
+
+| Fault | Down after the broken stream ended | 13 → 14 | 14 → 13 |
+| --- | --- | ---: | ---: |
+| Receiver crash, sender keeps its session | None added | 452.8 | 461.8 |
+| Receiver crash, sender renews its session | None added | 42.8 | 24.8 |
+| Sender crash | None added | 39.7 | 88.3 |
+| Receiver crash, sender keeps its session | 11 minutes | 12.8 | 12.8 |
+| Receiver link outage, both keep sessions | 11 minutes | 20.8 | 22.8 |
+
+- **No broken body was confirmed.** In all ten runs the receiver held exactly
+  4,096 bytes and the sender got no reply. The local socket had accepted
+  the other 61,440 bytes, so a successful write says nothing about delivery.
+  When the receiver's own router died, its application saw an ordinary EOF.
+  When only the far side failed, it waited until the 90-second deadline.
+- **SAM `OK` is not contact.** After a quick receiver restart, a held sender
+  session got `OK` from connect, but the receiver saw no peer. Four attempts
+  failed this way in each direction before one arrived. i2pd logged repeated
+  resends. This fits a cached LeaseSet that still names the dead router's
+  tunnels until it expires. We did not inspect the cache itself.
+- **Renewing the sender's session avoided that wait** in both runs. Most of
+  the remaining time was session setup.
+- **After 11 minutes** connect returned `CANT_REACH_PEER` while the receiver
+  was down. After the link returned, 10 and 11 refusals came before success.
+- **One restarted sender failed four probes first.** In the 88.3-second run
+  the restarted router logged messages it could not decrypt. This fits the
+  receiver still using the old encryption session. The drill counts these
+  failures as `silent` but does not record which step failed.
+
+For a held session, treat a missing peer after `OK` like a refused connect
+only if the application knows it has written no body. A real sender cannot
+see the receiver's side as this driver can. Once a body write starts the
+outcome stays unknown, and a successful later transfer does not settle it.
+
+### Repeat the drill
+
+Use the signature-checked packages from the two-hop trial. `PREFIX` is their
+extracted `usr` directory. `LAB` is a new empty directory. All paths are
+absolute. `CASE` is `receiver-crash`, `receiver-crash-renew`, `sender-crash`
+or `receiver-link`. `SECONDS_DOWN` is 0 to 3600. We used 0 and 660.
+
+```sh
+blood build --dev link_lab.i2p.main -o "$CLIENT"
+unshare -Urn --pid --fork --kill-child --mount-proc \
+  "$CLIENT" --isolated-outage-drill "$PREFIX" "$LAB" 13 14 "$SECONDS_DOWN" "$CASE"
+```
+
+The drill starts and stops all routers. Before its first change it requires
+PID 1 with a private `/proc`, loopback as the only interface and an empty
+lab directory. The [tests](../link_lab/i2p_outage_tests.blood) check each
+refusal. Exit 0 and a final `complete` line mean the run passed. Delete the
+lab afterwards. It holds router keys, and its logs name destinations.
+
+### Limits
+
+- One host, one run per cell. Independent hosts, real links and public I2P
+  recovery remain untested. No floodfill or transit router was stopped.
+- An address removed from loopback is not a real network failure. SIGKILL
+  does not show what survives power loss.
+- One process drives both applications. This says nothing about an
+  application restart, saved keys, resuming from an offset, import,
+  permission or anonymity.
+- These are observations, not proofs. The [frame proof](#proved-for-bounded-frames)
+  does not cover routing or recovery time.
+
+Trial sources by SHA-256 prefix: `i2p.blood` `7ef34d93af88`,
+`i2p_outage.blood` `454c25b345b5`, `i2p_transfer.blood` `7961eaa8b610`.
+The first two match commit `3cda921`. That commit's `i2p_transfer.blood`
+differs only by inlining a wrapper around the same receive loop.
 
 ## Public I2P trial
 
