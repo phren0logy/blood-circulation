@@ -16,6 +16,12 @@ labs passed separately. Dependency revisions remain locked.
 
 ## Current experiments
 
+At `09345ac`, [Linux to Mac](docs/iroh.md#reviewed-marrow-export-across-two-hosts)
+resumed a reviewed Marrow export over Iroh after sender termination
+and an incidental receiver restart. Only the missing first piece was
+requested. A wrong plan left the store unchanged. Explicit local release
+matched all 67,691 bytes. No import or automatic courier.
+
 Transport follow-up from `734d62e`, Blood 0.0.26. The [Iroh piece
 receiver](link_lab/iroh_parts.blood) now runs in normal verification.
 Direct loopback and a private relay passed the external restart check,

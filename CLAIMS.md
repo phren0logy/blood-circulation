@@ -149,6 +149,10 @@ associativity violation and a trace showing distinct outer operands.
   for one three-byte piece. Assume trusted adapter metadata, serialized
   access, fault-free MemFs and collision-free digests. The model excludes
   network authentication, cancellation and storage failures.
+* [Linux to Mac](docs/iroh.md#reviewed-marrow-export-across-two-hosts)
+  recovered a reviewed Marrow export after sender termination. Observed
+  over Tailscale with one incidental receiver restart. Wrong review refused,
+  exact local release matched. No application import or power-loss claim.
 * [Iroh loopback](docs/iroh.md#resuming-across-endpoint-restarts) carried two pieces over direct and private relay paths after endpoint restart.
 * [Public I2P](docs/i2p.md#public-i2p-trial) had one failed lookup and one
   successful recovery on two routers on one host. The latter checked

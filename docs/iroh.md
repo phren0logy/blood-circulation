@@ -474,6 +474,42 @@ blood build -o ../target/debug/parts-handler
 BLOOD_NO_VERDICT_CACHE=1 blood test -k 'resumable Iroh' --engine native
 ```
 
+## Reviewed Marrow export across two hosts
+
+**Observed on 2026-12-29**, Circulation `09345ac`, Blood 0.0.26,
+[Marrow](https://github.com/phren0logy/blood-marrow) `82ffb0f` and
+the locked adapter above. A disposable Linux profile submitted one
+invented note (2,500 repetitions of `Radio waves over the pond. `, tag
+`radio`, unflagged). We compared the preview to the submitted note and
+the exported bytes to the reviewed bundle for one synthetic destination.
+The 67,691-byte export had SHA-256
+`f44cd2f988de24bb9b4f849c38ddc89d136ed33a027e931589eeaf3e1588b8e5`.
+
+1. Use [parts](chunks.md) with run `radio-hop-01`, labels `source` and
+   `target`, and independently check the plan on the Mac before starting
+   its empty store. Pair fresh endpoint IDs in both directions. Use the
+   [Blood handler](../link_lab/iroh_parts.blood) with
+   `--iroh-parts-test STORE PLAN_DIGEST SENDER_ID direct`. The adapter
+   supplies the observed ID and route. Keep its standard input open.
+2. Send the 64 ASCII bytes of the plan digest. We got `[0,1]`. Append
+   one binary index byte and the raw piece to that digest for a write.
+   Send piece 1 (2,155 bytes), verify the BLAKE3 receipt over the entire
+   frame, then kill the sender process. Restart with the same key and
+   a fresh local socket. The next query returned `[0]`. Only piece 0
+   (65,536 bytes) was sent after restart. Its receipt matched and the
+   final query returned `[]`.
+3. Stop the receiver and inspect the destination. It was absent. A
+   one-digit change to the plan digest made local acceptance exit 3,
+   leaving the store byte-identical and output absent. One separate
+   approved acceptance reproduced the length and SHA-256 above. No
+   application import ran.
+
+The Mac terminal also exited unexpectedly. The tail was present before
+restarting the receiver with its original key and store. The precise
+receiver cut and internal retries are unknown. All five calls reported
+direct Iroh paths and zero Iroh relay bytes over Tailscale. That does
+not identify the underlying network path or test public discovery.
+
 ## Public lookup during resumable delivery
 
 **Observed on 2026-12-29.** The [public trial](../lab/iroh/public_parts_tests.blood.in)
