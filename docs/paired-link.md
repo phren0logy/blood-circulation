@@ -281,6 +281,21 @@ or rename. The receiver can cancel or explicitly approve in Fibril.
 The transport digest cannot authorize that decision.
 Use a fresh run ID consistently when repeating this example.
 
+An application can keep the reviewed absolute output path and pass it
+directly to both commands. Show the recipient the destination before
+release. After independent approval, pipe the pending bytes to `accept`.
+Require exit 0 and empty stdout, then check the saved bytes before opening
+the same path for Fibril review. A failed release must never open the
+picker. After an uncertain result inspect the destination first.
+
+**CLI observation on Blood 0.0.27.** In disposable run `radio-04`, we
+rebuilt Fibril `eb8a709` with refreshed manifests and used Circulation's
+unchanged link code from `5fc434f`. A wrong recipient, an appended byte
+and a conflicting file each returned 3 with empty stdout. No new output
+appeared and the occupied file kept its original bytes. A fresh path
+received all 289 bytes. Fibril previewed `radio/field`, saved it only
+with its own code and reported `nothing new` on replay.
+
 **Historical picker trial with the old export.** In private Linux windows
 we tested Blood 0.0.26, Circulation
 `5e2a65a` and a Fibril candidate based on `106090d` (picker SHA-256 prefix

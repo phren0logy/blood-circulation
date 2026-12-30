@@ -6,6 +6,16 @@ official Blood release, including prereleases. To run just the in-workspace proo
 A change to the model, its bounds or its observation function requires
 reviewing the associated claim. A partial exploration fails the proof tests.
 
+## Blood 0.0.27 upgrade observations
+
+With compiler `b574eb11`, [seeded recovery](workflow/recovery_campaign_tests.blood)
+passed 512 trials at seed 42. A planted stale ACK reproduced the same step 2
+membership failure on strict replay. The corrected handler passed that tape.
+The [SQLite branch check](lease_lab/snapshot_tests.blood) observed an aborted
+edit and job absent on reopen and writes isolated between two copies.
+These tests supplement the finite proofs. They establish neither persistent
+coverage guidance nor physical power-loss durability.
+
 ## Finite proofs
 
 | Claim | Domain and executable evidence |
@@ -147,7 +157,7 @@ associativity violation and a trace showing distinct outer operands.
   networks and a receiver restart. The external sender delayed consumption.
   No sender restart, release or application import was tested.
 * [Fleet simulation](docs/mesh.md) observed 25 simulated devices, 600
-  outstanding lookups, withdrawal and a 30-day outage at seed 43. Coag
+  outstanding lookups, withdrawal and a 30-day outage at seed 43. Blood tapes
   sampled 16 plans with seed 42. This is separate from the two-writer proof.
 * **Proved** for the [Iroh sender](link_lab/iroh_send_tests.blood).
   One piece, trusted adapter and honest missing set. Across 32 states
@@ -213,7 +223,7 @@ associativity violation and a trace showing distinct outer operands.
 | An interrupted directory flush can leave a visible file or no file after restart. | [SimDisk](link_lab/publication_crash_tests.blood) samples seeds 0–63 with 8 KiB, a fresh decision and a second crash. [Guest observations](docs/paired-link.md#guest-restart-and-physical-power) cover ext4, one payload and two different post-link interruption times. Host cache survived. |
 | A 4 MiB staged envelope survived direct and forced private relay delivery. | [Optional Iroh comparison](docs/iroh.md) ran ten native tests outside the root workflow. Loopback only. The sample handler returned a previous response for a reused job key. Fresh acceptance rejected that response under the new digest. No network traversal or application grant claim. |
 | A public relay delivered an explicitly accepted copy between independent networks. Unpairing prevented an exact retry after timeout. | [Live trial](docs/iroh.md#public-relay-trial) at `d2b41c5`, two Linux hosts, three invented bytes, one delayed staging decision. Both session directories were unchanged after refusal. No automatic discovery, direct NAT traversal or application import claim. |
-| After return-path loss, 24 authorized writers retained all selected edits while a 25th remained isolated. | [SimNet and Coag](docs/discovery.md#evidence-and-replay) check each receiver separately and sample 32 schedules. Assumes authenticated identities and frozen first edits. Snapshot reopen only. |
+| After return-path loss, 24 authorized writers retained all selected edits while a 25th remained isolated. | [SimNet and Blood tapes](docs/discovery.md#evidence-and-replay) check each receiver separately and sample 32 schedules. Assumes authenticated identities and frozen first edits. Snapshot reopen only. |
 | Automatic Iroh route changes preserved the same staging receipt and pending file on exact retry. | [Route observations](docs/iroh.md#automatic-path-selection) at `7d134bb`, one isolated loopback pair and one live pair on independent networks. Both paths approved. No guarantee of migration time or relay-free delivery. |
 | A signed public relay lookup succeeded even when the receiver refused staging. | [Live discovery](docs/iroh.md#live-public-discovery) at `8e80ad4`, two processes on one host. Exact retry preserved the receipt. Withdrawal and unpairing returned no receipt and left pending unchanged. External Iroh harness only. No freshness or cross-network discovery claim. |
 | Withdrawing lookup consent while the answer was pending stopped the sender before dialing. | [Cross-network observation](docs/iroh.md#withdrawal-during-cross-network-discovery) at `0eb9a4f`, one pair of Linux hosts. The repeated check left receiver files unchanged. Fresh consent after refusal allowed a new lookup and staging. External harness only. No claim that the public service never saw the query. |
@@ -237,7 +247,7 @@ associativity violation and a trace showing distinct outer operands.
 
 The [shared storage contract](storage/conformance_tests.blood) also runs
 the four timeout boundaries on MemFs and SimFs with exact file checks
-and two successful retries. The [Coag campaign](docs/coag.md) samples
+and two successful retries. The [recovery campaign](docs/coag.md) samples
 longer histories, including blocked retries and stale ACKs. Its negative
 control requires the same failure on serial replay.
 

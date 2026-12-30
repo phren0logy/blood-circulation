@@ -57,7 +57,7 @@ a mismatch. That distribution remains a performance risk.
 
 ## Reproduce
 
-From the root with Blood 0.0.26 run
+From the root with the current Blood release run
 
 ```sh
 BLOOD_NO_VERDICT_CACHE=1 blood test workflow/costs_tests.blood --engine native --show-output

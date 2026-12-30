@@ -220,11 +220,11 @@ Receipts here are simulated confirmations of in-memory integration.
 This exercise covers neither disk durability nor concurrent live processes.
 It does not prove eventual convergence for arbitrary histories.
 
-The fixed pass visits every receiver with seed 42. Coag samples 32 more
-receiver schedules with seed 42, varying order, cuts and delays from 300
-to 1,000 ms. It also replays a fixed tape. To reproduce a failure, replace
+The fixed pass visits every receiver with seed 42. A tape campaign
+samples 32 more receiver schedules with seed 42, varying order, cuts and
+delays from 300 to 1,000 ms. It also replays a fixed tape. To reproduce a failure, replace
 the sample token below with the printed token for this suite. Use the same
-revision, Blood 0.0.26 and lockfile. The corpus and ledger live in MemFs.
+revision, compiler and lockfile. The campaign keeps no inputs between runs.
 
 ```sh
 blood test discovery/lookup_tests.blood link_lab/mesh_tests.blood --engine native

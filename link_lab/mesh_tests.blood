@@ -96,45 +96,40 @@ test "25 simulated peers converge after lost receipts while one withdraws" {
 
 // Vary receiver, arrival order, cut set and receipt delay. The fixed test
 // above covers all receivers. Each campaign tape samples one receiver.
-@derive(Copy)
-priv struct MeshTarget {}
+priv const MESH_SUITE: str = "circulation-mesh-v1"
 
-impl coag.campaign.Target for MeshTarget {
-    fn name() -> str { "circulation-mesh-v1" }
-    fn run(mut t: std.Tape, mut _ctx: coag.campaign.Ctx) -> coag.campaign.Coverage {
-        let receiver = 1 + t.pick(25)
-        let seed = t.pick(701)
-        provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv } {
-            std.sim.Env.seed(seed)
-            if !(mesh_round(receiver,seed) ?? false) {
-                return coag.campaign.Coverage.fail(verify.FailureId.in_suite("circulation","mesh",.Custom("exchange")),
-                    "receiver=$receiver seed=$seed")
-            }
+priv fn mesh_sample(mut t: std.Tape, mut reach: verify.ReachTracker) -> verify.Check {
+    let receiver = 1 + t.pick(25)
+    let seed = t.pick(701)
+    provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv } {
+        std.sim.Env.seed(seed)
+        if !(mesh_round(receiver, seed) ?? false) {
+            return verify.Check.fail("mesh", .Custom("exchange"), "receiver=$receiver seed=$seed")
         }
-        coag.campaign.Coverage.hit([
-            coag.corpus.EdgeBucket { slot: receiver.to_u32(), bucket: 1 },
-            coag.corpus.EdgeBucket { slot: (26 + seed % 75).to_u32(), bucket: 1 }
-        ])
+    }
+    reach.reachable("receiver=$receiver")
+    reach.reachable("seed bucket=${seed % 75}")
+    .Pass
+}
+
+priv fn mesh_replay(suite: str, token: str, sample: |mut std.Tape, mut verify.ReachTracker| -> verify.Check from {})
+    needs { std.test.Asserts } fails { std.Malformed, std.Overflow } {
+    assert std.tape.decode_token(token)?.suite == suite
+    let reach = verify.ReachTracker.new()
+    match verify.replay_simulate(token, mut reach, sample) {
+        .Ok(.Pass) => assert true,
+        .Ok(.Fail { detail, .. }) => std.test.fail_msg("$detail replay $token"),
+        .Ok(.Reject) => std.test.fail_msg("rejected replay $token"),
+        .Err(why) => std.test.fail_msg("$why replay $token"),
     }
 }
 
-test "Coag mesh campaign" {
-    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemStdio, std.tasks.Tasks = std.tasks.PoolTasks } {
-        let opts = coag.campaign.Options {
-            name: "circulation-mesh-v1", seed: 42, workers: 1, max_execs: 32,
-            corpus: coag.corpus.Options { dir: "corpus" }, ledger: "ledger.jsonl"
-        }
+test "seeded mesh campaign" {
+    provide { std.sys.SystemEnv } {
         let token = std.sys.Env.var("CIRCULATION_MESH_REPLAY") ?? "bt1_19_circulation-mesh-v1_42_z2"
-        assert std.tape.decode_token(token)?.suite == opts.name
-        let replay = coag.campaign.replay<MeshTarget>(opts,token)
-        assert replay.stats.drifts == 0
-        assert replay.proof is .Sampled { accepted: 1, rejected: 0, .. }
-        let result = coag.campaign.run<MeshTarget>(opts)?
-        if !result.failures.is_empty() {
-            let w = result.failures[0]
-            std.sys.Stdio.eprintln("${w.detail} replay ${w.token}")
-        }
-        assert result.stats.accepted == 32 && result.stats.drifts == 0
-        assert result.proof is .Sampled { .. }
+        mesh_replay(MESH_SUITE, token, mesh_sample)?
     }
+    let result = verify.simulate(MESH_SUITE, verify.CampaignOptions { seed: 42, trials: 32 }, mesh_sample)
+    result.assert_ok()
+    assert result is .Sampled { accepted: 32, rejected: 0, masked: 0 }
 }

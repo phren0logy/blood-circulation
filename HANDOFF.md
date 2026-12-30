@@ -3,16 +3,30 @@
 The repository is `phren0logy/blood-circulation`, branch `main`. Use the latest
 official Blood release, including prereleases, from the workspace root. Read [AGENTS.md](AGENTS.md) first. All project
 code and automation use Blood. [package.lock](package.lock) pins Blood’s
-`verify`, Coag and Fibrine as test dependencies. No security exceptions were needed.
-See [the roadmap](docs/ecosystem.md#circulation-roadmap), [Coag campaigns](docs/coag.md)
+`verify` and Fibrine as test dependencies. No security exceptions were needed.
+See [the roadmap](docs/ecosystem.md#circulation-roadmap), [Recovery campaigns](docs/coag.md)
 and [upgrade checklist](docs/upgrading.md). [Blood Oath 0.7.4](docs/ecosystem.md#blood-oath)
 proved and replayed split progress on embedded Blood 0.0.26, BIR 32.
 The earlier left-half formulation remains inconclusive.
 
 All four workspaces follow the latest published Blood release, including
-prereleases. On 2026-12-29 the default was 0.0.26 (`9278c48e`). The
+prereleases. On 2026-12-29 the default was 0.0.27 (`b574eb11`). The
 release skill and license matched. The diagnostics, Cicatrix and Sera
 labs passed separately. Dependency revisions remain locked.
+
+The lease lab grants `.Random` to SQLite for automatic connection seeding.
+The library still declares no capabilities. Blood 0.0.27 rejected a
+borrowed string slice in Coag's `report.fit_end` during full workspace
+checks. The recovery, handler and mesh tests now use Blood tapes.
+They retain replay and negative controls but no longer guide sampling
+with saved coverage. Keep old local corpora private and unused.
+
+On 0.0.27 the cold fetch and offline frozen checks passed. The uncached
+workflow passed 330 native tests and three VM tests at seeds 0 through 63,
+caught nine mutations and completed the real restart and lease drills.
+Lint was clean. The demo built with the Clang 23.1.5 warning for optimization
+levels 2 and 3. [Oath](docs/oath.md) still covers only its older image.
+See the [release review](docs/upgrading.md#blood-0027-review).
 
 ## Current experiments
 
@@ -138,11 +152,10 @@ the session on invalid evidence. The [parts drill](docs/chunks.md)
 distinguishes forwarded bytes, saved pieces and separately approved
 file release. Refusal guidance goes to stderr. No application import runs.
 
-Bandage 0.2.3 flagged three required capability declarations. In a clean
-`2bdb1d4` copy, deleting any of `bsqlite`, `coag.fit` or `coag.report`
-broke package resolution. Moving them to workspace grants exceeded the
-library’s `caps: []` even with `.Fs` in `test_caps`. Retain the declarations
-in the lab and workflow. Recheck on compiler upgrades. We removed the
+Bandage flagged only `bsqlite` on the 0.0.27 source scan. Removing it
+in a disposable copy made package resolution fail at the library’s
+empty capability ceiling. Keep this declaration in the lease lab.
+All three lab scans and all four complexity scans were clear. We removed the
 unused direct `cicatrix.obs` edge, shared the audit timing loop and moved
 the remaining test-only repair helpers into the test suite.
 
@@ -229,15 +242,15 @@ contain spaces. A superseded run needs a clean rerun.
   receiver and receipt states and checks 1,792 transitions against the
   [storage adapter](workflow/recovery_sut_tests.blood). It covers three
   edits, two overlapping batches and a fixed successful repair sequence.
-- The [Coag campaign](workflow/recovery_campaign_tests.blood) adds longer
+- The [recovery campaign](workflow/recovery_campaign_tests.blood) adds longer
   histories with blocked retries, interrupted writes, delayed or stale ACKs
   and rollback. Verification runs 32 disposable trials and checks that a
   deliberately accepted stale ACK fails again on serial replay. Real
   process death is covered separately by the [ownership drill](workflow/ownership.blood).
-- Run `blood run workflow.main -- recovery` for 512 more trials or append
-  the printed `bt1_` token to replay a failure. Three v2 runs completed
+- Run `blood run workflow.main -- recovery` for 512 seeded trials or append
+  the printed `bt1_` token to replay a failure. Three historical Coag runs completed
   1,536 trials without failure and retained 138 inputs on this machine.
-  The ignored `.coag/circulation-recovery-v2/` corpus and ledger stay local.
+  The new sampler does not read or retain a corpus or ledger.
   Start fresh after model or tape changes. See [replay instructions](docs/coag.md).
 
 ## What works today
@@ -305,11 +318,11 @@ the library and demo. Its application receipt guard reads an upstream
 table directly, so review the schema before changing the dependency.
 
 [Recovery diagnostics](docs/diagnostics.md) now include a checked five-step
-fixture and structured Coag membership failures. Follow the optional lab
+fixture and structured membership failures. Follow the optional lab
 setup in that guide to try Thrombin and blood-cassette. Keep only the
 adapter and fixtures in this repository.
 
-The [Coag handler campaign](docs/coag.md) now exercises receiver and sender
+The [handler campaign](docs/coag.md) now exercises receiver and sender
 yield points in MemFs. Keep the [process drill](workflow/ownership.blood)
 for owner death and real file locks. Follow the [roadmap](docs/ecosystem.md#circulation-roadmap).
 

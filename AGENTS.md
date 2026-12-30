@@ -56,7 +56,7 @@ Run `blood run workflow.main -- verify` before finishing. It includes lint, unca
 
 ### Choose tools by risk
 
-- Use seeded VM tests for generated histories and Coag for longer campaigns
+- Use seeded VM tests for generated histories and Blood tapes for longer campaigns
   or replayable schedules. A replay checks a specific history.
 - Use MemFs or SimFs for deterministic fault injection. Exercise real locks,
   process termination and restarts with disposable files. A process kill

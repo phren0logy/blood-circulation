@@ -9,6 +9,20 @@ Neither condition holds for the current demo.
 For [selected retry](sender-retry.md), the application must also retain
 its sharing decision. The approved payloads still come from the log.
 
+## Check a rollback in memory
+
+The [snapshot regression](../lease_lab/snapshot_tests.blood) uses Blood
+0.0.27's `sql.sqlite.OpenBytes` and `export_bytes`. After aborting a paired
+edit and enqueue, it opens the same image twice. Publishing on one branch
+creates one job and the expected edit. The other branch still has neither.
+Two fixed random sources give distinct 16-byte SQL draws on reopen. This
+checks connection seeding, without relying on unpredictable data.
+
+Only the lease lab grants SQLite `.Random`. Jobs store ordinary SQL text.
+The adapter decodes replies with `std.json` and never indexes SQLite
+`JsonText` or `AggJsonText` buffers. The image check cannot exercise
+filesystem flushes, owner death or lease expiry. Keep the disk drill below.
+
 ## Reproduce
 
 From the workspace root on the current Blood release, use disposable data only.

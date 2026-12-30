@@ -1,7 +1,7 @@
 namespace workflow
 
-priv fn recovery_fault(kind: str, detail: str) -> coag.campaign.Coverage {
-    coag.campaign.Coverage.fail(verify.FailureId.in_suite("circulation", "recovery", .Custom(kind.clone())), detail.clone())
+priv fn recovery_fault(kind: str, detail: str) -> verify.Check {
+    verify.Check.fail("recovery", .Custom(kind.clone()), detail)
 }
 
 // Pause the other writer while this worker tries an entire operation.
@@ -18,10 +18,9 @@ priv fn blocked_attempt(action: RecoveryAction) -> bool needs { std.sys.Fs } fai
     refused && before == std.sys.Fs.read("target")? && prior == std.sys.Fs.read("receipt")?
 }
 
-// Record the starting masks and the operation, including its cut point.
-// All trials reach a contention boundary and exercise a delayed stale ACK.
-priv fn recovery_trial(mut t: std.Tape, mutant: bool) -> coag.campaign.Coverage needs { std.sys.Fs } {
-    seed_recovery() catch { Failed { reason } => { return recovery_fault("seed", reason) } }
+// Draw the full schedule before checking any step so even an early failure
+// has the same 28-draw replay contract as a passing trial.
+priv fn recovery_trial(mut t: std.Tape, mutant: bool) -> verify.Check needs { std.sys.Fs } {
     let slot = t.pick(2)
     let actions = recovery_actions()
     let steps: Vec<RecoveryAction> = [
@@ -38,8 +37,8 @@ priv fn recovery_trial(mut t: std.Tape, mutant: bool) -> coag.campaign.Coverage 
         steps.push(actions[t.pick(actions.len())])
     }
     for a in recovery_healing() { steps.push(a) }
+    seed_recovery() catch { Failed { reason } => { return recovery_fault("seed", reason) } }
     let state = RecoveryView {}
-    let edges: Vec<coag.corpus.EdgeBucket> = []
     for i in 0..steps.len() {
         if i >= 6 && i < 30 && i % 2 == 0 {
             let blocked = blocked_attempt(steps[i + 1]) ?? { return recovery_fault("lock", "lock or read failed") }
@@ -55,93 +54,97 @@ priv fn recovery_trial(mut t: std.Tape, mutant: bool) -> coag.campaign.Coverage 
         if observed != expected {
             return recovery_fault("membership", recovery_record(i, action, expected, observed))
         }
-        let index = actions.index_of(action) ?? { return recovery_fault("action", "unknown $action") }
-        let edge = (state.target * 8 + state.receipt) * actions.len() + index
-        edges.push(coag.corpus.EdgeBucket { slot: edge.to_u32(), bucket: 1 })
         state = expected
     }
     if state.target != 7 || state.receipt != 7 { return recovery_fault("healing", "incomplete $state") }
-    coag.campaign.Coverage.hit(move edges)
+    .Pass
 }
 
-@derive(Copy)
-priv struct RecoveryTarget {}
+priv fn recovery_sample(mut t: std.Tape, mut _reach: verify.ReachTracker) -> verify.Check {
+    provide { std.sys.MemFs } { recovery_trial(mut t, false) }
+}
 
-impl coag.campaign.Target for RecoveryTarget {
-    fn name() -> str { RECOVERY_SUITE }
-    fn run(mut t: std.Tape, mut _ctx: coag.campaign.Ctx) -> coag.campaign.Coverage {
-        provide { std.sys.MemFs } { recovery_trial(mut t, false) }
+priv fn stale_sample(mut t: std.Tape, mut _reach: verify.ReachTracker) -> verify.Check {
+    provide { std.sys.MemFs } { recovery_trial(mut t, true) }
+}
+
+// replay_simulate checks draw bounds and exact consumption. The caller
+// selects the suite and, for a failing witness, the exact defect to repeat.
+priv fn check_replay(suite: str, token: str, sample: (mut std.Tape, mut verify.ReachTracker) -> verify.Check from {},
+    expected: Option<(verify.FailureId, str)> = .None) needs { std.r#test.Asserts } fails { std.Malformed, std.Overflow } {
+    assert std.tape.decode_token(token)?.suite == suite
+    let reach = verify.ReachTracker.new()
+    match verify.replay_simulate(token, mut reach, sample) {
+        .Ok(.Pass) => assert expected.is_none(),
+        .Ok(.Fail { op, kind, detail }) => {
+            let .Some((id, first)) = expected else {
+                std.r#test.fail_msg("$token $op $kind $detail")
+                return
+            }
+            assert verify.FailureId.in_suite(suite, op, kind) == id
+            assert detail == first
+        },
+        .Ok(.Reject) => std.r#test.fail_msg("rejected replay $token"),
+        .Err(why) => std.r#test.fail_msg("replay $token $why"),
     }
 }
 
-@derive(Copy)
-priv struct StaleControl {}
-
-impl coag.campaign.Target for StaleControl {
-    fn name() -> str { "stale-control" }
-    fn run(mut t: std.Tape, mut _ctx: coag.campaign.Ctx) -> coag.campaign.Coverage {
-        provide { std.sys.MemFs } { recovery_trial(mut t, true) }
-    }
-}
-
-priv fn recovery_options(dir: str, trials: u64) -> coag.campaign.Options {
-    coag.campaign.Options {
-        name: RECOVERY_SUITE, seed: 42, workers: 2, max_execs: trials,
-        corpus: coag.corpus.Options { dir: std.path.join(dir, "corpus") },
-        ledger: std.path.join(dir, "ledger.jsonl")
-    }
-}
-
-test "Coag recovery campaign" {
-    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemStdio, std.tasks.Tasks = std.tasks.PoolTasks } {
-        let tmp = std.r#test.TempDir.with_prefix("circulation-coag")?
-        defer std.r#test.TempDir.close_quiet(move tmp)
-        let mode = std.sys.Env.var("CIRCULATION_COAG") ?? ""
-        let dir = if mode == "persist" { ".coag/$RECOVERY_SUITE" } else { tmp.path().clone() }
-        std.sys.Fs.make_dir_all(dir)?
-        let coordinator = storage.acquire(std.path.join(dir, "campaign"))?
-        defer coordinator.release()
-        let trials: u64 = if mode == "persist" { 512 } else { 32 }
-        let opts = recovery_options(dir, trials)
-        if mode != "" && mode != "persist" {
+test "recovery campaign" {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio } {
+        let mode = std.sys.Env.var("CIRCULATION_RECOVERY") ?? ""
+        if mode != "" && mode != "extended" {
             assert recovery_token(mode)
-            let replay = coag.campaign.replay<RecoveryTarget>(opts, mode)
-            assert replay.stats.drifts == 0
-            std.sys.Stdio.eprintln("Coag replay ${replay.ledger.verdict}")
-            if !replay.failures.is_empty() { std.sys.Stdio.eprintln(replay.failures[0].detail) }
-            assert replay.proof is .Sampled { accepted: 1, rejected: 0, .. }
+            check_replay(RECOVERY_SUITE, mode, recovery_sample)?
+            std.sys.Stdio.eprintln("Recovery replay passed $mode")
             return
         }
-        let result = coag.campaign.run<RecoveryTarget>(opts)?
-        let stats = result.stats
-        std.sys.Stdio.eprintln("Coag ${stats.execs} trials, corpus ${stats.corpus_before} -> ${stats.corpus_after}, ${stats.novel_edges} edges")
-        if !result.failures.is_empty() {
-            let w = result.failures[0]
-            std.sys.Stdio.eprintln("${w.detail}\nblood run workflow.main -- recovery ${w.token}")
-            let replay = coag.campaign.replay<RecoveryTarget>(opts, w.token)
-            assert replay.stats.drifts == 0 && replay.failures[0].id == w.id
+        let trials: u64 = if mode == "extended" { 512 } else { 32 }
+        let result = verify.simulate(RECOVERY_SUITE, verify.CampaignOptions { seed: 42, trials }, recovery_sample)
+        if result is .Violated { id, detail, .. } {
+            let token = result.token() ?? ""
+            std.sys.Stdio.eprintln("${id.text()} $detail\nblood run workflow.main -- recovery $token")
+            check_replay(RECOVERY_SUITE, token, recovery_sample, .Some((id.clone(), detail.clone())))?
         }
-        assert stats.execs == trials && stats.accepted == trials && stats.drifts == 0
-        assert result.proof is .Sampled { .. }
+        result.assert_ok()
+        let .Sampled { accepted, rejected: 0, masked: 0 } = result else { assert false; return }
+        assert accepted == trials
+        std.sys.Stdio.eprintln("Recovery sampled $accepted trials with seed 42")
     }
 }
 
-test "Coag replays a stale acknowledgement defect with the same identity" {
-    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.SystemEnv, std.tasks.Tasks = std.tasks.PoolTasks } {
-        let opts = recovery_options(".", 4)
-        opts.name = "stale-control"
-        let result = coag.campaign.run<StaleControl>(opts)?
-        assert result.proof is .Violated { .. }
-        let first = result.failures[0]
-        assert first.id.kind == verify.FailureKind.Custom("membership")
-        let record = std.json.decode<RecoveryRecord>(first.detail)?
-        assert record.schema == "circulation.recovery.v1" && record.code == "membership"
-        assert record.step == 2 && record.action is .Confirm { stale: true, .. }
-        assert record.expected.receipt == 0 && record.observed.receipt == record.expected.target
-        let replay = coag.campaign.replay<StaleControl>(opts, first.token)
-        assert replay.stats.drifts == 0 && replay.failures[0].id == first.id
-        assert replay.failures[0].detail == first.detail
+test "replays a stale acknowledgement defect with the same identity" {
+    let suite = "stale-control"
+    let result = verify.simulate(suite, verify.CampaignOptions { seed: 42, trials: 4 }, stale_sample)
+    let .Violated { id, detail, witness: .Tape { witness }, .. } = result else { assert false; return }
+    assert witness.origin is .Trial { campaign_seed: .Some(42), .. }
+    assert id == verify.FailureId.in_suite(suite, "recovery", .Custom("membership"))
+    let record = std.json.decode<RecoveryRecord>(detail)?
+    assert record.schema == "circulation.recovery.v1" && record.code == "membership"
+    assert record.step == 2 && record.action is .Confirm { stale: true, .. }
+    assert record.expected.receipt == 0 && record.observed.receipt == record.expected.target
+    let token = result.token() ?? ""
+    check_replay(suite, token, stale_sample, .Some((id.clone(), detail.clone())))?
+    // A strict replay knows the recorded draws, not the original campaign seed.
+    let opts = verify.TrialOptions { name: suite.clone(), seed: 99, replay: token.clone() }
+    let replay = verify.check(opts) { mut t =>
+        provide { std.sys.MemFs } { recovery_trial(mut t, true) is .Pass }
     }
+    let .Violated { witness: .Tape { witness: repeated }, .. } = replay else { assert false; return }
+    assert repeated.origin is .Trial { campaign_seed: .None, .. }
+    check_replay(suite, token, recovery_sample)?
+}
+
+test "strict recovery replay refuses short, trailing and out-of-range draws" {
+    let reach = verify.ReachTracker.new()
+    for n in 27..=29 {
+        let token = std.tape.replay_token(RECOVERY_SUITE, 42, Vec.filled(n, 0))
+        let result = verify.replay_simulate(token, mut reach, recovery_sample)
+        if n == 28 { assert result is .Ok(.Pass) } else { assert result is .Err }
+    }
+    let draws: Vec<u64> = Vec.filled(28, 0)
+    draws[0] = 2
+    let token = std.tape.replay_token(RECOVERY_SUITE, 42, draws)
+    assert verify.replay_simulate(token, mut reach, recovery_sample) is .Err
 }
 
 test "workflow accepts only decodable replay tokens for the current campaign" {
@@ -149,5 +152,5 @@ test "workflow accepts only decodable replay tokens for the current campaign" {
     assert !recovery_token("bt1_23_circulation-handlers-v1_42_z2")
     assert !recovery_token("bt1_23_circulation-recovery-v2_42_z1")
     assert !recovery_token("bt1_23_circulation-recovery-v2_42_z1048577")
-    assert !recovery_token("persist")
+    assert !recovery_token("extended")
 }

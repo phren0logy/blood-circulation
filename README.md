@@ -307,7 +307,7 @@ range reconciliation and package boundaries. Only the
   gives it no permission to send or open a file.
 - [Bloody Agents](https://github.com/hlix-ai/bloody-agents) inspired
   [tests for interrupted writes and retries](docs/ecosystem.md).
-  [Coag](https://github.com/elcoosp/coag) lets us [replay the sequence
+  [Coag](https://github.com/elcoosp/coag) inspired our [replay of the sequence
   of events](docs/coag.md) that exposed a failure.
 
 ## License

@@ -61,7 +61,7 @@ destination. Recheck scope and source revision on return.
   refusal tests. Never use the synthetic peer mode for application data.
 - [Workflow](../workflow/main.blood) exercises invented fixtures. Its
   publication drill optionally retains a new directory. Recovery campaigns
-  can retain test inputs in the workspace. Internal workers use relative
+  keep no inputs or results in the workspace. Internal workers use relative
   files and pipes. Launch them only through their disposable parent drills.
   Run verification in a development checkout away from collections.
 - The [demo](../demo/main.blood), [lease exercise](../lease_lab/main.blood)

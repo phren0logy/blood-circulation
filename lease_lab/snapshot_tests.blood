@@ -1,0 +1,32 @@
+namespace lease_lab
+
+priv layer SnapshotSeed(byte: u8): std.sys.Random {
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        Vec.filled(n, byte)
+    }
+}
+
+test "lease snapshot preserves rollback and reopens with independent writes and SQL seeds" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, Counters, std.Log.Null } {
+        // Setup aborts an edit and its job in the same transaction.
+        let image = provide { std.sys.Random.Fixed, sql.sqlite.OpenBytes([], .{}) } {
+            phase("setup")?
+            sql.sqlite.Sqlite.export_bytes()?
+        }
+        let branch = image.clone()
+        let first = provide { SnapshotSeed(1), sql.sqlite.OpenBytes(move branch, .{}) } {
+            let draw = sql"SELECT hex(randomblob(16))".scalar<str>()?
+            phase("publish")?
+            assert hemocyte.counts()?.live == 1
+            assert sql"SELECT payload FROM edits".scalar<str>()? == edit()
+            draw
+        }
+        provide { SnapshotSeed(2), sql.sqlite.OpenBytes(move image, .{}) } {
+            let second = sql"SELECT hex(randomblob(16))".scalar<str>()?
+            assert first.len() == 32 && second.len() == 32
+            assert first != second
+            assert sql"SELECT count(*) FROM edits".scalar<i64>()? == 0
+            assert sql"SELECT count(*) FROM hemocyte_jobs".scalar<i64>()? == 0
+        }
+    }
+}

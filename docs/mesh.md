@@ -75,12 +75,11 @@ and digest collisions. It does not show that delivery eventually happens.
 
 ## Run and replay
 
-The fixed test uses seed 43. Coag, a tool that samples and replays test
-schedules, tries 16 more with campaign seed 42. They vary both chosen
+The fixed test uses seed 43. A campaign built on Blood's `verify` package
+and `std.tape` samples 16 more with seed 42. They vary both chosen
 devices, how much arrives before the outage, and the seed for order, routes,
-delays and losses. Four workers run the campaign. Each trial has a
-25-second wall-clock budget within the 120-second test. A budget
-overrun fails separately from a short count or a replay mismatch.
+delays and losses. The whole campaign has a 120-second test timeout.
+A trial that takes more than 25 seconds prints a budget diagnostic and fails.
 
 ```sh
 blood test link_lab/mesh_proof_tests.blood link_lab/mesh_fleet_tests.blood --engine native

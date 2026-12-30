@@ -83,3 +83,27 @@ restart results in [claims](../CLAIMS.md) and the handoff. Recheck
 and repeat negative controls. Report any mismatch or unsupported claim.
 Keep historical results scoped to their actual image. Never downgrade
 the workspace compiler to match an external verifier.
+
+## Blood 0.0.27 review
+
+We compared the [release notes and attached migration files](https://github.com/anomalyco/blood/releases/tag/v0.0.27)
+with the installed release and checked the four workspace manifests,
+lockfiles and call sites. The rewrite preview proposed no source edits.
+
+- SQLite opens now seed each connection. The [lease regression](hemocyte.md#check-a-rollback-in-memory)
+  branches an exported image after an aborted write. The process drill
+  still reopens a real database. No caller handles raw SQLite JSON offsets.
+- [Recovery replay](coag.md) distinguishes a fresh trial's campaign seed
+  from an absent seed on strict replay. Retiring Coag also removed the
+  workflow and link lab's test-only scheduler grants.
+- The three `.pid()` notes refer to spawned child processes. No caller
+  uses macOS Unix peer credentials. No live macOS PID test was needed.
+  Offline staging has no network step. I2P uses a local SAM socket and
+  Iroh keeps QUIC in the [external adapter](../lab/REPLACEMENTS.md).
+  No Blood TLS or crypto backend was added.
+- The project exposes no MCP server, HTTP file service, terminal event
+  decoder, YAML reader, telemetry exporter, gRPC client, hot reload host
+  or Wasm instance. Their changed defaults do not govern these commands.
+  The [agent guidance](weftbook.md#command-failures-and-agent-integrations)
+  still requires local approval. The README film's staging and refusal
+  steps remain unchanged.

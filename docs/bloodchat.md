@@ -75,7 +75,7 @@ sender before it connected to the other device.
 2. **Network simulation.** The [fleet exercise](mesh.md) combines a bounded
    proof of permission changes with 25 simulated peers, delayed replies,
    changing partitions and restart after a 30-day outage.
-   Use Coag replay tokens. Check convergence only for still-authorized
+   Use its replay tokens. Check convergence only for still-authorized
    deliveries after healing. Preserve conflicts and local-only records.
 3. **Slow-link reconciliation.** [Task T013](https://github.com/bloodchat/core/blob/aa8fcf3/specs/004-rooms-directory-files/tasks.md)
    targets a thousand missed events in two round trips. The [experiment](slow-link.md)

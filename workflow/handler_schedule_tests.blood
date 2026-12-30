@@ -106,53 +106,34 @@ priv fn handler_trial(receiver: str, resume_receiver: bool, sender: str, resume_
     schedule_pair(h, "sender", sender, resume_sender)?
 }
 
-@derive(Copy)
-priv struct HandlerSchedule {}
-
-impl coag.campaign.Target for HandlerSchedule {
-    fn name() -> str { HANDLER_SUITE }
-    fn run(mut t: std.Tape, mut _ctx: coag.campaign.Ctx) -> coag.campaign.Coverage {
-        let a = t.pick(8)
-        let b = t.pick(8)
-        let receive = ["C","P","B","A"][a / 2]
-        let send = ["S","P","W","R"][b / 2]
-        let detail = try {
-            provide { std.sys.MemFs } { handler_trial(receive, a % 2 == 1, send, b % 2 == 1)? }
-            ""
-        } catch {
-            Failed { reason } => reason,
-            std.sys.IoError { path, kind } => "$path ${kind.message()}",
-            circulation.InvalidLimit { .. } => "invalid batch limit",
-            circulation.Collision { .. } => "fixture collision"
-        }
-        if !detail.is_empty() {
-            return coag.campaign.Coverage.fail(verify.FailureId.in_suite("circulation", HANDLER_SUITE, .Custom("schedule")), "$receive/$send ($a,$b) $detail")
-        }
-        coag.campaign.Coverage.hit([coag.corpus.EdgeBucket { slot: (a * 8 + b).to_u32(), bucket: 1 }])
+priv fn handler_sample(mut t: std.Tape, mut _reach: verify.ReachTracker) -> verify.Check {
+    let a = t.pick(8)
+    let b = t.pick(8)
+    let receive = ["C","P","B","A"][a / 2]
+    let send = ["S","P","W","R"][b / 2]
+    let detail = try {
+        provide { std.sys.MemFs } { handler_trial(receive, a % 2 == 1, send, b % 2 == 1)? }
+        return .Pass
+    } catch {
+        Failed { reason } => reason,
+        std.sys.IoError { path, kind } => "$path ${kind.message()}",
+        circulation.InvalidLimit { .. } => "invalid batch limit",
+        circulation.Collision { .. } => "fixture collision"
     }
+    verify.Check.fail("handlers", .Custom("schedule"), "$receive/$send ($a,$b) $detail")
 }
 
-test "Coag schedules ownership and ACK handlers" {
-    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemStdio, std.tasks.Tasks = std.tasks.PoolTasks } {
-        let opts = recovery_options(".", 32)
-        opts.name = HANDLER_SUITE
-        let result = coag.campaign.run<HandlerSchedule>(opts)?
-        if !result.failures.is_empty() {
-            let w = result.failures[0]
-            std.sys.Stdio.eprintln("${w.detail} ${w.token}")
-            let replay = coag.campaign.replay<HandlerSchedule>(opts, w.token)
-            assert replay.stats.drifts == 0 && replay.failures[0].id == w.id
-            assert replay.failures[0].detail == w.detail
-        }
-        assert result.proof is .Sampled { accepted: 32, rejected: 0, .. }
-        assert result.stats.drifts == 0
-        // The first tape matches the C/S contention cuts in ownership_drill.
-        for i in 0..64 {
-            let token = std.tape.replay_token(HANDLER_SUITE, 42, [i / 8, i % 8])
-            let replay = coag.campaign.replay<HandlerSchedule>(opts, token)
-            if !replay.failures.is_empty() { std.sys.Stdio.eprintln("$token ${replay.failures[0].detail}") }
-            assert replay.stats.drifts == 0
-            assert replay.proof is .Sampled { accepted: 1, rejected: 0, .. }
-        }
+test "seeded schedules exercise ownership and ACK handlers" {
+    let result = verify.simulate(HANDLER_SUITE, verify.CampaignOptions { seed: 42, trials: 32 }, handler_sample)
+    if result is .Violated { id, detail, .. } {
+        let token = result.token() ?? ""
+        check_replay(HANDLER_SUITE, token, handler_sample, .Some((id.clone(), detail.clone())))?
+    }
+    result.assert_ok()
+    assert result is .Sampled { accepted: 32, rejected: 0, masked: 0 }
+    // The first tape matches the C/S contention cuts in ownership_drill.
+    for i in 0..64 {
+        let token = std.tape.replay_token(HANDLER_SUITE, 42, [i / 8, i % 8])
+        check_replay(HANDLER_SUITE, token, handler_sample)?
     }
 }

@@ -4,63 +4,11 @@ Lock {
       name: "bsqlite"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      ref: "refs/tags/v0.0.26"
-      commit: "5e39bf1df33b6f948a10ad29dc8060682bf0233d"
-      hash: "blake3:bfa154fc1d93e5fe45e89a6c3e4e7de5e4746764765cc8b4b2e58fea6792392b"
+      ref: "refs/tags/v0.0.27"
+      commit: "635fdfc3b31d20361847ba01d5da6d3fd8193937"
+      hash: "blake3:2efa0aa280537bdc16c08d437444bd610e8262826a9e2dcc91fa6765959d2169"
       path: "pkg/bsqlite"
-      caps: [.Clock, .Fs, .Stdio]
-    }
-    LockedDep {
-      name: "coag.campaign"
-      url: "https://github.com/elcoosp/coag.git"
-      version: "0.1.0"
-      commit: "de60d4c096b4d5224091556265917881773c158a"
-      hash: "blake3:786635adb7aba32867e9f6c200ef648dd4b4b4e75eba7bd6b8c776934d43096f"
-      path: "campaign"
-      deps: ["coag.corpus", "coag.cov", "coag.fit", "coag.report", "verify"]
-      test_only: true
-      caps: [.Clock, .Env, .Fs, .Scheduler]
-    }
-    LockedDep {
-      name: "coag.corpus"
-      url: "https://github.com/elcoosp/coag.git"
-      version: "0.1.0"
-      commit: "de60d4c096b4d5224091556265917881773c158a"
-      hash: "blake3:b3f72dece25d2de3075bd07361e830d0e0ffb29d0ffd7f0f82ca970b1783e8df"
-      path: "corpus"
-      test_only: true
-      caps: [.Fs]
-    }
-    LockedDep {
-      name: "coag.cov"
-      url: "https://github.com/elcoosp/coag.git"
-      version: "0.1.0"
-      commit: "de60d4c096b4d5224091556265917881773c158a"
-      hash: "blake3:657a08b45a469c955c5810259aad4889e632393c2356b59083738eb8d050f2cd"
-      path: "cov"
-      deps: ["verify"]
-      test_only: true
-    }
-    LockedDep {
-      name: "coag.fit"
-      url: "https://github.com/elcoosp/coag.git"
-      version: "0.1.0"
-      commit: "de60d4c096b4d5224091556265917881773c158a"
-      hash: "blake3:7b1e67ac69e6b251b0b12413630cf6e6ad80b1ecbb26a00b8517d386494c4761"
-      path: "fit"
-      deps: ["coag.corpus", "coag.cov"]
-      test_only: true
-      caps: [.Fs]
-    }
-    LockedDep {
-      name: "coag.report"
-      url: "https://github.com/elcoosp/coag.git"
-      version: "0.1.0"
-      commit: "de60d4c096b4d5224091556265917881773c158a"
-      hash: "blake3:4d0d300c775bcbb00e5aec0ba98bfa7ae32d0e53964a0df9d18db7a9c6c633e8"
-      path: "report"
-      test_only: true
-      caps: [.Fs]
+      caps: [.Clock, .Fs, .Random, .Stdio]
     }
     LockedDep {
       name: "fibrine.core"
@@ -85,9 +33,9 @@ Lock {
       name: "sql"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      ref: "refs/tags/v0.0.26"
-      commit: "5e39bf1df33b6f948a10ad29dc8060682bf0233d"
-      hash: "blake3:5074926454aa0900626932471f7507b23b9199cf91fd931eaf8a64c43e6b935e"
+      ref: "refs/tags/v0.0.27"
+      commit: "635fdfc3b31d20361847ba01d5da6d3fd8193937"
+      hash: "blake3:7efb306ca9de9fd09325c8bac414d3e7377efff0e469fa869c1299bbddab10f0"
       path: "pkg/sql"
       caps: [.Clock]
     }
@@ -95,20 +43,20 @@ Lock {
       name: "sql.sqlite"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      ref: "refs/tags/v0.0.26"
-      commit: "5e39bf1df33b6f948a10ad29dc8060682bf0233d"
-      hash: "blake3:2bbdfe041f56178571f762276bed48801dc29a8426848869c890bb64817b4531"
+      ref: "refs/tags/v0.0.27"
+      commit: "635fdfc3b31d20361847ba01d5da6d3fd8193937"
+      hash: "blake3:8e431c8f38ad6307a016036d6c73e512cdb8d6a3ed24e1dc820260891cb35df3"
       path: "pkg/sql/sqlite"
       deps: ["bsqlite", "sql"]
-      caps: [.Clock, .Fs, .Stdio]
+      caps: [.Clock, .Fs, .Random, .Stdio]
     }
     LockedDep {
       name: "verify"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      ref: "refs/tags/v0.0.26"
-      commit: "5e39bf1df33b6f948a10ad29dc8060682bf0233d"
-      hash: "blake3:d25cf4bb535f147a3b9029e4cf117ea87a2aa94edfaf9d0b1d82c877823243f1"
+      ref: "refs/tags/v0.0.27"
+      commit: "635fdfc3b31d20361847ba01d5da6d3fd8193937"
+      hash: "blake3:d1f071c3f44a5455db67fe85210b6ce3425b7e9b32ed8f49f118ddfca0f45721"
       path: "pkg/verify"
       test_only: true
     }

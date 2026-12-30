@@ -381,61 +381,47 @@ test "25 concurrent mesh devices converge around a withdrawn device and a 30 day
 
 // Vary the withdrawn device, the powered-off device, how much arrives before
 // both events, and the seed behind order, routes, jitter and drops.
-@derive(Copy)
-priv struct FleetTarget {}
+priv const FLEET_SUITE: str = "circulation-fleet-v1"
 
-impl coag.campaign.Target for FleetTarget {
-    fn name() -> str { "circulation-fleet-v1" }
-    fn run(mut t: std.Tape, mut _ctx: coag.campaign.Ctx) -> coag.campaign.Coverage {
-        let withdrawn = t.pick(FLEET)
-        let sleeper = (withdrawn + 1 + t.pick(FLEET - 1)) % FLEET
-        let split = t.pick(11)
-        let seed = t.pick(1009)
-        if fleet_trial(FleetPlan { seed, withdrawn, sleeper, split }) is .Err(detail) {
-            return coag.campaign.Coverage.fail(verify.FailureId.in_suite("circulation", "fleet", .Custom("exchange")),
-                "withdrawn=${withdrawn + 1} sleeper=${sleeper + 1} split=$split seed=$seed $detail")
-        }
-        coag.campaign.Coverage.hit([
-            coag.corpus.EdgeBucket { slot: (1 + withdrawn).to_u32(), bucket: 1 },
-            coag.corpus.EdgeBucket { slot: (26 + sleeper).to_u32(), bucket: 1 },
-            coag.corpus.EdgeBucket { slot: (51 + split).to_u32(), bucket: 1 }
-        ])
+priv fn fleet_sample(mut t: std.Tape, mut reach: verify.ReachTracker) -> verify.Check {
+    let withdrawn = t.pick(FLEET)
+    let sleeper = (withdrawn + 1 + t.pick(FLEET - 1)) % FLEET
+    let split = t.pick(11)
+    let seed = t.pick(1009)
+    let plan = FleetPlan { seed, withdrawn, sleeper, split }
+    let context = "withdrawn=${withdrawn + 1} sleeper=${sleeper + 1} split=$split seed=$seed"
+    if fleet_trial(plan) is .Err(detail) {
+        return verify.Check.fail("fleet", .Custom("exchange"), "$context $detail")
     }
-}
-
-priv fn fleet_options() -> coag.campaign.Options {
-    coag.campaign.Options {
-        name: "circulation-fleet-v1", seed: 42, workers: 4, max_execs: 16,
-        // Four rounds share the outer 120-second test budget. Coag drops
-        // an over-budget trial before recording its coverage or verdict.
-        exec_timeout_ns: 25000000000,
-        corpus: coag.corpus.Options { dir: "corpus" }, ledger: "ledger.jsonl"
-    }
+    reach.reachable("withdrawn=$withdrawn")
+    reach.reachable("sleeper=$sleeper")
+    reach.reachable("split=$split")
+    .Pass
 }
 
 @timeout(ms: 60000)
-test "Coag fleet replay" {
-    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemStdio, std.tasks.Tasks = std.tasks.PoolTasks } {
+test "seeded fleet replay" {
+    provide { std.sys.SystemEnv } {
         let token = std.sys.Env.var("CIRCULATION_FLEET_REPLAY") ?? "bt1_20_circulation-fleet-v1_42_z4"
-        assert std.tape.decode_token(token)?.suite == fleet_options().name
-        let replay = coag.campaign.replay<FleetTarget>(fleet_options(), token)
-        if !replay.failures.is_empty() { std.sys.Stdio.eprintln(replay.failures[0].detail) }
-        assert replay.stats.drifts == 0
-        assert replay.proof is .Sampled { accepted: 1, rejected: 0, .. }
+        mesh_replay(FLEET_SUITE, token, fleet_sample)?
     }
 }
 
 @timeout(ms: 120000)
-test "Coag fleet campaign" {
-    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemStdio, std.tasks.Tasks = std.tasks.PoolTasks } {
-        let result = coag.campaign.run<FleetTarget>(fleet_options())?
-        if !result.failures.is_empty() {
-            let w = result.failures[0]
-            std.sys.Stdio.eprintln("${w.detail} replay ${w.token}")
+test "seeded fleet campaign" {
+    provide { std.sys.Clock.Live, std.sys.SystemStdio } {
+        let reach = verify.ReachTracker.new()
+        let opts = verify.TrialOptions { name: FLEET_SUITE, seed: 42, trials: 16, shrink_replays: 0 }
+        let result = verify.check(opts) { mut t =>
+            let start = std.sys.Clock.now()
+            let check = fleet_sample(mut t, mut reach)
+            let elapsed = std.sys.Clock.now() - start
+            if check is .Fail { detail, .. } { std.sys.Stdio.eprintln(detail) }
+            if elapsed > 25000000000 { std.sys.Stdio.eprintln("fleet budget exceeded 25 seconds") }
+            (check is .Pass) && elapsed <= 25000000000
         }
-        assert !result.stats.budget_exceeded
-        assert result.stats.accepted == 16
-        assert result.stats.drifts == 0
-        assert result.proof is .Sampled { .. }
+        result.assert_ok()
+        assert result is .Sampled { accepted: 16, rejected: 0, masked: 0 }
+        reach.assert_all()
     }
 }

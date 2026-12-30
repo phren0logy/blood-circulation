@@ -3,7 +3,8 @@
 ## What to keep
 
 Use Blood's derived JSON for the [recovery record](../workflow/diagnostics_tests.blood)
-and Coag's existing failure identity and tape for replay. When the model and
+and the failure identity and tape from Blood's `verify` and `std.tape` for
+replay. When the model and
 storage disagree, the [campaign](../workflow/recovery_campaign_tests.blood)
 reports `circulation.recovery.v1`, code `membership`, the zero-based step,
 the requested action and expected and observed membership masks. The stale
@@ -19,7 +20,7 @@ and compares every step with the independent model. Keep the action type
 limited to synthetic slots, cut points, masks and flags. Review any new
 field before exporting it. Never capture document text, raw frames or paths.
 
-The fixture records outcomes. To regenerate choices use the Coag token and
+The fixture records outcomes. To regenerate choices use the campaign token and
 [replay command](coag.md). A matching fixture alone cannot prove convergence,
 durability or freedom from races. This experiment changes no protocol guarantee.
 
@@ -45,8 +46,8 @@ Thrombin renders the first substitution as `REC-TRACE` with
 of the campaign's actual stale ACK control. No transport is involved.
 
 These checkouts are disposable and ignored by Git. Neither is required
-for the root workflow. Blood 0.0.26
-rejects the Git dependency name `core` and a renamed alias for it.
+for the root workflow. When we built this lab, Blood 0.0.26
+rejected the Git dependency name `core` and a renamed alias for it.
 A separate workspace accepts that local member and prevents either
 library's compiler requirements from blocking the main workspace.
 
@@ -65,9 +66,9 @@ library's compiler requirements from blocking the main workspace.
 4. Update the adapter and pin together. Review capabilities and licenses,
    rerun all proofs and drills, and record any remaining gaps.
 
-Coag supplies campaign search and replay, Fibrine supplies a comparison
-and Hemocyte supplies the lease experiment. Their Git sources still
-matter for a fresh full verification. Preserve the model and failing
-schedules when replacing Coag, the differential examples for Fibrine and
-the crash and stale completion drills for Hemocyte. Never count an omitted
-comparison, drill or proof as passing.
+Fibrine supplies a comparison and Hemocyte supplies the lease experiment.
+Their Git sources still matter for a fresh full verification. When replacing them,
+preserve the differential examples for Fibrine and the crash and stale
+completion drills for Hemocyte. Blood's `verify` and `std.tape` now drive the
+[campaigns](coag.md) that used Coag, with the same model and tokens.
+Never count an omitted comparison, drill or proof as passing.

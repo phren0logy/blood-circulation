@@ -1,6 +1,6 @@
 # How Circulation tests replication
 
-Blood 0.0.26. The [original tests](../replica_tests.blood), [schedule harness](../schedule_tests.blood), [finite conformance test](../conformance_tests.blood) and [mutation checks](../workflow/mutations.blood) cover append-only replication. The restart drills exercise disposable local files. The [paired lab](paired-link.md) exercises temporary sockets. Production networking and library isolation remain future gates.
+The [original tests](../replica_tests.blood), [schedule harness](../schedule_tests.blood), [finite conformance test](../conformance_tests.blood) and [mutation checks](../workflow/mutations.blood) cover append-only replication. The restart drills exercise disposable local files. The [paired lab](paired-link.md) exercises temporary sockets. Production networking and library isolation remain future gates.
 
 **Two replicas can agree because both lost the same edit.** We need independent evidence of what each replica should contain, when delivery must finish and what survives a restart. Start with the in-memory model before adding storage.
 
@@ -132,14 +132,14 @@ Copy the complete quoted token from the compiler’s rerun command, including sp
 
 ### Finite model checking
 
-The [protocol test](../conformance_tests.blood) uses [Blood’s verify package](https://github.com/anomalyco/blood/blob/v0.0.26/pkg/verify/README.md) as a test dependency. The explored case has two writers, one append each, one document and one queued batch per direction. The model tracks queue contents and checks the origin of observed and pending ticks. The test requires a proved verdict from `Spec.try_explore`, then uses `Spec.conform` to replay the edges against real replicas from fresh state.
+The [protocol test](../conformance_tests.blood) uses [Blood’s verify package](https://github.com/anomalyco/blood/blob/v0.0.27/pkg/verify/README.md) as a test dependency. The explored case has two writers, one append each, one document and one queued batch per direction. The model tracks queue contents and checks the origin of observed and pending ticks. The test requires a proved verdict from `Spec.try_explore`, then uses `Spec.conform` to replay the edges against real replicas from fresh state.
 
 The test requires an exhausted search with 22 states and 38 generated edges, under a 128-state ceiling. The model projects each side to its own, observed and queued ticks. The schedule tests check full payloads and ordering. Report a state or depth cutoff as bounded, a random campaign as sampled and an unknown result as inconclusive. Never count a non-asserting `try_*` call as a pass without checking its verdict. Record the scope and state count alongside results.
 
 ### Concurrent recovery campaigns
 
-Run `blood run workflow.main -- recovery` to extend the local Coag corpus.
-The [campaign guide](coag.md) explains coverage and strict token replay.
+Run `blood run workflow.main -- recovery` to sample 512 recovery histories.
+The [campaign guide](coag.md) explains the trials and token replay.
 The [proof](../workflow/recovery_model_tests.blood) checks every modeled
 transition. The campaign reaches the same states through longer histories
 and compares both files after each operation. Keep real process death in

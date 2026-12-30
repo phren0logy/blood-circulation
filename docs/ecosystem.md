@@ -4,7 +4,7 @@ Reviewed 2026-12-28. Start with the [claims ledger](../CLAIMS.md),
 [upgrade checklist](upgrading.md) and [Awesome Blood](https://github.com/hashgraph-online/awesome-blood).
 Catalog entries are leads. Check the source, compiler compatibility, dependency grants
 and standard library again before adopting a package. Circulation now uses
-Blood 0.0.26. External results below are attributed to their projects.
+Blood 0.0.27. External results below are attributed to their projects.
 
 ## Circulation roadmap
 
@@ -15,16 +15,16 @@ the replication library capability-free and isolate each comparison.
 | Priority | Investigation | Decision criterion |
 | --- | --- | --- |
 | 1. Durable outbound work, investigated | [Hemocyte and SQLite results](hemocyte.md) cover transactional enqueue, worker death, lease reclaim, stale completion and write traffic. | Keep the file outbox. Revisit if edits move into SQLite or pending work cannot be derived from the log. |
-| 2. Recovery diagnostics, investigated | [Thrombin and blood-cassette](diagnostics.md) render and compare synthetic outcomes. | Keep typed JSON and Coag replay in the root workflow. Keep the adapter replaceable and fetch libraries on demand. |
+| 2. Recovery diagnostics, investigated | [Thrombin and blood-cassette](diagnostics.md) render and compare synthetic outcomes. | Keep typed JSON and tape replay in the root workflow. Keep the adapter replaceable and fetch libraries on demand. |
 | 3. Per-writer reconciliation, implemented | [Framed audits](reconciliation-costs.md) isolate unrelated writers. [Sera](sera.md) saves bytes per request. [Cicatrix](cicatrix.md) slowed short-entry rebuilds. | Keep JSON and fresh digests. [Skew measurements](reconciliation-costs.md#skewed-histories) expose the cost of singleton probes. |
 | 4. Editable documents, test-only | [Offline review](revisions.md) keeps concurrent edits, deletion markers and competing decisions visible. | [Competing disk reviews](revisions.md#competing-reviews-on-disk) exercise stale retries and incomplete ancestry. Keep policy with the app. |
 | 5. Operator tools, standard library retained | [Workflow help and replay](coag.md) use `std.os.args` and `std.tape.decode_token`. Three commands and one optional replay token need no configuration layer. | Revisit [Aorte](https://github.com/elcoosp/aorte) for completions or configuration provenance if persistent options grow. No performance comparison made. |
 | 6. Caller-reviewed delivery, disposable lab | [Paired exchange](paired-link.md#send-a-reviewed-export) uses a single bounded export, Blood BLAKE3 and UDP. The caller owns selection. | Require unchanged recovery after retry, local conflict review and independent grant revocation. Keep note parsing outside Circulation. [Offline handoff](paired-link.md#larger-local-exports) carries whole selections up to 4 MiB. Keep the paired UDP budget separate. Revisit network framing when a caller needs larger live transfers. |
 | 7. [Iroh](iroh.md), experimental | [Single-use pairing](iroh.md#receiver-controlled-pairing) passed the joint loopback trial. [Automatic selection](iroh.md#automatic-path-selection) moved a live connection from relay to direct across networks. | Keep the sample handler out of production. It returned stale bytes for a reused job key. Keep local approval independent of transport receipts and plan for relay traffic on short exchanges. |
 
-[Oath 0.7.4](#blood-oath) now checks split progress on Blood 0.0.26.
-The [Coag campaign](coag.md)
-now drives worker yields with replayable tapes. Keep real process kills
+[Oath 0.7.4](#blood-oath) checks split progress on its embedded
+Blood 0.0.26 image, not the workspace compiler. The [handler campaign](coag.md#interruptions-inside-the-handlers)
+drives worker yields with replayable tapes. Keep real process kills
 in the ownership drill. Keep separate
 knowledge, simulation and agent projects outside the replication roadmap.
 
@@ -103,8 +103,8 @@ subtracts that width from the end, so each split makes progress.
 
 Oath checked Blood's intermediate representation (BIR 32) with its own
 Blood 0.0.26 image `ab760444`, model `oath-bir-v4` and no added axioms.
-The workspace compiler reports the same release and store vintage but
-a different compiler hash. This certificate covers the helper on Oath's
+The workspace now uses Blood 0.0.27, so no Oath certificate covers code
+it builds. See [current Oath scope](oath.md). This certificate covers the helper on Oath's
 image. It does not establish native code generation, exact midpoint
 rounding or the whole protocol. The required [planner proof](../reconcile/split_proof_tests.blood)
 checks traversal and midpoint placement for widths 1 through 64. The
@@ -135,18 +135,23 @@ rewriting the lower bounds as `1 < width` and `1 <= left`. Keep the
 proved right-half implementation. Treat unknown or conditional results
 as open obligations for the formulation checked.
 
-## Coag
+## Recovery campaigns and Coag
+
+[Coag](https://github.com/elcoosp/coag) drove these campaigns through Blood
+0.0.26. We removed it for 0.0.27 because the full check rejects its report
+package. Blood's `verify` and `std.tape` now drive them with the same suite
+names, tokens and trial counts. [Earlier Coag results](coag.md#earlier-results-with-coag)
+remain scoped to that setup.
 
 The [recovery campaign](coag.md) combines competing storage operations,
 timeouts before and after file replacement, delayed ACKs and rollback.
 It checks reopened state against an independent model. Verification runs
-a disposable sample and a negative replay control. Longer runs retain a
-corpus and ledger locally. Promote reproducible failures to named tests.
-The [handler tests](../workflow/handler_schedule_tests.blood) use Coag tape
+32 trials and a negative replay control. The recovery command runs 512.
+Neither keeps inputs between runs. Promote reproducible failures to named tests.
+The [handler tests](../workflow/handler_schedule_tests.blood) use tape
 choices at explicit barriers in real handler code. They cannot control arbitrary
 OS process scheduling. Use Blood's existing simulation services for storage
-and the actual process drills for termination. Add a coverage threshold
-only after checking repeatability on a fixed target, toolchain and corpus.
+and the actual process drills for termination.
 
 ## Fibrine
 

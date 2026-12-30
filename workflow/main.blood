@@ -14,10 +14,10 @@ priv fn uncached(move args: Vec<str>, recovery: str = "") -> std.sys.Command nee
     let cmd = std.sys.command("blood")
     cmd.args = move args
     let env: Vec<str> = ["BLOOD_NO_VERDICT_CACHE=1"]
-    if !recovery.is_empty() { env.push("CIRCULATION_COAG=$recovery") }
+    if !recovery.is_empty() { env.push("CIRCULATION_RECOVERY=$recovery") }
     for entry in std.sys.Env.vars_bytes() {
         let name = entry.key.to_str() ?? { continue }
-        if name == "BLOOD_NO_VERDICT_CACHE" || name == "CIRCULATION_COAG" { continue }
+        if name == "BLOOD_NO_VERDICT_CACHE" || name == "CIRCULATION_RECOVERY" { continue }
         let value = entry.value.to_str() ?? { continue }
         env.push("$name=$value")
     }
@@ -54,7 +54,7 @@ pub fn main() -> u8 {
         let publish = !args.is_empty() && args[0] == "publication"
         let campaign = !args.is_empty() && args[0] == "recovery"
         if args == ["--help"] || args == ["recovery", "--help"] {
-            let help = "$USAGE\n  verify    Run all checks and build the demo (default).\n  drill     Exercise interrupted delivery and restart.\n  handoff-check SOURCE DIGEST    Check an invented export in a temporary directory. No application import.\n  publication [NEW_DIR]    Exercise competing publishers and kills before and after linking. Optionally retain the post-link directory.\n  recovery  Persist a Coag campaign in .coag/$RECOVERY_SUITE/.\n            Supply a $RECOVERY_SUITE token to replay once in a temporary directory.\n"
+            let help = "$USAGE\n  verify    Run all checks and build the demo (default).\n  drill     Exercise interrupted delivery and restart.\n  handoff-check SOURCE DIGEST    Check an invented export in a temporary directory. No application import.\n  publication [NEW_DIR]    Exercise competing publishers and kills before and after linking. Optionally retain the post-link directory.\n  recovery  Run 512 seeded recovery trials.\n            Supply a $RECOVERY_SUITE token to replay once.\n"
             std.sys.Stdio.write_out(std.bytes.of_str(help).view_of()) ?? { return 1 }
             return 0
         }
@@ -81,8 +81,8 @@ pub fn main() -> u8 {
                 return 0
             }
             if campaign {
-                let mode = if args.len() == 2 { args[1].clone() } else { "persist" }
-                run(["test","--engine","native","-k","Coag recovery campaign","--show-output"], mode)?
+                let mode = if args.len() == 2 { args[1].clone() } else { "extended" }
+                run(["test","--engine","native","-k","recovery campaign","--show-output"], mode)?
                 return 0
             }
             if !args.is_empty() && args[0] == "drill" { drill()?; return 0 }
