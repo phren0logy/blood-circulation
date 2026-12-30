@@ -196,6 +196,14 @@ byte comparisons matched the supplied files.
   restored the received bytes, delivered 30 operations beside a local
   item and added zero on replay. It created no bindings or search grants.
 
+In a separate local check, Marrow `d855b36` exported one reviewed
+profile snapshot with Unicode, a relative link, CRLF and trailing spaces.
+Circulation `d7d3d91` preserved all 218 bytes. Changing `Radio` to `Ratio`
+after review made `stage` exit 3 with empty stdout. The same change in
+the pending envelope made `accept` exit 3 without creating the destination.
+Explicit acceptance of the original reproduced the reviewed bytes and
+left the receiving profile’s status unchanged. No Marrow import ran.
+
 The [command tests](../link_lab/offline_tests.blood) also exercise a
 4 MiB body, maximum labels, one extra byte and incomplete UTF-8.
 Keep the fixed two-note workflow separate from these checks.
