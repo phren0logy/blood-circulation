@@ -16,6 +16,14 @@ labs passed separately. Dependency revisions remain locked.
 
 ## Current experiments
 
+The [offline caller guide](docs/paired-link.md#carry-a-marrow-or-fibril-file)
+records local checks with Circulation `e8868f2`, Marrow `bb3722b` and
+Fibril `6cc2cc4`. Feed the actual export into `stage`. Fibril's `--send`
+prints a status line and writes the selected tags to a new file. Releasing
+either app's file twice retained its identity and left application state
+alone. Marrow owns import and Fibril owns tag acceptance. No new API
+or adapter was needed.
+
 From `b135240`, the [Iroh sender helper](docs/iroh.md#resume-one-reviewed-file)
 resumed the exact 67,691-byte Marrow export on direct loopback and through
 a private relay. The first receipt was lost after saving. Both endpoints

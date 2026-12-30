@@ -107,9 +107,9 @@ This plays the sender and the receiver with an invented list, in the shell and
 ```sh
 cd "${LAB:?}" &&
 umask 077 &&
-printf '["Bread","Milk"]' > pair.json &&
+(set -C && printf '["Bread","Milk"]' > pair.json) &&
 REVIEW=$("$LINK" offline-digest offline-01 < pair.json) &&
-"$LINK" stage offline-01 source target "$REVIEW" < pair.json > pending &&
+(set -C && "$LINK" stage offline-01 source target "$REVIEW" < pair.json > pending) &&
 "$LINK" accept offline-01 source target "$REVIEW" released.json < pending &&
   cmp pair.json released.json && echo "same bytes"
 ```
@@ -125,6 +125,45 @@ This prints `offline handoff refused`, exits 3 and creates no file. The
 plays both sides, so one digest serves for both. In a real handoff, the
 receiver must get it separately from the file, as described next. Return to the checkout with `cd -` before deleting the
 `LAB` folder when you finish.
+
+### Carry a Marrow or Fibril file
+
+Use one app export per handoff. The app chooses the contents. Circulation
+checks the exact bytes and releases a file. The receiving app previews
+that file before anyone decides whether to apply it. In the examples,
+`DESK` and `LAPTOP` are absolute paths to separate Fibril catalogues.
+`B` is the absolute path to the receiving Marrow profile.
+
+| Step | [Marrow](https://github.com/phren0logy/blood-marrow/blob/bb3722bc9ce27cfd18d68a967bcdc7b33b8aaf17/docs/transfer.md) | [Fibril](https://github.com/phren0logy/blood-fibril/blob/6cc2cc44ab9b1ba12fa2e77a88b118f9fa0f1da8/docs/cli.md#carry-tags-to-another-device) |
+| --- | --- | --- |
+| Review and write | Use `preview-export` and `export` for the selected Inbox IDs and receiving account. | Run `fibril --share DESK radio/field`, then `fibril --send DESK CODE tags.txt radio/field` with the reviewed code. |
+| Input to Circulation | The new `.json` bundle, up to 64 notes and 4 MiB. Keep the preview private. | The new `tags.txt`, up to 1 MiB including the final LF. Standard output only reports the filename. |
+| After local release | Run `marrow-transfer --profile B preview-import ABSOLUTE_RELEASED_PATH.json`. | Run `fibril --receive LAPTOP < released.txt`. |
+
+For the middle step follow [Hand off between two people](#hand-off-between-two-people).
+Substitute the app's exact file for `pair.json`. Use a fresh run and destination
+in a private folder. Move the plaintext envelope privately and agree on the
+digest and device labels separately. A Fibril code or Marrow account cannot
+replace the transport digest. Never pass the envelope itself to an app.
+The Fibril example is a file you move yourself.
+
+**Observed locally** on Blood 0.0.26, Circulation `e8868f2`, with disposable
+profiles and catalogues. These sizes describe individual runs.
+
+- Marrow `bb3722b` exported IDs 3 and 1 in that order, withholding ID 2.
+  The 382-byte bundle retained the accented text and escaped CRLF.
+  The wrong account refused preview with exit 3. The intended account
+  previewed the exact bundle. Both profiles returned unchanged status.
+- Fibril `6cc2cc4` exported `radio/field` from `desk` to `laptop` without
+  the other tag or the local file binding. Removing the final LF or
+  substituting the Marrow envelope made Circulation exit 3 with no output
+  file. The correct release matched all 314 bytes. Fibril previewed one
+  new tag and refused the sender's code at acceptance with exit 5.
+  The receiving catalogue stayed byte-identical.
+
+Repeating each approved release preserved the file's identity and bytes.
+Neither trial imported data. An application decision still requires its
+own fresh review, even after a successful transport retry.
 
 ### Marrow profile caller
 
