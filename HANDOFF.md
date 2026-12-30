@@ -44,12 +44,12 @@ The [README film](README.md) shows local staging, manual movement and
 receiver approval. Replaying it with `ca8b68e` returned 3 for a different
 existing `tags.txt` and preserved both originals.
 
-The [joint picker check](docs/paired-link.md#release-directly-to-a-picker)
-at `5e2a65a` used an actual Fibril picker export. Read the file at the
-path returned by a successful `--carry`. Circulation releases straight
-to the reviewed path. Fibril's `--receive` opens its own review. The
-new `handoff-check SOURCE DIGEST` workflow exercises transport in a
-temporary folder only.
+For [picker handoff](docs/paired-link.md#release-directly-to-a-picker),
+retain the receiver's approved output path and BLAKE3 digest through
+`accept` and Fibril's `--receive PATH DIGEST`. Never fall back to the
+path alone. Run `swap-001` showed that an in-place edit can preserve
+both size and file identity. The `handoff-check SOURCE DIGEST` workflow
+now tests this case on a private copy. Fibril owns the separate review.
 
 The [offline caller guide](docs/paired-link.md#carry-a-marrow-or-fibril-file)
 records local checks with Circulation `e8868f2`, Marrow `bb3722b` and

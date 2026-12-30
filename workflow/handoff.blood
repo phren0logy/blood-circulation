@@ -46,12 +46,22 @@ priv fn check_handoff(exe: str, source: str, digest: str)
     if std.sys.Fs.stat(output)?.file_id() != .Some(id) || read_data(output)? != data {
         fail Failed { reason: "retry replaced the released file" }
     }
-    // Change only the disposable copy. A real receiver may already have edited it.
-    let edit = if data == "local change" { "another edit" } else { "local change" }
-    std.sys.write_text(output, edit)?
-    let edited = std.sys.Fs.stat(output)?.file_id()
+    // Simulate an edit between release and the consumer's first read.
+    // Neither the filename, file identity nor length distinguishes it.
+    let edit = std.text.repeat(if data.starts_with("a") { "b" } else { "a" }, data.len())
+    {
+        let fd = std.sys.Fs.open(output, .WriteOnlyNoFollow)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let _ = std.sys.Fs.write_at(fd, 0, std.bytes.of_str(edit).view_of())?
+    }
+    let opened = std.sys.Fs.read_regular_bounded_nofollow(output, 4194304)?
+    if opened.view_of() != std.bytes.of_str(edit).view_of() || opened.len() != raw.len() ||
+        std.sys.Fs.stat(output)?.file_id() != .Some(id) ||
+        std.enc.hex_32(std.hash.blake3(opened.view_of())) == digest {
+        fail Failed { reason: "same-size edit did not invalidate the approved digest" }
+    }
     let _ = publication_step(exe, move accept, envelope, 3)?
-    if edited.is_none() || std.sys.Fs.stat(output)?.file_id() != edited || read_data(output)? != edit ||
+    if std.sys.Fs.stat(output)?.file_id() != .Some(id) || read_data(output)? != edit ||
         std.sys.Fs.list(dir.path())?.len() != 1 ||
         std.sys.Fs.read_regular_bounded_nofollow(source,4194304)?.view_of() != raw.view_of() {
         fail Failed { reason: "conflict disturbed the export or local edit" }

@@ -272,21 +272,37 @@ digest as `RECEIVER_REVIEW` and release directly to the final path.
 "$LINK" accept picker-01 desk laptop "${RECEIVER_REVIEW:?}" "${OUTPUT:?}" < "${PENDING:?}"
 ```
 
-Only proceed on success and after checking the file against the review.
-An exact retry can confirm an existing file. A conflict leaves it alone.
-The candidate command `fibril-picker LAPTOP --receive "$OUTPUT"` opens
-the released file directly for review. In the ordinary picker, use
-**Open tag file** and select the preserved name. Neither needs a copy
-or rename. The receiver can cancel or explicitly approve in Fibril.
-The transport digest cannot authorize that decision.
-Use a fresh run ID consistently when repeating this example.
+Require exit 0 and empty stdout before opening the picker. On failure,
+stop. Inspect the destination after an uncertain result. An exact retry
+can confirm an existing file. A conflict leaves it alone.
 
-An application can keep the reviewed absolute output path and pass it
-directly to both commands. Show the recipient the destination before
-release. After independent approval, pipe the pending bytes to `accept`.
-Require exit 0 and empty stdout, then check the saved bytes before opening
-the same path for Fibril review. A failed release must never open the
-picker. After an uncertain result inspect the destination first.
+Pass the same absolute path and **the digest retained at receiver
+approval** to a [picker with digest support](https://github.com/phren0logy/blood-fibril/blob/main/docs/picker.md).
+The recipient need not type the path again.
+
+```sh
+fibril-picker "${LAPTOP:?}" --receive "${OUTPUT:?}" "${RECEIVER_REVIEW:?}"
+```
+
+Fibril checks the bytes it reads before offering them for review. Never
+derive the expected digest from the released path or retry without it.
+A path-only preview can show a different file. The recipient still
+chooses whether to accept the tags in Fibril. Use a fresh run ID for
+each new handoff.
+
+**Observed before first open on Blood 0.0.27.** In run `swap-001`,
+Circulation `969b4e2` released a real Fibril `b0711d1` export of
+`radio/field`. We wrote a second valid export of `radio/other` in place.
+Both were 289 bytes and the file identity stayed the same. A manual CLI
+preview showed the second tag. A release retry returned 3 and preserved
+the edit. In a disposable native test, the candidate picker with the
+original digest offered no preview or acceptance for the replacement.
+Restoring the first export and retrying showed `radio/field`. Replacing
+it again during review blocked approval. After restoration and cancellation
+the catalogue was byte-identical. This exercised picker logic without a
+desktop session. The tested Fibril changes on `b0711d1` had SHA-256
+prefixes `3fb77fac7846` for picker carry, `bd5b78b3c05e` for picker state
+and `b360bfb49c32` for catalogue sharing.
 
 **CLI observation on Blood 0.0.27.** In disposable run `radio-04`, we
 rebuilt Fibril `eb8a709` with refreshed manifests and used Circulation's

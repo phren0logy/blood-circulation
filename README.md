@@ -186,7 +186,8 @@ only.
   [how Marrow and Fibril preview a released file](docs/paired-link.md#carry-a-marrow-or-fibril-file).
   Apps can [stage a new private file](docs/paired-link.md#stage-from-an-application)
   without a shell. A [local handoff check](docs/paired-link.md#release-directly-to-a-picker)
-  exercises refusal and retry before you release a file to the picker.
+  exercises refusal and retry. Pass the receiver's approved digest to
+  the picker so it can detect a file changed after release.
 - **[Resume a file transfer](docs/chunks.md).** Save checked pieces in
   a private folder and request only the missing ones. The same 4 MiB
   limit applies. A fresh receiver decision releases the complete file.
