@@ -1,0 +1,48 @@
+namespace link_lab
+
+// Offline rehearsal only. The caller reviewed these two pieces separately
+// from the stores. Neither endpoint may infer approval from the other's plan.
+priv fn handoff_plan(id: str) -> ChunkManifest {
+    ChunkManifest {
+        review: Decision {
+            run: id.clone(), sender: "source", receiver: "target",
+            digest: "35b957b5dd0449972cc3063ec38380235e6c152ce6c11decd840f8e7ab23721e"
+        },
+        length: 65539,
+        hashes: [
+            "568c4fb2f1f1bdf26ee66e80763ec5819145257770895d60c2fd94e3c02373d6",
+            "2d73ef4b6dd9c1c15ae0fef98300f3a97e689667b4359f1abb1083b0a00d3fae"
+        ]
+    }
+}
+
+// One stopped pair, exactly one spent attempt. Check both copies before
+// opening the link. A normal status query can create a missing marker.
+priv fn handoff_selection(plan: ChunkManifest, staged: bool) -> Option<Vec<u8>>
+    needs { std.sys.Fs } fails { std.sys.IoError, MissingStagedCopy } {
+    let id = plan.review.run
+    for store in ["sender/$id", "receiver/$id"] {
+        if !binary_matches(store, plan)? { return .None }
+        let saved = std.sys.Fs.read_regular_bounded_nofollow("$store/counter", 8)?
+        if saved.len() != 8 || std.bytes.load_u64_be(saved.view_of(), 0) != 1 { return .None }
+    }
+    let source = std.sys.Fs.read_regular_bounded_nofollow("sender/$id.bin", plan.length)?
+    if std.json.encode(binary_plan(id, source)) != std.json.encode(plan) { return .None }
+    let evidence = binary_evidence("receiver/$id", plan)? ?? { return .None }
+    let missing: Vec<u64> = if staged { [] } else { [1] }
+    if evidence.recorded != staged || evidence.present != staged || evidence.missing != missing { return .None }
+    .Some(source.into_vec())
+}
+
+priv fn resume_handoff(plan: ChunkManifest, staged: bool, approved: bool, mut sent: Vec<u64>) -> bool
+    needs { std.sys.Fs, BinaryLink } fails { std.sys.IoError } {
+    if !approved { return false }
+    let selection = handoff_selection(plan, staged) catch {
+        MissingStagedCopy { .. } | std.sys.IoError { kind: .NotFound, .. } |
+            std.sys.IoError { kind: .Invalid, .. } => .None,
+        _ => ?
+    }
+    let .Some(source) = selection else { return false }
+    let id = plan.review.run
+    endpoint_send("sender/$id", id, source, 2, approved, mut sent)?
+}

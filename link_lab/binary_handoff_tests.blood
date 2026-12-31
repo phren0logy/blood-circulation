@@ -1,0 +1,223 @@
+namespace link_lab
+
+priv fn handoff_bytes() -> Vec<u8> {
+    let data = Vec.filled(65539, 0u8)
+    data[0] = 255
+    data[65535] = 43
+    data[65537] = 253
+    data[65538] = 151
+    data
+}
+
+// One native child owns both ends of the serialized wire for one phase.
+// The parent waits for its exit before copying any bytes.
+priv fn interrupt_handoff(id: str, staged: bool)
+    needs { std.r#test.Asserts, std.sys.Fs } fails { std.sys.IoError } {
+    let data = handoff_bytes()
+    std.sys.Fs.create_dir_mode("sender", 448)?
+    std.sys.Fs.create_dir_mode("receiver", 448)?
+    std.sys.Fs.write("sender/$id.bin", data)?
+    provision_pair(id, data)?
+    let plan = handoff_plan(id)
+    assert binary_matches("sender/$id", plan)? && binary_matches("receiver/$id", plan)?
+    let sent: Vec<u64> = []
+    provide { LocalBinary("receiver/$id", plan, true), WireBinary, LoseBinaryAnswer(staged) } {
+        assert !endpoint_send("sender/$id", id, data, 1, true, mut sent)?
+    }
+    if staged { assert sent == [0u64,1] } else { assert sent == [0u64] }
+}
+
+priv fn replacement_handoff(id: str, staged: bool, accept: bool,
+    opens: std.cell.Cell<u64>, closes: std.cell.Cell<u64>, payload: std.cell.Cell<u64>)
+    needs { std.r#test.Asserts, std.sys.Fs } fails { std.sys.IoError } {
+    for role in ["sender", "receiver"] {
+        let blocked = try {
+            let _ = std.sys.Fs.read("../old/$role/$id/plan")?
+            false
+        } catch {
+            std.sys.IoError { kind: .Denied, .. } => true,
+            _ => ?
+        }
+        assert blocked
+    }
+    let plan = handoff_plan(id)
+    let sent: Vec<u64> = []
+    provide { LocalBinary("receiver/$id", plan, true), RestartMeter(payload),
+        RestartStatusMeter(opens, closes), WireBinary } {
+        assert !resume_handoff(plan, staged, false, mut sent)?
+        assert opens.get() == 0 && closes.get() == 0 && sent.is_empty() && payload.get() == 0
+        let confirmed = resume_handoff(plan, staged, true, mut sent)?
+        if !accept {
+            assert !confirmed
+            assert opens.get() == 0 && closes.get() == 0
+            assert sent.is_empty() && payload.get() == 0
+            return
+        }
+        assert confirmed && opens.get() == 1
+        if staged {
+            assert closes.get() == 0 && sent.is_empty() && payload.get() == 0
+        } else {
+            assert closes.get() == 1 && sent == [1u64] && payload.get() == 3
+        }
+    }
+}
+
+// Expected inventory is independent of the files we copy. Include the
+// already staged file and its marker separately. No public output exists.
+priv fn handoff_records(id: str, staged: bool, attempt: u8) -> Vec<(str, Vec<u8>)> {
+    let data = handoff_bytes()
+    let plan = handoff_plan(id)
+    let records: Vec<(str, Vec<u8>)> = []
+    for role in ["sender", "receiver"] {
+        records.push(("$role/$id/plan", std.bytes.of_str(std.json.encode(plan))))
+        records.push(("$role/$id/counter", [0u8,0,0,0,0,0,0,attempt]))
+    }
+    records.push(("receiver/$id/0", data.slice(0, 65536)))
+    if staged {
+        records.push(("receiver/$id/1", [0u8,253,151]))
+        records.push(("receiver/$id/staged", std.bytes.of_str(plan.review.digest)))
+        records.push(("receiver/$id.bin", data.clone()))
+    }
+    records.push(("sender/$id.bin", move data))
+    records
+}
+
+priv fn check_handoff_records(root: str, id: str, records: Vec<(str, Vec<u8>)>)
+    needs { std.r#test.Asserts, std.sys.Fs } fails { std.sys.IoError } {
+    // Two private roots and binary_child's phase marker.
+    assert std.sys.Fs.list(root)?.len() == 3
+    let count: u64 = 0
+    for role in ["sender", "receiver"] {
+        count += std.sys.Fs.list("$root/$role")?.len() - 1
+        count += std.sys.Fs.list("$root/$role/$id")?.len()
+    }
+    assert count == records.len()
+    for (name, bytes) in records { assert std.sys.Fs.read("$root/$name")? == bytes }
+}
+
+priv enum HandoffFault { None, Omit { file: str }, WrongRecipient, ChangedTail, ResetCounter }
+
+priv fn copy_handoff(old: str, next: str, id: str, original: Vec<(str, Vec<u8>)>, fault: HandoffFault)
+    -> Vec<(str, Vec<u8>)> needs { std.r#test.Asserts, std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.create_dir_mode(next, 448)?
+    for role in ["sender", "receiver"] {
+        std.sys.Fs.create_dir_mode("$next/$role", 448)?
+        std.sys.Fs.create_dir_mode("$next/$role/$id", 448)?
+    }
+    let copied: Vec<(str, Vec<u8>)> = []
+    for (name, bytes) in original {
+        let expected = bytes.clone()
+        match fault {
+            .Omit { file } => { if name == file { continue } },
+            .WrongRecipient => if name.ends_with("/plan") {
+                let wrong = handoff_plan(id)
+                wrong.review.receiver = "elsewhere"
+                expected = std.bytes.of_str(std.json.encode(wrong))
+            },
+            .ChangedTail => if name == "sender/$id.bin" { expected[65538] = 150 },
+            .ResetCounter => if name == "sender/$id/counter" { expected[7] = 0 },
+            .None => (),
+        }
+        if expected == bytes {
+            assert std.sys.Fs.copy_file("$old/$name", "$next/$name")? == bytes.len()
+        } else { std.sys.Fs.write("$next/$name", expected)? }
+        copied.push((name.clone(), move expected))
+    }
+    copied
+}
+
+priv fn handoff_case(id: str, fault: HandoffFault)
+    needs { std.r#test.Asserts, std.sys.Env, std.sys.Fs, std.sys.Process }
+    fails { std.sys.IoError, std.Malformed, std.sys.Nonzero } {
+    let staged = id == "A"
+    if std.sys.Env.var("CIRCULATION_BINARY_PHASE") is .Some(phase) {
+        assert std.sys.Fs.read_text("binary-process.phase")? == phase
+        if phase == "old" { interrupt_handoff(id, staged)? }
+        else {
+            assert phase == "replacement"
+            replacement_handoff(id, staged, fault is .None,
+                std.cell.Cell.new(0u64), std.cell.Cell.new(0u64), std.cell.Cell.new(0u64))?
+        }
+        return
+    }
+    let root = std.r#test.TempDir.with_prefix("binary-handoff")?
+    defer std.r#test.TempDir.close_quiet(move root)
+    let old = root.join("old")?
+    let next = root.join("next")?
+    std.sys.Fs.create_dir_mode(old, 448)?
+    binary_child(old, "old")?
+    let original = handoff_records(id, staged, 1)
+    check_handoff_records(old, id, original)?
+    let copied = copy_handoff(old, next, id, original, fault)?
+    let retained = if !(fault is .None) { "$next/receiver/$id/plan" }
+        else if staged { "$next/receiver/$id.bin" } else { "$next/receiver/$id/0" }
+    let identity = std.sys.Fs.stat(retained)?.file_id()
+    assert identity.is_some()
+    {
+        let fd = std.sys.Fs.open(old, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.set_file_mode(fd, 0)?
+        defer { std.sys.set_file_mode(fd, 448) ?? () }
+        binary_child(next, "replacement")?
+    }
+    assert std.sys.Fs.list(root.path())?.len() == 2
+    check_handoff_records(old, id, original)?
+    assert std.sys.Fs.stat(retained)?.file_id() == identity
+    if fault is .None { check_handoff_records(next, id, handoff_records(id, true, 2))? }
+    else { check_handoff_records(next, id, copied)? }
+}
+
+@target(os: "linux")
+test "binary handoff replaces receiver after lost staging reply without payload" {
+    provide { std.sys.Host } { handoff_case("A", .None)? }
+}
+
+@target(os: "linux")
+test "binary handoff replaces sender after partial save with only the missing tail" {
+    provide { std.sys.Host } { handoff_case("B", .None)? }
+}
+
+@target(os: "linux")
+test "binary handoff refuses a missing sender counter before lookup" {
+    provide { std.sys.Host } { handoff_case("B", .Omit { file: "sender/B/counter" })? }
+}
+
+@target(os: "linux")
+test "binary handoff refuses a missing receiver counter before lookup" {
+    provide { std.sys.Host } { handoff_case("A", .Omit { file: "receiver/A/counter" })? }
+}
+
+@target(os: "linux")
+test "binary handoff refuses a missing staging record without a new delivery" {
+    provide { std.sys.Host } { handoff_case("A", .Omit { file: "receiver/A/staged" })? }
+}
+
+@target(os: "linux")
+test "binary handoff refuses matching plans for the wrong recipient" {
+    provide { std.sys.Host } { handoff_case("B", .WrongRecipient)? }
+}
+
+@target(os: "linux")
+test "binary handoff refuses a missing staged copy even with both pieces" {
+    provide { std.sys.Host } { handoff_case("A", .Omit { file: "receiver/A.bin" })? }
+}
+
+@target(os: "linux")
+test "binary handoff refuses a changed frozen tail before lookup" {
+    provide { std.sys.Host } { handoff_case("B", .ChangedTail)? }
+}
+
+@target(os: "linux")
+test "binary handoff refuses a rewound sender counter even when two is available" {
+    provide { std.sys.Host } { handoff_case("B", .ResetCounter)? }
+}
+
+@target(os: "linux")
+test "binary handoff refuses a lost prefix instead of sending both pieces" {
+    provide { std.sys.Host } { handoff_case("B", .Omit { file: "receiver/B/0" })? }
+}
+
+@target(os: "linux")
+test "binary handoff refuses a missing frozen selection" {
+    provide { std.sys.Host } { handoff_case("B", .Omit { file: "sender/B.bin" })? }
+}
