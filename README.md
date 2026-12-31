@@ -174,7 +174,12 @@ and adds nothing from it.
 | The sender restarted | [Rebuild the exact selection](docs/sender-retry.md) from the saved review. Check that both sides still agree before sending again. |
 | A delivery receipt may be out of date | [Ask what the receiver has now](docs/testing.md#receiver-rollback-over-pipes), within the permitted records. Past delivery does not prove the record is still there. |
 | A backup was restored, or a copy was cloned | [Stop before adding records](docs/writer-recovery.md). Reserve a new writer number unless you can confirm exclusive use and the latest counter value. |
-| An offline file delivery was interrupted | [Inspect the destination](docs/paired-link.md#inspect-an-interrupted-release). Keep conflicting files. Retry only with the original file and new approval from the receiver. |
+| Release of a single staged envelope was interrupted | [Compare the destination with the staged payload](docs/paired-link.md#inspect-an-interrupted-release). Retry only with the original envelope and fresh receiver approval. |
+| You have a parts checkpoint after an interruption | [Compare the destination with the checked pieces](docs/chunks.md#compare-the-destination-without-accepting). Even with all pieces present, get fresh receiver approval before retrying release. |
+| The binary pair drill ended without a clear result | After both processes stop, [check the run marker and both files](docs/binary-endpoints.md#inspect-an-uncertain-finish). Use a fresh directory to repeat the drill. |
+
+A match shows only what is there now. It neither proves prior acceptance nor
+authorizes release. Keep conflicting files intact for review.
 
 A local save, a confirmed delivery and acceptance by the receiving application
 are three separate events. Report only those you have checked.
