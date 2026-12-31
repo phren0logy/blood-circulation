@@ -75,14 +75,24 @@ socket, address, output name or approval from the file.
    loopback 127.0.0.1 or a paired address in 100.64.0.0/10 with a nonzero
    port. For a private relay, configure relay-only endpoints, use `relay`
    throughout and omit the address. Changing routes requires a new review.
-5. Exit 1 means delivery is uncertain. Inspect `parts missing PIN DIR`
-   locally. If it reports [`Checkpoint closed`](chunks.md#close-a-stopped-checkpoint),
+5. Exit 1 means delivery is uncertain. To check what the receiver currently
+   reports without uploading pieces, run
+   `circulation-link iroh-query RUN SENDER_ID RECEIVER_ID direct|relay DIGEST PIN NODE SOCKET [DIRECT_ADDR] < EXPORT`
+   with the same reviewed arguments and frozen export as `iroh-send`. It
+   reuses the same local validation, route constraints and adapter preflight,
+   then sends one 64-byte pin-only query and never puts or retries. Exit 0
+   prints the checked missing indices (`[]` when none are reported missing, or
+   a strictly ascending list when partial) without private fields; exit 1
+   means status is unknown (empty stdout), exit 2 means bad arguments and
+   exit 3 means refusal. A query reply establishes neither durable staging nor
+   release. On the receiver itself, inspect `parts missing PIN DIR` locally.
+   If it reports [`Checkpoint closed`](chunks.md#close-a-stopped-checkpoint),
    inspect locally only. Do not retry transfer or release, even with prior
    approval. If the checkpoint is open, get fresh authorization before
-   repeating the same send to query the receiver and send only missing
-   pieces. Exit 2 means bad arguments and
-   3 means refusal. Exit 0 means the receiver reported no gaps. It cannot
-   establish that anyone saved or imported the file.
+   repeating `iroh-send` to query the receiver and send only missing
+   pieces. For `iroh-send`, exit 2 means bad arguments, 3 means refusal, and
+   0 means the receiver reported no gaps; it cannot establish that anyone
+   saved or imported the file.
 6. Stop the handler. Review the destination separately. If the checkpoint
    is closed, stop after local inspection, even with prior approval.
    If it is open, get local approval before running
@@ -118,6 +128,17 @@ and four outcomes for the last query. Only `[]` succeeds. Silence and
 Both fail. Calls are serialized in fault-free MemFs.
 The script models saves and assumes authorization for each call. It cannot
 establish receiver durability, live transport behavior, release or import.
+
+**Simulated** separately with the [query tests](../link_lab/iroh_query_tests.blood)
+and Blood 0.0.28. Using simulated `NodeStatus` and `PieceLink` layers in
+MemFs, `iroh-query` validates the frozen export, pin, route constraints and
+adapter preflight before issuing at most one 64-byte pin-only query with no
+file payload or retry. The tests cover empty (`[]`), partial (`[0,2]`),
+unknown (dropped reply, I/O error and malformed JSON), local and preflight
+refusals, usage errors, private-field non-leakage and a negative control
+contrasting `iroh-query` (`SQ`) against `send_missing` (`QP`). This does not
+invoke a live adapter, test network routing, or establish durable staging,
+release or import.
 
 ## What the comparison established
 
