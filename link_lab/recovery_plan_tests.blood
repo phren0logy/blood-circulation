@@ -1,0 +1,582 @@
+namespace link_lab
+
+priv fn two_piece_fixture() -> Vec<u8> {
+    let data = Vec.filled(CHUNK_BYTES + 3, 29u8)
+    data[0] = 173
+    data[CHUNK_BYTES] = 7
+    data[CHUNK_BYTES + 1] = 200
+    data[CHUNK_BYTES + 2] = 41
+    data
+}
+
+priv fn three_piece_fixture() -> Vec<u8> {
+    let data = Vec.filled(2 * CHUNK_BYTES + 3, 11u8)
+    data[0] = 222
+    data[CHUNK_BYTES] = 88
+    data[2 * CHUNK_BYTES] = 3
+    data[2 * CHUNK_BYTES + 1] = 250
+    data[2 * CHUNK_BYTES + 2] = 19
+    data
+}
+
+priv fn counter_u64_be(value: u64) -> Vec<u8> {
+    let buf = std.bytes.Bytes.with_capacity(8)
+    buf.push_u64_be(value)
+    buf.into_vec()
+}
+
+priv fn assert_redacted_pair_stderr(
+    err: str,
+    tx: str,
+    source: str,
+    rx: str,
+    dest: str,
+    binding: PeerBinding,
+    pin: str,
+    digest: str,
+) needs { std.r#test.Asserts } {
+    assert !err.is_empty()
+    assert !err.contains(tx) && !err.contains(source) && !err.contains(rx) && !err.contains(dest)
+    assert !err.contains(binding.id) && !err.contains(binding.sender) && !err.contains(binding.receiver)
+    assert !err.contains(pin) && !err.contains(digest)
+    assert err.contains("No files changed and no attempt was reserved")
+}
+
+priv struct PairSnapshot {
+    tx_count: u64
+    tx_plan: Vec<u8>
+    tx_counter: Vec<u8>
+    source_bytes: Vec<u8>
+    source_id: Option<std.sys.FileId>
+    rx_count: u64
+    rx_plan: Vec<u8>
+    rx_counter: Vec<u8>
+    rx_dest: str
+    piece1: Vec<u8>
+    piece1_id: Option<std.sys.FileId>
+}
+
+priv fn take_pair_snapshot(tx: str, source: str, rx: str) -> PairSnapshot
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    PairSnapshot {
+        tx_count: std.sys.Fs.list(tx)?.len(),
+        tx_plan: std.sys.Fs.read("$tx/plan")?,
+        tx_counter: std.sys.Fs.read("$tx/counter")?,
+        source_bytes: std.sys.Fs.read(source)?,
+        source_id: std.sys.Fs.lstat(source)?.file_id(),
+        rx_count: std.sys.Fs.list(rx)?.len(),
+        rx_plan: std.sys.Fs.read("$rx/plan")?,
+        rx_counter: std.sys.Fs.read("$rx/counter")?,
+        rx_dest: std.sys.Fs.read_text("$rx/destination")?,
+        piece1: std.sys.Fs.read("$rx/1")?,
+        piece1_id: std.sys.Fs.lstat("$rx/1")?.file_id(),
+    }
+}
+
+priv fn assert_pair_snapshot(tx: str, source: str, rx: str, dest: str, snap: PairSnapshot)
+    needs { std.sys.Fs, std.r#test.Asserts } fails { std.sys.IoError, std.Malformed } {
+    assert std.sys.Fs.list(tx)?.len() == snap.tx_count
+    assert std.sys.Fs.read("$tx/plan")? == snap.tx_plan
+    assert std.sys.Fs.read("$tx/counter")? == snap.tx_counter
+    assert std.sys.Fs.read(source)? == snap.source_bytes
+    assert std.sys.Fs.lstat(source)?.file_id() == snap.source_id
+    assert std.sys.Fs.list(rx)?.len() == snap.rx_count
+    assert std.sys.Fs.read("$rx/plan")? == snap.rx_plan
+    assert std.sys.Fs.read("$rx/counter")? == snap.rx_counter
+    assert std.sys.Fs.read_text("$rx/destination")? == snap.rx_dest
+    assert std.sys.Fs.read("$rx/1")? == snap.piece1
+    assert std.sys.Fs.lstat("$rx/1")?.file_id() == snap.piece1_id
+    assert !std.sys.Fs.exists("$rx/0")? && !std.sys.Fs.exists("$rx/2")?
+    assert !std.sys.Fs.exists("$rx/staged")? && !std.sys.Fs.exists(dest)?
+}
+
+test "inspect-pair documents command usage and reports exact compact JSON across absent partial unmarked staged and asymmetric counters" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let help_cases: Vec<Vec<str>> = [["--help"], ["-h"], ["resume", "--help"], ["resume", "-h"]]
+        for help_args in help_cases {
+            let (h_code, h_out, h_err) = drill_capture(help_args)?
+            assert h_code == 0 && h_err == ""
+            assert h_out.contains("resume inspect-pair TX SOURCE RX DEST ID FROM TO PIN")
+            assert h_out.contains("next_attempt")
+        }
+
+        for dir in ["vault/frozen", "vault/tx_dir", "vault/rx_dir", "vault/landing"] {
+            std.sys.Fs.make_dir_all(dir)?
+        }
+        let two_data = two_piece_fixture()
+        let two_src = "vault/frozen/two.bin"
+        let two_tx = "vault/tx_dir/slot_a"
+        let two_rx = "vault/rx_dir/slot_a"
+        let two_dst = "vault/landing/two_out.bin"
+        std.sys.Fs.write(two_src, two_data)?
+
+        let (p2_code, p2_out, _) = drill_capture(
+            ["resume", "prepare", two_tx.clone(), two_src.clone(), "pair-02", "origin-a", "target-b"],
+        )?
+        assert p2_code == 0
+        let two_pin = p2_out.trim()
+        let two_plan = std.sys.Fs.read("$two_tx/plan")?
+        let (i2_code, _, _) = drill_capture(
+            ["resume", "init", two_rx.clone(), two_dst.clone(), "pair-02", "origin-a", "target-b", two_pin.clone()],
+            two_plan.view_of(),
+        )?
+        assert i2_code == 0
+
+        let usage_cases: Vec<Vec<str>> = [
+            ["resume", "inspect-pair"],
+            ["resume", "inspect-pair", "--help"],
+            ["resume", "inspect-pair", two_tx.clone(), two_src.clone(), two_rx.clone(), two_dst.clone(), "pair-02", "origin-a", "target-b"],
+            ["resume", "inspect-pair", two_tx.clone(), two_src.clone(), two_rx.clone(), two_dst.clone(), "pair-02", "origin-a", "target-b", two_pin.clone(), "extra"],
+            ["resume", "inspect-pair", "$two_tx/", two_src.clone(), two_rx.clone(), two_dst.clone(), "pair-02", "origin-a", "target-b", two_pin.clone()],
+            ["resume", "inspect-pair", two_tx.clone(), "$two_src/", two_rx.clone(), two_dst.clone(), "pair-02", "origin-a", "target-b", two_pin.clone()],
+            ["resume", "inspect-pair", two_tx.clone(), two_src.clone(), "$two_rx/", two_dst.clone(), "pair-02", "origin-a", "target-b", two_pin.clone()],
+            ["resume", "inspect-pair", two_tx.clone(), two_src.clone(), two_rx.clone(), "$two_dst/", "pair-02", "origin-a", "target-b", two_pin.clone()],
+            ["resume", "inspect-pair", two_tx.clone(), two_src.clone(), two_rx.clone(), two_dst.clone(), "bad/id", "origin-a", "target-b", two_pin.clone()],
+            ["resume", "inspect-pair", two_tx.clone(), two_src.clone(), two_rx.clone(), two_dst.clone(), "pair-02", "bad:from", "target-b", two_pin.clone()],
+            ["resume", "inspect-pair", two_tx.clone(), two_src.clone(), two_rx.clone(), two_dst.clone(), "pair-02", "origin-a", "", two_pin.clone()],
+            ["resume", "inspect-pair", "bad\0tx", two_src.clone(), two_rx.clone(), two_dst.clone(), "pair-02", "origin-a", "target-b", two_pin.clone()],
+        ]
+        for bad in usage_cases {
+            let (u_code, u_out, u_err) = drill_capture(bad)?
+            assert u_code == 2 && u_out == "" && u_err.contains("resume inspect-pair TX SOURCE RX DEST ID FROM TO PIN")
+        }
+
+        // Exact compact JSON field order for fresh zero-counter 2-piece pair (65,539 bytes).
+        let fresh_cmd: Vec<str> = [
+            "resume", "inspect-pair", two_tx.clone(), two_src.clone(), two_rx.clone(), two_dst.clone(),
+            "pair-02", "origin-a", "target-b", two_pin.clone(),
+        ]
+        let (f_code, f_out, f_err) = drill_capture(fresh_cmd)?
+        assert f_code == 0 && f_err == ""
+        assert f_out == "{\"version\":1,\"sender_counter\":0,\"receiver_counter\":0,\"next_attempt\":1,\"missing\":[0,1],\"remaining_bytes\":65539,\"destination\":\"absent\"}\n"
+        assert std.sys.Fs.read("$two_tx/counter")? == counter_u64_be(0)
+        assert std.sys.Fs.read("$two_rx/counter")? == counter_u64_be(0)
+        assert !std.sys.Fs.exists(two_dst)? && !std.sys.Fs.exists("$two_rx/staged")?
+
+        // 3-piece transfer exercising partial, asymmetric counters (both directions + u64.MAX - 1 boundary),
+        // all-pieces absent, all-pieces unmarked, and staged without reserving or modifying anything.
+        let data = three_piece_fixture()
+        let src = "vault/frozen/three.bin"
+        let tx = "vault/tx_dir/slot_b"
+        let rx = "vault/rx_dir/slot_b"
+        let dst = "vault/landing/three_out.bin"
+        std.sys.Fs.write(src, data)?
+        let (p3_code, p3_out, _) = drill_capture(
+            ["resume", "prepare", tx.clone(), src.clone(), "pair-03", "loom-1", "quay-2"],
+        )?
+        assert p3_code == 0
+        let pin = p3_out.trim()
+        let plan = binary_plan("pair-03", data.view_of(), "loom-1", "quay-2")
+        let plan_bytes = std.sys.Fs.read("$tx/plan")?
+        let (i3_code, _, _) = drill_capture(
+            ["resume", "init", rx.clone(), dst.clone(), "pair-03", "loom-1", "quay-2", pin.clone()],
+            plan_bytes.view_of(),
+        )?
+        assert i3_code == 0
+
+        // Partial progress (piece 1 saved, pieces 0 and 2 missing -> 65,539 remaining bytes) with sender ahead (5 vs 1 -> 6).
+        std.sys.Fs.write_durable("$tx/counter", counter_u64_be(5).view_of(), .Stable)?
+        std.sys.Fs.write_durable("$rx/counter", counter_u64_be(1).view_of(), .Stable)?
+        std.sys.Fs.write_durable("$rx/1", data[CHUNK_BYTES..2 * CHUNK_BYTES], .Stable)?
+
+        let cmd: Vec<str> = [
+            "resume", "inspect-pair", tx.clone(), src.clone(), rx.clone(), dst.clone(),
+            "pair-03", "loom-1", "quay-2", pin.clone(),
+        ]
+        let (part_code, part_out, part_err) = drill_capture(cmd)?
+        assert part_code == 0 && part_err == ""
+        assert part_out == "{\"version\":1,\"sender_counter\":5,\"receiver_counter\":1,\"next_attempt\":6,\"missing\":[0,2],\"remaining_bytes\":65539,\"destination\":\"absent\"}\n"
+        assert std.sys.Fs.read("$tx/counter")? == counter_u64_be(5)
+        assert std.sys.Fs.read("$rx/counter")? == counter_u64_be(1)
+
+        // Asymmetric counters with receiver ahead of zero sender (0 vs 4294967298 -> 4294967299, multi-byte BE u64)
+        // and unnormalized destination spelling that resolves to the bound canonical path.
+        let high_rx: u64 = 4294967298
+        std.sys.Fs.write_durable("$tx/counter", counter_u64_be(0).view_of(), .Stable)?
+        std.sys.Fs.write_durable("$rx/counter", counter_u64_be(high_rx).view_of(), .Stable)?
+        let alt_dst_cmd: Vec<str> = [
+            "resume", "inspect-pair", tx.clone(), src.clone(), rx.clone(), "vault/rx_dir/../landing/three_out.bin",
+            "pair-03", "loom-1", "quay-2", pin.clone(),
+        ]
+        let (rx_ahead_code, rx_ahead_out, rx_ahead_err) = drill_capture(alt_dst_cmd)?
+        assert rx_ahead_code == 0 && rx_ahead_err == ""
+        assert rx_ahead_out == "{\"version\":1,\"sender_counter\":0,\"receiver_counter\":4294967298,\"next_attempt\":4294967299,\"missing\":[0,2],\"remaining_bytes\":65539,\"destination\":\"absent\"}\n"
+
+        // Highest non-overflowing counter (u64.MAX - 1 vs 2 -> u64.MAX).
+        let near_max = std.u64.MAX - 1
+        std.sys.Fs.write_durable("$tx/counter", counter_u64_be(near_max).view_of(), .Stable)?
+        std.sys.Fs.write_durable("$rx/counter", counter_u64_be(2).view_of(), .Stable)?
+        let (max_ok_code, max_ok_out, max_ok_err) = drill_capture(cmd)?
+        assert max_ok_code == 0 && max_ok_err == ""
+        assert max_ok_out == "{\"version\":1,\"sender_counter\":$near_max,\"receiver_counter\":2,\"next_attempt\":${std.u64.MAX},\"missing\":[0,2],\"remaining_bytes\":65539,\"destination\":\"absent\"}\n"
+        assert std.sys.Fs.read("$tx/counter")? == counter_u64_be(near_max)
+        assert std.sys.Fs.read("$rx/counter")? == counter_u64_be(2)
+
+        // All pieces saved with absent destination: must report "absent", never "staged".
+        std.sys.Fs.write_durable("$tx/counter", counter_u64_be(2).view_of(), .Stable)?
+        std.sys.Fs.write_durable("$rx/counter", counter_u64_be(3).view_of(), .Stable)?
+        std.sys.Fs.write_durable("$rx/0", data[0..CHUNK_BYTES], .Stable)?
+        std.sys.Fs.write_durable("$rx/2", data[2 * CHUNK_BYTES..data.len()], .Stable)?
+        let (all_abs_code, all_abs_out, all_abs_err) = drill_capture(cmd)?
+        assert all_abs_code == 0 && all_abs_err == ""
+        assert all_abs_out == "{\"version\":1,\"sender_counter\":2,\"receiver_counter\":3,\"next_attempt\":4,\"missing\":[],\"remaining_bytes\":0,\"destination\":\"absent\"}\n"
+        assert !std.sys.Fs.exists(dst)? && !std.sys.Fs.exists("$rx/staged")?
+
+        // All pieces saved with matching destination file but no staged marker: must report "unmarked", never "staged", and leave staged absent.
+        std.sys.Fs.write(dst, data)?
+        let dst_id = std.sys.Fs.lstat(dst)?.file_id()
+        let (unm_code, unm_out, unm_err) = drill_capture(cmd)?
+        assert unm_code == 0 && unm_err == ""
+        assert unm_out == "{\"version\":1,\"sender_counter\":2,\"receiver_counter\":3,\"next_attempt\":4,\"missing\":[],\"remaining_bytes\":0,\"destination\":\"unmarked\"}\n"
+        assert !std.sys.Fs.exists("$rx/staged")?
+        assert std.sys.Fs.lstat(dst)?.file_id() == dst_id
+
+        // Verified staged marker + matching destination + all pieces -> "staged".
+        std.sys.Fs.write_durable("$rx/staged", std.bytes.of_str(plan.review.digest).view_of(), .Stable)?
+        let (stg_code, stg_out, stg_err) = drill_capture(cmd)?
+        assert stg_code == 0 && stg_err == ""
+        assert stg_out == "{\"version\":1,\"sender_counter\":2,\"receiver_counter\":3,\"next_attempt\":4,\"missing\":[],\"remaining_bytes\":0,\"destination\":\"staged\"}\n"
+        let (stg_repeat_code, stg_repeat_out, _) = drill_capture(cmd)?
+        assert stg_repeat_code == 0 && stg_repeat_out == stg_out
+        assert std.sys.Fs.lstat(dst)?.file_id() == dst_id
+        assert std.sys.Fs.read("$tx/counter")? == counter_u64_be(2)
+        assert std.sys.Fs.read("$rx/counter")? == counter_u64_be(3)
+    }
+}
+
+test "inspect-pair refuses counter exhaustion corruption binding conflicts isolation overlaps and I/O errors without writes or leaks" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        for dir in ["iso/src_dir", "iso/tx_root", "iso/rx_root", "iso/dst_dir", "iso/other"] {
+            std.sys.Fs.make_dir_all(dir)?
+        }
+        let data = three_piece_fixture()
+        let src = "iso/src_dir/secret_payload.bin"
+        let tx = "iso/tx_root/tx_priv"
+        let rx = "iso/rx_root/rx_priv"
+        let dst = "iso/dst_dir/secret_target.bin"
+        std.sys.Fs.write(src, data)?
+
+        let binding = PeerBinding {
+            id: "xfer-priv-91",
+            sender: "alpha-priv",
+            receiver: "omega-priv",
+        }
+        let (prep_code, prep_out, _) = drill_capture(
+            ["resume", "prepare", tx.clone(), src.clone(), binding.id.clone(), binding.sender.clone(), binding.receiver.clone()],
+        )?
+        assert prep_code == 0
+        let pin = prep_out.trim()
+        let plan = binary_plan(binding.id, data.view_of(), binding.sender, binding.receiver)
+        let digest = plan.review.digest.clone()
+        let plan_bytes = std.sys.Fs.read("$tx/plan")?
+        let (init_code, _, _) = drill_capture(
+            ["resume", "init", rx.clone(), dst.clone(), binding.id.clone(), binding.sender.clone(), binding.receiver.clone(), pin.clone()],
+            plan_bytes.view_of(),
+        )?
+        assert init_code == 0
+        std.sys.Fs.write_durable("$tx/counter", counter_u64_be(3).view_of(), .Stable)?
+        std.sys.Fs.write_durable("$rx/counter", counter_u64_be(1).view_of(), .Stable)?
+        std.sys.Fs.write_durable("$rx/1", data[CHUNK_BYTES..2 * CHUNK_BYTES], .Stable)?
+
+        let pair_paths = PairPaths {
+            tx_store: tx.clone(),
+            source_path: src.clone(),
+            rx_store: rx.clone(),
+            destination: dst.clone(),
+        }
+        let snap = take_pair_snapshot(tx, src, rx)?
+        let base_cmd: Vec<str> = [
+            "resume", "inspect-pair", tx.clone(), src.clone(), rx.clone(), dst.clone(),
+            binding.id.clone(), binding.sender.clone(), binding.receiver.clone(), pin.clone(),
+        ]
+
+        // 1. I/O failure returns exit 1 with empty stdout, redacted stderr, and unchanged state.
+        provide { UnreadableCheckpoint } {
+            let (io_code, io_out, io_err) = drill_capture(base_cmd)?
+            assert io_code == 1 && io_out == "" && io_err.contains("unknown after I/O error")
+            assert_redacted_pair_stderr(io_err, tx, src, rx, dst, binding, pin, digest)
+        }
+        assert_pair_snapshot(tx, src, rx, dst, snap)?
+
+        // 2. Exhausted u64.MAX counters (either side or both) and malformed/missing/non-regular counters refuse with exit 3.
+        let counter_cases: Vec<(Option<Vec<u8>>, Option<Vec<u8>>)> = [
+            (.Some(counter_u64_be(std.u64.MAX)), .Some(counter_u64_be(1))),
+            (.Some(counter_u64_be(3)), .Some(counter_u64_be(std.u64.MAX))),
+            (.Some(counter_u64_be(std.u64.MAX)), .Some(counter_u64_be(std.u64.MAX))),
+            (.None, .Some(counter_u64_be(1))),
+            (.Some(counter_u64_be(3)), .None),
+            (.Some([]), .Some(counter_u64_be(1))),
+            (.Some([0u8, 0, 0, 0, 0, 0, 7]), .Some(counter_u64_be(1))),
+            (.Some([0u8, 0, 0, 0, 0, 0, 0, 7, 1]), .Some(counter_u64_be(1))),
+            (.Some(counter_u64_be(3)), .Some([0u8, 1, 2])),
+        ]
+        for (tx_raw, rx_raw) in counter_cases {
+            match tx_raw {
+                .Some(bytes) => std.sys.Fs.write("$tx/counter", bytes)?,
+                .None => std.sys.Fs.remove("$tx/counter")?,
+            }
+            match rx_raw {
+                .Some(bytes) => std.sys.Fs.write("$rx/counter", bytes)?,
+                .None => std.sys.Fs.remove("$rx/counter")?,
+            }
+            assert inspect_recovery_pair(pair_paths, binding, pin)?.err() == .Some(.Counter)
+            let (c_code, c_out, c_err) = drill_capture(base_cmd)?
+            assert c_code == 3 && c_out == "" && c_err.contains("counter")
+            assert_redacted_pair_stderr(c_err, tx, src, rx, dst, binding, pin, digest)
+            match tx_raw {
+                .Some(bytes) => { assert std.sys.Fs.read("$tx/counter")? == bytes },
+                .None => { assert !std.sys.Fs.exists("$tx/counter")? },
+            }
+            match rx_raw {
+                .Some(bytes) => { assert std.sys.Fs.read("$rx/counter")? == bytes },
+                .None => { assert !std.sys.Fs.exists("$rx/counter")? },
+            }
+            std.sys.Fs.write("$tx/counter", snap.tx_counter)?
+            std.sys.Fs.write("$rx/counter", snap.rx_counter)?
+        }
+        assert_pair_snapshot(tx, src, rx, dst, snap)?
+
+        // 3. Binding, PIN, divergent plans, and closed/expired store refusals.
+        let other_pin = binary_pin(binary_plan(binding.id, [9u8, 8, 7], binding.sender, binding.receiver))
+        let binding_cmds: Vec<Vec<str>> = [
+            ["resume", "inspect-pair", tx.clone(), src.clone(), rx.clone(), dst.clone(), "other-id", binding.sender.clone(), binding.receiver.clone(), pin.clone()],
+            ["resume", "inspect-pair", tx.clone(), src.clone(), rx.clone(), dst.clone(), binding.id.clone(), "other-from", binding.receiver.clone(), pin.clone()],
+            ["resume", "inspect-pair", tx.clone(), src.clone(), rx.clone(), dst.clone(), binding.id.clone(), binding.sender.clone(), "other-to", pin.clone()],
+            ["resume", "inspect-pair", tx.clone(), src.clone(), rx.clone(), dst.clone(), binding.id.clone(), binding.sender.clone(), binding.sender.clone(), pin.clone()],
+            ["resume", "inspect-pair", tx.clone(), src.clone(), rx.clone(), dst.clone(), binding.id.clone(), binding.sender.clone(), binding.receiver.clone(), "not-a-64-hex-pin"],
+            ["resume", "inspect-pair", tx.clone(), src.clone(), rx.clone(), dst.clone(), binding.id.clone(), binding.sender.clone(), binding.receiver.clone(), other_pin.clone()],
+            ["resume", "inspect-pair", "iso/missing_tx", src.clone(), rx.clone(), dst.clone(), binding.id.clone(), binding.sender.clone(), binding.receiver.clone(), pin.clone()],
+            ["resume", "inspect-pair", tx.clone(), src.clone(), "iso/missing_rx", dst.clone(), binding.id.clone(), binding.sender.clone(), binding.receiver.clone(), pin.clone()],
+        ]
+        for b_cmd in binding_cmds {
+            let (b_code, b_out, b_err) = drill_capture(b_cmd)?
+            assert b_code == 3 && b_out == ""
+            assert_redacted_pair_stderr(b_err, tx, src, rx, dst, binding, pin, digest)
+        }
+        // Divergent initialized receiver store (different payload/plan for the same ID and peers) refuses under either PIN.
+        let alt_src = "iso/other/alt_payload.bin"
+        let alt_tx = "iso/other/alt_tx"
+        let alt_rx = "iso/other/alt_rx"
+        let alt_dst = "iso/other/alt_target.bin"
+        std.sys.Fs.write(alt_src, [42u8, 43, 44, 45])?
+        let (ap_code, ap_out, _) = drill_capture(
+            ["resume", "prepare", alt_tx.clone(), alt_src.clone(), binding.id.clone(), binding.sender.clone(), binding.receiver.clone()],
+        )?
+        assert ap_code == 0
+        let alt_pin = ap_out.trim()
+        let alt_plan = std.sys.Fs.read("$alt_tx/plan")?
+        let (ai_code, _, _) = drill_capture(
+            ["resume", "init", alt_rx.clone(), alt_dst.clone(), binding.id.clone(), binding.sender.clone(), binding.receiver.clone(), alt_pin.clone()],
+            alt_plan.view_of(),
+        )?
+        assert ai_code == 0
+        for candidate_pin in [pin.clone(), alt_pin.clone()] {
+            let div_paths = PairPaths {
+                tx_store: tx.clone(),
+                source_path: src.clone(),
+                rx_store: alt_rx.clone(),
+                destination: alt_dst.clone(),
+            }
+            assert inspect_recovery_pair(div_paths, binding, candidate_pin)?.err() == .Some(.Binding)
+        }
+        // Hard-linked single-piece SOURCE and RX/0 must be refused as Isolation.
+        std.sys.Fs.link_os(std.path.OsPath.from_str(alt_src), std.path.OsPath.from_str("$alt_rx/0"))?
+        let alt_paths = PairPaths {
+            tx_store: alt_tx.clone(),
+            source_path: alt_src.clone(),
+            rx_store: alt_rx.clone(),
+            destination: alt_dst.clone(),
+        }
+        assert inspect_recovery_pair(alt_paths, binding, alt_pin)?.err() == .Some(.Isolation)
+        assert_pair_snapshot(tx, src, rx, dst, snap)?
+
+        for seal in ["$tx/closed", "$tx/expired", "$rx/closed", "$rx/expired"] {
+            std.sys.write_text(seal, "sealed")?
+            assert inspect_recovery_pair(pair_paths, binding, pin)?.err() == .Some(.Closed)
+            let (s_code, s_out, s_err) = drill_capture(base_cmd)?
+            assert s_code == 3 && s_out == "" && s_err.contains("closed")
+            assert_redacted_pair_stderr(s_err, tx, src, rx, dst, binding, pin, digest)
+            std.sys.Fs.remove(seal)?
+        }
+        assert_pair_snapshot(tx, src, rx, dst, snap)?
+
+        // 4. Cross-path isolation: aliased stores, nested stores, source/dest inside either store, source == dest,
+        // and hard-linked counter/plan/source/dest files.
+        let nested_rx = "$tx/nested_rx"
+        std.sys.Fs.create_dir(nested_rx)?
+        let src_in_rx = "$rx/leaked_source.bin"
+        std.sys.Fs.write(src_in_rx, data)?
+
+        let iso_cases: Vec<(str, str, str, str)> = [
+            (tx.clone(), src.clone(), tx.clone(), dst.clone()),
+            (tx.clone(), src.clone(), "iso/rx_root/../tx_root/tx_priv", dst.clone()),
+            (tx.clone(), src.clone(), nested_rx.clone(), dst.clone()),
+            (tx.clone(), src_in_rx.clone(), rx.clone(), dst.clone()),
+            (tx.clone(), src.clone(), rx.clone(), "$tx/inside_tx.bin"),
+            (tx.clone(), src.clone(), rx.clone(), src.clone()),
+        ]
+        for (c_tx, c_src, c_rx, c_dst) in iso_cases {
+            let iso_paths = PairPaths {
+                tx_store: c_tx.clone(),
+                source_path: c_src.clone(),
+                rx_store: c_rx.clone(),
+                destination: c_dst.clone(),
+            }
+            assert inspect_recovery_pair(iso_paths, binding, pin)?.err() == .Some(.Isolation)
+            let (i_code, i_out, i_err) = drill_capture(
+                ["resume", "inspect-pair", c_tx.clone(), c_src.clone(), c_rx.clone(), c_dst.clone(), binding.id.clone(), binding.sender.clone(), binding.receiver.clone(), pin.clone()],
+            )?
+            assert i_code == 3 && i_out == "" && i_err.contains("alias or overlap")
+            assert_redacted_pair_stderr(i_err, tx, src, rx, dst, binding, pin, digest)
+        }
+        std.sys.Fs.remove(nested_rx)?
+        std.sys.Fs.remove(src_in_rx)?
+        assert_pair_snapshot(tx, src, rx, dst, snap)?
+
+        // Hard-linked counter files across disjoint stores must be refused as Isolation.
+        std.sys.Fs.remove("$rx/counter")?
+        std.sys.Fs.link_os(std.path.OsPath.from_str("$tx/counter"), std.path.OsPath.from_str("$rx/counter"))?
+        assert inspect_recovery_pair(pair_paths, binding, pin)?.err() == .Some(.Isolation)
+        let (hc_code, hc_out, hc_err) = drill_capture(base_cmd)?
+        assert hc_code == 3 && hc_out == "" && hc_err.contains("alias or overlap")
+        assert_redacted_pair_stderr(hc_err, tx, src, rx, dst, binding, pin, digest)
+        assert std.sys.Fs.read("$tx/counter")? == snap.tx_counter
+        std.sys.Fs.remove("$rx/counter")?
+        std.sys.Fs.write_durable("$rx/counter", snap.rx_counter.view_of(), .Stable)?
+
+        // Hard-linked plan files across disjoint stores must also be refused as Isolation.
+        std.sys.Fs.remove("$rx/plan")?
+        std.sys.Fs.link_os(std.path.OsPath.from_str("$tx/plan"), std.path.OsPath.from_str("$rx/plan"))?
+        assert inspect_recovery_pair(pair_paths, binding, pin)?.err() == .Some(.Isolation)
+        std.sys.Fs.remove("$rx/plan")?
+        std.sys.Fs.write_durable("$rx/plan", snap.rx_plan.view_of(), .Stable)?
+        assert_pair_snapshot(tx, src, rx, dst, snap)?
+
+        // 5. Frozen source drift, piece corruption, premature destination while partial, drifted destination, and missing staged copy.
+        let drifted = data.clone()
+        drifted[5] = 199
+        std.sys.Fs.write(src, drifted)?
+        let drifted_id = std.sys.Fs.lstat(src)?.file_id()
+        assert inspect_recovery_pair(pair_paths, binding, pin)?.err() == .Some(.Source)
+        let (dr_code, dr_out, dr_err) = drill_capture(base_cmd)?
+        assert dr_code == 3 && dr_out == "" && dr_err.contains("source")
+        assert_redacted_pair_stderr(dr_err, tx, src, rx, dst, binding, pin, digest)
+        assert std.sys.Fs.read(src)? == drifted && std.sys.Fs.lstat(src)?.file_id() == drifted_id
+        std.sys.Fs.write(src, data)?
+
+        std.sys.Fs.write("$rx/1", [1u8, 2, 3])?
+        let corrupt_id = std.sys.Fs.lstat("$rx/1")?.file_id()
+        assert inspect_recovery_pair(pair_paths, binding, pin)?.err() == .Some(.Pieces)
+        let (pc_code, pc_out, pc_err) = drill_capture(base_cmd)?
+        assert pc_code == 3 && pc_out == "" && pc_err.contains("pieces")
+        assert_redacted_pair_stderr(pc_err, tx, src, rx, dst, binding, pin, digest)
+        assert std.sys.Fs.read("$rx/1")? == [1u8, 2, 3] && std.sys.Fs.lstat("$rx/1")?.file_id() == corrupt_id
+        std.sys.Fs.write_durable("$rx/1", snap.piece1.view_of(), .Stable)?
+        let restored_snap = take_pair_snapshot(tx, src, rx)?
+        assert_pair_snapshot(tx, src, rx, dst, restored_snap)?
+
+        // Matching destination file while pieces 0 and 2 are still missing is a piece/evidence conflict.
+        std.sys.Fs.write(dst, data)?
+        assert inspect_recovery_pair(pair_paths, binding, pin)?.err() == .Some(.Pieces)
+        std.sys.Fs.remove(dst)?
+
+        // Drifted destination path refused even when absent.
+        let drifted_paths = PairPaths {
+            destination: "iso/other/drifted.bin",
+            ..pair_paths.clone()
+        }
+        assert inspect_recovery_pair(drifted_paths, binding, pin)?.err() == .Some(.Destination)
+        assert !std.sys.Fs.exists("iso/other/drifted.bin")?
+
+        // Staged marker without destination copy refused as Destination.
+        std.sys.Fs.write_durable("$rx/0", data[0..CHUNK_BYTES], .Stable)?
+        std.sys.Fs.write_durable("$rx/2", data[2 * CHUNK_BYTES..data.len()], .Stable)?
+        std.sys.Fs.write_durable("$rx/staged", std.bytes.of_str(digest).view_of(), .Stable)?
+        assert inspect_recovery_pair(pair_paths, binding, pin)?.err() == .Some(.Destination)
+
+        // Hard-linked SOURCE and DEST when all pieces + staged marker exist must be refused as Isolation.
+        std.sys.Fs.link_os(std.path.OsPath.from_str(src), std.path.OsPath.from_str(dst))?
+        assert inspect_recovery_pair(pair_paths, binding, pin)?.err() == .Some(.Isolation)
+        std.sys.Fs.remove(dst)?
+        std.sys.Fs.remove("$rx/staged")?
+        std.sys.Fs.remove("$rx/0")?
+        std.sys.Fs.remove("$rx/2")?
+        assert_pair_snapshot(tx, src, rx, dst, restored_snap)?
+    }
+}
+
+@target(os: "linux")
+test "inspect-pair refuses POSIX symlinks and hard-linked files on SystemFs without following or modifying targets" {
+    provide { std.sys.Host } {
+        let root = std.r#test.TempDir.with_prefix("recovery-plan")?
+        defer std.r#test.TempDir.close_quiet(move root)
+        let src_dir = root.join("frozen")?
+        let tx = root.join("tx")?
+        let rx = root.join("rx")?
+        let out_dir = root.join("out")?
+        for dir in [src_dir.clone(), out_dir.clone()] {
+            std.sys.Fs.create_dir_mode(dir, 448)?
+        }
+        let src = "$src_dir/item.bin"
+        let dst = "$out_dir/item.bin"
+        let data = two_piece_fixture()
+        std.sys.Fs.write(src, data)?
+
+        let (prep_code, prep_out, _) = drill_capture(
+            ["resume", "prepare", tx.clone(), src.clone(), "host-pair", "host-a", "host-b"],
+        )?
+        assert prep_code == 0
+        let pin = prep_out.trim()
+        let plan_bytes = std.sys.Fs.read("$tx/plan")?
+        let (init_code, _, _) = drill_capture(
+            ["resume", "init", rx.clone(), dst.clone(), "host-pair", "host-a", "host-b", pin.clone()],
+            plan_bytes.view_of(),
+        )?
+        assert init_code == 0
+
+        let cmd: Vec<str> = [
+            "resume", "inspect-pair", tx.clone(), src.clone(), rx.clone(), dst.clone(),
+            "host-pair", "host-a", "host-b", pin.clone(),
+        ]
+
+        // Symlinked counter on real Linux SystemFs refuses with exit 3 (not ELOOP exit 1).
+        let shadow_counter = root.join("shadow_counter")?
+        std.sys.Fs.write(shadow_counter, counter_u64_be(0))?
+        std.sys.Fs.remove("$rx/counter")?
+        std.sys.Fs.symlink(shadow_counter, "$rx/counter")?
+        let (sym_cnt_code, sym_cnt_out, _) = drill_capture(cmd)?
+        assert sym_cnt_code == 3 && sym_cnt_out == ""
+        assert std.sys.Fs.lstat("$rx/counter")?.kind == .Symlink
+        std.sys.Fs.remove("$rx/counter")?
+        std.sys.Fs.write_durable("$rx/counter", counter_u64_be(0).view_of(), .Stable)?
+
+        // Symlinked retained piece on real Linux SystemFs refuses with exit 3 (not ELOOP exit 1).
+        let shadow_piece = root.join("shadow_piece")?
+        std.sys.Fs.write(shadow_piece, data.slice(0, CHUNK_BYTES))?
+        std.sys.Fs.symlink(shadow_piece, "$rx/0")?
+        let (sym_pc_code, sym_pc_out, _) = drill_capture(cmd)?
+        assert sym_pc_code == 3 && sym_pc_out == ""
+        std.sys.Fs.remove("$rx/0")?
+
+        // Symlinked store alias refuses with exit 3.
+        let alias_rx = root.join("alias_rx")?
+        std.sys.Fs.symlink(rx, alias_rx)?
+        let (sym_dir_code, sym_dir_out, _) = drill_capture(
+            ["resume", "inspect-pair", tx.clone(), src.clone(), alias_rx.clone(), dst.clone(), "host-pair", "host-a", "host-b", pin.clone()],
+        )?
+        assert sym_dir_code == 3 && sym_dir_out == ""
+
+        // Symlinked parent directory aliasing TX to RX refuses as Isolation with exit 3.
+        let link_root = root.join("link_root")?
+        std.sys.Fs.symlink(root.path(), link_root)?
+        let (parent_alias_code, parent_alias_out, parent_alias_err) = drill_capture(
+            ["resume", "inspect-pair", tx.clone(), src.clone(), "$link_root/tx", dst.clone(), "host-pair", "host-a", "host-b", pin.clone()],
+        )?
+        assert parent_alias_code == 3 && parent_alias_out == "" && parent_alias_err.contains("alias or overlap")
+
+        // Valid baseline on SystemFs succeeds with exit 0.
+        let (ok_code, ok_out, ok_err) = drill_capture(cmd)?
+        assert ok_code == 0 && ok_err == ""
+        assert ok_out == "{\"version\":1,\"sender_counter\":0,\"receiver_counter\":0,\"next_attempt\":1,\"missing\":[0,1],\"remaining_bytes\":65539,\"destination\":\"absent\"}\n"
+    }
+}
