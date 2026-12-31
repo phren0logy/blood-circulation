@@ -19,13 +19,17 @@ priv fn trial_bytes(count: u64) -> Vec<u8> {
     data
 }
 
+priv fn drill_selection(run: str) -> Option<DrillOffer> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let first = std.sys.Fs.read_regular_bounded_nofollow("T1.bin", BINARY_LIMIT)?
+    let second = std.sys.Fs.read_regular_bounded_nofollow("T2.bin", 131072)?
+    if first.len() != BINARY_LIMIT || second.len() != 131072 { return .None }
+    .Some(DrillOffer { run: run.clone(), first: binary_plan("T1", first), second: binary_plan("T2", second) })
+}
+
 priv fn drill_prepare(run: str, mail: str) -> bool
     needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     if !std.sys.Fs.list(mail)?.is_empty() { return false }
-    let first = std.sys.Fs.read_regular_bounded_nofollow("T1.bin", BINARY_LIMIT)?
-    let second = std.sys.Fs.read_regular_bounded_nofollow("T2.bin", 131072)?
-    if first.len() != BINARY_LIMIT || second.len() != 131072 { return false }
-    let offer = DrillOffer { run: run.clone(), first: binary_plan("T1", first), second: binary_plan("T2", second) }
+    let offer = drill_selection(run)? ?? { return false }
     let bytes = std.bytes.of_str(std.json.encode(offer))
     let pin = chunk_hash(bytes)
     prepare_binary(".", offer.first)?
@@ -44,15 +48,32 @@ priv fn drill_indices(id: str, round: u64) -> Vec<u64> {
     [round - 1]
 }
 
-priv fn drill_send(dropped: std.cell.Cell<bool>, mail: str, pin: str, plan: ChunkManifest, round: u64) -> bool
+priv fn drill_send(dropped: std.cell.Cell<bool>, mail: str, pin: str, plan: ChunkManifest, round: u64, allowed: bool) -> bool
     needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     let id = plan.review.run
     let data = std.sys.Fs.read_regular_bounded_nofollow("$id.bin", plan.length)?
     let sent: Vec<u64> = []
     let ok = provide { PeerBinary(mail, "$pin$id", dropped) } {
-        endpoint_send(id, id, data, round, true, mut sent)?
+        endpoint_send(id, id, data, round, allowed, mut sent)?
     }
+    if !allowed { return !ok && sent.is_empty() && !dropped.get() }
     sent == drill_indices(id, round) && ok == (round == 2) && dropped.get() == (round == 1)
+}
+
+// Recreate the pinned offer locally. Even the offer in MAIL is off limits.
+priv fn drill_deny(run: str, mail: str, pin: str) -> bool
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let offer = drill_selection(run)? ?? { return false }
+    if chunk_hash(std.bytes.of_str(std.json.encode(offer))) != pin ||
+        std.sys.Fs.read_regular_bounded_nofollow("pin", 64)?.view_of() != std.bytes.of_str(pin).view_of() { return false }
+    for plan in [offer.first.clone(), offer.second.clone()] {
+        let id = plan.review.run
+        let counter = std.sys.Fs.read_regular_bounded_nofollow("$id/counter", 8)?
+        if counter.len() != 8 || std.bytes.load_u64_be(counter.view_of(), 0) != 1 ||
+            !binary_matches(id, plan)? || !drill_send(std.cell.Cell.new(false), mail, pin, plan, 2, false)? ||
+            std.sys.Fs.read_regular_bounded_nofollow("$id/counter", 8)?.view_of() != counter.view_of() { return false }
+    }
+    true
 }
 
 // Reject a different schedule before dispatch. LocalBinary checks the plan,
@@ -120,15 +141,20 @@ priv fn drill_round(run: str, mail: str, pin: str, round: u64, receiving: bool) 
     for plan in [offer.first.clone(), offer.second.clone()] {
         if receiving {
             if !drill_receive(mail, pin, plan, round)? { return false }
-        } else if !drill_send(std.cell.Cell.new(false), mail, pin, plan, round)? { return false }
+        } else if !drill_send(std.cell.Cell.new(false), mail, pin, plan, round, true)? { return false }
     }
     !receiving || round == 1 || drill_publish(offer)?
+}
+
+priv fn drill_refused() -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("Binary drill refused or incomplete.")
+    3
 }
 
 priv fn drill_command(args: Vec<str>) -> u8
     needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
     if args == ["fixture"] {
-        if !std.sys.Fs.list(".")?.is_empty() { return 3 }
+        if !std.sys.Fs.list(".")?.is_empty() { return drill_refused() }
         for count in [80u64,2] {
             let name = if count == 80 { "T1.bin" } else { "T2.bin" }
             std.sys.Fs.write_atomic(name, trial_bytes(count))?
@@ -137,12 +163,17 @@ priv fn drill_command(args: Vec<str>) -> u8
     }
     if args.len() < 3 || !drill_run(args[1]) { return 2 }
     if args[0] == "prepare" && args.len() == 3 {
-        return if drill_prepare(args[1], args[2])? { 0 } else { 3 }
+        return if drill_prepare(args[1], args[2])? { 0 } else { drill_refused() }
+    }
+    if args[0] == "deny" && args.len() == 5 && args[3] == "2" {
+        if !drill_deny(args[1], args[2], args[4])? { return drill_refused() }
+        std.sys.Stdio.eprintln("Route denied for T1 and T2. No lookup or payload sent. Attempt 2 remains available.")
+        return 3
     }
     if args.len() != 5 || (args[0] != "send" && args[0] != "receive") ||
         (args[3] != "1" && args[3] != "2") { return 2 }
     let round: u64 = if args[3] == "1" { 1 } else { 2 }
-    if !drill_round(args[1], args[2], args[4], round, args[0] == "receive")? { return 3 }
+    if !drill_round(args[1], args[2], args[4], round, args[0] == "receive")? { return drill_refused() }
     if round == 1 {
         std.sys.Stdio.write_out("Round 1 interrupted as planned. Both outcomes unknown to sender.\n")?
     } else {
@@ -154,8 +185,7 @@ priv fn drill_command(args: Vec<str>) -> u8
 pub fn binary_drill(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     let code = drill_command(args) catch { std.sys.IoError { .. } => { std.sys.Stdio.eprintln("Binary drill I/O failure or timeout."); return 1 } }
     if code == 2 {
-        std.sys.Stdio.eprintln("usage: fixture | prepare RUN MAIL | send|receive RUN MAIL 1|2 PIN (1 I/O, 2 usage, 3 refused)")
+        std.sys.Stdio.eprintln("usage: fixture | prepare RUN MAIL | send|receive RUN MAIL 1|2 PIN | deny RUN MAIL 2 PIN (1 I/O, 2 usage, 3 refused)")
     }
-    if code == 3 { std.sys.Stdio.eprintln("Binary drill refused or incomplete.") }
     code
 }
