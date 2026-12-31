@@ -1,0 +1,743 @@
+namespace link_lab
+
+priv struct MailStatusCapture {
+    rx_code: u8 = 255
+    rx_out: str = ""
+    rx_err: str = ""
+    req_bytes: Vec<u8> = []
+    rep_bytes: Vec<u8> = []
+}
+
+priv struct MailStatusRun {
+    tx_code: u8
+    tx_out: str
+    tx_err: str
+    rx_code: u8
+    rx_out: str
+    rx_err: str
+    req_bytes: Vec<u8>
+    rep_bytes: Vec<u8>
+}
+
+priv layer MailStatusPeer(mail: str, answer_args: Vec<str>, capture: std.sync.Mutex<MailStatusCapture>):
+    DrillRoute needs { DrillRoute, std.sys.Fs, std.sys.Clock, std.r#test.Asserts } {
+    fn capacity() -> DrillCapacity { DrillRoute.capacity() }
+    fn empty() -> bool fails { std.sys.IoError } { DrillRoute.empty()? }
+
+    fn post(kind: DrillMessage, packet: [u8]) fails { std.sys.IoError } {
+        assert false
+        DrillRoute.post(kind, packet)?
+    }
+
+    fn read(kind: DrillMessage, limit: u64) -> std.bytes.Bytes fails { std.sys.IoError } {
+        assert false
+        DrillRoute.read(kind, limit)?
+    }
+
+    fn post_status(kind: DrillMessage, packet: [u8]) fails { std.sys.IoError } {
+        assert kind is .Request
+        DrillRoute.post_status(kind, packet)?
+        assert std.sys.Fs.exists("$mail/status-request")?
+        assert !std.sys.Fs.exists("$mail/request")?
+        assert !std.sys.Fs.exists("$mail/reply")?
+        assert !std.sys.Fs.exists("$mail/offer")?
+        let posted = std.sys.Fs.read("$mail/status-request")?
+        let (rx_code, rx_out, rx_err) = drill_capture(answer_args) catch {
+            std.Malformed { .. } => { fail std.sys.IoError { kind: .Invalid, path: mail.clone() } }
+        }
+        assert !std.sys.Fs.exists("$mail/status-request")?
+        assert !std.sys.Fs.exists("$mail/request")?
+        assert !std.sys.Fs.exists("$mail/reply")?
+        assert !std.sys.Fs.exists("$mail/offer")?
+        let replied = if std.sys.Fs.exists("$mail/status-reply")? {
+            std.sys.Fs.read("$mail/status-reply")?
+        } else {
+            []
+        }
+        capture.with { mut c =>
+            c.rx_code = rx_code
+            c.rx_out = move rx_out
+            c.rx_err = move rx_err
+            c.req_bytes = move posted
+            c.rep_bytes = move replied
+        }
+    }
+
+    fn read_status(kind: DrillMessage, limit: u64) -> std.bytes.Bytes fails { std.sys.IoError } {
+        assert kind is .Reply
+        DrillRoute.read_status(kind, limit)?
+    }
+}
+
+priv fn mail_status_fixture(pieces: u64) -> Vec<u8> {
+    let data = Vec.filled((pieces - 1) * CHUNK_BYTES + 5, 0u8)
+    data[0] = 255
+    data[1] = 0
+    data[2] = 128
+    if pieces > 2 {
+        data[CHUNK_BYTES] = 193
+    }
+    let last = (pieces - 1) * CHUNK_BYTES
+    data[last] = 0
+    data[last + 1] = 255
+    data[last + 2] = 128
+    data[last + 3] = 254
+    data[last + 4] = 1
+    data
+}
+
+priv fn assert_mail_private_err(err: str, secrets: [str]) {
+    assert !err.is_empty()
+    for secret in secrets {
+        assert !err.contains(secret)
+    }
+}
+
+priv fn run_mail_status_with_capture(
+    mail: str,
+    query_args: Vec<str>,
+    answer_args: Vec<str>,
+    capture: std.sync.Mutex<MailStatusCapture>,
+) -> MailStatusRun
+    needs { std.sys.Fs, std.sys.Clock, std.r#test.Asserts } fails { std.sys.IoError, std.Malformed } {
+    assert std.sys.Fs.list(mail)?.is_empty()
+    capture.with { mut c =>
+        c.rx_code = 255
+        c.rx_out = ""
+        c.rx_err = ""
+        c.req_bytes.clear()
+        c.rep_bytes.clear()
+    }
+    let (tx_code, tx_out, tx_err) = provide { DrillMailbox(mail), MailStatusPeer(mail, answer_args, capture) } {
+        route_capture(query_args)?
+    }
+    assert std.sys.Fs.list(mail)?.is_empty()
+    capture.with { c =>
+        MailStatusRun {
+            tx_code,
+            tx_out: tx_out.clone(),
+            tx_err: tx_err.clone(),
+            rx_code: c.rx_code,
+            rx_out: c.rx_out.clone(),
+            rx_err: c.rx_err.clone(),
+            req_bytes: c.req_bytes.clone(),
+            rep_bytes: c.rep_bytes.clone(),
+        }
+    }
+}
+
+priv fn run_mail_status_pair(mail: str, query_args: Vec<str>, answer_args: Vec<str>) -> MailStatusRun
+    needs { std.sys.Fs, std.sys.Clock, std.r#test.Asserts } fails { std.sys.IoError, std.Malformed } {
+    let capture = std.sync.Mutex.new(MailStatusCapture {})
+    defer { let _ = std.sync.Mutex.into_inner(move capture) }
+    run_mail_status_with_capture(mail, query_args, answer_args, capture)?
+}
+
+test "mailbox status recovers lost stream closing reply once without satisfying a second transfer of identical bytes" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        for dir in ["left", "right", "boxes/delayed", "boxes/stale", "boxes/recover", "boxes/second"] {
+            std.sys.Fs.make_dir_all(dir)?
+        }
+        let data = mail_status_fixture(2)
+        std.sys.Fs.write("left/scan.bin", data)?
+
+        // CLI help documents mailbox query/answer, distinct status filenames, fresh approval, no fallback and local limits.
+        let (help_code, help_out, help_err) = drill_capture(["resume", "--help"])?
+        assert help_code == 0 && help_err == ""
+        assert help_out.contains("resume query STORE SOURCE MAIL ID FROM TO ATTEMPT PIN")
+        assert help_out.contains("resume answer STORE DESTINATION MAIL ID FROM TO ATTEMPT PIN")
+        assert help_out.contains("status-request") && help_out.contains("status-reply")
+        assert help_out.contains("fresh approval") && help_out.contains("no automatic fallback")
+        assert help_out.contains("no peer authentication")
+
+        // Prepare two distinct transfers of the identical binary payload to the same peer.
+        let (p1_code, p1_out, _) = drill_capture(["resume", "prepare", "left/tx_a", "left/scan.bin", "case2-a", "pad-1", "desk-1"])?
+        let (p2_code, p2_out, _) = drill_capture(["resume", "prepare", "left/tx_b", "left/scan.bin", "case2-b", "pad-1", "desk-1"])?
+        assert p1_code == 0 && p2_code == 0
+        let pin_a = p1_out.trim()
+        let pin_b = p2_out.trim()
+        let plan_a = binary_plan("case2-a", data, "pad-1", "desk-1")
+        let plan_b = binary_plan("case2-b", data, "pad-1", "desk-1")
+        assert plan_a.review.digest == plan_b.review.digest && pin_a != pin_b
+        let (i1_code, _, _) = drill_capture(
+            ["resume", "init", "right/rx_a", "right/a.bin", "case2-a", "pad-1", "desk-1", pin_a.clone()],
+            std.sys.Fs.read("left/tx_a/plan")?,
+        )?
+        let (i2_code, _, _) = drill_capture(
+            ["resume", "init", "right/rx_b", "right/b.bin", "case2-b", "pad-1", "desk-1", pin_b.clone()],
+            std.sys.Fs.read("left/tx_b/plan")?,
+        )?
+        assert i1_code == 0 && i2_code == 0
+
+        // Usage validation refuses malformed mailbox query and answer invocations with exit 2 and zero writes.
+        let bad_usage: Vec<Vec<str>> = [
+            ["resume", "query", "left/tx_a", "left/scan.bin", "case2-a", "pad-1", "desk-1", "1", pin_a.clone()],
+            ["resume", "answer", "right/rx_a", "right/a.bin", "case2-a", "pad-1", "desk-1", "1", pin_a.clone()],
+            ["resume", "query", "left/tx_a/", "left/scan.bin", "boxes/recover", "case2-a", "pad-1", "desk-1", "1", pin_a.clone()],
+            ["resume", "query", "left/tx_a", "left/scan.bin/", "boxes/recover", "case2-a", "pad-1", "desk-1", "1", pin_a.clone()],
+            ["resume", "query", "left/tx_a", "left/scan.bin", "boxes/recover/", "case2-a", "pad-1", "desk-1", "1", pin_a.clone()],
+            ["resume", "answer", "right/rx_a", "right/a.bin", "boxes/recover", "case2-a", "pad-1", "desk-1", "0", pin_a.clone()],
+            ["resume", "answer", "right/rx_a", "right/a.bin", "boxes/recover", "case2-a", "pad-1", "desk-1", "01", pin_a.clone()],
+            ["resume", "query", "left/tx_a", "left/scan.bin", "boxes/recover", "bad/id", "pad-1", "desk-1", "1", pin_a.clone()],
+            ["resume", "answer", "right/rx_a", "right/a.bin", "boxes/recover", "case2-a", "pad-1", "desk-1", "1", pin_a.clone(), "extra"],
+        ]
+        for bad in bad_usage {
+            let (u_code, u_out, u_err) = drill_capture(bad)?
+            assert u_code == 2 && u_out == "" && u_err.contains("resume query STORE SOURCE MAIL")
+        }
+        assert std.sys.Fs.read("left/tx_a/counter")? == counter_bytes(0)
+        assert std.sys.Fs.read("right/rx_a/counter")? == counter_bytes(0)
+
+        // Delivery 1 attempt 1 runs on a paired stream; receiver stages durably, final closing reply is lost.
+        let q1 = BinaryQuery { pin: pin_a.clone(), number: 1 }
+        let q1_close = BinaryQuery { pin: pin_a.clone(), number: 1, closing: true }
+        let put0 = wire_piece(q1, 0, data[..CHUNK_BYTES]).get()?
+        let put1 = wire_piece(q1, 1, data[CHUNK_BYTES..]).get()?
+        let tx1_stream = std.bytes.Bytes.new()
+        for pkt in [
+            stream_framed_packet(bound_packet(pin_a, wire_header(q1, WIRE_OPEN))),
+            stream_framed_packet(bound_packet(pin_a, put0)),
+            stream_framed_packet(bound_packet(pin_a, put1)),
+            stream_framed_packet(bound_packet(pin_a, wire_header(q1_close, WIRE_CLOSE))),
+        ] {
+            tx1_stream.push_bytes(pkt)
+        }
+        let (rx1_code, rx1_replies, _, rx1_left) = capture_stream(
+            ["resume", "stream", "receive", "right/rx_a", "right/a.bin", "case2-a", "pad-1", "desk-1", "1", pin_a.clone()],
+            tx1_stream.view_of(),
+        )?
+        assert rx1_code == 0 && rx1_left == 0
+        assert std.sys.Fs.read("right/a.bin")? == data
+        assert std.sys.Fs.read_text("right/rx_a/staged")? == plan_a.review.digest
+        let staged_file_id = std.sys.Fs.stat("right/a.bin")?.file_id()
+        let staged_marker_id = std.sys.Fs.stat("right/rx_a/staged")?.file_id()
+
+        let final_pkt = stream_framed_packet(bound_packet(pin_a, wire_header(q1_close, WIRE_FINAL)))
+        let cut = rx1_replies.len() - final_pkt.len()
+        let (tx1_code, tx1_out, _, _) = capture_stream(
+            ["resume", "stream", "send", "left/tx_a", "left/scan.bin", "case2-a", "pad-1", "desk-1", "1", pin_a.clone()],
+            rx1_replies[..cut],
+        )?
+        assert tx1_code == 1 && tx1_out == tx1_stream.view_of()
+        assert std.sys.Fs.read("left/tx_a/counter")? == counter_bytes(1)
+        assert std.sys.Fs.read("right/rx_a/counter")? == counter_bytes(1)
+        assert !std.sys.Fs.exists("right/b.bin")?
+
+        // Local preflight on both sides passes for attempt 2 without reserving counters.
+        let (sp_code, _, _) = drill_capture(["resume", "preflight", "send", "left/tx_a", "left/scan.bin", "case2-a", "pad-1", "desk-1", "2", pin_a.clone()])?
+        let (rp_code, rp_out, _) = drill_capture(["resume", "preflight", "receive", "right/rx_a", "right/a.bin", "case2-a", "pad-1", "desk-1", "2", pin_a.clone()])?
+        assert sp_code == 0 && rp_code == 0 && rp_out.contains("destination staged")
+        assert std.sys.Fs.read("left/tx_a/counter")? == counter_bytes(1)
+        assert std.sys.Fs.read("right/rx_a/counter")? == counter_bytes(1)
+
+        let secrets: Vec<str> = [
+            pin_a.clone(), pin_b.clone(), "left/", "right/", "boxes/", "case2-a", "case2-b", "pad-1", "desk-1",
+        ]
+
+        // Delayed attempt-1 WIRE_FINAL and stale attempt-1 WIRE_PARTS replies on mailbox attempts 2 and 3 are rejected.
+        std.sys.Fs.write_atomic("boxes/delayed/status-reply", bound_packet(pin_a, wire_header(q1_close, WIRE_FINAL)))?
+        let (d_code, d_out, d_err) = drill_capture(
+            ["resume", "query", "left/tx_a", "left/scan.bin", "boxes/delayed", "case2-a", "pad-1", "desk-1", "2", pin_a.clone()],
+        )?
+        assert d_code == 3 && d_out == ""
+        assert_mail_private_err(d_err, secrets.view_of())
+        assert std.sys.Fs.read("boxes/delayed/status-request")? == bound_packet(pin_a, wire_header(BinaryQuery { pin: pin_a.clone(), number: 2 }, WIRE_OPEN)).into_vec()
+        assert !std.sys.Fs.exists("boxes/delayed/status-reply")?
+        assert std.sys.Fs.read("left/tx_a/counter")? == counter_bytes(2)
+
+        std.sys.Fs.write_atomic("boxes/stale/status-reply", bound_packet(pin_a, wire_header(q1, WIRE_PARTS)))?
+        let (s_code, s_out, s_err) = drill_capture(
+            ["resume", "query", "left/tx_a", "left/scan.bin", "boxes/stale", "case2-a", "pad-1", "desk-1", "3", pin_a.clone()],
+        )?
+        assert s_code == 3 && s_out == ""
+        assert_mail_private_err(s_err, secrets.view_of())
+        assert std.sys.Fs.read("left/tx_a/counter")? == counter_bytes(3)
+
+        // Fresh approved mailbox status recovery on attempt 4 confirms original staging once without payload or writes.
+        let q4 = BinaryQuery { pin: pin_a.clone(), number: 4 }
+        let run_a = run_mail_status_pair(
+            "boxes/recover",
+            ["resume", "query", "left/tx_a", "left/scan.bin", "boxes/recover", "case2-a", "pad-1", "desk-1", "4", pin_a.clone()],
+            ["resume", "answer", "right/rx_a", "right/a.bin", "boxes/recover", "case2-a", "pad-1", "desk-1", "4", pin_a.clone()],
+        )?
+        assert run_a.tx_code == 0 && run_a.rx_code == 0
+        assert run_a.tx_err == "" && run_a.rx_err == ""
+        assert run_a.tx_out == "Confirmed staging for attempt 4: missing [] (0 payload bytes sent). No release, collection or import performed.\n"
+        assert run_a.rx_out == "Confirmed staged destination for attempt 4: missing [] (0 payload bytes accepted). No staging writes or application import performed.\n"
+        assert run_a.req_bytes == bound_packet(pin_a, wire_header(q4, WIRE_OPEN)).into_vec() && run_a.req_bytes.len() == 137
+        assert run_a.rep_bytes == bound_packet(pin_a, wire_header(q4, WIRE_PARTS)).into_vec() && run_a.rep_bytes.len() == 137
+        assert std.sys.Fs.read("left/tx_a/counter")? == counter_bytes(4)
+        assert std.sys.Fs.read("right/rx_a/counter")? == counter_bytes(4)
+        assert std.sys.Fs.stat("right/a.bin")?.file_id() == staged_file_id
+        assert std.sys.Fs.stat("right/rx_a/staged")?.file_id() == staged_marker_id
+        assert std.sys.Fs.read("right/a.bin")? == data
+
+        // Delivery 1 never satisfies delivery 2 of identical bytes: cross-pin is refused and delivery 2 remains partial/unstaged.
+        let (cross_q, cross_q_out, cross_q_err) = drill_capture(
+            ["resume", "query", "left/tx_b", "left/scan.bin", "boxes/second", "case2-b", "pad-1", "desk-1", "1", pin_a.clone()],
+        )?
+        let (cross_a, cross_a_out, cross_a_err) = drill_capture(
+            ["resume", "answer", "right/rx_b", "right/b.bin", "boxes/second", "case2-b", "pad-1", "desk-1", "1", pin_a.clone()],
+        )?
+        assert cross_q == 3 && cross_q_out == "" && cross_a == 3 && cross_a_out == ""
+        assert_mail_private_err(cross_q_err, secrets.view_of())
+        assert_mail_private_err(cross_a_err, secrets.view_of())
+        assert std.sys.Fs.read("left/tx_b/counter")? == counter_bytes(0)
+        assert std.sys.Fs.read("right/rx_b/counter")? == counter_bytes(0)
+
+        let run_b = run_mail_status_pair(
+            "boxes/second",
+            ["resume", "query", "left/tx_b", "left/scan.bin", "boxes/second", "case2-b", "pad-1", "desk-1", "1", pin_b.clone()],
+            ["resume", "answer", "right/rx_b", "right/b.bin", "boxes/second", "case2-b", "pad-1", "desk-1", "1", pin_b.clone()],
+        )?
+        assert run_b.tx_code == 3 && run_b.rx_code == 3
+        assert run_b.tx_out == "" && run_b.rx_out == ""
+        assert run_b.tx_err.contains("missing [0,1]") && run_b.rx_err.contains("missing [0,1]")
+        assert_mail_private_err(run_b.tx_err, secrets.view_of())
+        assert_mail_private_err(run_b.rx_err, secrets.view_of())
+        assert run_b.req_bytes.len() == 137 && run_b.rep_bytes.len() == 153
+        assert !std.sys.Fs.exists("right/b.bin")? && !std.sys.Fs.exists("right/rx_b/staged")?
+    }
+}
+
+test "mailbox status reports partial progress without payload and refuses absent or unmarked complete pieces without staging" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        for dir in ["left", "right", "mail-partial", "mail-unmarked", "mail-staged"] {
+            std.sys.Fs.make_dir_all(dir)?
+        }
+        let data = mail_status_fixture(3)
+        std.sys.Fs.write("left/blob.bin", data)?
+        let (prep, prep_out, _) = drill_capture(["resume", "prepare", "left/tx", "left/blob.bin", "parcel-3", "pad-1", "desk-1"])?
+        assert prep == 0
+        let pin = prep_out.trim()
+        let plan = binary_plan("parcel-3", data, "pad-1", "desk-1")
+        let (init, _, _) = drill_capture(
+            ["resume", "init", "right/rx", "right/out.bin", "parcel-3", "pad-1", "desk-1", pin.clone()],
+            std.sys.Fs.read("left/tx/plan")?,
+        )?
+        assert init == 0
+        assert reserve_lookup("left/tx/counter", 1)? && reserve_lookup("right/rx/counter", 1)?
+        std.sys.Fs.write_durable("right/rx/0", data[..CHUNK_BYTES], .Stable)?
+        std.sys.Fs.write_durable("right/rx/2", data[2 * CHUNK_BYTES..], .Stable)?
+        let piece0_id = std.sys.Fs.stat("right/rx/0")?.file_id()
+        let piece2_id = std.sys.Fs.stat("right/rx/2")?.file_id()
+        let secrets: Vec<str> = [pin.clone(), "left/", "right/", "mail-", "parcel-3", "pad-1", "desk-1"]
+
+        // 1. Sparse partial progress (piece 1 missing): 0 payload bytes, exit 3 on both peers, no staging files created.
+        let q2 = BinaryQuery { pin: pin.clone(), number: 2 }
+        let expected_parts2 = wire_header(q2, WIRE_PARTS)
+        expected_parts2.push_u64_be(1)
+        let partial = run_mail_status_pair(
+            "mail-partial",
+            ["resume", "query", "left/tx", "left/blob.bin", "mail-partial", "parcel-3", "pad-1", "desk-1", "2", pin.clone()],
+            ["resume", "answer", "right/rx", "right/out.bin", "mail-partial", "parcel-3", "pad-1", "desk-1", "2", pin.clone()],
+        )?
+        assert partial.tx_code == 3 && partial.rx_code == 3
+        assert partial.tx_out == "" && partial.rx_out == ""
+        assert partial.tx_err.contains("missing [1] (65536 payload bytes remaining)")
+        assert partial.rx_err.contains("missing [1] (65536 payload bytes remaining)")
+        assert_mail_private_err(partial.tx_err, secrets.view_of())
+        assert_mail_private_err(partial.rx_err, secrets.view_of())
+        assert partial.req_bytes == bound_packet(pin, wire_header(q2, WIRE_OPEN)).into_vec() && partial.req_bytes.len() == 137
+        assert partial.rep_bytes == bound_packet(pin, expected_parts2).into_vec() && partial.rep_bytes.len() == 145
+        assert std.sys.Fs.read("left/tx/counter")? == counter_bytes(2)
+        assert std.sys.Fs.read("right/rx/counter")? == counter_bytes(2)
+        assert std.sys.Fs.stat("right/rx/0")?.file_id() == piece0_id
+        assert std.sys.Fs.stat("right/rx/2")?.file_id() == piece2_id
+        assert !std.sys.Fs.exists("right/rx/1")? && !std.sys.Fs.exists("right/out.bin")? && !std.sys.Fs.exists("right/rx/staged")?
+
+        // 2. All pieces present with absent destination: answer refuses before consuming status-request or reserving counter.
+        std.sys.Fs.write_durable("right/rx/1", data[CHUNK_BYTES..2 * CHUNK_BYTES], .Stable)?
+        let q3 = BinaryQuery { pin: pin.clone(), number: 3 }
+        let queued_open3 = bound_packet(pin, wire_header(q3, WIRE_OPEN)).into_vec()
+        std.sys.Fs.write_atomic("mail-unmarked/status-request", queued_open3)?
+        let answer3: Vec<str> = ["resume", "answer", "right/rx", "right/out.bin", "mail-unmarked", "parcel-3", "pad-1", "desk-1", "3", pin.clone()]
+        let (abs_code, abs_out, abs_err) = drill_capture(answer3)?
+        assert abs_code == 3 && abs_out == "" && abs_err.contains("absent or unmarked")
+        assert_mail_private_err(abs_err, secrets.view_of())
+        assert std.sys.Fs.read("right/rx/counter")? == counter_bytes(2)
+        assert std.sys.Fs.read("mail-unmarked/status-request")? == queued_open3
+        assert !std.sys.Fs.exists("mail-unmarked/status-reply")?
+        assert !std.sys.Fs.exists("right/out.bin")? && !std.sys.Fs.exists("right/rx/staged")?
+
+        // 3. Matching destination file without rx/staged marker (unmarked): answer still refuses without touching request or files.
+        std.sys.Fs.write_durable("right/out.bin", data, .Stable)?
+        let unmarked_id = std.sys.Fs.stat("right/out.bin")?.file_id()
+        let (unm_code, unm_out, unm_err) = drill_capture(answer3)?
+        assert unm_code == 3 && unm_out == "" && unm_err.contains("absent or unmarked")
+        assert_mail_private_err(unm_err, secrets.view_of())
+        assert std.sys.Fs.read("right/rx/counter")? == counter_bytes(2)
+        assert std.sys.Fs.read("mail-unmarked/status-request")? == queued_open3
+        assert !std.sys.Fs.exists("mail-unmarked/status-reply")?
+        assert !std.sys.Fs.exists("right/rx/staged")?
+        assert std.sys.Fs.stat("right/out.bin")?.file_id() == unmarked_id
+
+        // 4. Once marked staged, paired mailbox query and answer confirm on fresh mail-staged without rewriting destination.
+        std.sys.Fs.write_durable("right/rx/staged", std.bytes.of_str(plan.review.digest), .Stable)?
+        let staged = run_mail_status_pair(
+            "mail-staged",
+            ["resume", "query", "left/tx", "left/blob.bin", "mail-staged", "parcel-3", "pad-1", "desk-1", "3", pin.clone()],
+            ["resume", "answer", "right/rx", "right/out.bin", "mail-staged", "parcel-3", "pad-1", "desk-1", "3", pin.clone()],
+        )?
+        assert staged.tx_code == 0 && staged.rx_code == 0
+        assert staged.tx_err == "" && staged.rx_err == ""
+        assert std.sys.Fs.stat("right/out.bin")?.file_id() == unmarked_id
+        assert std.sys.Fs.read("left/tx/counter")? == counter_bytes(3)
+        assert std.sys.Fs.read("right/rx/counter")? == counter_bytes(3)
+    }
+}
+
+test "mailbox status enforces path isolation local readiness and distinct filenames without mixing ordinary transfers" {
+    let route_log = std.sync.Mutex.new(Transcript {})
+    defer { let _ = std.sync.Mutex.into_inner(move route_log) }
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        check_mail_status_isolation(route_log)?
+    }
+}
+
+priv fn check_mail_status_isolation(route_log: std.sync.Mutex<Transcript>)
+    needs { std.sys.Fs, std.sys.Clock, std.r#test.Asserts }
+    fails { std.sys.IoError, std.Malformed } {
+        for dir in ["vault-dir", "slots-dir", "drop-dir", "mail-guard", "mix-a", "mix-b", "mix-c"] {
+            std.sys.Fs.make_dir_all(dir)?
+        }
+        let data = mail_status_fixture(2)
+        let source = "vault-dir/item.bin"
+        let dest = "drop-dir/item.bin"
+        let tx = "slots-dir/tx"
+        let rx = "slots-dir/rx"
+        let mail = "mail-guard"
+        std.sys.Fs.write(source, data)?
+        let (prep, prep_out, _) = drill_capture(["resume", "prepare", tx.clone(), source.clone(), "iso-1", "pad-1", "desk-1"])?
+        assert prep == 0
+        let pin = prep_out.trim()
+        let plan_bytes = std.sys.Fs.read("$tx/plan")?
+        let plan = binary_plan("iso-1", data, "pad-1", "desk-1")
+        let other_pin = binary_pin(binary_plan("iso-1", data, "pad-1", "desk-2"))
+        let (init, _, _) = drill_capture(["resume", "init", rx.clone(), dest.clone(), "iso-1", "pad-1", "desk-1", pin.clone()], plan_bytes)?
+        assert init == 0
+        assert reserve_lookup("$tx/counter", 1)? && reserve_lookup("$rx/counter", 1)?
+        std.sys.Fs.write_durable("$rx/0", data[..CHUNK_BYTES], .Stable)?
+        let piece0_id = std.sys.Fs.stat("$rx/0")?.file_id()
+
+        let sentinel: Vec<u8> = [7, 7, 7]
+        std.sys.Fs.write("$mail/sentinel", sentinel)?
+        let secrets: Vec<str> = [
+            pin.clone(), other_pin.clone(), "vault-dir", "slots-dir", "drop-dir", "mail-guard", "iso-1", "pad-1", "desk-1", "desk-2",
+        ]
+
+        let q_base: Vec<str> = ["resume", "query", tx.clone(), source.clone(), mail.clone(), "iso-1", "pad-1", "desk-1", "2", pin.clone()]
+        let a_base: Vec<str> = ["resume", "answer", rx.clone(), dest.clone(), mail.clone(), "iso-1", "pad-1", "desk-1", "2", pin.clone()]
+
+        // 1. Closed and expired checkpoints refuse before touching mail or counters.
+        for marker in ["closed", "expired"] {
+            std.sys.write_text("$tx/$marker", marker)?
+            let (qc, qo, qe) = drill_capture(q_base)?
+            assert qc == 3 && qo == "" && qe.contains("checkpoint is closed")
+            assert_mail_private_err(qe, secrets.view_of())
+            std.sys.Fs.remove("$tx/$marker")?
+
+            std.sys.write_text("$rx/$marker", marker)?
+            let (ac, ao, ae) = drill_capture(a_base)?
+            assert ac == 3 && ao == "" && ae.contains("checkpoint is closed")
+            assert_mail_private_err(ae, secrets.view_of())
+            std.sys.Fs.remove("$rx/$marker")?
+        }
+
+        // 2. Binding mismatches (ID, FROM, TO, PIN) refuse on both sides.
+        let bad_bindings: Vec<(u64, str)> = [(5, "iso-2"), (6, "pad-2"), (7, "desk-2"), (9, other_pin.clone())]
+        for (idx, val) in bad_bindings {
+            let q_bad = q_base.clone()
+            q_bad[idx] = val.clone()
+            let (qc, qo, qe) = drill_capture(q_bad)?
+            assert qc == 3 && qo == "" && qe.contains("peer binding mismatch")
+            assert_mail_private_err(qe, secrets.view_of())
+
+            let a_bad = a_base.clone()
+            a_bad[idx] = val.clone()
+            let (ac, ao, ae) = drill_capture(a_bad)?
+            assert ac == 3 && ao == "" && ae.contains("peer binding mismatch")
+            assert_mail_private_err(ae, secrets.view_of())
+        }
+
+        // 3. Source isolation and integrity refusals on query (byte drift, symlink, inside STORE, inside MAIL, MAIL == parent(SOURCE)).
+        let drifted = data.clone()
+        drifted[0] = 42
+        std.sys.Fs.write(source, drifted)?
+        let (dc, do_out, de) = drill_capture(q_base)?
+        assert dc == 3 && do_out == "" && de.contains("source file")
+        assert_mail_private_err(de, secrets.view_of())
+        std.sys.Fs.write(source, data)?
+
+        std.sys.Fs.symlink("item.bin", "vault-dir/link.bin")?
+        std.sys.Fs.write("$tx/in_store.bin", data)?
+        std.sys.Fs.write("$mail/status-request", data)?
+        for bad_src in ["vault-dir/link.bin", "$tx/in_store.bin", "$mail/status-request"] {
+            let q_src = q_base.clone()
+            q_src[3] = bad_src.clone()
+            let (sc, so, se) = drill_capture(q_src)?
+            assert sc == 3 && so == "" && se.contains("source file")
+            assert_mail_private_err(se, secrets.view_of())
+        }
+        assert std.sys.Fs.read("$mail/status-request")? == data
+        std.sys.Fs.remove("vault-dir/link.bin")?
+        std.sys.Fs.remove("$tx/in_store.bin")?
+        std.sys.Fs.remove("$mail/status-request")?
+
+        let q_mail_parent = q_base.clone()
+        q_mail_parent[4] = "vault-dir"
+        let (mpc, mpo, mpe) = drill_capture(q_mail_parent)?
+        assert mpc == 3 && mpo == "" && mpe.contains("source file")
+        assert_mail_private_err(mpe, secrets.view_of())
+
+        // 4. Destination isolation and integrity refusals on answer (unbound path, inside STORE/MAIL, MAIL == parent(DEST), bad occupants, missing staged copy).
+        for bad_dst in ["drop-dir/other.bin", "$rx/out.bin", "$mail/out.bin"] {
+            let a_dst = a_base.clone()
+            a_dst[3] = bad_dst.clone()
+            let (ac, ao, ae) = drill_capture(a_dst)?
+            assert ac == 3 && ao == "" && ae.contains("destination conflicts")
+            assert_mail_private_err(ae, secrets.view_of())
+            assert !std.sys.Fs.exists(bad_dst)?
+        }
+        let a_mail_parent = a_base.clone()
+        a_mail_parent[4] = "drop-dir"
+        let (dpc, dpo, dpe) = drill_capture(a_mail_parent)?
+        assert dpc == 3 && dpo == "" && dpe.contains("destination conflicts")
+        assert_mail_private_err(dpe, secrets.view_of())
+
+        std.sys.Fs.write(dest, [1u8, 2, 3])?
+        let (oc1, oo1, oe1) = drill_capture(a_base)?
+        assert oc1 == 3 && oo1 == "" && oe1.contains("destination conflicts") && std.sys.Fs.read(dest)? == [1u8, 2, 3]
+        assert_mail_private_err(oe1, secrets.view_of())
+        std.sys.Fs.remove(dest)?
+
+        std.sys.Fs.symlink("../vault-dir/item.bin", dest)?
+        let (oc2, oo2, oe2) = drill_capture(a_base)?
+        assert oc2 == 3 && oo2 == "" && oe2.contains("destination conflicts") && std.sys.Fs.lstat(dest)?.kind == .Symlink
+        assert_mail_private_err(oe2, secrets.view_of())
+        std.sys.Fs.remove(dest)?
+
+        std.sys.write_text("$rx/staged", plan.review.digest)?
+        let (mc, mo, me) = drill_capture(a_base)?
+        assert mc == 3 && mo == "" && me.contains("destination conflicts")
+        assert_mail_private_err(me, secrets.view_of())
+        std.sys.Fs.remove("$rx/staged")?
+
+        // 5. Retained piece corruption and spent counter refusals.
+        std.sys.Fs.write("$rx/0", [9u8, 9, 9])?
+        let corrupt_id = std.sys.Fs.stat("$rx/0")?.file_id()
+        let (pc, po, pe) = drill_capture(a_base)?
+        assert pc == 3 && po == "" && pe.contains("retained checkpoint pieces")
+        assert_mail_private_err(pe, secrets.view_of())
+        assert std.sys.Fs.stat("$rx/0")?.file_id() == corrupt_id
+        std.sys.Fs.write_durable("$rx/0", data[..CHUNK_BYTES], .Stable)?
+        piece0_id = std.sys.Fs.stat("$rx/0")?.file_id()
+
+        let q_spent = q_base.clone()
+        q_spent[8] = "1"
+        let a_spent = a_base.clone()
+        a_spent[8] = "1"
+        let (sqc, sqo, sqe) = drill_capture(q_spent)?
+        let (sac, sao, sae) = drill_capture(a_spent)?
+        assert sqc == 3 && sqo == "" && sqe.contains("saved counter")
+        assert sac == 3 && sao == "" && sae.contains("saved counter")
+        assert_mail_private_err(sqe, secrets.view_of())
+        assert_mail_private_err(sae, secrets.view_of())
+
+        // 6. Route directory isolation and capacity refusals (missing, regular file, symlink, equal/nested STORE and MAIL, short capacity).
+        std.sys.Fs.write("mail-file", [0u8])?
+        std.sys.Fs.symlink("mail-guard", "mail-link")?
+        std.sys.Fs.create_dir("$tx/nested-mail")?
+        std.sys.Fs.create_dir("$rx/nested-mail")?
+        for bad_mail in ["missing-mail", "mail-file", "mail-link", tx.clone(), "$tx/nested-mail", "slots-dir"] {
+            let q_rt = q_base.clone()
+            q_rt[4] = bad_mail.clone()
+            let (rc, ro, re) = drill_capture(q_rt)?
+            assert rc == 3 && ro == "" && re.contains("mailbox directory or route packet capacity")
+            assert_mail_private_err(re, secrets.view_of())
+        }
+        for bad_mail in ["missing-mail", "mail-file", "mail-link", rx.clone(), "$rx/nested-mail", "slots-dir"] {
+            let a_rt = a_base.clone()
+            a_rt[4] = bad_mail.clone()
+            let (rc, ro, re) = drill_capture(a_rt)?
+            assert rc == 3 && ro == "" && re.contains("mailbox directory or route packet capacity")
+            assert_mail_private_err(re, secrets.view_of())
+        }
+        std.sys.Fs.remove("$tx/nested-mail")?
+        std.sys.Fs.remove("$rx/nested-mail")?
+
+        route_log.with { mut t => t.capacity.sender.reply = pin.len() + DRILL_REPLY_FRAME - 1 }
+        provide { MemoryRoute(route_log) } {
+            let (c1, o1, e1) = route_capture(q_base)?
+            let (c2, o2, e2) = route_capture(a_base)?
+            assert c1 == 3 && o1 == "" && e1.contains("capacity")
+            assert c2 == 3 && o2 == "" && e2.contains("capacity")
+            assert route_log.with { t => t.posts == 0 }
+        }
+
+        // Verify all local and path refusals left counters, stores, destination and sentinel untouched.
+        assert std.sys.Fs.read("$tx/counter")? == counter_bytes(1)
+        assert std.sys.Fs.read("$rx/counter")? == counter_bytes(1)
+        assert std.sys.Fs.list(tx)?.len() == 2
+        assert std.sys.Fs.list(rx)?.len() == 4
+        assert std.sys.Fs.stat("$rx/0")?.file_id() == piece0_id
+        assert !std.sys.Fs.exists(dest)? && !std.sys.Fs.exists("$rx/staged")?
+        assert std.sys.Fs.list(mail)?.len() == 1 && std.sys.Fs.read("$mail/sentinel")? == sentinel
+        let _ = piece0_id
+
+        // 7. Distinct filenames prevent mixing status query/answer with ordinary send/receive frames.
+        let q2 = BinaryQuery { pin: pin.clone(), number: 2 }
+        let ordinary_open = bound_packet(pin, wire_header(q2, WIRE_OPEN)).into_vec()
+        std.sys.Fs.write_atomic("mix-a/request", ordinary_open)?
+        let a_mix = a_base.clone()
+        a_mix[4] = "mix-a"
+        let (ma_code, ma_out, ma_err) = drill_capture(a_mix)?
+        assert ma_code == 1 && ma_out == "" && ma_err.contains("Resume answer failed")
+        assert std.sys.Fs.read("mix-a/request")? == ordinary_open && std.sys.Fs.list("mix-a")?.len() == 1
+        assert std.sys.Fs.read("$rx/counter")? == counter_bytes(1)
+
+        std.sys.Fs.write_atomic("mix-b/status-request", ordinary_open)?
+        let (mr_code, mr_out, _) = drill_capture(
+            ["resume", "receive", rx.clone(), dest.clone(), "mix-b", "iso-1", "pad-1", "desk-1", "2", pin.clone()],
+        )?
+        assert mr_code == 1 && mr_out == ""
+        assert std.sys.Fs.read("mix-b/status-request")? == ordinary_open && std.sys.Fs.list("mix-b")?.len() == 1
+        assert std.sys.Fs.read("$rx/counter")? == counter_bytes(1)
+        assert !std.sys.Fs.exists(dest)? && !std.sys.Fs.exists("$rx/staged")?
+
+        let ordinary_reply = bound_packet(pin, wire_header(q2, WIRE_PARTS)).into_vec()
+        std.sys.Fs.write_atomic("mix-c/reply", ordinary_reply)?
+        let q_mix = q_base.clone()
+        q_mix[4] = "mix-c"
+        let (mq_code, mq_out, mq_err) = drill_capture(q_mix)?
+        assert mq_code == 1 && mq_out == "" && mq_err.contains("Resume query failed")
+        assert std.sys.Fs.read("mix-c/reply")? == ordinary_reply
+        assert std.sys.Fs.read("mix-c/status-request")? == ordinary_open
+        assert !std.sys.Fs.exists("mix-c/request")?
+        assert std.sys.Fs.read("$tx/counter")? == counter_bytes(2)
+}
+
+test "mailbox status rejects oversized payload frames symlinks and stale or malformed packets" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        for dir in ["left", "right", "mail-rx", "mail-tx", "mail-final", "outside"] {
+            std.sys.Fs.make_dir_all(dir)?
+        }
+        let data = mail_status_fixture(2)
+        std.sys.Fs.write("left/item.bin", data)?
+        let (prep, prep_out, _) = drill_capture(["resume", "prepare", "left/tx", "left/item.bin", "wire-4", "pad-1", "desk-1"])?
+        assert prep == 0
+        let pin = prep_out.trim()
+        let plan = binary_plan("wire-4", data, "pad-1", "desk-1")
+        let other_pin = binary_pin(binary_plan("wire-4", data, "pad-1", "other"))
+        let (init, _, _) = drill_capture(
+            ["resume", "init", "right/rx", "right/item.bin", "wire-4", "pad-1", "desk-1", pin.clone()],
+            std.sys.Fs.read("left/tx/plan")?,
+        )?
+        assert init == 0
+        assert reserve_lookup("left/tx/counter", 1)? && reserve_lookup("right/rx/counter", 1)?
+        std.sys.Fs.write_durable("right/rx/0", data[..CHUNK_BYTES], .Stable)?
+        std.sys.Fs.write_durable("right/rx/1", data[CHUNK_BYTES..], .Stable)?
+        std.sys.Fs.write_durable("right/item.bin", data, .Stable)?
+        std.sys.Fs.write_durable("right/rx/staged", std.bytes.of_str(plan.review.digest), .Stable)?
+        let secrets: Vec<str> = [pin.clone(), other_pin.clone(), "left/", "right/", "mail-", "wire-4", "pad-1", "desk-1"]
+
+        // 1. Answer rejects oversized WIRE_PUT payload packet and symlink at status-request with exit 1 before reserving counter.
+        let answer2: Vec<str> = ["resume", "answer", "right/rx", "right/item.bin", "mail-rx", "wire-4", "pad-1", "desk-1", "2", pin.clone()]
+        let q1 = BinaryQuery { pin: pin.clone(), number: 1 }
+        let q2 = BinaryQuery { pin: pin.clone(), number: 2 }
+        let q3 = BinaryQuery { pin: pin.clone(), number: 3 }
+        let put_body = wire_piece(q2, 1, data[CHUNK_BYTES..]).get()?
+        let put_pkt = bound_packet(pin, put_body).into_vec()
+        assert put_pkt.len() > pin.len() + WIRE_HEADER
+        std.sys.Fs.write_atomic("mail-rx/status-request", put_pkt)?
+        let (put_code, put_out, put_err) = drill_capture(answer2)?
+        assert put_code == 1 && put_out == ""
+        assert_mail_private_err(put_err, secrets.view_of())
+        assert std.sys.Fs.read("mail-rx/status-request")? == put_pkt
+        assert !std.sys.Fs.exists("mail-rx/status-reply")?
+        assert std.sys.Fs.read("right/rx/counter")? == counter_bytes(1)
+        std.sys.Fs.remove("mail-rx/status-request")?
+
+        std.sys.Fs.write_atomic("outside/open.pkt", bound_packet(pin, wire_header(q2, WIRE_OPEN)))?
+        std.sys.Fs.symlink("../outside/open.pkt", "mail-rx/status-request")?
+        let (sym_rx_code, sym_rx_out, _) = drill_capture(answer2)?
+        assert sym_rx_code == 1 && sym_rx_out == "" && std.sys.Fs.read("right/rx/counter")? == counter_bytes(1)
+        std.sys.Fs.remove("mail-rx/status-request")?
+
+        // 2. Answer rejects stale, future, misbound, truncated, WIRE_CLOSE, WIRE_PARTS and WIRE_FINAL frames with exit 3 before reserving.
+        let wrong_inner_q2 = BinaryQuery { pin: other_pin.clone(), number: 2 }
+        let short_open = bound_packet(pin, wire_header(q2, WIRE_OPEN).view_of()[..16]).into_vec()
+        let q2_close = BinaryQuery { pin: pin.clone(), number: 2, closing: true }
+        let bad_requests: Vec<Vec<u8>> = [
+            bound_packet(pin, wire_header(q1, WIRE_OPEN)).into_vec(),
+            bound_packet(pin, wire_header(q3, WIRE_OPEN)).into_vec(),
+            bound_packet(other_pin, wire_header(q2, WIRE_OPEN)).into_vec(),
+            bound_packet(pin, wire_header(wrong_inner_q2, WIRE_OPEN)).into_vec(),
+            short_open,
+            bound_packet(pin, wire_header(q2_close, WIRE_CLOSE)).into_vec(),
+            bound_packet(pin, wire_header(q2, WIRE_PARTS)).into_vec(),
+            bound_packet(pin, wire_header(q2_close, WIRE_FINAL)).into_vec(),
+        ]
+        for bad_req in bad_requests {
+            std.sys.Fs.write_atomic("mail-rx/status-request", bad_req)?
+            let (rc, ro, re) = drill_capture(answer2)?
+            assert rc == 3 && ro == ""
+            assert_mail_private_err(re, secrets.view_of())
+            assert !std.sys.Fs.exists("mail-rx/status-reply")?
+            assert std.sys.Fs.read("right/rx/counter")? == counter_bytes(1)
+        }
+
+        // 3. Query rejects symlink reply (exit 1) and stale, future, misbound, wrong-tag or malformed replies (exit 3).
+        std.sys.Fs.write_atomic("outside/reply.pkt", bound_packet(pin, wire_header(q2, WIRE_PARTS)))?
+        std.sys.Fs.symlink("../outside/reply.pkt", "mail-tx/status-reply")?
+        let (sym_tx_code, sym_tx_out, _) = drill_capture(
+            ["resume", "query", "left/tx", "left/item.bin", "mail-tx", "wire-4", "pad-1", "desk-1", "2", pin.clone()],
+        )?
+        assert sym_tx_code == 1 && sym_tx_out == ""
+        std.sys.Fs.remove("mail-tx/status-reply")?
+        std.sys.Fs.remove("mail-tx/status-request")?
+
+        let attempt: u64 = 3
+        let out_of_range = wire_header(BinaryQuery { pin: pin.clone(), number: 9 }, WIRE_PARTS)
+        out_of_range.push_u64_be(2)
+        let duplicate_idx = wire_header(BinaryQuery { pin: pin.clone(), number: 10 }, WIRE_PARTS)
+        duplicate_idx.push_u64_be(0)
+        duplicate_idx.push_u64_be(0)
+        let unsorted_idx = wire_header(BinaryQuery { pin: pin.clone(), number: 11 }, WIRE_PARTS)
+        unsorted_idx.push_u64_be(1)
+        unsorted_idx.push_u64_be(0)
+        let ragged = wire_header(BinaryQuery { pin: pin.clone(), number: 8 }, WIRE_PARTS)
+        ragged.push_byte(0)
+        let bad_replies: Vec<Vec<u8>> = [
+            bound_packet(pin, wire_header(q1, WIRE_PARTS)).into_vec(),
+            bound_packet(pin, wire_header(BinaryQuery { pin: pin.clone(), number: 99 }, WIRE_PARTS)).into_vec(),
+            bound_packet(pin, wire_header(BinaryQuery { pin: pin.clone(), number: 5, closing: true }, WIRE_FINAL)).into_vec(),
+            bound_packet(pin, std.bytes.of_str(piece_ack(BinaryQuery { pin: pin.clone(), number: 6 }, 0, plan.hashes[0]))).into_vec(),
+            bound_packet(other_pin, wire_header(BinaryQuery { pin: pin.clone(), number: 7 }, WIRE_PARTS)).into_vec(),
+            bound_packet(pin, wire_header(BinaryQuery { pin: other_pin.clone(), number: 8 }, WIRE_PARTS)).into_vec(),
+            bound_packet(pin, ragged).into_vec(),
+            bound_packet(pin, out_of_range).into_vec(),
+            bound_packet(pin, duplicate_idx).into_vec(),
+            bound_packet(pin, unsorted_idx).into_vec(),
+        ]
+        for bad_rep in bad_replies {
+            std.sys.Fs.write_atomic("mail-tx/status-reply", bad_rep)?
+            let (qc, qo, qe) = drill_capture(
+                ["resume", "query", "left/tx", "left/item.bin", "mail-tx", "wire-4", "pad-1", "desk-1", "${attempt}", pin.clone()],
+            )?
+            assert qc == 3 && qo == ""
+            assert_mail_private_err(qe, secrets.view_of())
+            std.sys.Fs.remove("mail-tx/status-request")?
+            attempt += 1
+        }
+
+        // 4. Fresh higher attempt on fresh empty mailbox still confirms intact staged destination.
+        let ok = run_mail_status_pair(
+            "mail-final",
+            ["resume", "query", "left/tx", "left/item.bin", "mail-final", "wire-4", "pad-1", "desk-1", "${attempt}", pin.clone()],
+            ["resume", "answer", "right/rx", "right/item.bin", "mail-final", "wire-4", "pad-1", "desk-1", "${attempt}", pin.clone()],
+        )?
+        assert ok.tx_code == 0 && ok.rx_code == 0
+        assert ok.tx_err == "" && ok.rx_err == ""
+    }
+}

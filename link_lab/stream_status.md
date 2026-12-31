@@ -1,24 +1,40 @@
-# Query staged status on a paired stream after a lost reply
+# Query staged status after a lost reply
 
-Use `resume stream query` and `resume stream answer` to check remote staging
-status after an interrupted finish or lost closing reply on a prepared
-transfer ([stream.md](stream.md),
-[replacing a transfer implementation](../docs/architecture.md#replacing-a-transfer-implementation)).
+Use explicit status-only recovery to check whether a prepared transfer
+already durably staged its bound destination after an interrupted finish
+or lost closing reply ([stream.md](stream.md),
+[replacing a transfer implementation](../docs/architecture.md#replacing-a-transfer-implementation),
+[conformance scenario case 2](../docs/architecture.md#conformance-scenario-for-the-proposed-package)):
+
+- `resume stream query` and `resume stream answer` over a fresh paired
+  duplex stream.
+- `resume query` and `resume answer` across a fresh empty private local
+  mailbox directory `MAIL`.
+
 Use invented bytes in private, disposable directories with one serialized
-owner per store. Confirming staging grants no permission to release,
-collect, import or apply anything.
+owner per store. Confirming staging makes no new trust decision and grants
+no permission to release, collect, import or apply anything. Distinct
+transfer IDs for identical file bytes keep separate stores, pins and
+staging records; confirming one delivery never satisfies another.
 
 ## Pair `query` with `answer` under fresh approval
 
-Stop both peers, preserve both stores and the destination, and run local
-`resume preflight send` and `resume preflight receive` first
-([inspect an uncertain finish](stream.md#inspect-an-uncertain-finish)). Stop
-on any local conflict.
+Stop both peers, preserve both stores, the destination and any earlier
+mailbox directory, and run local `resume preflight send` and
+`resume preflight receive` first
+([inspect an uncertain finish](stream.md#inspect-an-uncertain-finish)).
+Stop on any local conflict.
 
-The trusted launcher needs fresh approval and an attempt number higher
-than both saved counters. Connect the two commands on a [fresh, authenticated,
-confidential stream](stream.md#pair-the-endpoints). Run this command on
-the sender.
+There is **no automatic fallback** between routes, from `send`/`receive`
+to `query`/`answer`, or across timeouts. Every status check and any
+carrier switch — including recovering a lost stream reply through a local
+mailbox — requires **fresh approval** and an `ATTEMPT` strictly higher
+than both saved `STORE/counter` files.
+
+### Paired stream
+
+Connect the two commands on a [fresh, authenticated, confidential
+stream](stream.md#pair-the-endpoints). Run this command on the sender.
 
 ```sh
 /tmp/fern/binary_cli resume stream query /tmp/fern/tx /tmp/fern/item.bin parcel1 pad1 desk1 2 "$pin"
@@ -30,69 +46,129 @@ Run its counterpart on the receiver.
 /tmp/fern/binary_cli resume stream answer /tmp/fern/rx /tmp/fern/out.bin parcel1 pad1 desk1 2 "$pin"
 ```
 
-**Do not mix status and transfer roles.** `query` and `answer` reuse the
-same `WIRE_OPEN` and `WIRE_PARTS` wire opening as ordinary `send` and
-`receive`. If an ordinary sender gets a list of missing pieces from
-`answer`, it can start sending file bytes after `answer` has finished.
-An ordinary receiver can stage a file in response to `query`.
+**Do not mix status and transfer roles on a stream.** `query` and `answer`
+reuse the same `WIRE_OPEN` and `WIRE_PARTS` wire opening as ordinary `send`
+and `receive`. If an ordinary stream sender gets a list of missing pieces
+from `answer`, it can start sending file bytes after `answer` has finished.
+An ordinary stream receiver can stage a file in response to `query`.
+
+### Fresh private local mailbox
+
+For offline recovery on one host (or across a carried private local
+directory after both stream endpoints have stopped), create a fresh empty
+`0700` directory `MAIL` disjoint from both stores, `SOURCE` and
+`DESTINATION`, and start `resume answer` before `resume query`.
+
+```sh
+mkdir -m 0700 /tmp/fern/mail-2
+/tmp/fern/binary_cli resume answer /tmp/fern/rx /tmp/fern/out.bin /tmp/fern/mail-2 parcel1 pad1 desk1 2 "$pin" &
+rx=$!; tx_rc=0; rx_rc=0
+/tmp/fern/binary_cli resume query /tmp/fern/tx /tmp/fern/item.bin /tmp/fern/mail-2 parcel1 pad1 desk1 2 "$pin" || tx_rc=$?
+wait "$rx" || rx_rc=$?
+[ "$tx_rc" -eq 0 ] && [ "$rx_rc" -eq 0 ]
+```
+
+On `DrillMailbox`, `resume query` and `resume answer` exchange
+`MAIL/status-request` and `MAIL/status-reply` instead of ordinary transfer
+`MAIL/request` and `MAIL/reply` (and never read or write `MAIL/offer`).
+An ordinary `resume send` or `resume receive` cannot consume or answer a
+mailbox status file, and `resume query` or `resume answer` cannot consume
+an ordinary transfer file. Still supply a fresh empty `MAIL` directory for
+every attempt: each frame wait allows 2 seconds, and an interrupted run can
+leave unconsumed status files behind. Never delete files from `STORE`,
+`DESTINATION` or a failed `MAIL` directory.
+
+### Local unauthenticated mailbox limits
+
+Unlike an externally authenticated, confidential stream, a local mailbox
+directory performs **no peer authentication** and provides **no transport
+confidentiality**. `MAIL/status-request` and `MAIL/status-reply` are
+plaintext files bound only by the 64-hex plan `PIN` and 64-bit big-endian
+attempt number. Any local process that can read `MAIL` learns `PIN` and
+missing-piece indices, and any process that can write `MAIL` during the
+attempt could plant frames for that known `PIN` and attempt. Restrict
+`STORE`, `SOURCE`, `DESTINATION` and `MAIL` to private local directories
+under exclusive control, and rely on an authenticated stream instead
+whenever untrusted actors could access the directory.
 
 ## Exchange rules, reservations and exit codes
 
-Standard output carries only the length-framed wire packet (one 137-byte
-`WIRE_OPEN` request and at most one `WIRE_PARTS` reply of 137 to 777 bytes,
-excluding the four-byte big-endian length prefix). Diagnostics go to
-standard error without private pins, peer labels or paths.
+Both routes share the same status validation in
+[stream_status.blood](stream_status.blood) without changing wire frames or
+store layout:
 
-- `query` checks sender readiness and reserves `STORE/counter` before
-  posting `WIRE_OPEN`, sends zero payload bytes, never retries implicitly,
-  and validates the reply pin, opening state, exact attempt and piece
+- On a stream, standard output carries only the length-framed wire packet
+  (one 137-byte `WIRE_OPEN` request and at most one `WIRE_PARTS` reply of
+  137 to 777 bytes, excluding the four-byte big-endian length prefix), and
+  human-readable summaries go to standard error.
+- On a mailbox, wire packets travel only through `MAIL/status-request` and
+  `MAIL/status-reply`; exit-0 confirmation goes to standard output and
+  non-zero diagnostics go to standard error with empty standard output.
+  Diagnostics omit private pins, peer labels and paths.
+- `query` checks sender readiness (and disjoint `MAIL` / outside-`MAIL`
+  `SOURCE` on a mailbox) before reserving `STORE/counter`, sends zero
+  payload bytes, never retries implicitly, and validates outer and inner
+  `PIN`, `WIRE_PARTS` opening tag, exact active attempt (rejecting delayed
+  `WIRE_FINAL` and stale or future `WIRE_PARTS` replies) and sorted piece
   bounds.
-- `answer` checks receiver readiness, rejects `absent` or `unmarked`
-  all-pieces-present states before reserving `STORE/counter`, caps incoming
-  frames at 137 bytes before reading a body, rejects `WIRE_PUT`,
-  `WIRE_CLOSE`, stale, future, misbound or malformed frames before
-  reserving, and never writes destination or `STORE/staged` files.
+- `answer` checks receiver readiness (and disjoint `MAIL` / outside-`MAIL`
+  bound `DESTINATION` on a mailbox), rejects `absent` or `unmarked`
+  all-pieces-present states before reading a request or reserving
+  `STORE/counter`, caps incoming requests at 137 bytes before reading a
+  body (refusing `WIRE_PUT` and symlinks), rejects `WIRE_CLOSE`, stale,
+  future, misbound or malformed frames before reserving, and never writes
+  `DESTINATION` or `STORE/staged`.
 - Never reset counters, repeat setup, discard pieces or alter an occupied
   destination.
 
-Require two zero exits before treating remote staging as confirmed:
+Require two zero exits before treating staging as confirmed:
 
 - **Exit 0:** Confirmed staged (`missing []`, verified regular destination
   and `STORE/staged` marker, zero payload bytes, no staging writes, no
   release, collection or import).
 - **Exit 3:** Refused or partial. Missing pieces are reported on stderr
   with zero payload transferred; transfer them only with fresh approval via
-  ordinary `resume stream send` and `receive` on a higher attempt. Also
-  returned for `absent`/`unmarked` empty-missing states, local readiness
-  refusals, and stale, misbound or malformed frames.
+  ordinary `send` and `receive` on a higher attempt and fresh stream or
+  empty mailbox. Also returned for `absent`/`unmarked` empty-missing
+  states, path-isolation or local readiness refusals, and stale, misbound
+  or malformed frames.
 - **Exit 2:** Usage error; no files changed and no attempt reserved.
-- **Exit 1:** I/O or framing error (including any request to `answer` over
-  137 bytes, rejected before reading the body); attempt may be spent and
-  staging remains unknown.
+- **Exit 1:** I/O, symlink, timeout or framing error (including any request
+  to `answer` over 137 bytes, rejected before reading the body); attempt
+  may be spent and staging remains unknown.
 
 ## Local evidence and limits
 
 Run from the workspace root with `BLOOD_DB` and `BLOOD_TOOLCHAIN` unset:
 
 ```sh
-BLOOD_NO_VERDICT_CACHE=1 blood --frozen test --engine native link_lab/stream_tests.blood --skip-tag desktop
-blood --frozen check
-blood --frozen lint
+nice -n 19 env BLOOD_JOBS=1 BLOOD_NO_VERDICT_CACHE=1 blood --frozen test --offline --engine native link_lab/stream_tests.blood link_lab/mail_status_tests.blood --skip-tag desktop
+nice -n 19 env BLOOD_JOBS=1 blood --frozen check
+nice -n 19 env BLOOD_JOBS=1 blood --frozen lint
 ```
 
 Observed on Linux with `blood 0.0.28 (#de7e0ab5, store vintage #b6a0044a)`.
-All 6 focused native tests in [stream_tests.blood](stream_tests.blood)
-passed using `std.sys.Stdio.Capture` and `SplitStream`, covering lost-reply
-recovery with zero payload and unchanged destination/marker identities,
-partial status without payload, oversized `WIRE_PUT` refusal before reading
-the body, `absent`/`unmarked` refusal without staging writes, and stale,
-future, misbound and malformed frame rejection. As a negative control,
-relaxing the stale-reply attempt check in
+All 6 focused native tests in [stream_tests.blood](stream_tests.blood) and
+all 4 focused native tests in [mail_status_tests.blood](mail_status_tests.blood)
+passed using `MemFs`, `Clock.Test`, `Stdio.Capture` and `SplitStream`,
+covering paired-stream and offline-mailbox lost-reply recovery with zero
+payload and unchanged destination/marker file identities, distinct transfer
+IDs for identical file bytes, partial status without payload, `absent` and
+`unmarked` refusal without consuming requests or writing staging markers,
+full `STORE`/`MAIL`/`SOURCE`/`DESTINATION` path isolation, non-mixing
+between `status-request`/`status-reply` and ordinary `request`/`reply`
+files, oversized `WIRE_PUT` and symlink rejection before counter
+reservation, and stale, future, misbound and malformed packet rejection.
+As negative controls, changing `MAIL_STATUS_REQUEST` in
+[binary_mail.blood](binary_mail.blood) to `"request"` failed the
+non-mixing assertion in [mail_status_tests.blood](mail_status_tests.blood),
+and relaxing the stale-reply attempt check in
 [stream_status.blood](stream_status.blood) failed the intended stale-reply
-assertion in [stream_tests.blood](stream_tests.blood), and restoring it
-passed all 6 tests.
+assertions in [mail_status_tests.blood](mail_status_tests.blood); restoring
+both passed all 10 focused native tests.
 
 These are `observed` in-process `MemFs` checks only. They introduce no new
-wire tags or proofs and establish no live network or SSH authentication, OS
-process isolation, power-loss durability, retention guarantee, downstream
-collection receipt or application import decision.
+wire tags, store files or proofs and establish no peer authentication on
+local directories, multi-user OS ACL enforcement, live network or SSH
+authentication, OS process isolation, power-loss durability, retention
+guarantee, downstream collection receipt or application import decision.
