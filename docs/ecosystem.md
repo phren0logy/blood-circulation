@@ -41,7 +41,7 @@ applies each transaction once even after replay. Circulation would carry
 opaque records over approved routes. The application would decide what
 may leave the device and how to handle conflicting edits.
 
-Try three kinds of data on a disposable OpenBoard board. One publisher
+Try three kinds of data in a disposable task register. One publisher
 could distribute configuration to many readers. Several peers could edit
 notes offline and preserve competing versions for review. Exclusive task
 claims would need one authority reachable at claim time. A disconnected
