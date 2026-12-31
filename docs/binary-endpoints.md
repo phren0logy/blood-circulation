@@ -84,6 +84,31 @@ Round 1 stages T1 privately and drops its closing status. T2 stops after
 piece 0 when its acknowledgement is dropped. An empty bound reply models
 each lost answer. Exit 0 here means the planned interruption occurred.
 
+With both processes stopped, check the private receiver pieces against
+the independently reviewed run and pin. The mailbox can be offline.
+
+```sh
+(cd "$d/receiver" && ../drill pieces Trial1 "$pin") || exit 1
+```
+
+After round 1 expect these zero-based missing indices. Stop if they differ.
+
+```text
+T1 missing []
+T2 missing [1]
+```
+
+Exit 0 means both local checks finished. An empty list means all pieces
+verified, even if no file has been assembled. The command checks the saved
+pin, canonical plans, retained pieces and any staging evidence. A wrong pin
+or damaged `T2/0` gives exit 3 (conflict). An unavailable plan gives exit 1
+(unknown). Both withhold the entire report. Exit 2 means incorrect usage.
+
+Use a private directory with no concurrent writers. This check never
+contacts the mailbox, reserves an attempt, writes, repairs, stages or
+retries. It cannot establish retry eligibility, public visibility (use
+`inspect` below), peer receipt or application acceptance.
+
 Before restarting, take the mailbox offline and try a denied route.
 Check both the exit code and the diagnostic. A mismatched pin also
 returns 3, but it cannot demonstrate that the route was refused.
