@@ -1,0 +1,64 @@
+namespace link_lab
+
+priv fn expect_inspection(args: Vec<str>, input: str, status: u8, diagnostic: str) needs { std.sys.Fs } fails { std.Malformed } {
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+        for arg in args { std.sys.Env.Test.push_arg(arg) }
+        std.sys.Stdio.Capture.feed_text(input)
+        assert inspect_envelope() == status
+        assert std.sys.Stdio.Capture.stdout_text()? == (if status == 0 { "Destination bytes match. Prior acceptance unknown.\n" } else { "" })
+        assert std.sys.Stdio.Capture.stderr_text()? == diagnostic
+    }
+}
+
+test "envelope inspection compares one file without releasing or replacing either copy" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("inspect-envelope")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dest = tmp.join("destination")?
+        let original = tmp.join("pending")?
+        let body = "lilac\n"
+        let digest = payload_digest(body)
+        let d = Decision { run: "trail-01", sender: "hill", receiver: "vale", digest: digest.clone() }
+        let .Some(staged) = stage_offline(d, body) else { assert false; return }
+        std.sys.write_text(original, staged)?
+        let before = std.sys.Fs.stat(original)?.file_id()
+        let args: Vec<str> = ["trail-01", "hill", "vale", digest, dest.clone()]
+        expect_inspection(args, std.sys.Fs.read_text(original)?, 3, "Destination absent. Release unconfirmed.\n")?
+        assert !std.sys.Fs.exists(dest)?
+        std.sys.write_text(dest, "cedar\n")?
+        let conflict = std.sys.Fs.stat(dest)?.file_id()
+        expect_inspection(args, staged, 3, "Destination differs. Preserve both copies for review.\n")?
+        assert std.sys.Fs.stat(dest)?.file_id() == conflict
+        assert std.sys.Fs.read_text(dest)? == "cedar\n"
+        std.sys.write_text(dest, body)?
+        let matched = std.sys.Fs.stat(dest)?.file_id()
+        expect_inspection(args, staged, 0, "")?
+        for i in 0..4 {
+            let wrong = args.clone()
+            wrong[i] = if i == 3 { payload_digest("cedar\n") } else { "different" }
+            expect_inspection(wrong, staged, 3, "Envelope not verified.\n")?
+        }
+        expect_inspection(args, "${staged}x", 3, "Envelope not verified.\n")?
+        let link = tmp.join("alias")?
+        std.sys.Fs.symlink(dest, link)?
+        let linked = args.clone()
+        linked[4] = link.clone()
+        expect_inspection(linked, staged, 1, "Destination unavailable.\n")?
+        assert std.sys.Fs.stat(link)?.kind == .Symlink
+        assert std.sys.Fs.stat(dest)?.file_id() == matched
+        assert std.sys.Fs.read_text(dest)? == body
+        assert std.sys.Fs.stat(original)?.file_id() == before
+        assert std.sys.Fs.read_text(original)? == staged
+    }
+}
+
+test "envelope inspection requires one destination and bounds the original before lookup" {
+    provide { std.sys.MemFs } {
+        let args: Vec<str> = ["trail-01", "hill", "vale", payload_digest("lilac"), "/destination"]
+        expect_inspection([], "", 2, "$INSPECT_USAGE\n")?
+        expect_inspection(args, "", 3, "expected nonempty UTF-8\n")?
+        let oversized = std.text.repeat("a", ENVELOPE_LIMIT + 1)
+        expect_inspection(args, oversized, 3, "cannot read export within $ENVELOPE_LIMIT bytes\n")?
+        assert !std.sys.Fs.exists("/destination")?
+    }
+}

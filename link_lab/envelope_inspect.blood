@@ -1,0 +1,41 @@
+namespace link_lab
+
+priv const INSPECT_USAGE: str = "usage: envelope_inspect RUN FROM TO DIGEST DESTINATION < PENDING (exit 3 for unverified envelope, absence or conflict, 1 for I/O failure)"
+
+priv fn inspect_envelope() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let args: Vec<str> = []
+    for raw in std.os.args_bytes() {
+        let arg = raw.to_str() ?? { std.sys.Stdio.eprintln(INSPECT_USAGE); return 2 }
+        args.push(move arg)
+    }
+    if args.len() != 5 || args[4].is_empty() || args[4].ends_with("/") {
+        std.sys.Stdio.eprintln(INSPECT_USAGE)
+        return 2
+    }
+    let expected = Decision { run: args[0].clone(), sender: args[1].clone(), receiver: args[2].clone(), digest: args[3].clone() }
+    let staged = read_export(ENVELOPE_LIMIT) ?? { std.sys.Stdio.eprintln("Envelope unavailable."); return 1 }
+    let .Some(envelope) = staged else { return REFUSED }
+    let data = accepted_bytes(.Some(move expected), envelope) ?? {
+        std.sys.Stdio.eprintln("Envelope not verified.")
+        return REFUSED
+    }
+    let exact = matches_release(args[4], data) catch {
+        std.sys.IoError { kind: .NotFound, .. } => {
+            std.sys.Stdio.eprintln("Destination absent. Release unconfirmed.")
+            return REFUSED
+        },
+        _ => { std.sys.Stdio.eprintln("Destination unavailable."); return 1 }
+    }
+    if !exact {
+        std.sys.Stdio.eprintln("Destination differs. Preserve both copies for review.")
+        return REFUSED
+    }
+    std.sys.Stdio.write_out("Destination bytes match. Prior acceptance unknown.\n") ?? { return 1 }
+    0
+}
+
+namespace link_lab.envelope_inspect
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } { link_lab.inspect_envelope() }
+}

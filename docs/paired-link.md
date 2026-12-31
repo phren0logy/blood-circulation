@@ -610,6 +610,32 @@ following links. A temporary-looking name, timestamp or matching content
 cannot establish ownership. Stop for review if a path is unexpected,
 symbolic or of uncertain ownership.
 
+With one original staged envelope and no checkpoint, the receiver can
+compare the destination without running `accept`. From the checkout,
+use the run, sender, receiver, payload digest and destination from the
+receiver's independent review. Never derive them from either file.
+For the offline example, with both files in a trusted private directory,
+run
+
+```sh
+blood --frozen run link_lab.envelope_inspect.main -- \
+  offline-01 source target "${RECEIVER_REVIEW:?}" /private/run/released.json \
+  < /private/run/pending
+```
+
+Keep the paths stable and verify the original before redirecting stdin.
+The shell follows links during redirection. The command checks the bounded
+envelope before reading one regular destination without following a final
+link. It writes neither file and prints no payload. Exit 0 reports only
+that the destination bytes match. It establishes no ownership, prior
+acceptance, completed directory flush or permission to retry.
+
+Exit 3 distinguishes an unverified envelope, an absent destination and
+different bytes on stderr. Preserve both copies on conflict. Exit 1
+means unavailable evidence or an I/O failure, including a destination
+symlink. Exit 2 means incorrect usage. Discard partial output and stop
+if evidence is unavailable.
+
 From the checkout, name the destination first and one known leftover
 second. For example, with two independently selected names in a private
 directory, run
