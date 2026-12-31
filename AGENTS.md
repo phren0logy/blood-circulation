@@ -21,7 +21,7 @@ the installed skill matches the pin before using it.
 
 Follow [Before writing Blood code](#before-writing-blood-code) for every
 implementation. See `blood guide packages` for package guidance.
-tools wherever possible. Follow [the upgrade checklist](docs/upgrading.md)
+Follow [the upgrade checklist](docs/upgrading.md)
 with each official release and look for local implementations
 the new release can replace.
 
