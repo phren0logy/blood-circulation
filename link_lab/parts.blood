@@ -1,14 +1,15 @@
 namespace link_lab
 
 // The manifest digest is supplied independently on each invocation.
-// Only the operator's accept command can name a release destination.
-priv const PARTS_HELP: str = "usage: circulation-link parts plan RUN FROM TO DIGEST < EXPORT\n       circulation-link parts send RUN FROM TO DIGEST PLAN_DIGEST INDEX < EXPORT\n       circulation-link parts start PLAN_DIGEST NEW_DIR < PLAN\n       circulation-link parts missing PLAN_DIGEST DIR\n       circulation-link parts put PLAN_DIGEST DIR INDEX < PART\n       circulation-link parts accept PLAN_DIGEST DIR OUTPUT\n"
+// Only accept may publish. Inspection never requests a decision.
+priv const PARTS_HELP: str = "usage: circulation-link parts plan RUN FROM TO DIGEST < EXPORT\n       circulation-link parts send RUN FROM TO DIGEST PLAN_DIGEST INDEX < EXPORT\n       circulation-link parts start PLAN_DIGEST NEW_DIR < PLAN\n       circulation-link parts missing PLAN_DIGEST DIR\n       circulation-link parts put PLAN_DIGEST DIR INDEX < PART\n       circulation-link parts inspect PLAN_DIGEST DIR OUTPUT\n       circulation-link parts accept PLAN_DIGEST DIR OUTPUT\nInspect exits 0 for an exact match, 1 for I/O failure, 2 for usage, 3 for refusal (unverified checkpoint, absent or different destination).\n"
 
 priv fn parts_command(args: Vec<str>, cut: str = "") -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
     if args == ["parts","--help"] { std.sys.Stdio.write_out(PARTS_HELP)?; return 0 }
     if args.len() < 4 { return 2 }
     let code = match (args[1], args.len()) {
         ("plan", 6) | ("send", 8) => export_parts(args)?,
+        ("inspect", 5) => { return inspect_parts(args[2], args[3], args[4])? },
         ("start", 4) | ("missing", 4) | ("put", 5) | ("accept", 5) => receive_parts(args, cut)?,
         _ => 2
     }
@@ -51,6 +52,40 @@ priv fn checkpoint_plan(store: str, pin: str) -> Option<ChunkManifest> needs { s
     if store.is_empty() || pin.len() != 64 || !std.enc.is_lower_hex(pin) { return .None }
     let raw = std.sys.Fs.read_regular_bounded_nofollow("$store/manifest",8192)?
     pinned_plan(raw.view_of(),pin)
+}
+
+priv fn inspect_parts(pin: str, store: str, path: str) -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    if store.is_empty() || path.is_empty() || pin.len() != 64 || !std.enc.is_lower_hex(pin) { return 2 }
+    let text = verified_parts(store, pin)? ?? {
+        std.sys.Stdio.eprintln("Checkpoint not verified. Check the plan and run parts missing.")
+        return REFUSED
+    }
+    let exact = matches_release(path, text) catch {
+        std.sys.IoError { kind: .NotFound, .. } => {
+            std.sys.Stdio.eprintln("Destination absent. Release unconfirmed.")
+            return REFUSED
+        },
+        _ => ?
+    }
+    if !exact {
+        std.sys.Stdio.eprintln("Destination differs. Preserve both copies for review.")
+        return REFUSED
+    }
+    std.sys.Stdio.eprintln("Destination matches. Prior acceptance unknown.")
+    0
+}
+
+priv fn verified_parts(store: str, pin: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let plan = checkpoint_plan(store, pin)? ?? { return .None }
+    if !same_transfer(store, plan)? { return .None }
+    let body = std.bytes.Bytes.with_capacity(plan.length)
+    for index in 0..plan.hashes.len() {
+        let .Intact { data } = read_chunk(store, plan, index)? else { return .None }
+        body.push_bytes(data.view_of())
+    }
+    let text = std.bytes.Bytes.into_str(move body) ?? { return .None }
+    if !approved_payload(plan.review, text) { return .None }
+    .Some(move text)
 }
 
 priv fn receive_parts(args: Vec<str>, cut: str) -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {

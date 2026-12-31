@@ -62,7 +62,8 @@ retrying. A piece forwarded to a pipe can still be missing on disk.
   If the outcome is uncertain, a visible file alone cannot confirm success.
   Obtain fresh approval before running `parts accept` again.
 
-If release was interrupted, inspect the destination first. Only retry
+If release was interrupted, run `parts inspect PLAN_DIGEST DIR OUTPUT`
+with the independently retained pin and the original paths. Only retry
 with the same reviewed bytes and explicit approval. An exact retry
 confirms an existing matching file. The application still decides whether
 to import it.
@@ -102,6 +103,28 @@ checkpoint stores no release decision. The CLI treats each complete
 `parts accept` invocation as the caller's authorization for that plan
 and destination. It cannot tell a new human decision from a replay of
 the same command. Never schedule an automatic retry of that command.
+
+### Compare the destination without accepting
+
+Run `"$LINK" parts inspect "$PLAN_DIGEST" "$DIR" "$OUTPUT"`. Inspection
+checks the canonical manifest, each piece and the whole UTF-8 export
+before comparing the destination byte for byte. It reads no stdin,
+leaves stdout empty and reports on stderr. It never publishes or repairs
+files, records acceptance or imports data.
+
+- Exit 0 means the bytes match now. Prior acceptance remains unknown.
+- Exit 3 distinguishes an unverified checkpoint, an absent destination
+  and a different destination. If the checkpoint fails verification,
+  inspection stops before reading the destination.
+- Exit 1 means an I/O failure, including a refused destination symlink
+  or a file beyond the read limit. Stop and investigate privately.
+- Exit 2 means incorrect usage. Supply all three operands.
+
+For example, the [inspection test](../link_lab/parts_tests.blood) checks
+a plan for `fern` against a destination containing `fErn`. Inspection exits
+3 with `Destination differs. Preserve both copies for review.` The
+destination still contains `fErn`, and the manifest and piece are unchanged.
+Leave both versions intact for the application to review.
 
 The [command regression](../link_lab/parts_tests.blood) injects a timeout
 after the temporary file flush and before publication, then simulates a
