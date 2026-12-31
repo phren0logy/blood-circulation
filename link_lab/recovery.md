@@ -26,7 +26,7 @@ use the original reviewed ID, labels and pin. Save the exact report to
 a new file outside both stores. Stop if inspection fails.
 
 ```sh
-(set -C; ./cli resume inspect-pair pad/tx pad/item desk/rx desk/out cedar724 pad desk "$pin" >review.json)
+(set -C; ./cli resume inspect-pair pad/tx pad/item desk/rx desk/out cedar724 pad desk "$pin" >review.json) || exit 1
 cat review.json
 ```
 
@@ -34,6 +34,21 @@ Compare the sender and receiver counters. A timeout can spend an
 attempt on just one side. The proposed next attempt is one above the
 larger counter. It is neither reserved nor approved. If a counter is
 unreadable or exhausted, stop and preserve both stores for review.
+
+For example, a sender that timed out on attempt 7 before the receiver
+started can report the following. Attempt 8 is the first usable number
+even though the receiver has spent none.
+
+```json
+{"version":1,"sender_counter":7,"receiver_counter":0,"next_attempt":8,"missing":[0,1],"remaining_bytes":65539,"destination":"absent"}
+```
+
+Inspection exits 0 for a valid local report, 1 for an I/O failure, 2 for
+incorrect usage and 3 for a refusal. Discard output on any failure.
+Keep the exact decimal counters when reviewing JSON. Do not round or
+reformat the numbers.
+
+For the original attempt 1 examples, compare these outcomes.
 
 - After the lost reply, expect both counters at 1, next attempt 2,
   an empty missing list and a staged destination.

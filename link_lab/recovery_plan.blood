@@ -119,7 +119,7 @@ priv fn read_saved_counter_be(store: str) -> Option<(u64, std.sys.Stat)>
     .Some((std.bytes.load_u64_be(saved.view_of(), 0), info))
 }
 
-priv fn map_sender_failure(failure: ResumeFailure) -> PairInspectionFailure {
+priv fn map_pair_failure(failure: ResumeFailure) -> PairInspectionFailure {
     match failure {
         .Closed => .Closed,
         .Binding => .Binding,
@@ -131,17 +131,6 @@ priv fn map_sender_failure(failure: ResumeFailure) -> PairInspectionFailure {
     }
 }
 
-priv fn map_receiver_failure(failure: ResumeFailure) -> PairInspectionFailure {
-    match failure {
-        .Closed => .Closed,
-        .Binding => .Binding,
-        .Source => .Source,
-        .Destination => .Destination,
-        .Pieces => .Pieces,
-        .Counter => .Counter,
-        .Route => .Isolation,
-    }
-}
 
 /// Read-only inspection of stopped, disjoint sender and receiver checkpoints
 /// against an independently reviewed peer binding and plan pin. Verifies both
@@ -226,27 +215,24 @@ pub fn inspect_recovery_pair(
         return .Err(.Isolation)
     }
 
-    let tx_counter = read_saved_counter_be(tx_store)?
-    let rx_counter = read_saved_counter_be(rx_store)?
-    let probe_attempt = if tx_counter is .Some((tx_val, _)) {
-        if rx_counter is .Some((rx_val, _)) {
-            let top = std.num.max(tx_val, rx_val)
-            if top < std.u64.MAX { top + 1 } else { std.u64.MAX }
-        } else {
-            std.u64.MAX
-        }
-    } else {
-        std.u64.MAX
+    let .Some((sender_counter, tx_counter_stat)) = read_saved_counter_be(tx_store)? else {
+        return .Err(.Counter)
     }
+    let .Some((receiver_counter, rx_counter_stat)) = read_saved_counter_be(rx_store)? else {
+        return .Err(.Counter)
+    }
+    let max_counter = std.num.max(sender_counter, receiver_counter)
+    if max_counter == std.u64.MAX { return .Err(.Counter) }
+    let next_attempt = max_counter + 1
     let scope = ResumeScope {
         binding: binding.clone(),
-        attempt: probe_attempt,
+        attempt: next_attempt,
         pin: pin.clone(),
     }
 
     let tx_ready = match check_sender_ready(tx_store, source_path, scope)? {
         .Ok(ready) => move ready,
-        .Err(failure) => { return .Err(map_sender_failure(failure)) },
+        .Err(failure) => { return .Err(map_pair_failure(failure)) },
     }
     let .Some(rx_preview) = load_saved_manifest(rx_store, scope)? else {
         return .Err(.Binding)
@@ -264,25 +250,10 @@ pub fn inspect_recovery_pair(
     }
     let rx_ready = match check_receiver_ready(rx_store, destination, scope)? {
         .Ok(ready) => move ready,
-        .Err(failure) => { return .Err(map_receiver_failure(failure)) },
+        .Err(failure) => { return .Err(map_pair_failure(failure)) },
     }
     if std.json.encode(tx_ready.plan) != std.json.encode(rx_ready.plan) {
         return .Err(.Binding)
-    }
-
-    let .Some((sender_counter, tx_counter_stat)) = tx_counter else {
-        return .Err(.Counter)
-    }
-    let .Some((receiver_counter, rx_counter_stat)) = rx_counter else {
-        return .Err(.Counter)
-    }
-    let max_counter = std.num.max(sender_counter, receiver_counter)
-    if max_counter == std.u64.MAX {
-        return .Err(.Counter)
-    }
-    let next_attempt = max_counter + 1
-    if next_attempt <= sender_counter || next_attempt <= receiver_counter || scope.attempt != next_attempt {
-        return .Err(.Counter)
     }
 
     let file_ids: Vec<std.sys.FileId> = []
