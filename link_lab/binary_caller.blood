@@ -13,7 +13,7 @@ Independent single-transfer commands (no fixed directory layout):
 
   resume init NEW_STORE DESTINATION ID FROM TO PIN < PLAN
       Verify canonical plan bytes from stdin (up to 8192 bytes) against ID, FROM,
-      TO and PIN, check DESTINATION eligibility outside NEW_STORE, and create
+      TO and PIN, check absent DESTINATION outside NEW_STORE, and create
       private NEW_STORE with plan, zero counter and local destination binding.
       Local paths stay out of STORE/plan, PIN and wire packets. Spends no attempt.
 
@@ -56,7 +56,9 @@ Inputs:
                  fresh empty MAIL directory per attempt).
   SOURCE         Existing regular file (1..=5242880 bytes) outside STORE and MAIL.
   DESTINATION    Regular-file path bound at resume init in an existing directory
-                 outside STORE and MAIL, absent or matching the exact whole digest.
+                 outside STORE and MAIL; must not exist yet at resume init, and on
+                 preflight or receive must be absent or match the exact whole digest
+                 once all pieces are saved.
 
 Example (invented local paths; start receiver first, fresh empty mailbox per attempt):
   pin=$$(binary_cli resume prepare /tmp/t/tx /tmp/t/item.bin xfer1 pad1 desk1)
@@ -406,8 +408,8 @@ priv fn resume_init(store: str, destination: str, peers: PeerBinding, pin: str) 
         std.sys.Stdio.eprintln("Receiver store initialization refused. Nothing was created or reserved. Verify the canonical plan, transfer ID, peers and pin.")
         return REFUSED
     }
-    if destination_copy(destination, plan)?.is_none() {
-        std.sys.Stdio.eprintln("Receiver store initialization refused. Nothing was created or reserved. Destination already conflicts with the reviewed plan.")
+    if std.sys.Fs.exists(destination)? || destination_copy(destination, plan)? != .Some(false) {
+        std.sys.Stdio.eprintln("Receiver store initialization refused. Nothing was created or reserved. Supply a destination path that does not exist yet.")
         return REFUSED
     }
     prepare_binary_store(store, plan)?

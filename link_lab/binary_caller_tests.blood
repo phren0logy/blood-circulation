@@ -126,6 +126,7 @@ test "binary cli help explains independent resume inputs mailbox retry and refus
             assert code == 0 && err == ""
             assert out.contains("resume prepare NEW_STORE SOURCE ID FROM TO")
             assert out.contains("resume init NEW_STORE DESTINATION ID FROM TO PIN")
+            assert out.contains("must not exist yet at resume init")
             assert out.contains("fresh empty MAIL directory")
             assert out.contains("stale request or reply")
             assert out.contains("2 seconds")
@@ -181,7 +182,7 @@ priv fn check_independent_resume(mail_log: std.sync.Mutex<Transcript>, route_log
     let plan_bytes = std.bytes.of_str(std.json.encode(expected_plan))
     assert pin == binary_pin(expected_plan) && std.sys.Fs.read("$tx/plan")? == plan_bytes
 
-    // Receiver init refuses wrong peer and inside-store destination without creating rx, then binds dest locally.
+    // Receiver init refuses wrong peer, inside-store destination, and an existing matching destination before creating rx.
     let bad_inits: Vec<Vec<str>> = [
         ["resume", "init", rx.clone(), dest.clone(), "xfer-7", "pad-1", "desk-2", pin.clone()],
         ["resume", "init", rx.clone(), "$rx/out.bin", "xfer-7", "pad-1", "desk-1", pin.clone()],
@@ -190,6 +191,10 @@ priv fn check_independent_resume(mail_log: std.sync.Mutex<Transcript>, route_log
         let (code, out, _) = drill_capture(bad_init, plan_bytes)?
         assert code == 3 && out == "" && !std.sys.Fs.exists(rx)?
     }
+    std.sys.Fs.write(dest, data)?
+    let (existing_dest_code, existing_dest_out, _) = drill_capture(["resume", "init", rx.clone(), dest.clone(), "xfer-7", "pad-1", "desk-1", pin.clone()], plan_bytes)?
+    assert existing_dest_code == 3 && existing_dest_out == "" && !std.sys.Fs.exists(rx)? && std.sys.Fs.read(dest)? == data
+    std.sys.Fs.remove(dest)?
     let (init_code, init_out, _) = drill_capture(["resume", "init", rx.clone(), dest.clone(), "xfer-7", "pad-1", "desk-1", pin.clone()], plan_bytes)?
     assert init_code == 0 && init_out.contains("131075 bytes, 3 pieces")
     assert std.sys.Fs.read("$rx/plan")? == plan_bytes
