@@ -126,6 +126,7 @@ test "binary cli help explains independent resume inputs mailbox retry and refus
             assert code == 0 && err == ""
             assert out.contains("resume prepare NEW_STORE SOURCE ID FROM TO")
             assert out.contains("resume init NEW_STORE DESTINATION ID FROM TO PIN")
+            assert out.contains("resume preflight receive-json STORE DESTINATION ID FROM TO ATTEMPT PIN")
             assert out.contains("must not exist yet at resume init")
             assert out.contains("fresh empty MAIL directory")
             assert out.contains("stale request or reply")
@@ -140,12 +141,20 @@ test "binary cli help explains independent resume inputs mailbox retry and refus
             ["resume", "send", "tx", "src.bin", "mail", "xfer1", "pad1", "desk1", "01", "pin"],
             ["resume", "receive", "rx/", "out.bin", "mail", "xfer1", "pad1", "desk1", "2", "pin"],
             ["resume", "preflight", "other", "rx", "out.bin", "xfer1", "pad1", "desk1", "2", "pin"],
+            ["resume", "preflight", "receive-json", "rx", "out.bin", "xfer1", "pad1", "desk1", "0", "pin"],
         ]
         for bad in bad_cases {
             let (code, out, err) = drill_capture(bad)?
             assert code == 2 && out == "" && err.contains("resume init NEW_STORE DESTINATION")
         }
     }
+}
+
+priv layer UnreadableCheckpoint: std.sys.Fs needs { std.sys.Fs } {
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        fail std.sys.IoError { kind: .Denied, path: path.clone() }
+    }
+    ..
 }
 
 test "receiver preflight distinguishes missing payload from an unfinished local stage without spending an attempt" {
@@ -169,6 +178,19 @@ test "receiver preflight distinguishes missing payload from an unfinished local 
 
         let partial = preflight_receiver(store, dest, scope)?.value()?
         assert partial.missing == [0, 2] && partial.remaining_bytes == 65539 && partial.destination == .Absent
+        let json: Vec<str> = ["resume", "preflight", "receive-json", store.clone(), dest.clone(),
+            "cairn", "kite", "arch", "2", scope.pin.clone()]
+        let (partial_code, partial_out, partial_err) = drill_capture(json)?
+        assert partial_code == 0 && partial_err == ""
+        assert partial_out == "{\"version\":1,\"attempt\":2,\"missing\":[0,2],\"remaining_bytes\":65539,\"destination\":\"absent\"}\n"
+        provide { UnreadableCheckpoint } {
+            let (io_code, io_out, io_err) = drill_capture(json)?
+            assert io_code == 1 && io_out == "" && io_err.contains("No attempt was reserved")
+        }
+        let old = json.clone()
+        old[8] = "1"
+        let (old_code, old_out, old_err) = drill_capture(old)?
+        assert old_code == 3 && old_out == "" && old_err.contains("saved counter")
         let stale = ResumeScope { attempt: 1, ..scope.clone() }
         assert preflight_receiver(store, dest, stale)?.err() == .Some(.Counter)
         assert preflight_receiver(store, "landing/other.bin", scope)?.err() == .Some(.Destination)
@@ -180,12 +202,16 @@ test "receiver preflight distinguishes missing payload from an unfinished local 
         std.sys.Fs.write("$store/2", data.slice(2 * CHUNK_BYTES, data.len()))?
         let complete = preflight_receiver(store, dest, scope)?.value()?
         assert complete.missing.is_empty() && complete.remaining_bytes == 0 && complete.destination == .Absent
+        let (complete_code, complete_out, _) = drill_capture(json)?
+        assert complete_code == 0 && complete_out == "{\"version\":1,\"attempt\":2,\"missing\":[],\"remaining_bytes\":0,\"destination\":\"absent\"}\n"
         assert std.sys.Fs.list("landing")?.is_empty()
 
         std.sys.Fs.write(dest, data)?
         let file = std.sys.Fs.stat(dest)?.file_id()
         let unmarked = preflight_receiver(store, dest, scope)?.value()?
         assert unmarked.destination == .Unmarked && !std.sys.Fs.exists("$store/staged")?
+        let (unmarked_code, unmarked_out, _) = drill_capture(json)?
+        assert unmarked_code == 0 && unmarked_out == "{\"version\":1,\"attempt\":2,\"missing\":[],\"remaining_bytes\":0,\"destination\":\"unmarked\"}\n"
         let (code, out, _) = drill_capture(["resume", "preflight", "receive", store.clone(), dest.clone(),
             "cairn", "kite", "arch", "2", scope.pin.clone()])?
         assert code == 0 && out == "Local receive checks passed for attempt 2: missing [] (0 bytes remaining), destination unmarked. No attempt reserved.\n"
@@ -194,9 +220,15 @@ test "receiver preflight distinguishes missing payload from an unfinished local 
         std.sys.write_text("$store/staged", plan.review.digest)?
         let staged = preflight_receiver(store, dest, scope)?.value()?
         assert staged.destination == .Staged && staged.missing.is_empty() && staged.remaining_bytes == 0
+        let later = json.clone()
+        later[8] = "19"
+        let (staged_code, staged_out, _) = drill_capture(later)?
+        assert staged_code == 0 && staged_out == "{\"version\":1,\"attempt\":19,\"missing\":[],\"remaining_bytes\":0,\"destination\":\"staged\"}\n"
         assert std.sys.Fs.stat(dest)?.file_id() == file && std.sys.Fs.read(dest)? == data
         std.sys.Fs.remove(dest)?
         assert preflight_receiver(store, dest, scope)?.err() == .Some(.Destination)
+        let (lost_code, lost_out, lost_err) = drill_capture(json)?
+        assert lost_code == 3 && lost_out == "" && lost_err.contains("destination conflicts")
         assert !std.sys.Fs.exists(dest)? && std.sys.Fs.read_text("$store/staged")? == plan.review.digest
         assert std.sys.Fs.read("$store/counter")? == counter_bytes(1)
     }

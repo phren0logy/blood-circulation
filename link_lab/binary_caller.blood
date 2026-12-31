@@ -1,6 +1,6 @@
 namespace link_lab
 
-priv const BINARY_CLI_USAGE: str = "usage: --help\n       resume prepare NEW_STORE SOURCE ID FROM TO\n       resume init NEW_STORE DESTINATION ID FROM TO PIN < PLAN\n       resume preflight send STORE SOURCE ID FROM TO ATTEMPT PIN\n       resume preflight receive STORE DESTINATION ID FROM TO ATTEMPT PIN\n       resume stream send STORE SOURCE ID FROM TO ATTEMPT PIN\n       resume stream receive STORE DESTINATION ID FROM TO ATTEMPT PIN\n       resume send STORE SOURCE MAIL ID FROM TO ATTEMPT PIN\n       resume receive STORE DESTINATION MAIL ID FROM TO ATTEMPT PIN\n       fixture | prepare RUN MAIL | send|receive RUN MAIL 1|2 PIN | deny RUN MAIL 2 PIN | inspect RUN PIN | pieces RUN PIN | preflight send|receive RUN PIN\nExit codes: 0 success, 1 I/O failure or timeout, 2 usage error, 3 refused or unconfirmed."
+priv const BINARY_CLI_USAGE: str = "usage: --help\n       resume prepare NEW_STORE SOURCE ID FROM TO\n       resume init NEW_STORE DESTINATION ID FROM TO PIN < PLAN\n       resume preflight send STORE SOURCE ID FROM TO ATTEMPT PIN\n       resume preflight receive STORE DESTINATION ID FROM TO ATTEMPT PIN\n       resume preflight receive-json STORE DESTINATION ID FROM TO ATTEMPT PIN\n       resume stream send STORE SOURCE ID FROM TO ATTEMPT PIN\n       resume stream receive STORE DESTINATION ID FROM TO ATTEMPT PIN\n       resume send STORE SOURCE MAIL ID FROM TO ATTEMPT PIN\n       resume receive STORE DESTINATION MAIL ID FROM TO ATTEMPT PIN\n       fixture | prepare RUN MAIL | send|receive RUN MAIL 1|2 PIN | deny RUN MAIL 2 PIN | inspect RUN PIN | pieces RUN PIN | preflight send|receive RUN PIN\nExit codes: 0 success, 1 I/O failure or timeout, 2 usage error, 3 refused or unconfirmed."
 
 priv const BINARY_CLI_HELP: str = """
 Binary transfer CLI for mailbox or stream staging (up to 5,242,880 bytes in 65,536-byte pieces).
@@ -25,6 +25,13 @@ Independent single-transfer commands (no fixed directory layout):
       reports missing piece indices, remaining payload bytes and destination state
       (absent, unmarked or staged). Contacts no mailbox, writes nothing and reserves
       no attempt.
+
+  resume preflight receive-json STORE DESTINATION ID FROM TO ATTEMPT PIN
+      Same read-only receiver checks. Success writes one JSON line to stdout
+      with version 1, attempt, missing, remaining_bytes and destination (absent,
+      unmarked or staged). Zero remaining bytes alone do not confirm staging.
+      Usage errors and failed checks leave stdout empty. Check the exit status
+      before reading the result. Diagnostics go to stderr.
 
   resume stream send STORE SOURCE ID FROM TO ATTEMPT PIN
   resume stream receive STORE DESTINATION ID FROM TO ATTEMPT PIN
@@ -125,6 +132,15 @@ pub struct ReceiverProgress {
     pub missing: Vec<u64>
     pub remaining_bytes: u64
     pub destination: DestinationState
+}
+
+@derive(std.Json)
+priv struct ReceiverPreflightReport {
+    version: u64
+    attempt: u64
+    missing: Vec<u64>
+    remaining_bytes: u64
+    destination: str
 }
 
 priv struct ReceiverReady {
@@ -577,7 +593,7 @@ priv fn resume_dispatch(args: Vec<str>) -> u8
         return resume_init(args[2], args[3], peers, args[7])?
     }
     if op == "preflight" {
-        if args.len() != 10 || (args[2] != "send" && args[2] != "receive") ||
+        if args.len() != 10 || (args[2] != "send" && args[2] != "receive" && args[2] != "receive-json") ||
             !valid_operand_path(args[3]) || !valid_operand_path(args[4]) {
             return 2
         }
@@ -598,7 +614,18 @@ priv fn resume_dispatch(args: Vec<str>) -> u8
                     .Unmarked => "unmarked",
                     .Staged => "staged",
                 }
-                std.sys.Stdio.write_out("Local receive checks passed for attempt ${scope.attempt}: missing ${std.json.encode(progress.missing)} (${progress.remaining_bytes} bytes remaining), destination $copy. No attempt reserved.\n")?
+                let report = if args[2] == "receive-json" {
+                    std.json.encode(ReceiverPreflightReport {
+                        version: 1,
+                        attempt: scope.attempt,
+                        missing: progress.missing,
+                        remaining_bytes: progress.remaining_bytes,
+                        destination: copy,
+                    })
+                } else {
+                    "Local receive checks passed for attempt ${scope.attempt}: missing ${std.json.encode(progress.missing)} (${progress.remaining_bytes} bytes remaining), destination $copy. No attempt reserved."
+                }
+                std.sys.Stdio.write_out("$report\n")?
                 0
             },
             .Err(failure) => report_resume_failure("receive", true, failure),
