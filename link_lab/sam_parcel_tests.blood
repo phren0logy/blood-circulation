@@ -24,6 +24,18 @@ priv fn three_piece_binary_fixture() -> Vec<u8> {
     move data
 }
 
+priv fn two_piece_65539_fixture() -> Vec<u8> {
+    let total = PIECE_MAX_BYTES + 3
+    let data = Vec.filled(total, 41u8)
+    data[0] = 0
+    data[1] = 253
+    data[PIECE_MAX_BYTES - 1] = 130
+    data[PIECE_MAX_BYTES] = 201
+    data[PIECE_MAX_BYTES + 1] = 0
+    data[PIECE_MAX_BYTES + 2] = 254
+    move data
+}
+
 priv fn counter_u64_bytes(value: u64) -> Vec<u8> {
     let b = std.bytes.Bytes.with_capacity(8)
     b.push_u64_be(value)
@@ -113,7 +125,8 @@ test "sam parcel help usage and pre-spawn binding or readiness refusals spend no
         for flag in ["--help", "-h"] {
             let (h_code, h_out, h_err) = capture_sam([flag.clone()])?
             assert h_code == 0 && h_err == ""
-            assert h_out.contains("CLI_ABSOLUTE send|query|drop-final TX SOURCE RX DEST ID FROM TO ATTEMPT PIN APPROVED OBSERVED")
+            assert h_out.contains("CLI_ABSOLUTE send|query|drop-final|cut-piece TX SOURCE RX DEST ID FROM TO ATTEMPT PIN APPROVED OBSERVED")
+            assert h_out.contains("cut-piece:")
             assert h_out.contains("FROM:TO:REVISION:SENDER_DEST:RECEIVER_DEST")
             assert h_out.contains("4 partial") && h_out.contains("3 refused") && h_out.contains("1 unknown")
         }
@@ -223,7 +236,7 @@ test "sam parcel help usage and pre-spawn binding or readiness refusals spend no
         ]
 
         for (approved_case, observed_case) in bad_bindings {
-            for mode in ["send", "query", "drop-final"] {
+            for mode in ["send", "query", "drop-final", "cut-piece"] {
                 let candidate = build_cli_args(
                     mem_paths,
                     mode,
@@ -268,9 +281,20 @@ test "sam parcel help usage and pre-spawn binding or readiness refusals spend no
         std.sys.Fs.write("left/item.bin", data)?
 
         // Query when all pieces exist locally without rx/staged marker must refuse before spending tx/counter.
+        // cut-piece must also refuse before spawn when fewer than two pieces remain missing (1 or 0 missing).
         std.sys.Fs.write("right/rx/0", data.slice(0, PIECE_MAX_BYTES))?
         std.sys.Fs.write("right/rx/1", data.slice(PIECE_MAX_BYTES, 2 * PIECE_MAX_BYTES))?
+        let cut_one_missing = base.clone()
+        cut_one_missing[1] = "cut-piece"
+        let (c1_code, c1_out, c1_err) = capture_sam(cut_one_missing)?
+        assert c1_code == 3 && c1_out == "" && c1_err.contains("refused")
+        assert_no_private_leak(c1_err, pin, mem_paths)
+
         std.sys.Fs.write("right/rx/2", data.slice(2 * PIECE_MAX_BYTES, data.len()))?
+        let (c0_code, c0_out, c0_err) = capture_sam(cut_one_missing)?
+        assert c0_code == 3 && c0_out == "" && c0_err.contains("refused")
+        assert_no_private_leak(c0_err, pin, mem_paths)
+
         let query_args = base.clone()
         query_args[1] = "query"
         let (abs_code, abs_out, abs_err) = capture_sam(query_args)?
@@ -285,6 +309,63 @@ test "sam parcel help usage and pre-spawn binding or readiness refusals spend no
         assert std.sys.Fs.read("left/tx/counter")? == counter_u64_bytes(0)
         assert std.sys.Fs.read("right/rx/counter")? == counter_u64_bytes(0)
         assert !std.sys.Fs.exists("right/rx/staged")?
+
+        // cut-piece must refuse before spawn on a single-piece selection and when second piece has 1 byte (< 2).
+        std.sys.Fs.write("left/one.bin", [1u8, 2, 3, 4])?
+        let (one_p_code, one_p_out, _) = capture_drill(
+            ["resume", "prepare", "left/tx_one", "left/one.bin", TEST_ID, TEST_FROM, TEST_TO],
+        )?
+        assert one_p_code == 0
+        let one_pin = one_p_out.trim()
+        let one_plan = std.sys.Fs.read("left/tx_one/plan")?
+        let (one_i_code, _, _) = capture_drill(
+            ["resume", "init", "right/rx_one", "landing/one_out.bin", TEST_ID, TEST_FROM, TEST_TO, one_pin.clone()],
+            one_plan.view_of(),
+        )?
+        assert one_i_code == 0
+        let one_paths = ParcelPaths {
+            cli: TEST_CLI,
+            tx_store: "left/tx_one",
+            source_path: "left/one.bin",
+            rx_store: "right/rx_one",
+            dest_path: "landing/one_out.bin",
+        }
+        let (one_c_code, one_c_out, one_c_err) = capture_sam(
+            build_cli_args(one_paths, "cut-piece", "1", one_pin, valid_binding, valid_binding),
+        )?
+        assert one_c_code == 3 && one_c_out == "" && one_c_err.contains("refused")
+        assert_no_private_leak(one_c_err, one_pin, one_paths)
+        assert std.sys.Fs.read("left/tx_one/counter")? == counter_u64_bytes(0)
+        assert std.sys.Fs.read("right/rx_one/counter")? == counter_u64_bytes(0)
+
+        let short_second = Vec.filled(PIECE_MAX_BYTES + 1, 77u8)
+        std.sys.Fs.write("left/short2.bin", short_second)?
+        let (s2_p_code, s2_p_out, _) = capture_drill(
+            ["resume", "prepare", "left/tx_s2", "left/short2.bin", TEST_ID, TEST_FROM, TEST_TO],
+        )?
+        assert s2_p_code == 0
+        let s2_pin = s2_p_out.trim()
+        let s2_plan = std.sys.Fs.read("left/tx_s2/plan")?
+        let (s2_i_code, _, _) = capture_drill(
+            ["resume", "init", "right/rx_s2", "landing/s2_out.bin", TEST_ID, TEST_FROM, TEST_TO, s2_pin.clone()],
+            s2_plan.view_of(),
+        )?
+        assert s2_i_code == 0
+        let s2_paths = ParcelPaths {
+            cli: TEST_CLI,
+            tx_store: "left/tx_s2",
+            source_path: "left/short2.bin",
+            rx_store: "right/rx_s2",
+            dest_path: "landing/s2_out.bin",
+        }
+        let (s2_c_code, s2_c_out, s2_c_err) = capture_sam(
+            build_cli_args(s2_paths, "cut-piece", "1", s2_pin, valid_binding, valid_binding),
+        )?
+        assert s2_c_code == 3 && s2_c_out == "" && s2_c_err.contains("refused")
+        assert_no_private_leak(s2_c_err, s2_pin, s2_paths)
+        assert std.sys.Fs.read("left/tx_s2/counter")? == counter_u64_bytes(0)
+        assert std.sys.Fs.read("right/rx_s2/counter")? == counter_u64_bytes(0)
+        assert !std.sys.Fs.exists("right/rx_s2/0")? && !std.sys.Fs.exists("right/rx_s2/1")?
     }
 }
 
@@ -315,6 +396,30 @@ priv layer SelfTestEndpoints(
         let pid = child.pid()
         pids.with { mut recorded => recorded.push(pid) }
         move child
+    }
+}
+
+priv layer CountingStdin(total: std.sync.Mutex<u64>): std.sys.Stdio needs { std.sys.Stdio } {
+    fn read_in(mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        let n = std.sys.Stdio.read_in(mut into)?
+        total.with { mut count => { count += n } }
+        n
+    }
+
+    fn read_in_max(mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        let n = std.sys.Stdio.read_in_max(mut into, max_bytes)?
+        total.with { mut count => { count += n } }
+        n
+    }
+    ..
+}
+
+priv fn run_drill_counting_stdin(
+    args: Vec<str>,
+    total: std.sync.Mutex<u64>,
+) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    provide { CountingStdin(total) } {
+        link_lab.binary_drill(args)
     }
 }
 
@@ -393,6 +498,16 @@ priv fn child_mode_entry() -> bool
             std.sys.Stdio.eprintln("secret-child-detail=$item $TEST_TX_DEST_1 $TEST_RX_DEST_1")
         }
         std.sys.Process.exit(1)
+        return true
+    }
+    if fault == "observe_cut" && role_op == "receive" {
+        let rx_bytes = std.sync.Mutex.new(0u64)
+        let code = run_drill_counting_stdin(args, rx_bytes)
+        let seen = std.sync.Mutex.into_inner(move rx_bytes)
+        if !marker.is_empty() {
+            std.sys.write_text(marker, "$seen")?
+        }
+        std.sys.Process.exit(code)
         return true
     }
     let code = link_lab.binary_drill(args)
@@ -630,7 +745,7 @@ test "sam parcel relays two IoChild endpoints for partial resume drop-final quer
         )?
         assert i3_code == 0
         let clean_paths = ParcelPaths {
-            cli: self_exe,
+            cli: self_exe.clone(),
             tx_store: tx3_dir.clone(),
             source_path: src2,
             rx_store: rx3_dir.clone(),
@@ -652,5 +767,165 @@ test "sam parcel relays two IoChild endpoints for partial resume drop-final quer
         assert std.sys.Fs.read(dest3)? == small
         assert std.sys.Fs.read("$tx3_dir/counter")? == counter_u64_bytes(1)
         assert std.sys.Fs.read("$rx3_dir/counter")? == counter_u64_bytes(1)
+
+        // 7. Fresh two-piece 65539-byte cut-piece interruption, changed-observation refusal, and partial resume.
+        let src_1b_tail = root.join("two_piece_65537.bin")?
+        let tx_1b_dir = root.join("tx_1b_tail")?
+        let rx_1b_dir = root.join("rx_1b_tail")?
+        let dest_1b = "$out_dir/two_piece_65537_out.bin"
+        std.sys.Fs.write(src_1b_tail, Vec.filled(PIECE_MAX_BYTES + 1, 91u8))?
+        let (p1b_code, p1b_out, _) = capture_drill(
+            ["resume", "prepare", tx_1b_dir.clone(), src_1b_tail.clone(), TEST_ID, TEST_FROM, TEST_TO],
+        )?
+        assert p1b_code == 0
+        let pin_1b = p1b_out.trim()
+        let plan_1b = std.sys.Fs.read("$tx_1b_dir/plan")?
+        let (i1b_code, _, _) = capture_drill(
+            ["resume", "init", rx_1b_dir.clone(), dest_1b.clone(), TEST_ID, TEST_FROM, TEST_TO, pin_1b.clone()],
+            plan_1b.view_of(),
+        )?
+        assert i1b_code == 0
+        let paths_1b = ParcelPaths {
+            cli: self_exe.clone(),
+            tx_store: tx_1b_dir.clone(),
+            source_path: src_1b_tail,
+            rx_store: rx_1b_dir.clone(),
+            dest_path: dest_1b,
+        }
+        let pids_1b_refused = std.sync.Mutex.new(Vec.new<u32>())
+        defer { let _ = std.sync.Mutex.into_inner(move pids_1b_refused) }
+        let (r1b_code, r1b_out, r1b_err) = run_self_case(
+            runner_args,
+            "none",
+            marker_file,
+            pids_1b_refused,
+            build_cli_args(paths_1b, "cut-piece", "1", pin_1b, bind_v1, bind_v1),
+        )?
+        assert r1b_code == 3 && r1b_out == "" && r1b_err.contains("refused")
+        assert_no_private_leak(r1b_err, pin_1b, paths_1b)
+        assert pids_1b_refused.with { list => list.is_empty() }
+        assert std.sys.Fs.read("$tx_1b_dir/counter")? == counter_u64_bytes(0)
+        assert std.sys.Fs.read("$rx_1b_dir/counter")? == counter_u64_bytes(0)
+
+        let cut_data = two_piece_65539_fixture()
+        assert cut_data.len() == 65539
+        let cut_src = root.join("selected_65539.bin")?
+        let tx_cut_dir = root.join("tx_cut_65539")?
+        let rx_cut_dir = root.join("rx_cut_65539")?
+        let dest_cut = "$out_dir/cut_65539_out.bin"
+        std.sys.Fs.write(cut_src, cut_data)?
+        let (pc_code, pc_out, _) = capture_drill(
+            ["resume", "prepare", tx_cut_dir.clone(), cut_src.clone(), TEST_ID, TEST_FROM, TEST_TO],
+        )?
+        assert pc_code == 0
+        let pin_cut = pc_out.trim()
+        let plan_cut = std.sys.Fs.read("$tx_cut_dir/plan")?
+        let (ic_code, _, _) = capture_drill(
+            ["resume", "init", rx_cut_dir.clone(), dest_cut.clone(), TEST_ID, TEST_FROM, TEST_TO, pin_cut.clone()],
+            plan_cut.view_of(),
+        )?
+        assert ic_code == 0
+        let cut_paths = ParcelPaths {
+            cli: self_exe,
+            tx_store: tx_cut_dir.clone(),
+            source_path: cut_src,
+            rx_store: rx_cut_dir.clone(),
+            dest_path: dest_cut.clone(),
+        }
+
+        let cut_rx_marker = root.join("cut_rx_stdin_bytes")?
+        let pids_cut = std.sync.Mutex.new(Vec.new<u32>())
+        defer { let _ = std.sync.Mutex.into_inner(move pids_cut) }
+        let (cut_code, cut_out, cut_err) = run_self_case(
+            runner_args,
+            "observe_cut",
+            cut_rx_marker,
+            pids_cut,
+            build_cli_args(cut_paths, "cut-piece", "1", pin_cut, bind_v1, bind_v1),
+        )?
+        assert cut_code == 1 && cut_out == ""
+        assert cut_err.contains("outcome unknown") &&
+            cut_err.contains("no release, collection, import, or work responsibility")
+        assert_no_private_leak(cut_err, pin_cut, cut_paths)
+        assert_all_children_reaped(pids_cut)
+        let expected_cut_rx_bytes =
+            (4 + CONTROL_PACKET_BYTES) +
+            (4 + PUT_HEADER_BYTES + PIECE_MAX_BYTES) +
+            (4 + PUT_HEADER_BYTES + 1)
+        assert std.num.parse_u64(std.sys.Fs.read_text(cut_rx_marker)?)? == expected_cut_rx_bytes
+        assert std.sys.Fs.read("$tx_cut_dir/counter")? == counter_u64_bytes(1)
+        assert std.sys.Fs.read("$rx_cut_dir/counter")? == counter_u64_bytes(1)
+        assert std.sys.Fs.read("$rx_cut_dir/0")? == cut_data.slice(0, PIECE_MAX_BYTES)
+        let cut_piece0_id = std.sys.Fs.stat("$rx_cut_dir/0")?.file_id()
+        assert cut_piece0_id.is_some()
+        assert !std.sys.Fs.exists("$rx_cut_dir/1")?
+        assert !std.sys.Fs.exists(dest_cut)?
+        assert !std.sys.Fs.exists("$rx_cut_dir/staged")?
+
+        // Fewer than two missing pieces remain ([1]), so cut-piece on attempt 2 refuses before spawn.
+        let pids_cut_too_few = std.sync.Mutex.new(Vec.new<u32>())
+        defer { let _ = std.sync.Mutex.into_inner(move pids_cut_too_few) }
+        let (tf_code, tf_out, tf_err) = run_self_case(
+            runner_args,
+            "none",
+            marker_file,
+            pids_cut_too_few,
+            build_cli_args(cut_paths, "cut-piece", "2", pin_cut, bind_v1, bind_v1),
+        )?
+        assert tf_code == 3 && tf_out == "" && tf_err.contains("refused")
+        assert_no_private_leak(tf_err, pin_cut, cut_paths)
+        assert pids_cut_too_few.with { list => list.is_empty() }
+        assert std.sys.Fs.read("$tx_cut_dir/counter")? == counter_u64_bytes(1)
+        assert std.sys.Fs.read("$rx_cut_dir/counter")? == counter_u64_bytes(1)
+
+        // Fresh attempt 2 with changed observation against original approved binding refuses with unchanged counters/files.
+        let changed_obs = "$TEST_FROM:$TEST_TO:1:$TEST_TX_DEST_1:$TEST_RX_DEST_2"
+        let pids_changed_obs = std.sync.Mutex.new(Vec.new<u32>())
+        defer { let _ = std.sync.Mutex.into_inner(move pids_changed_obs) }
+        let (co_code, co_out, co_err) = run_self_case(
+            runner_args,
+            "none",
+            marker_file,
+            pids_changed_obs,
+            build_cli_args(cut_paths, "send", "2", pin_cut, bind_v1, changed_obs),
+        )?
+        assert co_code == 3 && co_out == "" && co_err.contains("refused")
+        assert_no_private_leak(co_err, pin_cut, cut_paths)
+        assert pids_changed_obs.with { list => list.is_empty() }
+        assert std.sys.Fs.read("$tx_cut_dir/counter")? == counter_u64_bytes(1)
+        assert std.sys.Fs.read("$rx_cut_dir/counter")? == counter_u64_bytes(1)
+        assert std.sys.Fs.stat("$rx_cut_dir/0")?.file_id() == cut_piece0_id
+        assert std.sys.Fs.read("$rx_cut_dir/0")? == cut_data.slice(0, PIECE_MAX_BYTES)
+        assert !std.sys.Fs.exists("$rx_cut_dir/1")?
+        assert !std.sys.Fs.exists(dest_cut)?
+        assert !std.sys.Fs.exists("$rx_cut_dir/staged")?
+
+        // Matching original approved binding on fresh attempt 2 sends only missing piece 1 (3 bytes) and preserves piece 0.
+        let resume_rx_marker = root.join("resume_rx_stdin_bytes")?
+        let pids_cut_resume = std.sync.Mutex.new(Vec.new<u32>())
+        defer { let _ = std.sync.Mutex.into_inner(move pids_cut_resume) }
+        let (res_code, res_out, res_err) = run_self_case(
+            runner_args,
+            "observe_cut",
+            resume_rx_marker,
+            pids_cut_resume,
+            build_cli_args(cut_paths, "send", "2", pin_cut, bind_v1, bind_v1),
+        )?
+        assert res_code == 0 && res_err == ""
+        assert res_out == "SAM simulated send staged: transferred 1 pieces (3 payload bytes sent). Staged only; no release, collection, import, or work responsibility.\n"
+        assert_no_private_leak(res_out, pin_cut, cut_paths)
+        assert_all_children_reaped(pids_cut_resume)
+        let expected_resume_rx_bytes =
+            (4 + CONTROL_PACKET_BYTES) +
+            (4 + PUT_HEADER_BYTES + 3) +
+            (4 + CONTROL_PACKET_BYTES)
+        assert std.num.parse_u64(std.sys.Fs.read_text(resume_rx_marker)?)? == expected_resume_rx_bytes
+        assert std.sys.Fs.read("$tx_cut_dir/counter")? == counter_u64_bytes(2)
+        assert std.sys.Fs.read("$rx_cut_dir/counter")? == counter_u64_bytes(2)
+        assert std.sys.Fs.stat("$rx_cut_dir/0")?.file_id() == cut_piece0_id
+        assert std.sys.Fs.read("$rx_cut_dir/0")? == cut_data.slice(0, PIECE_MAX_BYTES)
+        assert std.sys.Fs.read("$rx_cut_dir/1")? == cut_data.slice(PIECE_MAX_BYTES, cut_data.len())
+        assert std.sys.Fs.read(dest_cut)? == cut_data
+        assert std.sys.Fs.exists("$rx_cut_dir/staged")?
     }
 }
