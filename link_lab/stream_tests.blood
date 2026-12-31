@@ -1,0 +1,86 @@
+namespace link_lab
+
+priv layer SplitStream: std.sys.Stdio needs { std.sys.Stdio } {
+    fn read_in_max(mut into: std.bytes.Bytes, limit: u64) -> u64 fails { std.sys.IoError } {
+        std.sys.Stdio.read_in_max(mut into, std.num.min(limit, 2))?
+    }
+    ..
+}
+
+test "stream reads fragmented binary packets without consuming the next header" {
+    provide { std.sys.Stdio.Capture, SplitStream } {
+        std.sys.Stdio.Capture.feed([0u8,0,0,3,255,0,128,0,0,0,1,42])
+        provide { StreamRoute } {
+            assert DrillRoute.read(.Request, 3)?.into_vec() == [255u8,0,128]
+            assert std.sys.Stdio.Capture.stdin_left() == 5
+            assert DrillRoute.read(.Reply, 1)?.into_vec() == [42u8]
+            DrillRoute.post(.Reply, [255u8,0,128])?
+            assert std.sys.Stdio.Capture.stdout_bytes() == [0u8,0,0,3,255,0,128]
+        }
+    }
+}
+
+test "stream rejects excessive or zero sizes before reading a body and stops on truncation" {
+    let invalid: Vec<Vec<u8>> = [
+        [0,0,0,0,1], [0,0,3,10,1], [255,255,255,255,1],
+    ]
+    for bytes in invalid {
+        provide { std.sys.Stdio.Capture, StreamRoute } {
+            std.sys.Stdio.Capture.feed(bytes)
+            let result = try DrillRoute.read(.Reply, 65681)
+            assert result is .Err(std.sys.IoError { kind: .Invalid, .. })
+            assert std.sys.Stdio.Capture.stdin_left() == 1
+        }
+    }
+    let short: Vec<Vec<u8>> = [[], [0,0,0], [0,0,0,2,255]]
+    for bytes in short {
+        provide { std.sys.Stdio.Capture, StreamRoute } {
+            std.sys.Stdio.Capture.feed(bytes)
+            let result = try DrillRoute.read(.Request, 2)
+            assert result is .Err(std.sys.IoError { kind: .UnexpectedEof, .. })
+        }
+    }
+}
+
+test "stream refuses changes before sending or reserving and mismatched opens before writing" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("left")?
+        std.sys.Fs.make_dir_all("right")?
+        std.sys.Fs.write("left/seed", [0u8,255])?
+        let (prep, output, _) = drill_capture(["resume", "prepare", "left/tx", "left/seed", "fern", "pad", "desk"])?
+        assert prep == 0
+        let pin = output.trim()
+        let plan = std.sys.Fs.read("left/tx/plan")?
+        let (init, _, _) = drill_capture(["resume", "init", "right/rx", "right/copy", "fern", "pad", "desk", pin.clone()], plan)?
+        assert init == 0
+        let tx: Vec<str> = ["resume", "stream", "send", "left/tx", "left/seed", "fern", "pad", "desk", "1", pin.clone()]
+        let rx: Vec<str> = ["resume", "stream", "receive", "right/rx", "right/copy", "fern", "pad", "desk", "1", pin.clone()]
+        let wrong = tx.clone()
+        wrong[7] = "other"
+        let (peer, wire, _) = drill_capture(wrong)?
+        assert peer == 3 && wire.is_empty()
+        std.sys.Fs.write("left/seed", [255u8,0])?
+        let (source, sent, _) = drill_capture(tx)?
+        assert source == 3 && sent.is_empty()
+        assert std.sys.Fs.read("left/tx/counter")? == counter_bytes(0)
+        let other = rx.clone()
+        other[4] = "right/alternate"
+        let (target, reply, _) = drill_capture(other)?
+        assert target == 3 && reply.is_empty()
+        let opening = std.bytes.Bytes.new()
+        opening.push_u32_be(137)
+        opening.push_str(pin)
+        opening.push_byte(1)
+        opening.push_str(pin)
+        opening.push_u64_be(2)
+        provide { std.sys.Stdio.Capture } {
+            std.sys.Stdio.Capture.feed(opening)
+            let number = binary_drill(rx)
+            assert std.sys.Fs.read("right/rx/counter")? == counter_bytes(0)
+            assert number == 3 && std.sys.Stdio.Capture.stdout_bytes().is_empty()
+            assert !std.sys.Stdio.Capture.stderr_text()?.contains(pin)
+        }
+        assert std.sys.Fs.read("right/rx/plan")? == plan && std.sys.Fs.list("right/rx")?.len() == 3
+        assert !std.sys.Fs.exists("right/copy")? && !std.sys.Fs.exists("right/alternate")?
+    }
+}

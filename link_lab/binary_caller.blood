@@ -1,9 +1,9 @@
 namespace link_lab
 
-priv const BINARY_CLI_USAGE: str = "usage: --help\n       resume prepare NEW_STORE SOURCE ID FROM TO\n       resume init NEW_STORE DESTINATION ID FROM TO PIN < PLAN\n       resume preflight send STORE SOURCE ID FROM TO ATTEMPT PIN\n       resume preflight receive STORE DESTINATION ID FROM TO ATTEMPT PIN\n       resume send STORE SOURCE MAIL ID FROM TO ATTEMPT PIN\n       resume receive STORE DESTINATION MAIL ID FROM TO ATTEMPT PIN\n       fixture | prepare RUN MAIL | send|receive RUN MAIL 1|2 PIN | deny RUN MAIL 2 PIN | inspect RUN PIN | pieces RUN PIN | preflight send|receive RUN PIN\nExit codes: 0 success, 1 I/O failure or timeout, 2 usage error, 3 refused or unconfirmed."
+priv const BINARY_CLI_USAGE: str = "usage: --help\n       resume prepare NEW_STORE SOURCE ID FROM TO\n       resume init NEW_STORE DESTINATION ID FROM TO PIN < PLAN\n       resume preflight send STORE SOURCE ID FROM TO ATTEMPT PIN\n       resume preflight receive STORE DESTINATION ID FROM TO ATTEMPT PIN\n       resume stream send STORE SOURCE ID FROM TO ATTEMPT PIN\n       resume stream receive STORE DESTINATION ID FROM TO ATTEMPT PIN\n       resume send STORE SOURCE MAIL ID FROM TO ATTEMPT PIN\n       resume receive STORE DESTINATION MAIL ID FROM TO ATTEMPT PIN\n       fixture | prepare RUN MAIL | send|receive RUN MAIL 1|2 PIN | deny RUN MAIL 2 PIN | inspect RUN PIN | pieces RUN PIN | preflight send|receive RUN PIN\nExit codes: 0 success, 1 I/O failure or timeout, 2 usage error, 3 refused or unconfirmed."
 
 priv const BINARY_CLI_HELP: str = """
-Binary transfer CLI for offline local-mailbox staging (up to 5,242,880 bytes in 65,536-byte pieces).
+Binary transfer CLI for mailbox or stream staging (up to 5,242,880 bytes in 65,536-byte pieces).
 
 Independent single-transfer commands (no fixed directory layout):
   resume prepare NEW_STORE SOURCE ID FROM TO
@@ -25,6 +25,17 @@ Independent single-transfer commands (no fixed directory layout):
       reports missing piece indices, remaining payload bytes and destination state
       (absent, unmarked or staged). Contacts no mailbox, writes nothing and reserves
       no attempt.
+
+  resume stream send STORE SOURCE ID FROM TO ATTEMPT PIN
+  resume stream receive STORE DESTINATION ID FROM TO ATTEMPT PIN
+      Use prepare and init once, with the approved pin and a separate copy of the
+      sender's plan. Connect stdout of each endpoint to the other's stdin through
+      a fresh externally authenticated binary duplex stream. Keep stderr separate
+      for summaries and diagnostics. No mailbox, network setup or internal timeout.
+      The launcher must enforce deadlines, propagate EOF and check both exits.
+      On interruption stop both peers, preserve both stores and the destination,
+      run resume preflight locally and retry with a higher ATTEMPT on a new stream.
+      An attempt may be spent even if staging is unknown. Never reset counters.
 
   resume receive STORE DESTINATION MAIL ID FROM TO ATTEMPT PIN
   resume send STORE SOURCE MAIL ID FROM TO ATTEMPT PIN
@@ -351,10 +362,10 @@ priv fn report_resume_failure(role: str, preflight: bool, failure: ResumeFailure
     let detail = match failure {
         .Closed => "$phase refused: checkpoint is closed. No files changed and no attempt reserved. Keep the checkpoint intact and do not retry this transfer.",
         .Binding => "$phase refused: saved plan or approved peer binding mismatch. No files changed and no attempt reserved. Preserve the store and recheck the transfer ID, sender, destination peer and pin.",
-        .Source => "$phase refused: source file disagrees with the saved plan or lies inside the store or mailbox. No files changed and no attempt reserved. Preserve the store and keep the frozen source outside the store and mailbox.",
+        .Source => "$phase refused: source file disagrees with the saved plan or lies inside the store or mailbox. No files changed and no attempt reserved. Preserve the store and keep the frozen source outside the store and any mailbox.",
         .Destination => "$phase refused: destination conflicts with the bound destination path, saved checkpoint or staged record. No files changed and no attempt reserved. Preserve both the checkpoint and destination for review.",
         .Pieces => "$phase refused: retained checkpoint pieces conflict with the saved plan. No files changed and no attempt reserved. Preserve the checkpoint for inspection.",
-        .Counter => "$phase refused: requested attempt is unavailable in the saved counter. No files changed and no attempt reserved. Choose a higher attempt number with a fresh empty mailbox and never reset counters.",
+        .Counter => "$phase refused: requested attempt is unavailable in the saved counter. No files changed and no attempt reserved. Choose a higher attempt number with a fresh stream or empty mailbox and never reset counters.",
         .Route => "$phase refused: mailbox directory or route packet capacity is unusable. No files changed and no attempt reserved. Provide a fresh empty disjoint mailbox directory with capacity for 64 KiB pieces.",
     }
     std.sys.Stdio.eprintln(detail)
@@ -550,6 +561,7 @@ priv fn resume_send_exchange(dropped: std.cell.Cell<bool>, store: str, scope: Re
 priv fn resume_dispatch(args: Vec<str>) -> u8
     needs { std.sys.Fs, DrillRoute, std.sys.Stdio } fails { std.sys.IoError } {
     let .Some(op) = args.get_view(1) else { return 2 }
+    if op == "stream" { return stream_exchange(args)? }
     if op == "prepare" {
         if args.len() != 7 || !valid_operand_path(args[2]) || !valid_operand_path(args[3]) {
             return 2
@@ -637,6 +649,8 @@ priv fn resume_command(args: Vec<str>) -> u8 needs { std.sys.Fs, DrillRoute, std
                 "Store setup failed due to I/O error. Check whether the directory was partially created before retrying with a fresh path."
             } else if op == "preflight" {
                 "Local resume preflight unknown after I/O error. No attempt was reserved. Keep both peers stopped and preserve the store."
+            } else if op == "stream" {
+                "Resume stream I/O failed or framing was invalid. The attempt may be spent and staging is unknown. Stop both peers, preserve both stores and the destination, and run resume preflight before a higher attempt on a fresh stream."
             } else if op == "send" {
                 "Resume send failed due to I/O error or mailbox timeout. The attempt may have been spent and peer staging is unknown. Stop both peers, preserve both stores and the mailbox, run resume preflight, and use a fresh empty mailbox for a higher attempt."
             } else {
