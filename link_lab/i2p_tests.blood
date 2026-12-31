@@ -130,13 +130,19 @@ test "SAM full-size fixture, cut and fresh stream use distinct indexed bytes" {
     }
 }
 
+// NetCtrl addresses simulated sockets by ID. The raw descriptor encodes that ID.
+priv fn reset_simulated_socket(fd: std.os.Fd) needs { std.sim.NetCtrl } fails { std.sys.IoError } {
+    let .Some(id) = fd.borrow().virtual_id() else { fail std.sys.io_of(std.os.EBADF, "expected simulated socket") }
+    std.sim.NetCtrl.reset_socket(id.to_i32())?
+}
+
 // transfer sends the body with send_from. Reset only after the receiver's
 // complete reply has been queued, before the sender can read it.
 priv layer ResetAfterReply: std.sys.Net needs { std.sys.Net, std.sim.NetCtrl } {
     fn send(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
         assert bytes == std.bytes.of_str("checked fig\n").view_of()
         std.sys.Net.send(fd, bytes)?
-        std.sim.NetCtrl.reset_socket(fd.borrow().raw_fd())?
+        reset_simulated_socket(fd)?
     }
     ..
 }
@@ -201,7 +207,7 @@ priv fn check_split(index: u64, input: [u8], split: u64, reset_reply: bool) -> b
     let result = try receive_rest(server, mut prefix, "abcd", std.time.Timer.start())
     if reset_reply {
         if !(result is .Ok(4)) || std.sys.Net.readable(client)? != "checked fig\n".len() { return false }
-        std.sim.NetCtrl.reset_socket(server.borrow().raw_fd())?
+        reset_simulated_socket(server)?
         let reply = try sam_expect(client, "checked", "checked fig")
         return reply is .Err(e) && e.kind == std.sys.io_of(std.os.ECONNRESET, "").kind
     }
@@ -294,7 +300,7 @@ priv layer TrialBridge(listener: std.os.Fd, replies: str): std.sys.Net
         if offset.load(.Relaxed) < replies.len() { return }
         std.sys.Net.send(fd,bytes)?
         if bytes == std.bytes.of_str("checked fig\n").view_of() {
-            std.sim.NetCtrl.reset_socket(fd.borrow().raw_fd())?
+            reset_simulated_socket(fd)?
         }
     }
     ..
