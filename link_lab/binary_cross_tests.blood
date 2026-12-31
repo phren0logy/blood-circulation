@@ -1,0 +1,84 @@
+namespace link_lab
+
+test "binary peer cannot complete from another run's staged reply for the same transfer" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let data = trial_bytes(2)
+        let plan = binary_plan("T2", data)
+        let offer = DrillOffer { run: "Cedar", first: binary_plan("T1", trial_bytes(80)), second: plan.clone() }
+        let cedar = chunk_hash(std.bytes.of_str(std.json.encode(offer)))
+        offer.run = "Maple"
+        let maple = chunk_hash(std.bytes.of_str(std.json.encode(offer)))
+        assert cedar != maple && cedar.len() == maple.len()
+        for root in ["cedar", "maple"] {
+            std.sys.Fs.create_dir(root)?
+            std.sys.Fs.create_dir("$root/mail")?
+            for side in ["send", "receive"] {
+                std.sys.Fs.create_dir("$root/$side")?
+                prepare_binary("$root/$side", plan)?
+            }
+        }
+        let saved = std.sys.Fs.read("maple/receive/T2/plan")?
+        let sent: Vec<u64> = []
+        // Cedar gets an empty answer. Its actual open still reaches the receiver.
+        peer_post("cedar/mail/reply", "${cedar}T2", [])?
+        provide { PeerBinary("cedar/mail", "${cedar}T2", std.cell.Cell.new(false)) } {
+            assert !endpoint_send("cedar/send/T2", "T2", data, 1, true, mut sent)?
+        }
+        let request = peer_read("cedar/mail/request", "${cedar}T2", WIRE_HEADER)?.get()?
+        let q = BinaryQuery { pin: binary_pin(plan), number: 1 }
+        assert request.view_of() == wire_header(q, WIRE_OPEN).view_of()
+        for i in 0..2 {
+            std.sys.Fs.write_durable("cedar/receive/T2/$i", data[i * CHUNK_BYTES..(i + 1) * CHUNK_BYTES], .Stable)?
+        }
+        let staged = provide { LocalBinary("cedar/receive/T2", plan, true) } {
+            wire_exchange(request)?.get()?
+        }
+        assert wire_status(q, staged).get()?.missing.is_empty()
+        assert std.sys.Fs.read("cedar/receive/T2.bin")? == data
+
+        // Only the outer run pin separates the two replies.
+        peer_post("maple/mail/reply", "${cedar}T2", staged)?
+        provide { PeerBinary("maple/mail", "${maple}T2", std.cell.Cell.new(false)) } {
+            assert !endpoint_send("maple/send/T2", "T2", data, 1, true, mut sent)?
+        }
+        assert sent.is_empty()
+        assert peer_read("maple/mail/request", "${maple}T2", WIRE_HEADER)?.get()? == request
+        assert std.sys.Fs.list("maple/mail")?.is_empty()
+        assert std.sys.Fs.read("maple/send/T2/counter")? == [0u8,0,0,0,0,0,0,1]
+        assert std.sys.Fs.read("maple/receive/T2/counter")? == Vec.filled(8, 0u8)
+        assert std.sys.Fs.read("maple/receive/T2/plan")? == saved
+        assert std.sys.Fs.list("maple/receive/T2")?.len() == 2
+        assert !std.sys.Fs.exists("maple/receive/T2.bin")?
+        assert std.sys.Fs.read("cedar/receive/T2/counter")? == [0u8,0,0,0,0,0,0,1]
+        assert std.sys.Fs.read("cedar/receive/T2/plan")? == saved
+        assert std.sys.Fs.read("cedar/receive/T2.bin")? == data
+        assert std.sys.Fs.read_text("cedar/receive/T2/staged")? == plan.review.digest
+
+        // Fresh opens must confirm Cedar without sending and fill both Maple pieces.
+        for root in ["cedar", "maple"] {
+            sent.clear()
+            provide { LocalBinary("$root/receive/T2", plan, true) } {
+                provide { WireBinary } {
+                    assert endpoint_send("$root/send/T2", "T2", data, 2, true, mut sent)?
+                }
+            }
+            assert sent == (if root == "cedar" { [] } else { [0u64,1] })
+            assert std.sys.Fs.read("$root/receive/T2.bin")? == data
+
+            // Replay the schedule synchronously with a correctly bound, fresh reply.
+            let binding = if root == "cedar" { "${cedar}T2" } else { "${maple}T2" }
+            q.number = 3
+            let open = wire_header(q, WIRE_OPEN)
+            let reply = provide { LocalBinary("$root/receive/T2", plan, true) } {
+                wire_exchange(open)?.get()?
+            }
+            peer_post("$root/mail/reply", binding, reply)?
+            sent.clear()
+            provide { PeerBinary("$root/mail", binding, std.cell.Cell.new(false)) } {
+                assert endpoint_send("$root/send/T2", "T2", data, 3, true, mut sent)?
+            }
+            assert sent.is_empty()
+            assert peer_read("$root/mail/request", binding, WIRE_HEADER)?.get()?.view_of() == open.view_of()
+        }
+    }
+}
