@@ -1,8 +1,64 @@
 # I2P stream feasibility
 
-**Decision.** Keep SAM as an opt-in stream experiment. A checked reply
-confirms the invented frame only. There is no durable receiver checkpoint,
-application import or automatic retry in this client.
+**Decision.** Keep live I2P unavailable for caller parcels. The
+[offline exercise](#offline-parcel-and-status-exercise) uses local pipes
+and simulated destinations. The separate SAM probe below accepts only
+its built-in fixture.
+
+## Offline parcel and status exercise
+
+Use a private disposable workspace, invented bytes and one owner per
+store. The supervisor runs two local copies of the trusted
+[binary CLI](../link_lab/binary_cli.blood). Each process uses its own
+checkpoint. They share the host and its permissions. No router, network
+lookup, destination publication or credentials are involved.
+
+The caller supplies an approved device binding and a separate simulated
+observation of the two stream endpoints. Keep the approval independent
+of the parcel and the observation. Matching invented labels models a
+decision already made by the caller. It cannot authenticate a destination,
+enforce tunnel policy or establish anonymity. Never substitute real keys
+or treat a matching plan pin as permission.
+
+Follow the [reviewed parcel setup](../link_lab/parcel.md#bind-the-same-bytes-at-both-ends)
+on one host. For example, start at the repository root after package
+setup. Stop on any failed command. This fixture has one full piece and
+three more bytes. The digest below is specific to these exact bytes.
+
+```sh
+work=$(mktemp -d)
+blood --frozen build --offline link_lab.binary_cli.main -o "$work/cli"
+blood --frozen build --offline link_lab.sam_parcel.main -o "$work/carrier"
+cd "$work"
+mkdir pad desk
+printf '%065536dxyz' 0 >pad/item
+digest=7134c61b913ab8e48d26a0bd3d24d7a20191a4feb3f23212f682cb7863b9cc17
+pin=$(./cli resume prepare pad/tx pad/item cedar724 pad desk "$digest")
+```
+
+Check the plan pin independently before initializing the receiver once.
+
+```sh
+./cli resume init desk/rx desk/out cedar724 pad desk "$pin" "$digest" <pad/tx/plan
+```
+
+Keep the original bytes, file digest, plan pin, labels and destination.
+A transfer may save missing pieces. A [status exchange](../link_lab/stream_status.md)
+spends a fresh attempt and sends no file bytes. Neither action authorizes
+release, import or acceptance of work.
+
+After a timeout or lost reply, stop both endpoints and preserve their
+stores. Check both sides locally before a newly approved attempt higher
+than both counters. A short read tells you the stream ended early.
+The receiver may already have saved data. Ask for status before deciding
+whether to resend. If pieces are missing, authorize a separate transfer
+of the same selection. Stop on conflicting evidence or a changed binding.
+There is no automatic fallback.
+
+## Fixed-frame SAM probe
+
+A checked reply confirms the invented frame only. There is no durable
+receiver checkpoint, application import or automatic retry in this client.
 
 For a refused connect, the client reports that this stream sent no payload.
 It recognizes `CANT_REACH_PEER` with or without router details and keeps
