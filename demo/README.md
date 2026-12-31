@@ -3,6 +3,9 @@
 Run the built-in in-memory shopping-list demo or compare two separately
 retained local replica snapshots without modifying either file.
 
+To save two offline edits and retry after a lost reply in a fresh process,
+try the [observatory question](observatory.md#stop-after-the-lost-reply-and-reopen-in-another-process).
+
 ## Run from the workspace
 
 ```sh

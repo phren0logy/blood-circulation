@@ -1,10 +1,22 @@
 namespace demo.observatory
 
-@derive(Copy, cli.Command)
+@derive(Copy, cli.Value)
+priv enum Recorder {
+    Absent
+    Withdrawn
+    Authorized
+}
+
+@derive(cli.Command)
 @cli.Command(
     name: "observatory"
-    about: "Print invented observatory IDs, one per line. Each run starts fresh in memory."
-    after_help: "Exit 2 for usage, 3 for incomplete exchange, 1 for output failure. Discard output on failure."
+    about: "Print invented observatory IDs, one per line. Only stop and reopen use files."
+    after_help: """
+Try observatory stop dusk, then observatory reopen dusk withdrawn.
+Only authorized includes trace. No choice is saved.
+Exit 2 for usage, 3 for incomplete exchange or refused snapshots, 1 for output failure.
+Discard output on failure. A stopped run may have left files. Use a new directory to start again.
+"""
 )
 priv enum Scenario {
     /// Laptop while disconnected.
@@ -19,17 +31,40 @@ priv enum Scenario {
     Withdrawn
     /// Include a permitted late recorder result.
     Authorized
+    /// Save laptop.snap and office.snap after the lost reply, then print the laptop IDs.
+    Stop {
+        /// New directory under a trusted scratch directory. Existing paths are refused.
+        @cli.Command(positional: true)
+        dir: str
+    }
+    /// Read both stopped snapshots and retry in memory. Print laptop IDs without changing files.
+    Reopen {
+        /// Directory created by stop.
+        @cli.Command(positional: true)
+        dir: str
+        /// Current simulated recorder decision. Only authorized adds trace, for this run alone.
+        @cli.Command(positional: true)
+        mode: Recorder
+    }
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
     run_observatory(std.os.args())
 }
 
-priv fn run_observatory(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
+priv fn run_observatory(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
     let scenario = cli.parse_versioned<Scenario>("observatory", "", args) catch {
         usage => { return cli.report(move usage) }
     }
     let ids = exchange(scenario) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("Could not save the stopped exchange. Files may remain. Start again with a new directory.")
+            return 3
+        }
+        WrongCheckpoint {} => {
+            std.sys.Stdio.eprintln("Could not verify both stopped snapshots. Nothing changed. Check the directory or start again with stop in a new one.")
+            return 3
+        }
         _ => {
             std.sys.Stdio.eprintln("Exchange incomplete. Discard the result and check the invented inputs.")
             return 3
@@ -37,7 +72,7 @@ priv fn run_observatory(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
     }
     std.sys.Stdio.write_out(ids) catch {
         _ => {
-            std.sys.Stdio.eprintln("Output incomplete. Discard it and retry with a writable destination.")
+            std.sys.Stdio.eprintln("Output incomplete. Discard it and retry with a writable destination. For stop, use a new directory.")
             return 1
         }
     }
@@ -59,8 +94,22 @@ priv fn reader_ids(device: circulation.Replica) -> str {
 @derive(Copy)
 priv struct Incomplete {}
 
-priv fn exchange(scenario: Scenario) -> str fails {
-    circulation.ClockExhausted, circulation.Collision, circulation.InvalidLimit, NotFound, Incomplete
+@derive(Copy)
+priv struct WrongCheckpoint {}
+
+// Only accept this invented device at this exact cut, including its writer and clock.
+priv fn reopen(dir: str, name: str, expected: circulation.Replica) -> circulation.Replica needs { std.sys.Fs } fails { WrongCheckpoint } {
+    if dir.is_empty() { fail WrongCheckpoint {} }
+    let snapshot = expected.snapshot()
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(std.path.join(dir, name), snapshot.len()) ?? { fail WrongCheckpoint {} }
+    let saved = bytes.to_str() ?? { fail WrongCheckpoint {} }
+    if saved != snapshot { fail WrongCheckpoint {} }
+    circulation.Replica.restore(saved) ?? { fail WrongCheckpoint {} }
+}
+
+priv fn exchange(scenario: Scenario) -> str needs { std.sys.Fs } fails {
+    circulation.ClockExhausted, circulation.Collision, circulation.InvalidLimit, NotFound, Incomplete,
+    std.sys.IoError, WrongCheckpoint
 } {
     let laptop = circulation.Replica.new(1)
     let office = circulation.Replica.new(2)
@@ -79,12 +128,32 @@ priv fn exchange(scenario: Scenario) -> str fails {
     if scenario is .Laptop { return reader_ids(laptop) }
     if scenario is .Office { return reader_ids(office) }
 
-    // Freeze the two permitted exports. Interrupt after one batch, losing its reply.
+    // The office hasn't received anything yet at the cut. Use its saved
+    // contents to reconstruct the original one-entry batches on reopen.
+    if scenario is .Reopen { dir, .. } {
+        office = reopen(dir, "office.snap", office)?
+    }
     let from_office = office.batches_for(laptop, 1)?
-    let from_laptop = laptop.batches_for(office, 1)?
     let first = from_office.get(0)?
     let _ = laptop.apply(first)?
-    if scenario is .Interrupted { return reader_ids(laptop) }
+    let recorder_mode: Recorder = match scenario {
+        .Stop { dir } => {
+            std.sys.Fs.create_dir_mode(dir, 448)?
+            std.sys.write_text(std.path.join(dir, "laptop.snap"), laptop.snapshot())?
+            std.sys.write_text(std.path.join(dir, "office.snap"), office.snapshot())?
+            return reader_ids(laptop)
+        }
+        .Reopen { dir, mode } => {
+            laptop = reopen(dir, "laptop.snap", laptop)?
+            mode
+        }
+        .Absent => .Absent,
+        .Withdrawn => .Withdrawn,
+        .Authorized => .Authorized,
+        .Laptop | .Office | .Interrupted => { return reader_ids(laptop) }
+    }
+    // The office already knows its own edit, so the laptop export is unchanged.
+    let from_laptop = laptop.batches_for(office, 1)?
 
     // Inspect the destination before each retry. Replay even acknowledged IDs.
     let before_retries: Vec<u64> = [2, 10]
@@ -100,10 +169,10 @@ priv fn exchange(scenario: Scenario) -> str fails {
 
     // The recorder has a separate staging area. Only the fixture's current
     // permission can release its one result to the reader.
-    if !(scenario is .Absent) {
+    if !(recorder_mode is .Absent) {
         let recorder = circulation.Replica.new(3)
         recorder.append("recorder", "trace")?
-        if scenario is .Authorized {
+        if recorder_mode is .Authorized {
             let _ = laptop.apply(recorder.entry_batch(0)?)?
         }
     }

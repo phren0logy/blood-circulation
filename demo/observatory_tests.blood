@@ -3,14 +3,16 @@ namespace demo.observatory
 priv const REUNITED: str = "question-base\nquestion-laptop\nquestion-office\nreport\ncommand\nlamp\nmanual\ncamera\nmaintenance\nconsensus\n"
 
 test "offline edits begin on different devices and only the office edit crosses before interruption" {
-    assert exchange(.Laptop)? == "question-base\nquestion-laptop\nreport\ncommand\nlamp\n"
-    assert exchange(.Office)? == "question-base\nquestion-office\nmanual\ncamera\nmaintenance\nconsensus\n"
-    assert exchange(.Interrupted)? == "question-base\nquestion-laptop\nquestion-office\nreport\ncommand\nlamp\n"
+    provide { std.sys.MemFs() } {
+        assert exchange(.Laptop)? == "question-base\nquestion-laptop\nreport\ncommand\nlamp\n"
+        assert exchange(.Office)? == "question-base\nquestion-office\nmanual\ncamera\nmaintenance\nconsensus\n"
+        assert exchange(.Interrupted)? == "question-base\nquestion-laptop\nquestion-office\nreport\ncommand\nlamp\n"
+    }
 }
 
 test "retries keep both edits and each finding once with identical absent and withdrawn output" {
     for mode in ["absent", "withdrawn", "authorized"] {
-        provide { std.sys.Stdio.Capture() } {
+        provide { std.sys.MemFs(), std.sys.Stdio.Capture() } {
             assert run_observatory([mode.clone()]) == 0
             assert std.sys.Stdio.Capture.stderr_text()? == ""
             let expected = if mode == "authorized" { "${REUNITED}trace\n" } else { REUNITED }
@@ -20,8 +22,46 @@ test "retries keep both edits and each finding once with identical absent and wi
 }
 
 test "extra request for a late result refuses the whole command" {
-    provide { std.sys.Stdio.Capture() } {
+    provide { std.sys.MemFs(), std.sys.Stdio.Capture() } {
         assert run_observatory(["withdrawn", "authorized"]) == 2
         assert std.sys.Stdio.Capture.stdout_text()? == ""
+    }
+}
+
+test "reopening retries from both snapshots and never remembers permission" {
+    provide { std.sys.MemFs() } {
+        assert exchange(.Stop { dir: "dusk" })? == exchange(.Interrupted)?
+        let laptop = std.sys.Fs.read_text("dusk/laptop.snap")?
+        let office = std.sys.Fs.read_text("dusk/office.snap")?
+        assert reader_ids(circulation.Replica.restore(laptop)?) == exchange(.Interrupted)?
+        assert reader_ids(circulation.Replica.restore(office)?) == exchange(.Office)?
+        for mode in ["authorized", "withdrawn", "absent"] {
+            provide { std.sys.Stdio.Capture() } {
+                assert run_observatory(["reopen", "dusk", mode.clone()]) == 0
+                let expected = if mode == "authorized" { "${REUNITED}trace\n" } else { REUNITED }
+                assert std.sys.Stdio.Capture.stdout_text()? == expected
+                assert std.sys.Stdio.Capture.stderr_text()? == ""
+            }
+        }
+        provide { std.sys.Stdio.Capture() } {
+            assert run_observatory(["reopen", "dusk"]) == 2
+            assert std.sys.Stdio.Capture.stdout_text()? == ""
+        }
+        assert std.sys.Fs.read_text("dusk/laptop.snap")? == laptop
+        assert std.sys.Fs.read_text("dusk/office.snap")? == office
+    }
+}
+
+test "a changed ID in a valid snapshot cannot be released or overwritten" {
+    provide { std.sys.MemFs(), std.sys.Stdio.Capture() } {
+        let _ = exchange(.Stop { dir: "dusk" })?
+        let laptop = std.sys.Fs.read_text("dusk/laptop.snap")?
+        let office = std.sys.Fs.read_text("dusk/office.snap")?.replace("camera", "mirror")
+        std.sys.write_text("dusk/office.snap", office)?
+        assert run_observatory(["reopen", "dusk", "authorized"]) == 3
+        assert run_observatory(["stop", "dusk"]) == 3
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        assert std.sys.Fs.read_text("dusk/laptop.snap")? == laptop
+        assert std.sys.Fs.read_text("dusk/office.snap")? == office
     }
 }
