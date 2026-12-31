@@ -26,7 +26,7 @@ editing another agent's files.
 
 ## Choose the smallest check that answers the question
 
-* For prose alone, inspect the staged diff, check whitespace and resolve
+* For prose or skill instructions alone, inspect the staged diff, check whitespace and resolve
   changed links and examples against their sources. Walk a design change
   through one success and one interrupted operation. Say which claims
   are proposals. A documentation check establishes no runtime behavior.
@@ -38,6 +38,10 @@ editing another agent's files.
 * For a compiler change or release, follow [upgrading](../../../docs/upgrading.md).
   Update all four pins and affected locks together in a dedicated change.
   Keep pins and locked dependencies intact during unrelated work.
+
+Run the integrated workflow with `BLOOD_DB` unset. The mutation step
+creates a disposable checkout. Let Blood select a separate store for
+each checkout so the temporary edit cannot collide with the parent.
 
 ## Explain a refusal or timeout
 
@@ -58,3 +62,23 @@ which steps remain. Restore the normal limits for the integration run.
 Return the tested revision, exact command, verdict and one useful next
 action. Keep a failing seed when it reveals a defect. Separate observed
 behavior from a suspected cause.
+
+## Choose checks by risk
+
+For prose or skill instructions alone, follow the documentation rule in
+[AGENTS.md](../../../AGENTS.md). For code, name the failure first.
+
+Use the VM for schedules and consent rules. Keep native checks for
+publication, locking and recovery. When changing a frame or reply,
+include indirect callers on both sides of the link.
+
+Use the pinned release skill and `blood guide testing` for current syntax.
+Inspect callers and preview selection with `blood test TARGET --list`
+when scope is unclear. Widen to `--all-reaching` for indirect callers.
+Check how many tests executed. Replay a failing seed or token before
+expanding the run. Record proof bounds and whether the case was reached.
+A sample or inconclusive result cannot establish a proof.
+
+When a required run is slow, use `--slowest` or phase profiling on that
+run. Reuse evidence only for matching inputs, compiler, dependencies and
+assumptions. Give the required combined checks one owner.

@@ -37,7 +37,7 @@ This Circulation workspace contains the `circulation` library, demo and verifica
 Run `blood guide` for syntax/laws, `blood guide std` for typed stdlib signatures, and `blood guide list` for all topics.
 Run `blood check` and `blood test --skip-tag desktop` after implementation edits.
 
-Run `blood run workflow.main -- verify` on integrated implementation changes and before release. It includes lint, uncached tests and the CLI build. For prose alone use the local skill's documentation checks. Use disposable data. Start fresh after model changes. Do not add schema migration or compatibility code.
+Run `blood run workflow.main -- verify` on integrated implementation changes and before release. It includes lint, uncached tests and the CLI build. For prose or skill instructions alone use the local skill's documentation checks. Use disposable data. Start fresh after model changes. Do not add schema migration or compatibility code.
 
 ## Testing and verification
 
@@ -49,7 +49,7 @@ Run `blood run workflow.main -- verify` on integrated implementation changes and
   Avoid copying production logic into the test oracle.
 - Run focused native tests while editing. Give parallel contributors
   separate files and agree on shared interfaces first. Run the full uncached
-  workflow after integration on a stable checkout. Repeat superseded runs.
+  workflow after integration on a stable checkout. Repeat runs invalidated by a relevant change.
 - Label evidence as proved, sampled, observed or inconclusive. Record the
   revision, toolchain, seed or replay token and failing invariant. Reproduce
   and minimize failures, then keep each as a named regression.
@@ -195,3 +195,12 @@ out of diagnostics, agent conversations, handoffs and tickets. If you
 encounter them, stop the affected work, quote nothing and notify the
 owner privately with only the kind of location. Never include paths,
 identifiers or excerpts.
+
+## Documentation and skills
+
+For ordinary prose and skill instructions alone, skip implementation
+checks, clean builds and test suites. Review changed commands, paths and
+claims against their sources. Keep documentation-specific checks.
+Treat executable examples, generated inputs, dependencies and changes
+to how checks run according to the behavior they affect. For mixed edits,
+apply the implementation rules to the affected code.
