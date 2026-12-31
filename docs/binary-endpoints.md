@@ -154,12 +154,37 @@ in the receiver directory with the independently reviewed values. Check
 each result separately. Preserve the files, mailbox and counters. Use a
 fresh disposable trial to repeat the exercise.
 
-Before restarting, take the mailbox offline and try a denied route.
-Check both the exit code and the diagnostic. A mismatched pin also
-returns 3, but it cannot demonstrate that the route was refused.
+### Check each stopped role before round 2
+
+Keep both processes stopped and take the mailbox offline. Use the same
+independently reviewed run and pin in each private directory.
 
 ```sh
-mv "$d/mail" "$d/offline"
+mv "$d/mail" "$d/offline" || exit 1
+(cd "$d/sender" && ../drill preflight send Trial1 "$pin") || exit 1
+(cd "$d/receiver" && ../drill preflight receive Trial1 "$pin") || exit 1
+```
+
+Each preflight checks the saved pin, reconstructs the ordered pair from
+both canonical plans and checks that both local counters are below 2.
+The sender also checks both originals against the frozen selection.
+The receiver checks retained pieces and private copies for conflicts
+and requires an empty `public` directory. Missing pieces can pass this
+check. Compare the `pieces` output above with the expected interruption.
+
+Exit 0 reports only local evidence at that instant. Preflight never
+opens the mailbox, writes files or reserves an attempt. It cannot establish
+peer readiness, guarantee a retry, authorize transfer or confirm acceptance.
+The live exchange repeats its checks. On any failure (1 for I/O, 2 for
+usage, 3 for conflict), keep both roles stopped. Preserve both directories
+and the mailbox, check the reviewed values and originals, and run `pieces`
+and `inspect` on the receiver. Never reset counters to force a retry.
+
+With the mailbox still offline, try a denied route. Check both the exit
+code and the diagnostic. A mismatched pin also returns 3, but it cannot
+demonstrate that the route was refused.
+
+```sh
 if result=$(cd "$d/sender" && ../drill deny Trial1 "$d/mail" 2 "$pin" 2>&1); then
   exit 1
 else
