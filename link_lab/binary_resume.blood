@@ -3,15 +3,27 @@ namespace link_lab
 // Two trusted local endpoints, one serialized owner and a private directory.
 // The caller retains its immutable selection and the ID for each delivery.
 // Use the chunk reader directly. The text envelope has a smaller size limit.
-priv fn binary_plan(id: str, source: [u8]) -> ChunkManifest {
+priv fn binary_plan(id: str, source: [u8], sender: str = "source", receiver: str = "target") -> ChunkManifest {
     let hashes: Vec<str> = []
     for i in 0..((source.len() + CHUNK_BYTES - 1) / CHUNK_BYTES) {
         hashes.push(chunk_hash(source[i * CHUNK_BYTES..std.num.min((i + 1) * CHUNK_BYTES, source.len())]))
     }
     ChunkManifest {
-        review: Decision { run: id.clone(), sender: "source", receiver: "target", digest: chunk_hash(source) },
+        review: Decision { run: id.clone(), sender: sender.clone(), receiver: receiver.clone(), digest: chunk_hash(source) },
         length: source.len(), hashes
     }
+}
+
+priv fn parent_dir(path: str) -> str {
+    let raw = std.path.parent(path) ?? "."
+    if raw.is_empty() { "." } else { raw }
+}
+
+priv fn prepare_binary_store(store: str, plan: ChunkManifest) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.create_dir_mode(store, 448)?
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent_dir(store)))?
+    std.sys.Fs.write_durable("$store/plan", std.bytes.of_str(std.json.encode(plan)), .Stable)?
+    std.sys.Fs.write_durable("$store/counter", Vec.filled(8, 0u8).view_of(), .Stable)?
 }
 
 priv fn prepare_binary(root: str, plan: ChunkManifest) needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -36,20 +48,60 @@ priv fn binary_copy(path: str, plan: ChunkManifest) -> Option<bool>
     .Some(true)
 }
 
-priv fn publish_binary(store: str, plan: ChunkManifest, body: [u8], present: bool, recorded: bool) -> bool
+priv fn destination_copy(path: str, plan: ChunkManifest) -> Option<bool>
     needs { std.sys.Fs } fails { std.sys.IoError } {
-    let path = "$store.bin"
+    let info = std.sys.Fs.lstat(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => {
+            let dir = std.sys.Fs.lstat(parent_dir(path)) catch {
+                std.sys.IoError { kind: .NotFound, .. } | std.sys.IoError { kind: .Invalid, .. } => { return .None },
+                _ => ?
+            }
+            return if dir.kind == .Dir { .Some(false) } else { .None }
+        },
+        std.sys.IoError { kind: .Invalid, .. } => { return .None },
+        _ => ?
+    }
+    if info.kind != .File { return .None }
+    binary_copy(path, plan)?
+}
+
+priv fn publish_binary(store: str, plan: ChunkManifest, body: [u8], present: bool, recorded: bool, destination: str = "") -> bool
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let custom = !destination.is_empty()
+    let path = if custom { destination } else { "$store.bin" }
     if !present {
-        let scratch = "$store/assembling"
-        defer { std.sys.Fs.remove(scratch) ?? () }
-        std.sys.Fs.write_durable(scratch, body, .Stable)?
-        std.sys.Fs.link_os(std.path.OsPath.from_str(scratch), std.path.OsPath.from_str(path)) catch {
-            std.sys.IoError { kind: .Exists, .. } => { return false },
-            _ => ?
+        if custom {
+            let file = std.sys.AtomicFile.create(path, 384)?
+            let (temp, fd) = std.sys.AtomicFile.into_parts(move file)
+            defer { std.sys.Fs.remove_os(temp) ?? () }
+            try {
+                std.sys.Fs.write_all(fd, body)?
+                std.sys.Fs.sync(fd, .Stable)?
+            } catch {
+                std.sys.IoError { path: at, kind } => {
+                    std.sys.Fs.close(move fd) ?? ()
+                    fail std.sys.IoError { path: at, kind }
+                }
+            }
+            std.sys.Fs.close(move fd)?
+            std.sys.Fs.link_os(temp, std.path.OsPath.from_str(path)) catch {
+                std.sys.IoError { kind: .Exists, .. } => { return false },
+                _ => ?
+            }
+        } else {
+            let scratch = "$store/assembling"
+            defer { std.sys.Fs.remove(scratch) ?? () }
+            std.sys.Fs.write_durable(scratch, body, .Stable)?
+            std.sys.Fs.link_os(std.path.OsPath.from_str(scratch), std.path.OsPath.from_str(path)) catch {
+                std.sys.IoError { kind: .Exists, .. } => { return false },
+                _ => ?
+            }
         }
     }
-    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(std.path.parent(path) ?? "."))?
-    if binary_copy(path, plan)? != .Some(true) { return false }
+    let dir = if custom { parent_dir(path) } else { std.path.parent(path) ?? "." }
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?
+    let verified = if custom { destination_copy(path, plan)? } else { binary_copy(path, plan)? }
+    if verified != .Some(true) { return false }
     if recorded {
         std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(store))?
     } else {
@@ -77,7 +129,7 @@ priv struct BinaryEvidence {
 }
 
 // Check local evidence without assembling a file or recording a stage.
-priv fn binary_evidence(store: str, plan: ChunkManifest) -> Option<BinaryEvidence>
+priv fn binary_evidence(store: str, plan: ChunkManifest, destination: str = "") -> Option<BinaryEvidence>
     needs { std.sys.Fs } fails { std.sys.IoError, MissingStagedCopy } {
     if !binary_matches(store, plan)? { return .None }
     let recorded = std.sys.Fs.exists("$store/staged")?
@@ -85,7 +137,11 @@ priv fn binary_evidence(store: str, plan: ChunkManifest) -> Option<BinaryEvidenc
         let marker = std.sys.Fs.read_regular_bounded_nofollow("$store/staged", 64)?
         if marker.view_of() != std.bytes.of_str(plan.review.digest).view_of() { return .None }
     }
-    let present = binary_copy("$store.bin", plan)? ?? { return .None }
+    let present = if destination.is_empty() {
+        binary_copy("$store.bin", plan)? ?? { return .None }
+    } else {
+        destination_copy(destination, plan)? ?? { return .None }
+    }
     if recorded && !present { fail MissingStagedCopy { id: plan.review.run.clone() } }
     let missing: Vec<u64> = []
     let body = std.bytes.Bytes.new()
@@ -103,15 +159,15 @@ priv fn binary_evidence(store: str, plan: ChunkManifest) -> Option<BinaryEvidenc
     .Some(BinaryEvidence { missing, body, present, recorded })
 }
 
-priv fn binary_status(store: str, plan: ChunkManifest, publish: bool = false) -> Option<Vec<u64>>
+priv fn binary_status(store: str, plan: ChunkManifest, publish: bool = false, destination: str = "") -> Option<Vec<u64>>
     needs { std.sys.Fs } fails { std.sys.IoError } {
-    let checked = binary_evidence(store, plan) catch {
+    let checked = binary_evidence(store, plan, destination) catch {
         MissingStagedCopy { .. } => .None,
         _ => ?
     }
     let .Some(state) = checked else { return .None }
     if publish && state.missing.is_empty() &&
-        !publish_binary(store, plan, state.body.view_of(), state.present, state.recorded)? { return .None }
+        !publish_binary(store, plan, state.body.view_of(), state.present, state.recorded, destination)? { return .None }
     .Some(state.missing)
 }
 

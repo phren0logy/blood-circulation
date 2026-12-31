@@ -293,6 +293,13 @@ priv fn drill_refused() -> u8 needs { std.sys.Stdio } {
 
 priv fn drill_command(args: Vec<str>) -> u8
     needs { std.sys.Fs, DrillRoute, std.sys.Stdio } fails { std.sys.IoError } {
+    if args == ["--help"] || args == ["-h"] || args == ["resume", "--help"] || args == ["resume", "-h"] {
+        std.sys.Stdio.write_out(BINARY_CLI_HELP)?
+        return 0
+    }
+    if args.get_view(0) == .Some("resume") {
+        return resume_command(args)
+    }
     if args == ["fixture"] {
         if !std.sys.Fs.list(".")?.is_empty() { return drill_refused() }
         for count in [80u64,2] {
@@ -376,11 +383,16 @@ priv fn drill_command(args: Vec<str>) -> u8
 }
 
 pub fn binary_drill(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
-    let code = provide { DrillMailbox(args.get_cloned(2) ?? "") } {
+    let mail = if args.get_view(0) == .Some("resume") {
+        args.get_cloned(4) ?? ""
+    } else {
+        args.get_cloned(2) ?? ""
+    }
+    let code = provide { DrillMailbox(mail) } {
         drill_command(args) catch { std.sys.IoError { .. } => { std.sys.Stdio.eprintln("Binary drill I/O failure or timeout."); return 1 } }
     }
     if code == 2 {
-        std.sys.Stdio.eprintln("usage: fixture | prepare RUN MAIL | send|receive RUN MAIL 1|2 PIN | deny RUN MAIL 2 PIN | inspect RUN PIN | pieces RUN PIN | preflight send|receive RUN PIN (1 I/O, 2 usage, 3 refused)")
+        std.sys.Stdio.eprintln(BINARY_CLI_USAGE)
     }
     code
 }

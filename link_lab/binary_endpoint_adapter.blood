@@ -21,31 +21,53 @@ priv fn piece_ack(q: BinaryQuery, index: u64, digest: str) -> str {
     "${q.pin}:${q.number}:$index:$digest"
 }
 
+priv fn local_binary_status(active: std.cell.Cell<u64>, store: str, plan: ChunkManifest, allowed: bool,
+    q: BinaryQuery, destination: str = "") -> Option<BinaryReply> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !allowed || q.number == 0 || q.pin != binary_pin(plan) || !binary_matches(store, plan)? { return .None }
+    if q.closing {
+        if active.get() != q.number { return .None }
+    } else if !reserve_lookup("$store/counter", q.number)? { return .None }
+    active.set(0)
+    let missing = binary_status(store, plan, true, destination)? ?? { return .None }
+    if !q.closing && !missing.is_empty() { active.set(q.number) }
+    .Some(BinaryReply { query: q.clone(), missing })
+}
+
+priv fn local_binary_put(active: std.cell.Cell<u64>, store: str, plan: ChunkManifest, allowed: bool,
+    q: BinaryQuery, index: u64, data: [u8]) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !allowed || active.get() == 0 || q.number != active.get() || q.closing || q.pin != binary_pin(plan) ||
+        index >= plan.hashes.len() || !valid_chunk(plan, index, data) { return .None }
+    match read_chunk(store, plan, index)? {
+        .Conflict => { return .None },
+        .Intact { data: old } => { if old.view_of() != data { return .None } },
+        .Missing => std.sys.Fs.write_durable("$store/$index", data, .Stable)?,
+    }
+    .Some(piece_ack(q, index, plan.hashes[index]))
+}
+
 // Paths come only from local provisioning. No request creates a slot.
 // Dropping the adapter forgets permission to write under the old attempt.
 priv layer LocalBinary(store: str, plan: ChunkManifest, allowed: bool): BinaryLink needs { std.sys.Fs } {
     let active: std.cell.Cell<u64> = std.cell.Cell.new(0)
 
     fn status(q: BinaryQuery) -> Option<BinaryReply> fails { std.sys.IoError } {
-        if !allowed || q.number == 0 || q.pin != binary_pin(plan) || !binary_matches(store, plan)? { return .None }
-        if q.closing {
-            if active.get() != q.number { return .None }
-        } else if !reserve_lookup("$store/counter", q.number)? { return .None }
-        active.set(0)
-        let missing = binary_status(store, plan, true)? ?? { return .None }
-        if !q.closing && !missing.is_empty() { active.set(q.number) }
-        .Some(BinaryReply { query: q.clone(), missing })
+        local_binary_status(active, store, plan, allowed, q)?
     }
 
     fn put(q: BinaryQuery, index: u64, data: [u8]) -> Option<str> fails { std.sys.IoError } {
-        if !allowed || active.get() == 0 || q.number != active.get() || q.closing || q.pin != binary_pin(plan) ||
-            index >= plan.hashes.len() || !valid_chunk(plan, index, data) { return .None }
-        match read_chunk(store, plan, index)? {
-            .Conflict => { return .None },
-            .Intact { data: old } => { if old.view_of() != data { return .None } },
-            .Missing => std.sys.Fs.write_durable("$store/$index", data, .Stable)?,
-        }
-        .Some(piece_ack(q, index, plan.hashes[index]))
+        local_binary_put(active, store, plan, allowed, q, index, data)?
+    }
+}
+
+priv layer DestinationBinary(store: str, plan: ChunkManifest, destination: str): BinaryLink needs { std.sys.Fs } {
+    let active: std.cell.Cell<u64> = std.cell.Cell.new(0)
+
+    fn status(q: BinaryQuery) -> Option<BinaryReply> fails { std.sys.IoError } {
+        local_binary_status(active, store, plan, true, q, destination)?
+    }
+
+    fn put(q: BinaryQuery, index: u64, data: [u8]) -> Option<str> fails { std.sys.IoError } {
+        local_binary_put(active, store, plan, true, q, index, data)?
     }
 }
 
@@ -59,11 +81,12 @@ priv fn accepts_status(q: BinaryQuery, reply: BinaryReply, count: u64) -> bool {
 
 // The sender can read only its own saved selection and reservation here.
 // A missing response leaves the result unknown even after the last put.
-priv fn endpoint_send(store: str, id: str, source: [u8], number: u64, allowed: bool, mut sent: Vec<u64>) -> bool
+priv fn endpoint_send_plan(store: str, plan: ChunkManifest, source: [u8], number: u64, allowed: bool, mut sent: Vec<u64>) -> bool
     needs { std.sys.Fs, BinaryLink } fails { std.sys.IoError } {
     if !allowed || source.is_empty() || source.len() > BINARY_LIMIT { return false }
-    let plan = binary_plan(id, source)
-    if !binary_matches(store, plan)? || !reserve_lookup("$store/counter", number)? { return false }
+    let actual = binary_plan(plan.review.run, source, plan.review.sender, plan.review.receiver)
+    if std.json.encode(actual) != std.json.encode(plan) || !binary_matches(store, plan)? ||
+        !reserve_lookup("$store/counter", number)? { return false }
     let q = BinaryQuery { pin: binary_pin(plan), number }
     let reply = BinaryLink.status(q)? ?? { return false }
     if !accepts_status(q, reply, plan.hashes.len()) { return false }
@@ -77,4 +100,10 @@ priv fn endpoint_send(store: str, id: str, source: [u8], number: u64, allowed: b
     q.closing = true
     let final = BinaryLink.status(q)? ?? { return false }
     accepts_status(q, final, plan.hashes.len()) && final.missing.is_empty()
+}
+
+priv fn endpoint_send(store: str, id: str, source: [u8], number: u64, allowed: bool, mut sent: Vec<u64>) -> bool
+    needs { std.sys.Fs, BinaryLink } fails { std.sys.IoError } {
+    if !allowed || source.is_empty() || source.len() > BINARY_LIMIT { return false }
+    endpoint_send_plan(store, binary_plan(id, source), source, number, allowed, mut sent)?
 }

@@ -1,0 +1,542 @@
+namespace link_lab
+
+priv const BINARY_CLI_USAGE: str = "usage: --help\n       resume prepare NEW_STORE SOURCE ID FROM TO\n       resume init NEW_STORE ID FROM TO PIN < PLAN\n       resume preflight send STORE SOURCE ID FROM TO ATTEMPT PIN\n       resume preflight receive STORE DESTINATION ID FROM TO ATTEMPT PIN\n       resume send STORE SOURCE MAIL ID FROM TO ATTEMPT PIN\n       resume receive STORE DESTINATION MAIL ID FROM TO ATTEMPT PIN\n       fixture | prepare RUN MAIL | send|receive RUN MAIL 1|2 PIN | deny RUN MAIL 2 PIN | inspect RUN PIN | pieces RUN PIN | preflight send|receive RUN PIN\nExit codes: 0 success, 1 I/O failure or timeout, 2 usage error, 3 refused or unconfirmed."
+
+priv const BINARY_CLI_HELP: str = """
+Binary transfer CLI for offline local-mailbox staging (up to 5,242,880 bytes in 65,536-byte pieces).
+
+Independent single-transfer commands (no fixed directory layout):
+  resume prepare NEW_STORE SOURCE ID FROM TO
+      Read regular SOURCE (1..=5242880 bytes, no symlink), create private NEW_STORE
+      with plan and zero counter, and print the 64-hex BLAKE3 plan PIN on stdout.
+      Spends no attempt and sends nothing.
+
+  resume init NEW_STORE ID FROM TO PIN < PLAN
+      Verify canonical plan bytes from stdin (up to 8192 bytes) against ID, FROM,
+      TO and PIN, then create private NEW_STORE with plan and zero counter.
+      Spends no attempt and opens no source or destination file.
+
+  resume preflight send STORE SOURCE ID FROM TO ATTEMPT PIN
+  resume preflight receive STORE DESTINATION ID FROM TO ATTEMPT PIN
+      Read-only local check of saved STORE/plan, approved peers, STORE/counter
+      (< ATTEMPT), frozen SOURCE or retained pieces (0..N-1), STORE/staged and
+      DESTINATION. Receive preflight reports missing piece indices, remaining
+      payload bytes and destination state (absent, unmarked or staged).
+      Contacts no mailbox, writes nothing and reserves no attempt.
+
+  resume receive STORE DESTINATION MAIL ID FROM TO ATTEMPT PIN
+  resume send STORE SOURCE MAIL ID FROM TO ATTEMPT PIN
+      Resume one transfer across existing directory MAIL. Start receive before send
+      (each mailbox wait allows 2 seconds). Rechecks local state first; a changed
+      peer TO, changed SOURCE, or occupied/changed/symlink DESTINATION stops before
+      spending ATTEMPT or writing files. An accepted opening reserves ATTEMPT in
+      STORE/counter (irreversible; never reset counters), discloses PIN and missing
+      piece bytes through plaintext MAIL (no peer authentication), saves verified
+      pieces in receiver STORE, and links DESTINATION + STORE/staged without
+      replacing existing files. Confirming staging grants no release or import.
+      On exit 1 or 3, stop both peers, preserve stores and DESTINATION, and run
+      resume preflight before choosing a higher ATTEMPT.
+
+Inputs:
+  ID, FROM, TO   1-48 ASCII letters, digits, '-' or '_' (FROM must differ from TO).
+  ATTEMPT        Positive decimal integer strictly greater than saved STORE/counter.
+  PIN            64 lowercase hex BLAKE3 digest of canonical STORE/plan JSON.
+  STORE, MAIL    Existing directories (NEW_STORE must not exist yet; disjoint paths).
+  DESTINATION    Absent regular-file path in an existing directory outside STORE and
+                 MAIL, or an existing regular file matching the exact whole digest.
+
+Example (invented local paths; start receiver first):
+  pin=$$(binary_cli resume prepare /tmp/t/tx /tmp/t/item.bin xfer1 pad1 desk1)
+  binary_cli resume init /tmp/t/rx xfer1 pad1 desk1 "$$pin" < /tmp/t/tx/plan
+  binary_cli resume preflight receive /tmp/t/rx /tmp/t/out.bin xfer1 pad1 desk1 1 "$$pin"
+  binary_cli resume receive /tmp/t/rx /tmp/t/out.bin /tmp/t/mail xfer1 pad1 desk1 1 "$$pin" &
+  rx=$$!; binary_cli resume send /tmp/t/tx /tmp/t/item.bin /tmp/t/mail xfer1 pad1 desk1 1 "$$pin"; wait "$$rx"
+
+Fixed two-file drill commands (run inside disposable sender/receiver directories):
+  fixture | prepare RUN MAIL | send|receive RUN MAIL 1|2 PIN | deny RUN MAIL 2 PIN
+  inspect RUN PIN | pieces RUN PIN | preflight send|receive RUN PIN
+
+Exit codes: 0 success, 1 I/O failure or timeout (outcome may be unknown),
+            2 usage error (nothing changed), 3 local refusal or unconfirmed exchange.
+"""
+
+priv struct PeerBinding {
+    id: str
+    sender: str
+    receiver: str
+}
+
+priv struct ResumeScope {
+    binding: PeerBinding
+    attempt: u64
+    pin: str
+}
+
+@derive(Copy, Eq)
+priv enum ResumeFailure {
+    Closed
+    Binding
+    Source
+    Destination
+    Pieces
+    Counter
+    Route
+}
+
+priv struct ReceiverReady {
+    plan: ChunkManifest
+    missing: Vec<u64>
+    remaining: u64
+    copy: str
+}
+
+priv struct SenderReady {
+    plan: ChunkManifest
+    source: Vec<u8>
+}
+
+priv fn valid_operand_path(path: str) -> bool {
+    !path.is_empty() && !path.ends_with("/")
+}
+
+priv fn positive_attempt(text: str) -> Option<u64> {
+    if text.is_empty() || text.byte(0) < '1' || text.byte(0) > '9' { return .None }
+    for i in 1..text.len() {
+        if text.byte(i) < '0' || text.byte(i) > '9' { return .None }
+    }
+    let parsed = std.num.parse_u64(text) catch {
+        std.Malformed { .. } | std.Overflow { .. } => { return .None }
+    }
+    if parsed == 0 { .None } else { .Some(parsed) }
+}
+
+priv fn parse_peer_binding(args: [str], start: u64) -> Option<PeerBinding> {
+    if start + 3 > args.len() { return .None }
+    let id = args[start]
+    let sender = args[start + 1]
+    let receiver = args[start + 2]
+    if !label_valid(id) || !label_valid(sender) || !label_valid(receiver) { return .None }
+    .Some(PeerBinding { id: id.clone(), sender: sender.clone(), receiver: receiver.clone() })
+}
+
+priv fn valid_binary_manifest(plan: ChunkManifest) -> bool {
+    if !label_valid(plan.review.run) || !label_valid(plan.review.sender) ||
+        !label_valid(plan.review.receiver) || plan.review.sender == plan.review.receiver ||
+        plan.review.digest.len() != 64 || !std.enc.is_lower_hex(plan.review.digest) ||
+        plan.length == 0 || plan.length > BINARY_LIMIT ||
+        plan.hashes.len() != 1 + (plan.length - 1) / CHUNK_BYTES {
+        return false
+    }
+    for hash in plan.hashes {
+        if hash.len() != 64 || !std.enc.is_lower_hex(hash) { return false }
+    }
+    true
+}
+
+priv fn decode_bound_manifest(raw: [u8], binding: PeerBinding, pin: str) -> Option<ChunkManifest> {
+    if binding.sender == binding.receiver || pin.len() != 64 || !std.enc.is_lower_hex(pin) || chunk_hash(raw) != pin {
+        return .None
+    }
+    let text = std.text.from_utf8_slice(raw) catch { std.Malformed { .. } => { return .None } }
+    let plan = std.json.decode<ChunkManifest>(text) catch { std.json.Bad { .. } => { return .None } }
+    if !valid_binary_manifest(plan) || std.json.encode(plan) != text ||
+        plan.review.run != binding.id || plan.review.sender != binding.sender || plan.review.receiver != binding.receiver {
+        return .None
+    }
+    .Some(move plan)
+}
+
+priv fn parse_resume_scope(args: [str], start: u64) -> Option<ResumeScope> {
+    if start + 5 > args.len() { return .None }
+    let binding = parse_peer_binding(args, start)?
+    let attempt = positive_attempt(args[start + 3])?
+    .Some(ResumeScope {
+        binding,
+        attempt,
+        pin: args[start + 4].clone(),
+    })
+}
+
+priv fn remaining_piece_bytes(length: u64, missing: [u64]) -> u64 {
+    let total: u64 = 0
+    for index in missing {
+        let start = index * CHUNK_BYTES
+        total += std.num.min(start + CHUNK_BYTES, length) - start
+    }
+    total
+}
+
+priv fn resume_fits(capacity: DrillCapacity, binding_len: u64) -> bool {
+    binding_len + DRILL_REQUEST_FRAME <= std.num.min(capacity.sender.request, capacity.receiver.request) &&
+        binding_len + DRILL_REPLY_FRAME <= std.num.min(capacity.sender.reply, capacity.receiver.reply)
+}
+
+priv fn store_directory(store: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let info = std.sys.Fs.lstat(store) catch {
+        std.sys.IoError { kind: .NotFound, .. } | std.sys.IoError { kind: .Invalid, .. } => { return false },
+        _ => ?
+    }
+    info.kind == .Dir
+}
+
+priv fn store_is_sealed(store: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.exists("$store/closed")? || std.sys.Fs.exists("$store/expired")?
+}
+
+priv fn load_saved_manifest(store: str, scope: ResumeScope) -> Option<ChunkManifest>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let raw = std.sys.Fs.read_regular_bounded_nofollow("$store/plan", PLAN_LIMIT) catch {
+        std.sys.IoError { kind: .NotFound, .. } | std.sys.IoError { kind: .Invalid, .. } |
+            std.sys.IoError { kind: .IsDir, .. } => { return .None },
+        _ => ?
+    }
+    decode_bound_manifest(raw.view_of(), scope.binding, scope.pin)
+}
+
+priv fn counter_available(store: str, attempt: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let info = std.sys.Fs.lstat("$store/counter") catch {
+        std.sys.IoError { kind: .NotFound, .. } | std.sys.IoError { kind: .Invalid, .. } => { return false },
+        _ => ?
+    }
+    if info.kind != .File { return false }
+    can_reserve_lookup("$store/counter", attempt) catch {
+        std.sys.IoError { kind: .Invalid, .. } | std.sys.IoError { kind: .IsDir, .. } => false,
+        _ => ?
+    }
+}
+
+priv fn disjoint_subpath(store: str, other_dir: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let real_store = std.path.resolve(store)?
+    let real_other = std.path.resolve(other_dir)?
+    let store_prefix = if real_store == "/" { "/" } else { "$real_store/" }
+    let other_prefix = if real_other == "/" { "/" } else { "$real_other/" }
+    real_other != real_store && !real_other.starts_with(store_prefix) && !real_store.starts_with(other_prefix)
+}
+
+priv fn check_sender_ready(store: str, source_path: str, scope: ResumeScope) -> Result<SenderReady, ResumeFailure>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let peers = scope.binding
+    if peers.sender == peers.receiver || !store_directory(store)? { return .Err(.Binding) }
+    if store_is_sealed(store)? { return .Err(.Closed) }
+    let .Some(plan) = load_saved_manifest(store, scope)? else { return .Err(.Binding) }
+    let source_info = std.sys.Fs.lstat(source_path) catch {
+        std.sys.IoError { kind: .NotFound, .. } | std.sys.IoError { kind: .Invalid, .. } => { return .Err(.Source) },
+        _ => ?
+    }
+    if source_info.kind != .File { return .Err(.Source) }
+    let raw = std.sys.Fs.read_regular_bounded_nofollow(source_path, BINARY_LIMIT) catch {
+        std.sys.IoError { kind: .NotFound, .. } | std.sys.IoError { kind: .Invalid, .. } |
+            std.sys.IoError { kind: .IsDir, .. } => { return .Err(.Source) },
+        _ => ?
+    }
+    if raw.is_empty() { return .Err(.Source) }
+    let rebuilt = binary_plan(peers.id, raw.view_of(), peers.sender, peers.receiver)
+    if std.json.encode(rebuilt) != std.json.encode(plan) { return .Err(.Source) }
+    if !counter_available(store, scope.attempt)? { return .Err(.Counter) }
+    .Ok(SenderReady { plan, source: raw.into_vec() })
+}
+
+priv fn check_receiver_ready(store: str, destination: str, scope: ResumeScope) -> Result<ReceiverReady, ResumeFailure>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    if scope.binding.sender == scope.binding.receiver || !store_directory(store)? { return .Err(.Binding) }
+    if store_is_sealed(store)? { return .Err(.Closed) }
+    let .Some(plan) = load_saved_manifest(store, scope)? else { return .Err(.Binding) }
+    let dest_parent = parent_dir(destination)
+    if !store_directory(dest_parent)? { return .Err(.Destination) }
+    let real_store = std.path.resolve(store)?
+    let real_parent = std.path.resolve(dest_parent)?
+    let prefix = if real_store == "/" { "/" } else { "$real_store/" }
+    if real_parent == real_store || real_parent.starts_with(prefix) { return .Err(.Destination) }
+    if destination_copy(destination, plan)?.is_none() { return .Err(.Destination) }
+    let staged_info: Option<std.sys.Stat> = try { .Some(std.sys.Fs.lstat("$store/staged")?) } catch {
+        std.sys.IoError { kind: .NotFound, .. } => .None,
+        _ => ?
+    }
+    if staged_info is .Some(info) {
+        if info.kind != .File { return .Err(.Destination) }
+    }
+    let checked = binary_evidence(store, plan, destination) catch {
+        MissingStagedCopy { .. } => { return .Err(.Destination) },
+        std.sys.IoError { kind: .Invalid, .. } | std.sys.IoError { kind: .IsDir, .. } => { return .Err(.Pieces) },
+        _ => ?
+    }
+    let .Some(state) = checked else { return .Err(.Pieces) }
+    if !counter_available(store, scope.attempt)? { return .Err(.Counter) }
+    let copy = if state.recorded { "staged" } else if state.present { "unmarked" } else { "absent" }
+    let remaining = remaining_piece_bytes(plan.length, state.missing.view_of())
+    .Ok(ReceiverReady { plan, missing: state.missing, remaining, copy })
+}
+
+priv fn report_resume_failure(role: str, preflight: bool, failure: ResumeFailure) -> u8 needs { std.sys.Stdio } {
+    let phase = if preflight { "Local $role preflight" } else { "Resume $role" }
+    let detail = match failure {
+        .Closed => "$phase refused: checkpoint is closed. No files changed and no attempt reserved. Keep the checkpoint intact and do not retry this transfer.",
+        .Binding => "$phase refused: saved plan or approved peer binding mismatch. No files changed and no attempt reserved. Preserve the store and recheck the transfer ID, sender, destination peer and pin.",
+        .Source => "$phase refused: source file disagrees with the saved plan. No files changed and no attempt reserved. Preserve the store and verify the frozen source file.",
+        .Destination => "$phase refused: destination conflicts with the saved checkpoint or staged record. No files changed and no attempt reserved. Preserve both the checkpoint and destination for review.",
+        .Pieces => "$phase refused: retained checkpoint pieces conflict with the saved plan. No files changed and no attempt reserved. Preserve the checkpoint for inspection.",
+        .Counter => "$phase refused: requested attempt is unavailable in the saved counter. No files changed and no attempt reserved. Choose a higher attempt number and never reset counters.",
+        .Route => "$phase refused: mailbox directory or route packet capacity is unusable. No files changed and no attempt reserved. Provide an existing disjoint mailbox directory with capacity for 64 KiB pieces.",
+    }
+    std.sys.Stdio.eprintln(detail)
+    REFUSED
+}
+
+priv fn destination_outside_mail(destination: str, mail: str) -> bool
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let real_mail = std.path.resolve(mail)?
+    let real_parent = std.path.resolve(parent_dir(destination))?
+    let prefix = if real_mail == "/" { "/" } else { "$real_mail/" }
+    real_parent != real_mail && !real_parent.starts_with(prefix)
+}
+
+priv fn check_mail_ready(store: str, mail: str, binding_len: u64) -> bool
+    needs { std.sys.Fs, DrillRoute } fails { std.sys.IoError } {
+    store_directory(mail)? && disjoint_subpath(store, mail)? && resume_fits(DrillRoute.capacity(), binding_len)
+}
+
+priv fn resume_prepare(store: str, source_path: str, peers: PeerBinding) -> u8
+    needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if peers.sender == peers.receiver || std.sys.Fs.exists(store)? || !store_directory(parent_dir(store))? {
+        std.sys.Stdio.eprintln("Sender store preparation refused. Nothing was created or reserved. Use a new store path in an existing directory and distinct sender and destination peers.")
+        return REFUSED
+    }
+    let source_info = std.sys.Fs.lstat(source_path) catch {
+        std.sys.IoError { kind: .NotFound, .. } | std.sys.IoError { kind: .Invalid, .. } => {
+            std.sys.Stdio.eprintln("Sender store preparation refused. Nothing was created or reserved. Supply a non-empty regular source file up to 5242880 bytes.")
+            return REFUSED
+        },
+        _ => ?
+    }
+    if source_info.kind != .File {
+        std.sys.Stdio.eprintln("Sender store preparation refused. Nothing was created or reserved. Supply a non-empty regular source file up to 5242880 bytes.")
+        return REFUSED
+    }
+    let data = std.sys.Fs.read_regular_bounded_nofollow(source_path, BINARY_LIMIT) catch {
+        std.sys.IoError { kind: .Invalid, .. } | std.sys.IoError { kind: .IsDir, .. } => {
+            std.sys.Stdio.eprintln("Sender store preparation refused. Nothing was created or reserved. Supply a non-empty regular source file up to 5242880 bytes.")
+            return REFUSED
+        },
+        _ => ?
+    }
+    if data.is_empty() {
+        std.sys.Stdio.eprintln("Sender store preparation refused. Nothing was created or reserved. Supply a non-empty regular source file up to 5242880 bytes.")
+        return REFUSED
+    }
+    let plan = binary_plan(peers.id, data.view_of(), peers.sender, peers.receiver)
+    prepare_binary_store(store, plan)?
+    std.sys.Stdio.write_out("${binary_pin(plan)}\n")?
+    0
+}
+
+priv fn resume_init(store: str, peers: PeerBinding, pin: str) -> u8
+    needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if peers.sender == peers.receiver || std.sys.Fs.exists(store)? || !store_directory(parent_dir(store))? {
+        std.sys.Stdio.eprintln("Receiver store initialization refused. Nothing was created or reserved. Use a new store path in an existing directory and distinct sender and destination peers.")
+        return REFUSED
+    }
+    let raw = std.sys.Stdio.read_all_bytes(PLAN_LIMIT) catch {
+        std.sys.IoError { kind: .Invalid, .. } => {
+            std.sys.Stdio.eprintln("Receiver store initialization refused. Nothing was created or reserved. Verify the canonical plan size, transfer ID, peers and pin.")
+            return REFUSED
+        },
+        _ => ?
+    }
+    let .Some(plan) = decode_bound_manifest(raw.view_of(), peers, pin) else {
+        std.sys.Stdio.eprintln("Receiver store initialization refused. Nothing was created or reserved. Verify the canonical plan, transfer ID, peers and pin.")
+        return REFUSED
+    }
+    prepare_binary_store(store, plan)?
+    std.sys.Stdio.write_out("Prepared receiver store (${plan.length} bytes, ${plan.hashes.len()} pieces). No attempt reserved.\n")?
+    0
+}
+
+priv fn resume_receive_exchange(store: str, destination: str, scope: ResumeScope, plan: ChunkManifest) -> u8
+    needs { std.sys.Fs, DrillRoute, std.sys.Stdio } fails { std.sys.IoError } {
+    let binding = scope.pin.clone()
+    let limit = DRILL_REQUEST_FRAME
+    provide { DestinationBinary(store, plan, destination) } {
+        let open_packet = DrillRoute.read(.Request, binding.len() + limit)?
+        let .Some(open_frame) = bound_frame(open_packet, binding, limit) else {
+            std.sys.Stdio.eprintln("Resume receive refused an unexpected opening packet before reserving the attempt. Local checkpoint and destination are unchanged. Stop both peers and recheck the agreed pin and mailbox.")
+            return REFUSED
+        }
+        let .Some(open_query) = wire_query(open_frame) else {
+            std.sys.Stdio.eprintln("Resume receive refused a malformed opening frame before reserving the attempt. Local checkpoint and destination are unchanged. Stop both peers and recheck the mailbox.")
+            return REFUSED
+        }
+        if open_frame[0] != WIRE_OPEN || open_query.closing || open_query.pin != scope.pin || open_query.number != scope.attempt {
+            std.sys.Stdio.eprintln("Resume receive refused a mismatched opening attempt or pin before reserving the attempt. Local checkpoint and destination are unchanged. Stop both peers and recheck the agreed attempt and pin.")
+            return REFUSED
+        }
+        let .Some(open_reply) = wire_exchange(open_frame)? else {
+            std.sys.Stdio.eprintln("Resume receive stopped while opening the attempt. Destination staging is unconfirmed. Stop both peers, preserve the checkpoint and destination, and run resume preflight before a higher attempt.")
+            return REFUSED
+        }
+        let .Some(status) = wire_status(open_query, open_reply) else {
+            std.sys.Stdio.eprintln("Resume receive stopped while encoding status. Destination staging is unconfirmed. Stop both peers, preserve the checkpoint and destination, and run resume preflight before a higher attempt.")
+            return REFUSED
+        }
+        DrillRoute.post(.Reply, bound_packet(binding, open_reply))?
+        if status.missing.is_empty() {
+            if destination_copy(destination, plan)? != .Some(true) {
+                std.sys.Stdio.eprintln("Resume receive could not verify the destination after opening status. Stop both peers and preserve the checkpoint and destination for review.")
+                return REFUSED
+            }
+            std.sys.Stdio.write_out("Confirmed staged destination for attempt ${scope.attempt}: received 0 pieces (0 payload bytes). No application import performed.\n")?
+            return 0
+        }
+        for expected_index in status.missing {
+            let put_packet = DrillRoute.read(.Request, binding.len() + limit)?
+            let .Some(put_frame) = bound_frame(put_packet, binding, limit) else {
+                std.sys.Stdio.eprintln("Resume receive stopped on a misbound piece packet during the active attempt. Earlier verified pieces remain saved; destination staging is unconfirmed. Stop both peers and run resume preflight before a higher attempt.")
+                return REFUSED
+            }
+            let .Some(put_query) = wire_query(put_frame) else {
+                std.sys.Stdio.eprintln("Resume receive stopped on a malformed piece frame during the active attempt. Earlier verified pieces remain saved; destination staging is unconfirmed. Stop both peers and run resume preflight before a higher attempt.")
+                return REFUSED
+            }
+            if put_query.closing || put_query.pin != scope.pin || put_query.number != scope.attempt ||
+                wire_index(put_frame) != .Some(expected_index) {
+                std.sys.Stdio.eprintln("Resume receive stopped on an out-of-order or mismatched piece during the active attempt. Earlier verified pieces remain saved; destination staging is unconfirmed. Stop both peers and run resume preflight before a higher attempt.")
+                return REFUSED
+            }
+            let .Some(ack) = wire_exchange(put_frame)? else {
+                std.sys.Stdio.eprintln("Resume receive rejected a corrupt piece during the active attempt. Verified pieces remain saved; destination staging is unconfirmed. Stop both peers and run resume preflight before a higher attempt.")
+                return REFUSED
+            }
+            DrillRoute.post(.Reply, bound_packet(binding, ack))?
+        }
+        let close_packet = DrillRoute.read(.Request, binding.len() + limit)?
+        let .Some(close_frame) = bound_frame(close_packet, binding, limit) else {
+            std.sys.Stdio.eprintln("Resume receive stopped on a misbound closing request. Verified pieces remain saved; destination staging is unconfirmed. Stop both peers and run resume preflight before a higher attempt.")
+            return REFUSED
+        }
+        let .Some(close_query) = wire_query(close_frame) else {
+            std.sys.Stdio.eprintln("Resume receive stopped on a malformed closing request. Verified pieces remain saved; destination staging is unconfirmed. Stop both peers and run resume preflight before a higher attempt.")
+            return REFUSED
+        }
+        if close_frame[0] != WIRE_CLOSE || !close_query.closing || close_query.pin != scope.pin || close_query.number != scope.attempt {
+            std.sys.Stdio.eprintln("Resume receive stopped on a mismatched closing request. Verified pieces remain saved; destination staging is unconfirmed. Stop both peers and run resume preflight before a higher attempt.")
+            return REFUSED
+        }
+        let .Some(close_reply) = wire_exchange(close_frame)? else {
+            std.sys.Stdio.eprintln("Resume receive could not stage the destination on close. Verified pieces remain in the checkpoint and existing destination bytes were preserved. Stop both peers and inspect the destination before a higher attempt.")
+            return REFUSED
+        }
+        let .Some(final_status) = wire_status(close_query, close_reply) else {
+            std.sys.Stdio.eprintln("Resume receive failed to verify closing status. Stop both peers and run resume preflight before a higher attempt.")
+            return REFUSED
+        }
+        if !final_status.missing.is_empty() || destination_copy(destination, plan)? != .Some(true) {
+            std.sys.Stdio.eprintln("Resume receive finished with incomplete destination verification. Stop both peers and preserve the checkpoint and destination for review.")
+            return REFUSED
+        }
+        DrillRoute.post(.Reply, bound_packet(binding, close_reply))?
+        let received_bytes = remaining_piece_bytes(plan.length, status.missing.view_of())
+        std.sys.Stdio.write_out("Confirmed staged destination for attempt ${scope.attempt}: received ${status.missing.len()} pieces ($received_bytes payload bytes). No application import performed.\n")?
+        0
+    }
+}
+
+priv fn resume_send_exchange(dropped: std.cell.Cell<bool>, store: str, scope: ResumeScope, ready: SenderReady) -> u8
+    needs { std.sys.Fs, DrillRoute, std.sys.Stdio } fails { std.sys.IoError } {
+    let sent: Vec<u64> = []
+    let ok = provide { BoundBinary(scope.pin.clone(), dropped) } {
+        endpoint_send_plan(store, ready.plan, ready.source.view_of(), scope.attempt, true, mut sent)?
+    }
+    if !ok {
+        std.sys.Stdio.eprintln("Resume send unconfirmed or refused after reserving the attempt. Peer staging remains unknown. Stop both peers, preserve both stores and run resume preflight before trying a higher attempt.")
+        return REFUSED
+    }
+    let sent_bytes = remaining_piece_bytes(ready.plan.length, sent.view_of())
+    std.sys.Stdio.write_out("Confirmed staging for attempt ${scope.attempt}: sent ${std.json.encode(sent)} ($sent_bytes payload bytes). No release or import performed.\n")?
+    0
+}
+
+priv fn resume_dispatch(args: Vec<str>) -> u8
+    needs { std.sys.Fs, DrillRoute, std.sys.Stdio } fails { std.sys.IoError } {
+    let .Some(op) = args.get_view(1) else { return 2 }
+    if op == "prepare" {
+        if args.len() != 7 || !valid_operand_path(args[2]) || !valid_operand_path(args[3]) {
+            return 2
+        }
+        let .Some(peers) = parse_peer_binding(args.view_of(), 4) else { return 2 }
+        return resume_prepare(args[2], args[3], peers)?
+    }
+    if op == "init" {
+        if args.len() != 7 || !valid_operand_path(args[2]) {
+            return 2
+        }
+        let .Some(peers) = parse_peer_binding(args.view_of(), 3) else { return 2 }
+        return resume_init(args[2], peers, args[6])?
+    }
+    if op == "preflight" {
+        if args.len() != 10 || (args[2] != "send" && args[2] != "receive") ||
+            !valid_operand_path(args[3]) || !valid_operand_path(args[4]) {
+            return 2
+        }
+        let .Some(scope) = parse_resume_scope(args.view_of(), 5) else { return 2 }
+        if args[2] == "send" {
+            return match check_sender_ready(args[3], args[4], scope)? {
+                .Ok(ready) => {
+                    std.sys.Stdio.write_out("Local send checks passed for attempt ${scope.attempt} (${ready.plan.length} bytes, ${ready.plan.hashes.len()} pieces). No attempt reserved.\n")?
+                    0
+                },
+                .Err(failure) => report_resume_failure("send", true, failure),
+            }
+        }
+        return match check_receiver_ready(args[3], args[4], scope)? {
+            .Ok(ready) => {
+                std.sys.Stdio.write_out("Local receive checks passed for attempt ${scope.attempt}: missing ${std.json.encode(ready.missing)} (${ready.remaining} bytes remaining), destination ${ready.copy}. No attempt reserved.\n")?
+                0
+            },
+            .Err(failure) => report_resume_failure("receive", true, failure),
+        }
+    }
+    if (op != "send" && op != "receive") || args.len() != 10 ||
+        !valid_operand_path(args[2]) || !valid_operand_path(args[3]) || !valid_operand_path(args[4]) {
+        return 2
+    }
+    let .Some(scope) = parse_resume_scope(args.view_of(), 5) else { return 2 }
+    if op == "send" {
+        let ready = match check_sender_ready(args[2], args[3], scope)? {
+            .Ok(checked) => move checked,
+            .Err(failure) => { return report_resume_failure("send", false, failure) },
+        }
+        if !check_mail_ready(args[2], args[4], scope.pin.len())? {
+            return report_resume_failure("send", false, .Route)
+        }
+        return resume_send_exchange(std.cell.Cell.new(false), args[2], scope, ready)?
+    }
+    let ready = match check_receiver_ready(args[2], args[3], scope)? {
+        .Ok(checked) => move checked,
+        .Err(failure) => { return report_resume_failure("receive", false, failure) },
+    }
+    if !check_mail_ready(args[2], args[4], scope.pin.len())? {
+        return report_resume_failure("receive", false, .Route)
+    }
+    if !destination_outside_mail(args[3], args[4])? {
+        return report_resume_failure("receive", false, .Destination)
+    }
+    resume_receive_exchange(args[2], args[3], scope, ready.plan)?
+}
+
+priv fn resume_command(args: Vec<str>) -> u8 needs { std.sys.Fs, DrillRoute, std.sys.Stdio } {
+    resume_dispatch(args) catch {
+        std.sys.IoError { .. } => {
+            let op = args.get_cloned(1) ?? ""
+            let msg = if op == "prepare" || op == "init" {
+                "Store setup failed due to I/O error. Check whether the directory was partially created before retrying with a fresh path."
+            } else if op == "preflight" {
+                "Local resume preflight unknown after I/O error. No attempt was reserved. Keep both peers stopped and preserve the store."
+            } else if op == "send" {
+                "Resume send failed due to I/O error or mailbox timeout. The attempt may have been spent and peer staging is unknown. Stop both peers, preserve both stores and run resume preflight before trying a higher attempt."
+            } else {
+                "Resume receive failed due to I/O error or mailbox timeout. Verified pieces remain in the checkpoint; destination staging may be incomplete. Stop both peers, preserve the checkpoint and destination, and run resume preflight before trying a higher attempt."
+            }
+            std.sys.Stdio.eprintln(msg)
+            1
+        }
+    }
+}

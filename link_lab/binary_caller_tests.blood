@@ -1,0 +1,447 @@
+namespace link_lab
+
+priv fn caller_fixture() -> Vec<u8> {
+    let data = Vec.filled(2 * CHUNK_BYTES + 3, 0u8)
+    data[0] = 211
+    data[CHUNK_BYTES] = 94
+    data[2 * CHUNK_BYTES] = 0
+    data[2 * CHUNK_BYTES + 1] = 255
+    data[2 * CHUNK_BYTES + 2] = 128
+    data
+}
+
+priv fn counter_bytes(attempt: u8) -> Vec<u8> {
+    [0u8, 0, 0, 0, 0, 0, 0, attempt]
+}
+
+priv fn assert_checkpoint_intact(store: str, plan_bytes: Vec<u8>, attempt: u8,
+    head: [u8], tail: [u8]) needs { std.sys.Fs, std.r#test.Asserts } fails { std.sys.IoError } {
+    assert std.sys.Fs.list(store)?.len() == 4
+    assert std.sys.Fs.read("$store/plan")? == plan_bytes
+    assert std.sys.Fs.read("$store/counter")? == counter_bytes(attempt)
+    assert std.sys.Fs.read("$store/0")?.view_of() == head
+    assert std.sys.Fs.read("$store/2")?.view_of() == tail
+    assert !std.sys.Fs.exists("$store/1")?
+    assert !std.sys.Fs.exists("$store/staged")?
+    assert !std.sys.Fs.exists("$store.bin")?
+}
+
+test "binary cli help explains independent resume inputs spending and refusals" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        for flag in ["--help", "-h"] {
+            provide { std.sys.Stdio.Capture } {
+                assert binary_drill([flag.clone()]) == 0
+                let out = std.sys.Stdio.Capture.stdout_text()?
+                assert out.contains("resume prepare NEW_STORE SOURCE ID FROM TO")
+                assert out.contains("resume init NEW_STORE ID FROM TO PIN")
+                assert out.contains("resume preflight receive STORE DESTINATION ID FROM TO ATTEMPT PIN")
+                assert out.contains("resume receive STORE DESTINATION MAIL ID FROM TO ATTEMPT PIN")
+                assert out.contains("resume send STORE SOURCE MAIL ID FROM TO ATTEMPT PIN")
+                assert out.contains("STORE/counter")
+                assert out.contains("Example")
+                assert std.sys.Stdio.Capture.stderr_text()? == ""
+            }
+        }
+        provide { std.sys.Stdio.Capture } {
+            assert binary_drill(["resume", "--help"]) == 0
+            assert std.sys.Stdio.Capture.stdout_text()?.contains("Independent single-transfer commands")
+            assert std.sys.Stdio.Capture.stderr_text()? == ""
+        }
+        let bad_cases: Vec<Vec<str>> = [
+            ["resume"],
+            ["resume", "unknown"],
+            ["resume", "send", "tx", "src.bin", "mail", "xfer1", "pad1", "desk1", "0", "pin"],
+            ["resume", "send", "tx", "src.bin", "mail", "xfer1", "pad1", "desk1", "01", "pin"],
+            ["resume", "receive", "rx/", "out.bin", "mail", "xfer1", "pad1", "desk1", "2", "pin"],
+            ["resume", "preflight", "other", "rx", "out.bin", "xfer1", "pad1", "desk1", "2", "pin"],
+        ]
+        for bad in bad_cases {
+            provide { std.sys.Stdio.Capture } {
+                assert binary_drill(bad.clone()) == 2
+                assert std.sys.Stdio.Capture.stdout_text()? == ""
+                assert std.sys.Stdio.Capture.stderr_text()?.contains("resume send STORE SOURCE MAIL")
+            }
+        }
+    }
+}
+
+test "independent binary caller resumes sparse progress and refuses changed destination without writes" {
+    let mail_log = std.sync.Mutex.new(Transcript {})
+    defer { let _ = std.sync.Mutex.into_inner(move mail_log) }
+    let route_log = std.sync.Mutex.new(Transcript {})
+    defer { let _ = std.sync.Mutex.into_inner(move route_log) }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        check_independent_resume(mail_log, route_log)?
+    }
+}
+
+priv fn check_independent_resume(mail_log: std.sync.Mutex<Transcript>, route_log: std.sync.Mutex<Transcript>)
+    needs { std.sys.Fs, std.sys.Clock, std.r#test.Asserts }
+    fails { std.sys.IoError, std.Malformed, NotFound } {
+    let data = caller_fixture()
+    std.sys.Fs.make_dir_all("caller/frozen")?
+    std.sys.Fs.make_dir_all("caller/stores")?
+    std.sys.Fs.make_dir_all("caller/out")?
+    std.sys.Fs.make_dir_all("caller/box")?
+    std.sys.Fs.make_dir_all("empty_cwd")?
+    let source = "caller/frozen/scan.bin"
+    let tx = "caller/stores/tx_slot"
+    let rx = "caller/stores/rx_slot"
+    let dest = "caller/out/scan.bin"
+    let box = "caller/box"
+    std.sys.Fs.write(source, data)?
+
+    let pin = provide { std.sys.Stdio.Capture } {
+        assert binary_drill(["resume", "prepare", tx.clone(), source.clone(), "xfer-7", "pad-1", "pad-1"]) == 3
+        assert !std.sys.Fs.exists(tx)?
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        assert binary_drill(["resume", "prepare", tx.clone(), source.clone(), "xfer-7", "pad-1", "desk-1"]) == 0
+        std.sys.Stdio.Capture.stdout_text()?.trim()
+    }
+    let expected_plan = binary_plan("xfer-7", data, "pad-1", "desk-1")
+    let plan_bytes = std.bytes.of_str(std.json.encode(expected_plan))
+    assert pin == binary_pin(expected_plan)
+    assert std.sys.Fs.read("$tx/plan")? == plan_bytes
+    assert std.sys.Fs.read("$tx/counter")? == Vec.filled(8, 0u8)
+
+    // Initialize receiver store from carried plan bytes only, refusing wrong destination peer first.
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed(plan_bytes)
+        assert binary_drill(["resume", "init", rx.clone(), "xfer-7", "pad-1", "desk-2", pin.clone()]) == 3
+        assert !std.sys.Fs.exists(rx)?
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+    }
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed(plan_bytes)
+        assert binary_drill(["resume", "init", rx.clone(), "xfer-7", "pad-1", "desk-1", pin.clone()]) == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("131075 bytes, 3 pieces")
+    }
+
+    // Seed saved progress from an interrupted attempt 1: sparse gap (0 and 2 saved, 1 missing).
+    assert reserve_lookup("$tx/counter", 1)?
+    assert reserve_lookup("$rx/counter", 1)?
+    std.sys.Fs.write_durable("$rx/0", data[0..CHUNK_BYTES], .Stable)?
+    std.sys.Fs.write_durable("$rx/2", data[2 * CHUNK_BYTES..data.len()], .Stable)?
+    assert_checkpoint_intact(rx, plan_bytes, 1, data[0..CHUNK_BYTES], data[2 * CHUNK_BYTES..data.len()])?
+
+    // Offline preflight reports exact missing index and remaining bytes without touching a mailbox.
+    std.sys.Fs.remove(box)?
+    provide { std.sys.Stdio.Capture } {
+        assert binary_drill(["resume", "preflight", "send", tx.clone(), source.clone(), "xfer-7", "pad-1", "desk-1", "2", pin.clone()]) == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "Local send checks passed for attempt 2 (131075 bytes, 3 pieces). No attempt reserved.\n"
+    }
+    provide { std.sys.Stdio.Capture } {
+        assert binary_drill(["resume", "preflight", "receive", rx.clone(), dest.clone(), "xfer-7", "pad-1", "desk-1", "2", pin.clone()]) == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "Local receive checks passed for attempt 2: missing [1] (65536 bytes remaining), destination absent. No attempt reserved.\n"
+    }
+    std.sys.Fs.create_dir(box)?
+
+    // Prepare a queued packet in MemoryRoute to verify refused calls neither read nor post.
+    let other_plan = binary_plan("xfer-7", data, "pad-1", "desk-2")
+    let other_pin = binary_pin(other_plan)
+    let sentinel_packet: Vec<u8> = [9, 8, 7, 6]
+    route_log.with { mut t => t.requests = [sentinel_packet.clone()] }
+
+    // 1. Refuse changed destination peer (with original pin and with recomputed peer pin) on both sides.
+    provide { MemoryRoute(route_log) } {
+        for candidate_pin in [pin.clone(), other_pin.clone()] {
+            let refused_cmds: Vec<Vec<str>> = [
+                ["resume", "preflight", "send", tx.clone(), source.clone(), "xfer-7", "pad-1", "desk-2", "2", candidate_pin.clone()],
+                ["resume", "send", tx.clone(), source.clone(), box.clone(), "xfer-7", "pad-1", "desk-2", "2", candidate_pin.clone()],
+                ["resume", "preflight", "receive", rx.clone(), dest.clone(), "xfer-7", "pad-1", "desk-2", "2", candidate_pin.clone()],
+                ["resume", "receive", rx.clone(), dest.clone(), box.clone(), "xfer-7", "pad-1", "desk-2", "2", candidate_pin.clone()],
+            ]
+            for cmd in refused_cmds {
+                provide { std.sys.Stdio.Capture } {
+                    assert drill_command(cmd.clone())? == 3
+                    assert std.sys.Stdio.Capture.stdout_text()? == ""
+                    let err = std.sys.Stdio.Capture.stderr_text()?
+                    assert err.contains("peer binding mismatch")
+                    assert !err.contains("desk-2") && !err.contains(candidate_pin)
+                }
+                assert route_log.with { t => t.calls == 0 && t.posts == 0 && t.request == 0 && t.requests == [sentinel_packet.clone()] }
+                assert std.sys.Fs.read("$tx/counter")? == counter_bytes(1)
+                assert_checkpoint_intact(rx, plan_bytes, 1, data[0..CHUNK_BYTES], data[2 * CHUNK_BYTES..data.len()])?
+                assert !std.sys.Fs.exists(dest)?
+            }
+        }
+
+        // 2. Refuse changed / occupied destination file on disk (short bytes, same-length altered bytes, directory, symlink, and inside-store destination).
+        let short_occupant: Vec<u8> = [1, 2, 3, 4]
+        std.sys.Fs.write(dest, short_occupant)?
+        let short_id = std.sys.Fs.stat(dest)?.file_id()
+        for preflight in [true, false] {
+            let cmd: Vec<str> = if preflight {
+                ["resume", "preflight", "receive", rx.clone(), dest.clone(), "xfer-7", "pad-1", "desk-1", "2", pin.clone()]
+            } else {
+                ["resume", "receive", rx.clone(), dest.clone(), box.clone(), "xfer-7", "pad-1", "desk-1", "2", pin.clone()]
+            }
+            provide { std.sys.Stdio.Capture } {
+                assert drill_command(cmd)? == 3
+                assert std.sys.Stdio.Capture.stdout_text()? == ""
+                assert std.sys.Stdio.Capture.stderr_text()?.contains("destination conflicts")
+            }
+            assert std.sys.Fs.read(dest)? == short_occupant
+            assert std.sys.Fs.stat(dest)?.file_id() == short_id
+            assert route_log.with { t => t.calls == 0 }
+            assert_checkpoint_intact(rx, plan_bytes, 1, data[0..CHUNK_BYTES], data[2 * CHUNK_BYTES..data.len()])?
+        }
+
+        let same_len = data.clone()
+        same_len[2 * CHUNK_BYTES + 2] = 129
+        std.sys.Fs.write(dest, same_len)?
+        provide { std.sys.Stdio.Capture } {
+            assert drill_command(["resume", "receive", rx.clone(), dest.clone(), box.clone(), "xfer-7", "pad-1", "desk-1", "2", pin.clone()])? == 3
+            assert std.sys.Stdio.Capture.stdout_text()? == ""
+        }
+        assert std.sys.Fs.read(dest)? == same_len
+        std.sys.Fs.remove(dest)?
+
+        std.sys.Fs.create_dir(dest)?
+        provide { std.sys.Stdio.Capture } {
+            assert drill_command(["resume", "receive", rx.clone(), dest.clone(), box.clone(), "xfer-7", "pad-1", "desk-1", "2", pin.clone()])? == 3
+            assert std.sys.Stdio.Capture.stdout_text()? == ""
+        }
+        std.sys.Fs.remove(dest)?
+
+        // Even a symlink pointing to exact matching bytes must be refused without writes.
+        std.sys.Fs.symlink("../../frozen/scan.bin", dest)?
+        provide { std.sys.Stdio.Capture } {
+            assert drill_command(["resume", "receive", rx.clone(), dest.clone(), box.clone(), "xfer-7", "pad-1", "desk-1", "2", pin.clone()])? == 3
+            assert std.sys.Stdio.Capture.stdout_text()? == ""
+        }
+        assert std.sys.Fs.lstat(dest)?.kind == .Symlink
+        std.sys.Fs.remove(dest)?
+
+        // Destination inside STORE or inside MAIL must also be refused before reservation.
+        for bad_dest in ["$rx/out.bin", "$box/out.bin"] {
+            provide { std.sys.Stdio.Capture } {
+                assert drill_command(["resume", "receive", rx.clone(), bad_dest.clone(), box.clone(), "xfer-7", "pad-1", "desk-1", "2", pin.clone()])? == 3
+                assert std.sys.Stdio.Capture.stdout_text()? == ""
+            }
+        }
+
+        // 3. Refuse stale attempt, changed source, damaged retained piece, closed checkpoint, and undersized route.
+        provide { std.sys.Stdio.Capture } {
+            assert drill_command(["resume", "send", tx.clone(), source.clone(), box.clone(), "xfer-7", "pad-1", "desk-1", "1", pin.clone()])? == 3
+            assert std.sys.Stdio.Capture.stderr_text()?.contains("saved counter")
+            assert drill_command(["resume", "receive", rx.clone(), dest.clone(), box.clone(), "xfer-7", "pad-1", "desk-1", "1", pin.clone()])? == 3
+            assert std.sys.Stdio.Capture.stdout_text()? == ""
+        }
+
+        let drifted = data.clone()
+        drifted[0] = 1
+        std.sys.Fs.write(source, drifted)?
+        provide { std.sys.Stdio.Capture } {
+            assert drill_command(["resume", "send", tx.clone(), source.clone(), box.clone(), "xfer-7", "pad-1", "desk-1", "2", pin.clone()])? == 3
+            assert std.sys.Stdio.Capture.stderr_text()?.contains("source file disagrees")
+            assert std.sys.Stdio.Capture.stdout_text()? == ""
+        }
+        std.sys.Fs.write(source, data)?
+
+        std.sys.Fs.write("$rx/2", [0u8, 255, 0])?
+        provide { std.sys.Stdio.Capture } {
+            assert drill_command(["resume", "receive", rx.clone(), dest.clone(), box.clone(), "xfer-7", "pad-1", "desk-1", "2", pin.clone()])? == 3
+            assert std.sys.Stdio.Capture.stderr_text()?.contains("retained checkpoint pieces")
+            assert std.sys.Stdio.Capture.stdout_text()? == ""
+        }
+        std.sys.Fs.write_durable("$rx/2", data[2 * CHUNK_BYTES..data.len()], .Stable)?
+
+        std.sys.write_text("$rx/closed", "closed")?
+        provide { std.sys.Stdio.Capture } {
+            assert drill_command(["resume", "receive", rx.clone(), dest.clone(), box.clone(), "xfer-7", "pad-1", "desk-1", "2", pin.clone()])? == 3
+            assert std.sys.Stdio.Capture.stderr_text()?.contains("checkpoint is closed")
+            assert std.sys.Stdio.Capture.stdout_text()? == ""
+        }
+        std.sys.Fs.remove("$rx/closed")?
+
+        route_log.with { mut t =>
+            t.capacity.sender.request = pin.len() + DRILL_REQUEST_FRAME - 1
+        }
+        provide { std.sys.Stdio.Capture } {
+            assert drill_command(["resume", "send", tx.clone(), source.clone(), box.clone(), "xfer-7", "pad-1", "desk-1", "2", pin.clone()])? == 3
+            assert std.sys.Stdio.Capture.stderr_text()?.contains("capacity")
+            assert std.sys.Stdio.Capture.stdout_text()? == ""
+        }
+        assert route_log.with { t => t.posts == 0 && t.request == 0 }
+        assert std.sys.Fs.read("$tx/counter")? == counter_bytes(1)
+        assert_checkpoint_intact(rx, plan_bytes, 1, data[0..CHUNK_BYTES], data[2 * CHUNK_BYTES..data.len()])?
+        assert !std.sys.Fs.exists(dest)?
+    }
+
+    // 4. Resume attempt 2 over the bound mailbox: only missing piece 1 crosses.
+    let q2 = BinaryQuery { pin: pin.clone(), number: 2 }
+    let put1 = wire_piece(q2, 1, data[CHUNK_BYTES..2 * CHUNK_BYTES]).get()?
+    let q2_close = BinaryQuery { pin: pin.clone(), number: 2, closing: true }
+    let expected_requests: Vec<Vec<u8>> = [
+        bound_packet(pin, wire_header(q2, WIRE_OPEN)).into_vec(),
+        bound_packet(pin, put1).into_vec(),
+        bound_packet(pin, wire_header(q2_close, WIRE_CLOSE)).into_vec(),
+    ]
+    let head_id = std.sys.Fs.stat("$rx/0")?.file_id()
+    let tail_id = std.sys.Fs.stat("$rx/2")?.file_id()
+    mail_log.with { mut t => t.requests = expected_requests.clone() }
+    provide { DrillMailbox(box), ScriptedPeer(mail_log) } {
+        provide { std.sys.Stdio.Capture } {
+            assert drill_command(["resume", "receive", rx.clone(), dest.clone(), box.clone(), "xfer-7", "pad-1", "desk-1", "2", pin.clone()])? == 0
+            assert std.sys.Stdio.Capture.stdout_text()? == "Confirmed staged destination for attempt 2: received 1 pieces (65536 payload bytes). No application import performed.\n"
+        }
+        assert mail_log.with { t => t.request == 3 && t.replies.len() == 3 }
+        mail_log.with { mut t => t.requests.clear() }
+        provide { std.sys.Stdio.Capture } {
+            assert drill_command(["resume", "send", tx.clone(), source.clone(), box.clone(), "xfer-7", "pad-1", "desk-1", "2", pin.clone()])? == 0
+            assert std.sys.Stdio.Capture.stdout_text()? == "Confirmed staging for attempt 2: sent [1] (65536 payload bytes). No release or import performed.\n"
+        }
+    }
+    assert mail_log.with { t => t.requests == expected_requests && t.reply == 3 }
+    assert std.sys.Fs.read(dest)? == data
+    assert std.sys.Fs.read_text("$rx/staged")? == expected_plan.review.digest
+    assert std.sys.Fs.stat("$rx/0")?.file_id() == head_id
+    assert std.sys.Fs.stat("$rx/2")?.file_id() == tail_id
+    assert std.sys.Fs.read("$tx/counter")? == counter_bytes(2)
+    assert std.sys.Fs.read("$rx/counter")? == counter_bytes(2)
+    assert !std.sys.Fs.exists("$rx.bin")?
+    assert std.sys.Fs.list("empty_cwd")?.is_empty()
+
+    // 5. Attempt 3 after a lost reply confirms with zero payload and preserves destination identity.
+    let staged_id = std.sys.Fs.stat(dest)?.file_id()
+    let q3 = BinaryQuery { pin: pin.clone(), number: 3 }
+    let open3: Vec<Vec<u8>> = [bound_packet(pin, wire_header(q3, WIRE_OPEN)).into_vec()]
+    mail_log.with { mut t =>
+        t.requests = open3.clone()
+        t.replies.clear()
+        t.request = 0
+        t.reply = 0
+    }
+    provide { DrillMailbox(box), ScriptedPeer(mail_log) } {
+        provide { std.sys.Stdio.Capture } {
+            assert drill_command(["resume", "receive", rx.clone(), dest.clone(), box.clone(), "xfer-7", "pad-1", "desk-1", "3", pin.clone()])? == 0
+            assert std.sys.Stdio.Capture.stdout_text()? == "Confirmed staged destination for attempt 3: received 0 pieces (0 payload bytes). No application import performed.\n"
+        }
+        mail_log.with { mut t => t.requests.clear() }
+        provide { std.sys.Stdio.Capture } {
+            assert drill_command(["resume", "send", tx.clone(), source.clone(), box.clone(), "xfer-7", "pad-1", "desk-1", "3", pin.clone()])? == 0
+            assert std.sys.Stdio.Capture.stdout_text()? == "Confirmed staging for attempt 3: sent [] (0 payload bytes). No release or import performed.\n"
+        }
+    }
+    assert mail_log.with { t => t.requests == open3 && t.reply == 1 }
+    assert std.sys.Fs.stat(dest)?.file_id() == staged_id
+
+    // 6. Changing destination path or editing destination bytes after staging is refused without writes.
+    let moved_dest = "caller/out/other.bin"
+    provide { std.sys.Stdio.Capture } {
+        assert binary_drill(["resume", "preflight", "receive", rx.clone(), moved_dest.clone(), "xfer-7", "pad-1", "desk-1", "4", pin.clone()]) == 3
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("destination conflicts")
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+    }
+    assert !std.sys.Fs.exists(moved_dest)?
+    assert std.sys.Fs.read("$rx/counter")? == counter_bytes(3)
+
+    let edited = data.clone()
+    edited[10] = 77
+    std.sys.Fs.write(dest, edited)?
+    provide { std.sys.Stdio.Capture } {
+        assert binary_drill(["resume", "preflight", "receive", rx.clone(), dest.clone(), "xfer-7", "pad-1", "desk-1", "4", pin.clone()]) == 3
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+    }
+    assert std.sys.Fs.read(dest)? == edited
+    assert std.sys.Fs.read("$rx/counter")? == counter_bytes(3)
+}
+
+@target(os: "linux")
+@timeout(ms: 25000)
+test "independent binary processes resume from explicit stores in an empty working directory" {
+    provide { std.sys.Host } {
+        let role = std.sys.Env.var("CIRCULATION_CALLER_ROLE") ?? "driver"
+        if role != "driver" {
+            assert std.sys.Fs.list(".")?.is_empty()
+            let store = std.sys.Env.var("CIRCULATION_STORE") ?? ""
+            let target = std.sys.Env.var("CIRCULATION_TARGET") ?? ""
+            let mail = std.sys.Env.var("CIRCULATION_MAIL") ?? ""
+            let pin = std.sys.Env.var("CIRCULATION_PIN") ?? ""
+            assert binary_drill(["resume", role, store, target, mail, "case-9", "node-a", "node-b", "2", pin]) == 0
+            assert std.sys.Fs.list(".")?.is_empty()
+            return
+        }
+        let root = std.r#test.TempDir.with_prefix("binary-caller")?
+        defer std.r#test.TempDir.close_quiet(move root)
+        let empty = root.join("empty")?
+        let tx = root.join("sender_checkpoint")?
+        let rx = root.join("receiver_checkpoint")?
+        let mail = root.join("mailbox")?
+        let source = root.join("input.bin")?
+        let out_dir = root.join("released")?
+        let dest = "$out_dir/output.bin"
+        for dir in [empty.clone(), mail.clone(), out_dir.clone()] {
+            std.sys.Fs.create_dir_mode(dir, 448)?
+        }
+        let data = Vec.filled(CHUNK_BYTES + 3, 17u8)
+        data[CHUNK_BYTES] = 0
+        data[CHUNK_BYTES + 1] = 255
+        data[CHUNK_BYTES + 2] = 128
+        std.sys.Fs.write(source, data)?
+
+        let plan = binary_plan("case-9", data, "node-a", "node-b")
+        let pin = binary_pin(plan)
+        prepare_binary_store(tx, plan)?
+        prepare_binary_store(rx, plan)?
+        assert reserve_lookup("$tx/counter", 1)?
+        assert reserve_lookup("$rx/counter", 1)?
+        std.sys.Fs.write_durable("$rx/0", data[0..CHUNK_BYTES], .Stable)?
+        let saved_piece = std.sys.Fs.stat("$rx/0")?.file_id()
+
+        // Refuse a dangling symlink at DESTINATION on real Linux SystemFs without writes.
+        std.sys.Fs.symlink("$out_dir/missing-target", dest)?
+        provide { std.sys.Stdio.Capture } {
+            assert binary_drill(["resume", "receive", rx.clone(), dest.clone(), mail.clone(), "case-9", "node-a", "node-b", "2", pin.clone()]) == 3
+            assert std.sys.Stdio.Capture.stdout_text()? == ""
+        }
+        assert std.sys.Fs.lstat(dest)?.kind == .Symlink
+        assert std.sys.Fs.read("$rx/counter")? == counter_bytes(1)
+        std.sys.Fs.remove(dest)?
+
+        let rx_cmd = std.sys.command("/proc/self/exe")
+        rx_cmd.args = std.os.args()
+        rx_cmd.cwd = empty.clone()
+        rx_cmd.env = .Some([
+            "CIRCULATION_CALLER_ROLE=receive",
+            "CIRCULATION_STORE=$rx",
+            "CIRCULATION_TARGET=$dest",
+            "CIRCULATION_MAIL=$mail",
+            "CIRCULATION_PIN=$pin",
+        ])
+        rx_cmd.stderr = .Inherit
+        rx_cmd.timeout_ns = 10000000000
+        let opts = std.sys.SpawnOptions.piped()
+        opts.stdin = .Null
+        opts.stdout = .Null
+        opts.stderr = .Inherit
+        let child = std.sys.spawn_io(rx_cmd, opts)?
+
+        let tx_cmd = std.sys.command("/proc/self/exe")
+        tx_cmd.args = std.os.args()
+        tx_cmd.cwd = empty.clone()
+        tx_cmd.env = .Some([
+            "CIRCULATION_CALLER_ROLE=send",
+            "CIRCULATION_STORE=$tx",
+            "CIRCULATION_TARGET=$source",
+            "CIRCULATION_MAIL=$mail",
+            "CIRCULATION_PIN=$pin",
+        ])
+        tx_cmd.stderr = .Inherit
+        tx_cmd.timeout_ns = 10000000000
+        let _ = std.sys.Process.run(tx_cmd) catch {
+            e => { child.abort(); fail e }
+        }
+        assert child.close_exit()? == .Code { code: 0 }
+        assert std.sys.Fs.list(empty)?.is_empty()
+        assert std.sys.Fs.list(mail)?.is_empty()
+        assert std.sys.Fs.stat("$rx/0")?.file_id() == saved_piece
+        assert std.sys.Fs.read("$rx/1")? == [0u8, 255, 128]
+        assert std.sys.Fs.read(dest)? == data
+        assert std.sys.Fs.read_text("$rx/staged")? == plan.review.digest
+        assert !std.sys.Fs.exists("$rx.bin")?
+        assert std.sys.Fs.read("$tx/counter")? == counter_bytes(2)
+        assert std.sys.Fs.read("$rx/counter")? == counter_bytes(2)
+    }
+}
