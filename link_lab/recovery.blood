@@ -1,0 +1,1057 @@
+namespace link_lab.recovery
+
+priv const EXIT_STAGED: u8 = 0
+priv const EXIT_UNKNOWN: u8 = 1
+priv const EXIT_USAGE: u8 = 2
+priv const EXIT_REFUSED: u8 = 3
+priv const EXIT_PARTIAL: u8 = 4
+
+priv const PIN_BYTES: u64 = 64
+priv const PIECE_MAX_BYTES: u64 = 65536
+priv const MAX_PIECES: u64 = 80
+priv const MAX_BINARY_BYTES: u64 = 5242880
+priv const REVIEWED_JSON_LIMIT: u64 = 8192
+priv const CHILD_OUTPUT_CAP: u64 = 8192
+priv const PLAN_READ_LIMIT: u64 = 8192
+priv const DEFAULT_BUDGET_NS: u64 = 10000000000
+priv const POLL_SLEEP_NS: u64 = 2000000
+
+priv const MODE_OWNER_RWX: u16 = 448
+priv const MODE_GROUP_OTHER_MASK: u16 = 63
+priv const MODE_EXEC_ANY: u16 = 73
+priv const PRIVATE_DIR_MODE: u32 = 448
+
+priv const RECOVERY_USAGE: str = "usage: recovery --help\n       recovery confirm CLI_ABSOLUTE TX SOURCE RX DEST NEW_MAIL ID FROM TO PIN APPROVED_ATTEMPT < reviewed.json\nExit codes: 0 staged (no acceptance/release/import), 4 verified partial, 3 pre-exchange refusal, 2 usage, 1 unknown."
+
+priv const RECOVERY_HELP: str = """
+Confirm a reviewed interrupted binary transfer across a fresh private local mailbox.
+
+Syntax:
+  recovery --help | -h
+  recovery confirm CLI_ABSOLUTE TX SOURCE RX DEST NEW_MAIL ID FROM TO PIN APPROVED_ATTEMPT < reviewed.json
+
+Arguments (in order):
+  CLI_ABSOLUTE      Absolute path to the trusted executable binary_cli regular file.
+  TX                Existing prepared sender checkpoint directory ('resume prepare').
+  SOURCE            Existing regular frozen source file (1..=5242880 bytes) outside stores and mailbox.
+  RX                Existing initialized receiver checkpoint directory ('resume init').
+  DEST              Receiver destination file path bound at 'resume init', outside stores and mailbox.
+  NEW_MAIL          Absent mailbox directory path to create once with mode 0700 under an existing
+                    private parent directory, disjoint from TX, RX, SOURCE, DEST, and CLI_ABSOLUTE.
+  ID                Transfer ID label (1..=48 ASCII letters, digits, '-' or '_').
+  FROM              Approved sender label (1..=48 ASCII letters, digits, '-' or '_').
+  TO                Approved receiver label (distinct from FROM).
+  PIN               64 lowercase hex BLAKE3 digest of canonical STORE/plan JSON.
+  APPROVED_ATTEMPT  Canonical positive decimal attempt matching reviewed and live next_attempt.
+
+Stdin:
+  reviewed.json     Bounded single compact canonical JSON line (with trailing newline) produced by:
+                      binary_cli resume inspect-pair TX SOURCE RX DEST ID FROM TO PIN
+
+Behavior and boundaries:
+  - No authority is inferred from checkpoints or mailbox state. Re-runs 'resume inspect-pair' and
+    compares its exit-0 canonical JSON line byte-for-byte with reviewed.json and APPROVED_ATTEMPT
+    before creating NEW_MAIL or spending any counter.
+  - Refuses conflicts, stale or mismatched attempts, exhausted counters, malformed reports,
+    non-private mailbox parents, existing or overlapping mailbox paths, and empty missing lists
+    whose destination is not 'staged' before creating NEW_MAIL or reserving counters.
+  - Never edits checkpoints directly and never runs transfer ('send' or 'receive'). Launches
+    'resume answer' first and concurrent 'resume query' across NEW_MAIL with bounded waits, pipe
+    draining, and process-group reaping.
+  - Preserves NEW_MAIL, TX, RX, SOURCE, and DEST after failures. Emits redacted actionable messages
+    with no private child output and grants no acceptance, release, collection, or import.
+
+Exit codes:
+  0 staged:               both peers succeeded and local evidence confirms a durably staged copy.
+  4 verified partial:     both peers reported identical partial missing pieces with 0 payload bytes.
+  3 pre-exchange refusal: validation or inspect-pair refused before creating NEW_MAIL or spending counters.
+  2 usage:                invalid CLI invocation; stdin unread and nothing created or spent.
+  1 unknown:              I/O error, timeout, child fault, or ambiguous post-spawn outcome.
+"""
+
+/// Canonical compact report emitted by `binary_cli resume inspect-pair`.
+/// Field order is wire-significant for byte-for-byte `@derive(std.Json)` comparison.
+@derive(Eq, std.Json)
+pub struct PairInspectionReport {
+    pub version: u64
+    pub sender_counter: u64
+    pub receiver_counter: u64
+    pub next_attempt: u64
+    pub missing: Vec<u64>
+    pub remaining_bytes: u64
+    pub destination: str
+}
+
+priv struct Request {
+    cli: str
+    tx_store: str
+    source_path: str
+    rx_store: str
+    dest_path: str
+    new_mail: str
+    scope: link_lab.ResumeScope
+}
+
+priv struct ChildCapture {
+    status: std.sys.Exit
+    stdout: Vec<u8>
+    stderr: Vec<u8>
+}
+
+@derive(Copy, Eq)
+priv enum ExecFault {
+    Spawn
+    TimedOut
+    OutputOverflow
+    Io
+}
+
+priv enum Outcome {
+    Staged
+    Partial { missing_count: u64, remaining_bytes: u64 }
+    Refused { reason: str }
+    UnknownBeforeMail { reason: str }
+    UnknownAfterMail { reason: str }
+    Usage
+}
+
+priv struct ChildDrainState {
+    stdout: std.bytes.Bytes
+    stderr: std.bytes.Bytes
+    out_eof: bool = false
+    err_eof: bool = false
+    status: Option<std.sys.Exit> = .None
+}
+
+priv service ChildSpawn {
+    fn spawn(cli: str, move args: Vec<str>, timeout_ns: u64) -> std.sys.IoChild
+        fails { std.sys.IoError }
+}
+
+priv layer LiveChildSpawn: ChildSpawn needs { std.sys.Process } {
+    fn spawn(cli: str, move args: Vec<str>, timeout_ns: u64) -> std.sys.IoChild
+        fails { std.sys.IoError } {
+        let cmd = std.sys.command(cli)
+        cmd.args = move args
+        cmd.timeout_ns = timeout_ns
+        let opts = std.sys.SpawnOptions {
+            stdin: .Null,
+            stdout: .Capture,
+            stderr: .Capture,
+            own_group: true,
+            reset_sigpipe: false,
+        }
+        std.sys.spawn_io(cmd, opts)?
+    }
+}
+
+priv service RecoveryRunner {
+    fn run_inspect(
+        cli: str,
+        move args: Vec<str>,
+        budget_ns: u64,
+    ) -> Result<ChildCapture, ExecFault>
+
+    fn run_status_pair(
+        cli: str,
+        move answer_args: Vec<str>,
+        move query_args: Vec<str>,
+        budget_ns: u64,
+    ) -> Result<(ChildCapture, ChildCapture), ExecFault>
+}
+
+priv fn remaining_budget_ns(timer: std.time.Timer, deadline_ns: u64) -> Option<u64>
+    needs { std.sys.Clock } {
+    let now = timer.elapsed_ns()
+    if now >= deadline_ns { .None } else { .Some(deadline_ns - now) }
+}
+
+priv fn child_done(state: ChildDrainState) -> bool {
+    state.status.is_some() && state.out_eof && state.err_eof
+}
+
+priv fn poll_child_stream(
+    mut child: std.sys.IoChild,
+    is_stdout: bool,
+    mut into: std.bytes.Bytes,
+    mut reached_eof: bool,
+    cap: u64,
+) -> Result<bool, ExecFault> {
+    if reached_eof { return .Ok(false) }
+    let scratch = std.bytes.Bytes.with_capacity(512)
+    let n = try {
+        if is_stdout {
+            child.read_stdout_within(mut scratch, 0)?
+        } else {
+            child.read_stderr_within(mut scratch, 0)?
+        }
+    } catch {
+        std.sys.IoError { kind: .TimedOut, .. } => { return .Ok(false) },
+        std.sys.IoError { .. } => { return .Err(.Io) },
+    }
+    if n == 0 {
+        reached_eof = true
+        return .Ok(true)
+    }
+    if into.len() + scratch.len() > cap {
+        return .Err(.OutputOverflow)
+    }
+    into.push_bytes(scratch.view_of())
+    .Ok(true)
+}
+
+priv fn poll_child_step(
+    mut child: std.sys.IoChild,
+    mut state: ChildDrainState,
+    cap: u64,
+) -> Result<bool, ExecFault> {
+    let progressed = false
+    if poll_child_stream(mut child, true, mut state.stdout, mut state.out_eof, cap)? {
+        progressed = true
+    }
+    if poll_child_stream(mut child, false, mut state.stderr, mut state.err_eof, cap)? {
+        progressed = true
+    }
+    if state.status.is_none() {
+        let polled = child.try_wait() catch {
+            std.sys.IoError { kind: .TimedOut, .. } => { return .Err(.TimedOut) },
+            std.sys.IoError { .. } => { return .Err(.Io) },
+        }
+        if polled is .Some(exit_status) {
+            state.status = .Some(exit_status)
+            progressed = true
+        }
+    }
+    .Ok(progressed)
+}
+
+priv fn drain_single_bounded(
+    mut child: std.sys.IoChild,
+    budget_ns: u64,
+) -> Result<ChildCapture, ExecFault> needs { std.sys.Clock } {
+    let timer = std.time.Timer.start()
+    let deadline_ns = timer.elapsed_ns() + budget_ns
+    let state = ChildDrainState {
+        stdout: std.bytes.Bytes.with_capacity(256),
+        stderr: std.bytes.Bytes.with_capacity(256),
+    }
+    while !child_done(state) {
+        let .Some(rem_ns) = remaining_budget_ns(timer, deadline_ns) else {
+            return .Err(.TimedOut)
+        }
+        let progressed = poll_child_step(mut child, mut state, CHILD_OUTPUT_CAP)?
+        if !progressed {
+            std.sys.Clock.sleep(std.time.nanos(std.num.min(rem_ns, POLL_SLEEP_NS)))
+        }
+    }
+    let .Some(status) = state.status else { return .Err(.Io) }
+    .Ok(ChildCapture {
+        status,
+        stdout: state.stdout.into_vec(),
+        stderr: state.stderr.into_vec(),
+    })
+}
+
+priv fn drain_pair_bounded(
+    mut answer_child: std.sys.IoChild,
+    mut query_child: std.sys.IoChild,
+    budget_ns: u64,
+) -> Result<(ChildCapture, ChildCapture), ExecFault> needs { std.sys.Clock } {
+    let timer = std.time.Timer.start()
+    let deadline_ns = timer.elapsed_ns() + budget_ns
+    let rx_state = ChildDrainState {
+        stdout: std.bytes.Bytes.with_capacity(256),
+        stderr: std.bytes.Bytes.with_capacity(256),
+    }
+    let tx_state = ChildDrainState {
+        stdout: std.bytes.Bytes.with_capacity(256),
+        stderr: std.bytes.Bytes.with_capacity(256),
+    }
+    while !child_done(rx_state) || !child_done(tx_state) {
+        let .Some(rem_ns) = remaining_budget_ns(timer, deadline_ns) else {
+            return .Err(.TimedOut)
+        }
+        let rx_prog = if child_done(rx_state) {
+            false
+        } else {
+            poll_child_step(mut answer_child, mut rx_state, CHILD_OUTPUT_CAP)?
+        }
+        let tx_prog = if child_done(tx_state) {
+            false
+        } else {
+            poll_child_step(mut query_child, mut tx_state, CHILD_OUTPUT_CAP)?
+        }
+        if !rx_prog && !tx_prog {
+            std.sys.Clock.sleep(std.time.nanos(std.num.min(rem_ns, POLL_SLEEP_NS)))
+        }
+    }
+    let .Some(rx_status) = rx_state.status else { return .Err(.Io) }
+    let .Some(tx_status) = tx_state.status else { return .Err(.Io) }
+    .Ok((
+        ChildCapture {
+            status: rx_status,
+            stdout: rx_state.stdout.into_vec(),
+            stderr: rx_state.stderr.into_vec(),
+        },
+        ChildCapture {
+            status: tx_status,
+            stdout: tx_state.stdout.into_vec(),
+            stderr: tx_state.stderr.into_vec(),
+        },
+    ))
+}
+
+priv layer LiveRecoveryRunner: RecoveryRunner needs { ChildSpawn, std.sys.Process, std.sys.Clock } {
+    fn run_inspect(
+        cli: str,
+        move args: Vec<str>,
+        budget_ns: u64,
+    ) -> Result<ChildCapture, ExecFault> {
+        let child = ChildSpawn.spawn(cli, move args, budget_ns) catch {
+            std.sys.IoError { .. } => { return .Err(.Spawn) },
+        }
+        defer std.sys.IoChild.abort(move child)
+        drain_single_bounded(mut child, budget_ns)
+    }
+
+    fn run_status_pair(
+        cli: str,
+        move answer_args: Vec<str>,
+        move query_args: Vec<str>,
+        budget_ns: u64,
+    ) -> Result<(ChildCapture, ChildCapture), ExecFault> {
+        let answer_child = ChildSpawn.spawn(cli, move answer_args, budget_ns) catch {
+            std.sys.IoError { .. } => { return .Err(.Spawn) },
+        }
+        defer std.sys.IoChild.abort(move answer_child)
+        let query_child = ChildSpawn.spawn(cli, move query_args, budget_ns) catch {
+            std.sys.IoError { .. } => { return .Err(.Spawn) },
+        }
+        defer std.sys.IoChild.abort(move query_child)
+        drain_pair_bounded(mut answer_child, mut query_child, budget_ns)
+    }
+}
+
+priv fn has_nul(text: str) -> bool {
+    for i in 0..text.len() {
+        if text.byte(i) == 0 { return true }
+    }
+    false
+}
+
+priv fn valid_cli_path(path: str) -> bool {
+    path.len() > 1 && path.starts_with("/") && !path.ends_with("/") && !has_nul(path) &&
+        std.path.OsPath.from_str(path).is_absolute()
+}
+
+priv fn valid_operand_path(path: str) -> bool {
+    !path.is_empty() && !path.ends_with("/") && !has_nul(path)
+}
+
+priv fn valid_label(label: str) -> bool {
+    if label.is_empty() || label.len() > 48 { return false }
+    for i in 0..label.len() {
+        let b = label.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '-' && b != '_' { return false }
+    }
+    true
+}
+
+priv fn parse_positive_u64(text: str) -> Option<u64> {
+    if text.is_empty() || text.byte(0) < '1' || text.byte(0) > '9' { return .None }
+    for i in 1..text.len() {
+        if text.byte(i) < '0' || text.byte(i) > '9' { return .None }
+    }
+    let value = std.num.parse_u64(text) catch {
+        std.Malformed { .. } | std.Overflow { .. } => { return .None },
+    }
+    if value == 0 { .None } else { .Some(value) }
+}
+
+priv fn valid_pin(pin: str) -> bool {
+    pin.len() == PIN_BYTES && std.enc.is_lower_hex(pin)
+}
+
+priv fn parse_request(args: [str]) -> Option<Request> {
+    if args.len() != 12 || args[0] != "confirm" { return .None }
+    for arg in args {
+        if has_nul(arg) { return .None }
+    }
+    if !valid_cli_path(args[1]) { return .None }
+    if !valid_operand_path(args[2]) || !valid_operand_path(args[3]) ||
+        !valid_operand_path(args[4]) || !valid_operand_path(args[5]) ||
+        !valid_operand_path(args[6]) {
+        return .None
+    }
+    if !valid_label(args[7]) || !valid_label(args[8]) || !valid_label(args[9]) {
+        return .None
+    }
+    let .Some(attempt) = parse_positive_u64(args[11]) else { return .None }
+    .Some(Request {
+        cli: args[1].clone(),
+        tx_store: args[2].clone(),
+        source_path: args[3].clone(),
+        rx_store: args[4].clone(),
+        dest_path: args[5].clone(),
+        new_mail: args[6].clone(),
+        scope: link_lab.ResumeScope {
+            binding: link_lab.PeerBinding {
+                id: args[7].clone(),
+                sender: args[8].clone(),
+                receiver: args[9].clone(),
+            },
+            attempt,
+            pin: args[10].clone(),
+        },
+    })
+}
+
+priv fn decode_canonical_pair_report(raw: [u8]) -> Option<PairInspectionReport> {
+    if raw.is_empty() || raw.len() > REVIEWED_JSON_LIMIT || raw[raw.len() - 1] != '\n' {
+        return .None
+    }
+    let body = raw[..raw.len() - 1]
+    for b in body {
+        if b == '\n' || b == '\r' { return .None }
+    }
+    let line = std.text.from_utf8_slice(body) catch {
+        std.Malformed { .. } => { return .None },
+    }
+    let report = std.json.decode<PairInspectionReport>(line) catch {
+        std.json.Bad { .. } => { return .None },
+    }
+    if std.json.encode(report) != line {
+        return .None
+    }
+    .Some(move report)
+}
+
+priv fn validate_pair_report(
+    report: PairInspectionReport,
+    approved_attempt: u64,
+) -> Result<(), str> {
+    if report.version != 1 {
+        return .Err("inspection report version is unsupported")
+    }
+    if report.sender_counter == std.u64.MAX || report.receiver_counter == std.u64.MAX ||
+        report.next_attempt == 0 {
+        return .Err("checkpoint attempt counter is exhausted")
+    }
+    let max_counter = std.num.max(report.sender_counter, report.receiver_counter)
+    if report.next_attempt != max_counter + 1 {
+        return .Err("inspection report next_attempt disagrees with saved counters")
+    }
+    if approved_attempt < report.next_attempt {
+        return .Err("approved attempt is stale against reviewed counters")
+    }
+    if approved_attempt != report.next_attempt {
+        return .Err("approved attempt disagrees with reviewed next_attempt")
+    }
+    if report.missing.len() > MAX_PIECES {
+        return .Err("inspection report missing piece list exceeds transfer limit")
+    }
+    for i in 0..report.missing.len() {
+        if report.missing[i] >= MAX_PIECES || (i > 0 && report.missing[i - 1] >= report.missing[i]) {
+            return .Err("inspection report missing piece indices are not strictly increasing in range")
+        }
+    }
+    if report.destination != "absent" && report.destination != "unmarked" &&
+        report.destination != "staged" {
+        return .Err("inspection report destination state is malformed")
+    }
+    if report.missing.is_empty() {
+        if report.remaining_bytes != 0 {
+            return .Err("inspection report has zero missing pieces with nonzero remaining bytes")
+        }
+        if report.destination != "staged" {
+            return .Err("all pieces are present without a verified staged destination")
+        }
+        return .Ok(())
+    }
+    if report.destination != "absent" {
+        return .Err("inspection report lists missing pieces while destination is not absent")
+    }
+    let min_bytes = (report.missing.len() - 1) * PIECE_MAX_BYTES + 1
+    let max_bytes = std.num.min(report.missing.len() * PIECE_MAX_BYTES, MAX_BINARY_BYTES)
+    if report.remaining_bytes < min_bytes || report.remaining_bytes > max_bytes {
+        return .Err("inspection report remaining byte count conflicts with missing piece count")
+    }
+    .Ok(())
+}
+
+priv fn parent_or_dot(path: str) -> str {
+    let raw = std.path.parent(path) ?? "."
+    if raw.is_empty() { "." } else { raw }
+}
+
+priv fn private_dir_stat(info: std.sys.Stat) -> bool {
+    info.kind == .Dir &&
+        (info.mode == 0 ||
+            ((info.mode & MODE_GROUP_OTHER_MASK) == 0 && (info.mode & MODE_OWNER_RWX) == MODE_OWNER_RWX))
+}
+
+priv fn lstat_optional(path: str) -> Result<Option<std.sys.Stat>, bool>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let res: Result<Option<std.sys.Stat>, bool> = try {
+        .Ok(.Some(std.sys.Fs.lstat(path)?))
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => .Ok(.None),
+        std.sys.IoError { kind: .Invalid, .. } |
+        std.sys.IoError { kind: .NotDir, .. } |
+        std.sys.IoError { kind: .IsDir, .. } => .Err(false),
+        _ => ?,
+    }
+    res
+}
+
+priv fn resolve_existing_dir(path: str) -> Option<str>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Ok(.Some(info)) = lstat_optional(path)? else { return .None }
+    if info.kind != .Dir { return .None }
+    let resolved = std.path.resolve(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } |
+        std.sys.IoError { kind: .Invalid, .. } |
+        std.sys.IoError { kind: .NotDir, .. } => { return .None },
+        _ => ?,
+    }
+    .Some(move resolved)
+}
+
+priv fn canonical_target_in_existing_dir(path: str) -> Option<str>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let name = std.path.file_name(path) catch { NotFound { .. } => { return .None } }
+    let parent = parent_or_dot(path)
+    let .Some(resolved_parent) = resolve_existing_dir(parent)? else { return .None }
+    .Some(std.path.join(resolved_parent, name))
+}
+
+priv fn paths_disjoint(a: str, b: str) -> bool {
+    let a_prefix = if a == "/" { "/" } else { "$a/" }
+    let b_prefix = if b == "/" { "/" } else { "$b/" }
+    a != b && !a.starts_with(b_prefix) && !b.starts_with(a_prefix)
+}
+
+priv struct VerifiedPaths {
+    mail_parent: str
+}
+
+priv fn verify_paths_before_mail(req: Request) -> Result<VerifiedPaths, str>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Ok(.Some(cli_info)) = lstat_optional(req.cli)? else {
+        return .Err("trusted binary_cli path is missing or inaccessible")
+    }
+    if cli_info.kind != .File || (cli_info.mode != 0 && (cli_info.mode & MODE_EXEC_ANY) == 0) {
+        return .Err("trusted binary_cli path is not an executable regular file")
+    }
+    let .Some(real_cli) = canonical_target_in_existing_dir(req.cli)? else {
+        return .Err("trusted binary_cli parent directory is unusable")
+    }
+
+    let mail_name = std.path.file_name(req.new_mail) catch {
+        NotFound { .. } => { return .Err("mailbox path does not name a valid directory entry") },
+    }
+    let mail_parent = parent_or_dot(req.new_mail)
+    let .Ok(.Some(parent_info)) = lstat_optional(mail_parent)? else {
+        return .Err("mailbox parent directory is missing or invalid")
+    }
+    if !private_dir_stat(parent_info) {
+        return .Err("mailbox parent is not an existing private directory")
+    }
+    let .Some(real_mail_parent) = resolve_existing_dir(mail_parent)? else {
+        return .Err("mailbox parent directory could not be resolved")
+    }
+    let .Ok(.Some(real_parent_info)) = lstat_optional(real_mail_parent)? else {
+        return .Err("resolved mailbox parent directory is unavailable")
+    }
+    if !private_dir_stat(real_parent_info) {
+        return .Err("resolved mailbox parent is not a private directory")
+    }
+    match lstat_optional(req.new_mail)? {
+        .Ok(.None) => (),
+        .Ok(.Some(_)) => { return .Err("mailbox path already exists") },
+        .Err(_) => { return .Err("mailbox path lies under a non-directory entry") },
+    }
+    let prospective_mail = std.path.join(real_mail_parent, mail_name)
+
+    let .Some(real_tx) = resolve_existing_dir(req.tx_store)? else {
+        return .Err("sender checkpoint directory is missing or not a directory")
+    }
+    let .Some(real_rx) = resolve_existing_dir(req.rx_store)? else {
+        return .Err("receiver checkpoint directory is missing or not a directory")
+    }
+    let .Ok(.Some(source_info)) = lstat_optional(req.source_path)? else {
+        return .Err("frozen source file is missing or invalid")
+    }
+    if source_info.kind != .File {
+        return .Err("frozen source path is not a regular file")
+    }
+    let .Some(real_source) = canonical_target_in_existing_dir(req.source_path)? else {
+        return .Err("frozen source parent directory is unusable")
+    }
+    let .Some(real_dest) = canonical_target_in_existing_dir(req.dest_path)? else {
+        return .Err("destination parent directory is missing or not a directory")
+    }
+    match lstat_optional(req.dest_path)? {
+        .Ok(.None) => (),
+        .Ok(.Some(dest_info)) => {
+            if dest_info.kind != .File {
+                return .Err("destination path is occupied by a non-regular entry")
+            }
+        },
+        .Err(_) => { return .Err("destination path is invalid") },
+    }
+
+    if !paths_disjoint(real_tx, real_rx) ||
+        !paths_disjoint(real_tx, real_source) ||
+        !paths_disjoint(real_rx, real_source) ||
+        !paths_disjoint(real_tx, real_dest) ||
+        !paths_disjoint(real_rx, real_dest) ||
+        !paths_disjoint(real_source, real_dest) {
+        return .Err("checkpoint stores or file operands overlap")
+    }
+    if !paths_disjoint(prospective_mail, real_tx) ||
+        !paths_disjoint(prospective_mail, real_rx) ||
+        !paths_disjoint(prospective_mail, real_source) ||
+        !paths_disjoint(prospective_mail, real_dest) ||
+        !paths_disjoint(prospective_mail, real_cli) {
+        return .Err("mailbox path overlaps a checkpoint store, file operand, or CLI binary")
+    }
+
+    .Ok(VerifiedPaths { mail_parent })
+}
+
+priv fn read_store_counter(store: str) -> Option<u64>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let counter_path = "$store/counter"
+    let .Ok(.Some(info)) = lstat_optional(counter_path)? else { return .None }
+    if info.kind != .File { return .None }
+    let raw = std.sys.Fs.read_regular_bounded_nofollow(counter_path, 8) catch {
+        std.sys.IoError { kind: .NotFound, .. } |
+        std.sys.IoError { kind: .Invalid, .. } |
+        std.sys.IoError { kind: .IsDir, .. } |
+        std.sys.IoError { kind: .NotDir, .. } => { return .None },
+        _ => ?,
+    }
+    if raw.len() != 8 { return .None }
+    .Some(std.bytes.load_u64_be(raw.view_of(), 0))
+}
+
+priv fn destination_label(state: link_lab.DestinationState) -> str {
+    match state {
+        .Absent => "absent",
+        .Unmarked => "unmarked",
+        .Staged => "staged",
+    }
+}
+
+priv fn remaining_bytes_for_pieces(total_length: u64, missing: [u64]) -> u64 {
+    let total: u64 = 0
+    for idx in missing {
+        let start = idx * PIECE_MAX_BYTES
+        total += std.num.min(start + PIECE_MAX_BYTES, total_length) - start
+    }
+    total
+}
+
+priv fn verify_local_stores_match_report(
+    req: Request,
+    report: PairInspectionReport,
+) -> Result<link_lab.SenderCounts, str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(tx_counter) = read_store_counter(req.tx_store)? else {
+        return .Err("sender checkpoint counter is unreadable or malformed")
+    }
+    let .Some(rx_counter) = read_store_counter(req.rx_store)? else {
+        return .Err("receiver checkpoint counter is unreadable or malformed")
+    }
+    if tx_counter == std.u64.MAX || rx_counter == std.u64.MAX {
+        return .Err("checkpoint attempt counter is exhausted")
+    }
+    if tx_counter != report.sender_counter || rx_counter != report.receiver_counter {
+        return .Err("local checkpoint counters drifted from reviewed report")
+    }
+    let counts = match link_lab.preflight_sender(req.tx_store, req.source_path, req.scope)? {
+        .Ok(ready) => ready,
+        .Err(_) => { return .Err("local sender checkpoint readiness check refused") },
+    }
+    let rx_progress = match link_lab.preflight_receiver(req.rx_store, req.dest_path, req.scope)? {
+        .Ok(ready) => ready,
+        .Err(_) => { return .Err("local receiver checkpoint readiness check refused") },
+    }
+    for idx in report.missing {
+        if idx >= counts.pieces {
+            return .Err("inspection report missing piece index exceeds plan piece count")
+        }
+    }
+    if rx_progress.missing != report.missing ||
+        rx_progress.remaining_bytes != report.remaining_bytes ||
+        destination_label(rx_progress.destination) != report.destination ||
+        remaining_bytes_for_pieces(counts.length, report.missing.view_of()) != report.remaining_bytes {
+        return .Err("local receiver checkpoint evidence disagrees with reviewed report")
+    }
+    .Ok(counts)
+}
+
+priv fn inspect_pair_args(req: Request) -> Vec<str> {
+    [
+        "resume",
+        "inspect-pair",
+        req.tx_store.clone(),
+        req.source_path.clone(),
+        req.rx_store.clone(),
+        req.dest_path.clone(),
+        req.scope.binding.id.clone(),
+        req.scope.binding.sender.clone(),
+        req.scope.binding.receiver.clone(),
+        req.scope.pin.clone(),
+    ]
+}
+
+priv fn status_endpoint_args(answer: bool, req: Request) -> Vec<str> {
+    let op = if answer { "answer" } else { "query" }
+    let store = if answer { req.rx_store.clone() } else { req.tx_store.clone() }
+    let file_path = if answer { req.dest_path.clone() } else { req.source_path.clone() }
+    [
+        "resume",
+        op,
+        store,
+        file_path,
+        req.new_mail.clone(),
+        req.scope.binding.id.clone(),
+        req.scope.binding.sender.clone(),
+        req.scope.binding.receiver.clone(),
+        "${req.scope.attempt}",
+        req.scope.pin.clone(),
+    ]
+}
+
+priv fn expected_staged_answer_stdout(attempt: u64) -> Vec<u8> {
+    std.bytes.of_str(
+        "Confirmed staged destination for attempt $attempt: missing [] (0 payload bytes accepted). No staging writes or application import performed.\n"
+    )
+}
+
+priv fn expected_staged_query_stdout(attempt: u64) -> Vec<u8> {
+    std.bytes.of_str(
+        "Confirmed staging for attempt $attempt: missing [] (0 payload bytes sent). No release, collection or import performed.\n"
+    )
+}
+
+priv fn expected_partial_answer_stderr(
+    attempt: u64,
+    missing: [u64],
+    remaining_bytes: u64,
+) -> Vec<u8> {
+    std.bytes.of_str(
+        "Resume answer partial for attempt $attempt: missing ${std.json.encode(missing.to_vec())} ($remaining_bytes payload bytes remaining). Destination is not staged, 0 payload bytes were accepted and no staging writes were performed. Preserve the mailbox and run resume preflight before approved send and receive in a fresh empty mailbox on a higher attempt.\n"
+    )
+}
+
+priv fn expected_partial_query_stderr(
+    attempt: u64,
+    missing: [u64],
+    remaining_bytes: u64,
+) -> Vec<u8> {
+    std.bytes.of_str(
+        "Resume query partial for attempt $attempt: missing ${std.json.encode(missing.to_vec())} ($remaining_bytes payload bytes remaining). Destination is not staged and 0 payload bytes were sent. Preserve the mailbox and run resume preflight before approved send and receive in a fresh empty mailbox on a higher attempt.\n"
+    )
+}
+
+priv fn verify_post_exchange_evidence(
+    req: Request,
+    pre_report: PairInspectionReport,
+    pre_counts: link_lab.SenderCounts,
+) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Ok(.Some(mail_info)) = lstat_optional(req.new_mail)? else { return false }
+    if !private_dir_stat(mail_info) { return false }
+    if !std.sys.Fs.list(req.new_mail)?.is_empty() { return false }
+
+    let attempt = req.scope.attempt
+    if read_store_counter(req.tx_store)? != .Some(attempt) ||
+        read_store_counter(req.rx_store)? != .Some(attempt) {
+        return false
+    }
+
+    if attempt < std.u64.MAX {
+        let next_scope = link_lab.ResumeScope {
+            binding: req.scope.binding.clone(),
+            attempt: attempt + 1,
+            pin: req.scope.pin.clone(),
+        }
+        let .Ok(post_counts) = link_lab.preflight_sender(req.tx_store, req.source_path, next_scope)? else {
+            return false
+        }
+        if post_counts != pre_counts { return false }
+        let .Ok(post_rx) = link_lab.preflight_receiver(req.rx_store, req.dest_path, next_scope)? else {
+            return false
+        }
+        if post_rx.missing != pre_report.missing ||
+            post_rx.remaining_bytes != pre_report.remaining_bytes ||
+            destination_label(post_rx.destination) != pre_report.destination {
+            return false
+        }
+        if pre_report.missing.is_empty() {
+            let .Ok(.Some(dest_info)) = lstat_optional(req.dest_path)? else { return false }
+            let .Ok(.Some(marker_info)) = lstat_optional("${req.rx_store}/staged")? else { return false }
+            return dest_info.kind == .File && dest_info.len == pre_counts.length &&
+                marker_info.kind == .File && marker_info.len == PIN_BYTES
+        }
+        return lstat_optional(req.dest_path)? == .Ok(.None) &&
+            lstat_optional("${req.rx_store}/staged")? == .Ok(.None)
+    }
+
+    if std.sys.Fs.exists("${req.tx_store}/closed")? || std.sys.Fs.exists("${req.tx_store}/expired")? ||
+        std.sys.Fs.exists("${req.rx_store}/closed")? || std.sys.Fs.exists("${req.rx_store}/expired")? {
+        return false
+    }
+    let tx_plan = std.sys.Fs.read_regular_bounded_nofollow("${req.tx_store}/plan", PLAN_READ_LIMIT) catch {
+        std.sys.IoError { kind: .NotFound, .. } | std.sys.IoError { kind: .Invalid, .. } |
+        std.sys.IoError { kind: .IsDir, .. } => { return false },
+        _ => ?,
+    }
+    let rx_plan = std.sys.Fs.read_regular_bounded_nofollow("${req.rx_store}/plan", PLAN_READ_LIMIT) catch {
+        std.sys.IoError { kind: .NotFound, .. } | std.sys.IoError { kind: .Invalid, .. } |
+        std.sys.IoError { kind: .IsDir, .. } => { return false },
+        _ => ?,
+    }
+    let plan_pin = std.enc.hex_32(std.hash.blake3(tx_plan.view_of()))
+    if tx_plan.view_of() != rx_plan.view_of() || plan_pin != req.scope.pin {
+        return false
+    }
+    if pre_report.missing.is_empty() {
+        let .Ok(.Some(dest_info)) = lstat_optional(req.dest_path)? else { return false }
+        let .Ok(.Some(marker_info)) = lstat_optional("${req.rx_store}/staged")? else { return false }
+        return dest_info.kind == .File && dest_info.len == pre_counts.length &&
+            marker_info.kind == .File && marker_info.len == PIN_BYTES
+    }
+    lstat_optional(req.dest_path)? == .Ok(.None) &&
+        lstat_optional("${req.rx_store}/staged")? == .Ok(.None)
+}
+
+priv fn fault_reason(phase: str, fault: ExecFault) -> str {
+    match fault {
+        .Spawn => "$phase failed to launch trusted binary_cli",
+        .TimedOut => "$phase timed out before bounded completion",
+        .OutputOverflow => "$phase exceeded bounded child output limit",
+        .Io => "$phase experienced a child pipe or wait I/O error",
+    }
+}
+
+priv fn evaluate_recovery(args: [str], budget_ns: u64) -> Outcome
+    needs { std.sys.Fs, std.sys.Stdio, RecoveryRunner } {
+    let .Some(req) = parse_request(args) else { return .Usage }
+    if req.scope.binding.sender == req.scope.binding.receiver || !valid_pin(req.scope.pin) {
+        return .Refused { reason: "peer labels or plan pin are invalid" }
+    }
+
+    let reviewed_raw = std.sys.Stdio.read_all_bytes(REVIEWED_JSON_LIMIT) catch {
+        std.sys.IoError { kind: .Invalid, .. } => {
+            return .Refused { reason: "reviewed inspection JSON exceeded bounded input limit" }
+        },
+        std.sys.IoError { .. } => {
+            return .UnknownBeforeMail { reason: "reading reviewed inspection JSON from stdin failed" }
+        },
+    }
+    let .Some(reviewed_report) = decode_canonical_pair_report(reviewed_raw.view_of()) else {
+        return .Refused { reason: "reviewed inspection JSON is malformed or non-canonical" }
+    }
+    if validate_pair_report(reviewed_report, req.scope.attempt) is .Err(reason) {
+        return .Refused { reason }
+    }
+
+    let verified_paths = (verify_paths_before_mail(req) catch {
+        std.sys.IoError { .. } => {
+            return .UnknownBeforeMail { reason: "filesystem inspection failed before mailbox creation" }
+        },
+    })
+    let mail_parent = match verified_paths {
+        .Ok(info) => info.mail_parent,
+        .Err(reason) => { return .Refused { reason } },
+    }
+
+    let inspect_capture = match RecoveryRunner.run_inspect(req.cli, inspect_pair_args(req), budget_ns) {
+        .Ok(done) => move done,
+        .Err(fault) => { return .UnknownBeforeMail { reason: fault_reason("inspect-pair", fault) } },
+    }
+    match inspect_capture.status {
+        .Code { code: 0 } => (),
+        .Code { code: 3 } => {
+            return .Refused { reason: "live inspect-pair refused the current checkpoints or operands" }
+        },
+        _ => {
+            return .UnknownBeforeMail { reason: "live inspect-pair exited without a clean report" }
+        },
+    }
+    let .Some(live_report) = decode_canonical_pair_report(inspect_capture.stdout.view_of()) else {
+        return .Refused { reason: "live inspect-pair output was malformed or non-canonical" }
+    }
+    if validate_pair_report(live_report, req.scope.attempt) is .Err(reason) {
+        return .Refused { reason }
+    }
+    if inspect_capture.stdout.view_of() != reviewed_raw.view_of() || live_report != reviewed_report {
+        return .Refused { reason: "live inspect-pair report differed from reviewed input" }
+    }
+
+    let checked_stores = (verify_local_stores_match_report(req, live_report) catch {
+        std.sys.IoError { .. } => {
+            return .UnknownBeforeMail { reason: "read-only local checkpoint check failed with an I/O error" }
+        },
+    })
+    let pre_counts = match checked_stores {
+        .Ok(counts) => counts,
+        .Err(reason) => { return .Refused { reason } },
+    }
+
+    std.sys.Fs.create_dir_mode(req.new_mail, PRIVATE_DIR_MODE) catch {
+        std.sys.IoError { kind: .Exists, .. } |
+        std.sys.IoError { kind: .Invalid, .. } |
+        std.sys.IoError { kind: .NotDir, .. } |
+        std.sys.IoError { kind: .IsDir, .. } => {
+            return .Refused { reason: "mailbox path became occupied or invalid before creation" }
+        },
+        std.sys.IoError { .. } => {
+            return .UnknownBeforeMail { reason: "creating exclusive private mailbox directory failed" }
+        },
+    }
+
+    let mail_created_ok = try {
+        let .Ok(.Some(created_info)) = lstat_optional(req.new_mail)? else { return .UnknownAfterMail { reason: "created mailbox could not be verified" } }
+        if !private_dir_stat(created_info) {
+            return .UnknownAfterMail { reason: "created mailbox permissions are not private" }
+        }
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(mail_parent))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !mail_created_ok {
+        return .UnknownAfterMail { reason: "syncing or verifying created mailbox directory failed" }
+    }
+
+    let answer_args = status_endpoint_args(true, req)
+    let query_args = status_endpoint_args(false, req)
+    let (rx_cap, tx_cap) = match RecoveryRunner.run_status_pair(
+        req.cli,
+        move answer_args,
+        move query_args,
+        budget_ns,
+    ) {
+        .Ok(pair) => move pair,
+        .Err(fault) => {
+            return .UnknownAfterMail { reason: fault_reason("concurrent status recovery", fault) }
+        },
+    }
+
+    let post_evidence_ok = verify_post_exchange_evidence(req, live_report, pre_counts) catch {
+        std.sys.IoError { .. } => {
+            return .UnknownAfterMail { reason: "post-exchange evidence check failed with an I/O error" }
+        },
+    }
+    if !post_evidence_ok {
+        return .UnknownAfterMail {
+            reason: "post-exchange mailbox, counter, or checkpoint evidence was incomplete or inconsistent",
+        }
+    }
+
+    let attempt = req.scope.attempt
+    if live_report.missing.is_empty() {
+        if rx_cap.status == (.Code { code: 0 }) &&
+            tx_cap.status == (.Code { code: 0 }) &&
+            rx_cap.stderr.is_empty() &&
+            tx_cap.stderr.is_empty() &&
+            rx_cap.stdout == expected_staged_answer_stdout(attempt) &&
+            tx_cap.stdout == expected_staged_query_stdout(attempt) {
+            return .Staged
+        }
+        return .UnknownAfterMail {
+            reason: "status recovery children did not both confirm staged output",
+        }
+    }
+
+    let want_rx_err = expected_partial_answer_stderr(
+        attempt,
+        live_report.missing.view_of(),
+        live_report.remaining_bytes,
+    )
+    let want_tx_err = expected_partial_query_stderr(
+        attempt,
+        live_report.missing.view_of(),
+        live_report.remaining_bytes,
+    )
+    if rx_cap.status == (.Code { code: EXIT_REFUSED }) &&
+        tx_cap.status == (.Code { code: EXIT_REFUSED }) &&
+        rx_cap.stdout.is_empty() &&
+        tx_cap.stdout.is_empty() &&
+        rx_cap.stderr == want_rx_err &&
+        tx_cap.stderr == want_tx_err {
+        return .Partial {
+            missing_count: live_report.missing.len(),
+            remaining_bytes: live_report.remaining_bytes,
+        }
+    }
+
+    .UnknownAfterMail {
+        reason: "status recovery children reported an ambiguous, refused, or mismatched partial outcome",
+    }
+}
+
+priv fn run_recovery(args: [str], budget_ns: u64 = DEFAULT_BUDGET_NS) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, RecoveryRunner } {
+    if (args.len() == 1 && (args[0] == "--help" || args[0] == "-h")) ||
+        (args.len() == 2 && args[0] == "confirm" && (args[1] == "--help" || args[1] == "-h")) {
+        if (try std.sys.Stdio.write_out(RECOVERY_HELP)).is_err() {
+            return EXIT_UNKNOWN
+        }
+        return EXIT_STAGED
+    }
+    match evaluate_recovery(args, budget_ns) {
+        .Usage => {
+            std.sys.Stdio.eprintln(RECOVERY_USAGE)
+            EXIT_USAGE
+        },
+        .Refused { reason } => {
+            std.sys.Stdio.eprintln(
+                "Recovery confirmation refused before exchange: $reason. Mailbox was not created, no counter was spent, and checkpoints are unchanged. Preserve both stores and destination, re-run inspect-pair, and obtain fresh explicit approval before retrying; no acceptance, release, collection, or import performed."
+            )
+            EXIT_REFUSED
+        },
+        .Partial { missing_count, remaining_bytes } => {
+            std.sys.Stdio.eprintln(
+                "Recovery confirmation verified partial: $missing_count missing pieces ($remaining_bytes payload bytes remaining, 0 payload bytes transferred). Destination is not staged; preserve the mailbox and both stores, re-run inspect-pair before an approved transfer retry in a new mailbox on a higher attempt, and assume no acceptance, release, collection, or import."
+            )
+            EXIT_PARTIAL
+        },
+        .UnknownBeforeMail { reason } => {
+            std.sys.Stdio.eprintln(
+                "Recovery confirmation outcome unknown before mailbox creation: $reason. Mailbox was not created and no status exchange ran; preserve both stores and destination, inspect locally before retrying, and assume no acceptance, release, collection, or import."
+            )
+            EXIT_UNKNOWN
+        },
+        .UnknownAfterMail { reason } => {
+            std.sys.Stdio.eprintln(
+                "Recovery confirmation outcome unknown: $reason. Mailbox and stores were preserved, an attempt may be spent, and staging remains unconfirmed; inspect both stores before any higher approved attempt in a new mailbox, and assume no acceptance, release, collection, or import."
+            )
+            EXIT_UNKNOWN
+        },
+        .Staged => {
+            let line = "Recovery confirmation staged: confirmed 0 missing pieces (0 payload bytes transferred, no staging writes). Staged only; no acceptance, release, collection, or import performed.\n"
+            if (try std.sys.Stdio.write_out(line)).is_err() {
+                return EXIT_UNKNOWN
+            }
+            EXIT_STAGED
+        },
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, LiveChildSpawn, LiveRecoveryRunner } {
+        let args: Vec<str> = []
+        for raw in std.os.args_bytes() {
+            let .Some(arg) = (try raw.to_str()).ok() else {
+                std.sys.Stdio.eprintln(RECOVERY_USAGE)
+                return EXIT_USAGE
+            }
+            args.push(move arg)
+        }
+        run_recovery(args.view_of())
+    }
+}
