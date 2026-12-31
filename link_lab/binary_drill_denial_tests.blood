@@ -1,0 +1,57 @@
+namespace link_lab
+
+@target(os: "linux")
+@timeout(ms: 30000)
+test "binary drill denies both routes offline without consuming the second attempt" {
+    provide { std.sys.Host } {
+        let pin = "261ec08c1bbf70d452bd5e84c9c14cde443f74ce8729d23bb98128ad5e08b383"
+        let role = std.sys.Env.var("CIRCULATION_PEER") ?? "driver"
+        let phase = std.sys.Env.var("CIRCULATION_ROUND") ?? ""
+        if role == "prepare" {
+            assert binary_drill(["fixture"]) == 0
+            assert binary_drill(["prepare", "Trial1", "../mail"]) == 0
+        } else if role == "deny" {
+            provide { std.sys.Stdio.Capture } {
+                assert binary_drill(["deny", "Trial1", "../mail", "1", pin.clone()]) == 2
+                assert binary_drill(["deny", "Other", "../mail", "2", pin.clone()]) == 3
+                assert binary_drill(["deny", "Trial1", "../mail", "2", "wrong"]) == 3
+                assert !std.sys.Stdio.Capture.stderr_text()?.contains("Route denied")
+            }
+            provide { std.sys.Stdio.Capture } {
+                assert binary_drill(["deny", "Trial1", "../mail", "2", pin.clone()]) == 3
+                assert std.sys.Stdio.Capture.stderr_text()? == "Route denied for T1 and T2. No lookup or payload sent. Attempt 2 remains available.\n"
+                assert std.sys.Stdio.Capture.stdout_text()? == ""
+            }
+        } else if role == "driver" {
+            let root = std.r#test.TempDir.with_prefix("binary-denial")?
+            defer std.r#test.TempDir.close_quiet(move root)
+            let sender = root.join("sender")?
+            let receiver = root.join("receiver")?
+            let mail = root.join("mail")?
+            let offline = root.join("offline")?
+            std.sys.Fs.create_dir(sender)?
+            std.sys.Fs.make_dir_all("$receiver/public")?
+            std.sys.Fs.create_dir(mail)?
+            let _ = std.sys.Process.run(peer_command(sender, "prepare", "setup"))?
+            peer_round(sender, receiver, "1")?
+            std.sys.Fs.rename(mail, offline)?
+            let _ = std.sys.Process.run(peer_command(sender, "deny", "2"))?
+            assert !std.sys.Fs.exists(mail)?
+            assert std.sys.Fs.list("$receiver/public")?.is_empty()
+            for dir in [sender.clone(), receiver.clone()] {
+                assert std.sys.Fs.read_text("$dir/pin")? == pin
+                for id in ["T1", "T2"] {
+                    assert std.sys.Fs.read("$dir/$id/counter")? == [0u8,0,0,0,0,0,0,1]
+                }
+            }
+            std.sys.Fs.rename(offline, mail)?
+            peer_round(sender, receiver, "2")?
+            for name in ["T1.bin", "T2.bin"] {
+                assert std.sys.Fs.read("$receiver/public/$name")? == std.sys.Fs.read("$sender/$name")?
+            }
+        } else {
+            assert role == "send" || role == "receive"
+            assert binary_drill([role.clone(), "Trial1", "../mail", phase.clone(), pin.clone()]) == 0
+        }
+    }
+}
