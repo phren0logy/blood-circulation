@@ -100,6 +100,22 @@ to import it.
    [offline publisher](../link_lab/offline.blood). Confirm the result
    against the frozen original. The application decides what to do next.
 
+### Check a missing piece for UDP
+
+If you are considering the [reviewed UDP text route](paired-link.md#send-a-reviewed-export),
+use `digest` locally with the intended run ID and the exact raw piece
+before sending. A successful check grants no authority. Both parties
+must independently approve the route, run and bytes. On refusal, keep
+the piece unsent and unchanged. Never re-encode it or switch routes
+automatically.
+
+Local `digest` checks at `e1546df` showed why byte count alone cannot
+determine whether a piece fits. After 65,535 ASCII `a` characters followed
+by `øbc`, the three-byte tail began inside `ø` and failed UTF-8 validation.
+For run `reed-tail-1231`, 384 ASCII `x` characters passed, but 384 double
+quotes exceeded the encoded packet limit. Both refusals exited 3 with
+empty stdout.
+
 ### Review a plan before starting
 
 In a fresh private directory with `LINK` set to the built executable,
