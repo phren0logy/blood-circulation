@@ -1,0 +1,154 @@
+namespace link_lab.stream_trial
+
+// A local relay for the built CLI. Each child gets only its own working
+// directory and relative paths. Only the relay can inspect both outcomes.
+priv struct Trial { exe: str, sender: str, receiver: str, pin: str }
+
+priv fn child(exe: str, dir: str, move args: Vec<str>) -> std.sys.IoChild
+    needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(exe)
+    cmd.args = move args
+    cmd.cwd = dir.clone()
+    cmd.timeout_ns = 10000000000
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+}
+
+priv fn packet(mut peer: std.sys.IoChild) -> std.bytes.Bytes fails { std.sys.IoError } {
+    let frame = std.bytes.Bytes.new()
+    while frame.len() < 4 {
+        assert peer.read_stdout_within(mut frame, 3000000000)? > 0
+    }
+    let size = std.bytes.load_u32_be(frame, 0).to_u64()
+    assert size > 0 && size <= 65681
+    while frame.len() < size + 4 {
+        assert peer.read_stdout_within(mut frame, 3000000000)? > 0
+    }
+    assert frame.len() == size + 4
+    move frame
+}
+
+priv fn finish(mut peer: std.sys.IoChild, code: u8, summary: str)
+    needs { std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+    peer.close_stdin()
+    let extra = std.bytes.Bytes.new()
+    assert peer.read_stdout_within(mut extra, 3000000000)? == 0
+    assert peer.wait_within(3000000000)? == .Some(.Code { code })
+    let report = std.bytes.Bytes.new()
+    while peer.read_stderr_within(mut report, 3000000000)? != 0 {}
+    assert report.to_str()?.contains(summary)
+}
+
+@derive(Copy, Eq)
+priv enum Run { Cut, Resume, Replay, Complete, LostFinal }
+
+// Verify actual request bytes independently of each CLI's status text.
+// Cut inside the second piece after the first has been acknowledged.
+priv fn relay(t: Trial, mode: Run) needs { std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+    let attempt = match mode { .Cut | .Complete | .LostFinal => "1", .Resume => "2", .Replay => "3" }
+    let tx = child(t.exe, t.sender, ["resume", "stream", "send", "tx", "seed.bin", "fern", "pad", "desk", attempt.clone(), t.pin.clone()])?
+    defer std.sys.IoChild.abort(move tx)
+    let rx = child(t.exe, t.receiver, ["resume", "stream", "receive", "rx", "copy.bin", "fern", "pad", "desk", attempt.clone(), t.pin.clone()])?
+    defer std.sys.IoChild.abort(move rx)
+    let tags: Vec<u8> = match mode {
+        .Cut => [1, 3, 3],
+        .Resume => [1, 3, 2],
+        .Replay => [1],
+        .Complete | .LostFinal => [1, 3, 3, 2],
+    }
+    let payload: u64 = 0
+    for tag in tags {
+        let request = packet(mut tx)?
+        let bytes = request.view_of()
+        assert bytes.len() >= 141 && bytes[68] == tag
+        if tag == 3 {
+            let index = std.bytes.load_u64_be(bytes, 141)
+            assert index == (if mode == .Resume || payload > 0 { 1 } else { 0 })
+            payload += bytes.len() - 149
+            if mode == .Cut && index == 1 {
+                rx.write_all(bytes[..bytes.len() - 1])?
+                finish(mut rx, 1, "unknown")?
+                finish(mut tx, 1, "unknown")?
+                return
+            }
+        }
+        rx.write_all(bytes[..1])?
+        rx.write_all(bytes[1..])?
+        let reply = packet(mut rx)?
+        if mode == .LostFinal && tag == 2 {
+            assert payload == 65539
+            finish(mut rx, 0, "(65539 payload bytes)")?
+            finish(mut tx, 1, "unknown")?
+            return
+        }
+        tx.write_all(reply)?
+    }
+    let expected: u64 = match mode {
+        .Resume => 3, .Replay => 0, .Complete => 65539,
+        .Cut | .LostFinal => { assert false; return },
+    }
+    assert payload == expected
+    finish(mut rx, 0, "($expected payload bytes)")?
+    finish(mut tx, 0, "($expected payload bytes)")?
+}
+
+priv fn trial(exe: str, first: Run) needs { std.sys.Fs, std.sys.Process, std.sys.Env }
+    fails { std.sys.IoError, std.Malformed } {
+    let left = std.r#test.TempDir.with_prefix("fern-pad")?
+    defer std.r#test.TempDir.close_quiet(move left)
+    let right = std.r#test.TempDir.with_prefix("fern-desk")?
+    defer std.r#test.TempDir.close_quiet(move right)
+    let data = Vec.filled(65539, 0u8)
+    data[0] = 255
+    data[65537] = 128
+    data[65538] = 255
+    std.sys.Fs.write(left.join("seed.bin")?, data)?
+    let prep = child(exe, left.path(), ["resume", "prepare", "tx", "seed.bin", "fern", "pad", "desk"])?
+    let prepared = std.sys.IoChild.close(move prep)?
+    assert prepared.status == .Code { code: 0 }
+    let pin = prepared.stdout.trim()
+    let init = child(exe, right.path(), ["resume", "init", "rx", "copy.bin", "fern", "pad", "desk", pin.clone()])?
+    defer std.sys.IoChild.abort(move init)
+    init.write_all(std.sys.Fs.read(left.join("tx/plan")?)?)?
+    init.close_stdin()
+    assert init.wait_within(3000000000)? == .Some(.Code { code: 0 })
+    let t = Trial { exe: exe.clone(), sender: left.path().clone(), receiver: right.path().clone(), pin }
+    let dest = right.join("copy.bin")?
+    relay(t, first)?
+    if first == .Cut {
+        assert std.sys.Fs.read(right.join("rx/0")?)?.view_of() == data[..65536]
+        assert !std.sys.Fs.exists(right.join("rx/1")?)? && !std.sys.Fs.exists(dest)?
+        let probe = child(exe, t.receiver, ["resume", "preflight", "receive", "rx", "copy.bin", "fern", "pad", "desk", "2", t.pin.clone()])?
+        let status = std.sys.IoChild.close(move probe)?
+        assert status.status == .Code { code: 0 } && status.stdout.contains("missing [1] (3 bytes remaining)")
+        relay(t, .Resume)?
+    }
+    if first != .Complete {
+        assert std.sys.Fs.read(dest)? == data
+        let id = std.sys.Fs.stat(dest)?.file_id()
+        relay(t, .Replay)?
+        assert id.is_some() && std.sys.Fs.stat(dest)?.file_id() == id
+    }
+    assert std.sys.Fs.read(dest)? == data
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() != 1 || !args[0].starts_with("/") {
+            std.sys.Stdio.eprintln("Supply the absolute path of the binary transfer CLI.")
+            return 2
+        }
+        try {
+            trial(args[0], .Complete)?
+            trial(args[0], .Cut)?
+            trial(args[0], .LostFinal)?
+            std.sys.Stdio.eprintln("Stream drill passed. Full 65539 bytes, interrupted after piece 0, resumed 3 bytes, lost final reply, replayed 0.")
+            0
+        } catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("Local stream drill failed. Check the CLI build and rerun with fresh temporary directories.")
+                1
+            }
+        }
+    }
+}

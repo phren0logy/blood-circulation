@@ -1,0 +1,96 @@
+namespace link_lab
+
+// One authorized, binary-clean duplex stream per attempt. The caller owns
+// peer authentication, deadlines and shutdown. Never wait for EOF between
+// packets, or consume the next length word on a short read.
+priv fn stream_read_exact(size: u64) -> std.bytes.Bytes
+    needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let bytes = std.bytes.Bytes.with_capacity(size)
+    while bytes.len() < size {
+        if std.sys.Stdio.read_in_max(mut bytes, size - bytes.len())? == 0 {
+            fail std.sys.IoError { kind: .UnexpectedEof, path: "<stdin>" }
+        }
+    }
+    move bytes
+}
+
+// The existing text framer requires UTF-8 and caps the entire message at
+// one piece. Here the four-byte length includes the binding and wire header.
+priv fn stream_limit(kind: DrillMessage) -> u64 {
+    match kind {
+        .Offer => 0,
+        .Request => 64 + DRILL_REQUEST_FRAME,
+        .Reply => 64 + DRILL_REPLY_FRAME,
+    }
+}
+
+priv layer StreamRoute: DrillRoute needs { std.sys.Stdio } {
+    fn capacity() -> DrillCapacity {
+        let limits = PacketLimits { offer: 0, request: stream_limit(.Request), reply: stream_limit(.Reply) }
+        DrillCapacity { sender: limits, receiver: limits }
+    }
+
+    // No in-band provisioning or mailbox inspection.
+    fn empty() -> bool { false }
+
+    fn post(kind: DrillMessage, packet: [u8]) fails { std.sys.IoError } {
+        if packet.is_empty() || packet.len() > stream_limit(kind) {
+            fail std.sys.IoError { kind: .Invalid, path: "<stdout>" }
+        }
+        let frame = std.bytes.Bytes.with_capacity(4 + packet.len())
+        frame.push_u32_be(packet.len().to_u32())
+        frame.push_bytes(packet)
+        std.sys.Stdio.write_out_no_sigpipe(frame)?
+    }
+
+    fn read(kind: DrillMessage, limit: u64) -> std.bytes.Bytes fails { std.sys.IoError } {
+        let header = stream_read_exact(4)?
+        let size = std.bytes.load_u32_be(header, 0).to_u64()
+        if size == 0 || size > std.num.min(limit, stream_limit(kind)) {
+            fail std.sys.IoError { kind: .Invalid, path: "<stdin>" }
+        }
+        stream_read_exact(size)?
+    }
+}
+
+// Install inside StreamRoute so only the exchange's human-readable status
+// goes to stderr. A stream has no mailbox to preserve after a refusal.
+priv layer StreamReports(role: str): std.sys.Stdio needs { std.sys.Stdio } {
+    fn write_out(bytes: [u8]) fails { std.sys.IoError } {
+        std.sys.Stdio.write_err_bytes_no_sigpipe(bytes)?
+    }
+
+    fn eprintln(_message: str) {
+        std.sys.Stdio.eprintln("Stream $role refused or unconfirmed. The attempt may be spent and staging is unknown. Stop both peers, preserve both stores and the destination, and run resume preflight before a higher attempt on a fresh stream.")
+    }
+    ..
+}
+
+priv fn stream_exchange(args: Vec<str>) -> u8
+    needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if args.len() != 10 || (args[2] != "send" && args[2] != "receive") ||
+        !valid_operand_path(args[3]) || !valid_operand_path(args[4]) {
+        return 2
+    }
+    let .Some(scope) = parse_resume_scope(args.view_of(), 5) else { return 2 }
+    let store = args[3]
+    let file = args[4]
+    provide { StreamRoute } {
+        if args[2] == "send" {
+            let ready = match check_sender_ready(store, file, scope)? {
+                .Ok(checked) => move checked,
+                .Err(failure) => { return report_resume_failure("send", false, failure) },
+            }
+            return provide { StreamReports("send") } {
+                resume_send_exchange(std.cell.Cell.new(false), store, scope, ready)?
+            }
+        }
+        let ready = match check_receiver_ready(store, file, scope)? {
+            .Ok(checked) => move checked,
+            .Err(failure) => { return report_resume_failure("receive", false, failure) },
+        }
+        provide { StreamReports("receive") } {
+            resume_receive_exchange(store, file, scope, ready.plan)?
+        }
+    }
+}
