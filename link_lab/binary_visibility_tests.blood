@@ -1,0 +1,121 @@
+namespace link_lab
+
+// One serialized trusted owner, intact fixed sources, absent pending and
+// empty public. Public stays empty until atomic directory replacement,
+// then contains exactly the verified pair and run, even on lost return.
+// Each state replays drill_publish on a fresh MemFs to one Fs boundary.
+// No competing writers, restart, or power-loss durability is modeled.
+priv struct PairVisibility {}
+
+// Fail before each operation except "published", which loses the rename
+// return. Each bounded read probes EOF after the tiny payload. Metadata
+// checks and descriptor closes have no independent visibility effect.
+priv const PAIR_STEPS: Vec<str> = [
+    "mkdir pending",
+    "open T1.bin", "read", "eof", "create", "write", "install pending/T1.bin",
+    "open pending/T1.bin", "read", "eof",
+    "open T2.bin", "read", "eof", "create", "write", "install pending/T2.bin",
+    "open pending/T2.bin", "read", "eof",
+    "write pending/run", "rename pending public", "published",
+]
+
+priv fn pair_boundary(index: std.sync.Atomic<u64>, cut: u64, event: str) fails { std.sys.IoError } {
+    let i = index.fetch_add(1, .Relaxed)
+    if i >= PAIR_STEPS.len() || PAIR_STEPS[i] != event {
+        fail std.sys.IoError { kind: .Invalid, path: event.clone() }
+    }
+    if i == cut { fail std.sys.IoError { kind: .TimedOut, path: event.clone() } }
+}
+
+priv layer PairCut(index: std.sync.Atomic<u64>, cut: u64): std.sys.Fs needs { std.sys.Fs } {
+    fn create_dir_mode(path: str, mode: u32) fails { std.sys.IoError } {
+        pair_boundary(index, cut, "mkdir $path")?
+        std.sys.Fs.create_dir_mode(path, mode)?
+    }
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        pair_boundary(index, cut, "open $path")?
+        std.sys.Fs.open(path, how)?
+    }
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        pair_boundary(index, cut, if at == 0 { "read" } else { "eof" })?
+        std.sys.Fs.read_at(fd, at, len, mut into)?
+    }
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } {
+        pair_boundary(index, cut, "create")?
+        std.sys.Fs.open_mode_os(path, how, mode)?
+    }
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        pair_boundary(index, cut, "write")?
+        std.sys.Fs.write_all(fd, bytes)?
+    }
+    fn rename_os(r#from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        pair_boundary(index, cut, "install ${to.to_str_lossy()}")?
+        std.sys.Fs.rename_os(r#from, to)?
+    }
+    fn write(path: str, bytes: Vec<u8>) fails { std.sys.IoError } {
+        pair_boundary(index, cut, "write $path")?
+        std.sys.Fs.write(path, bytes)?
+    }
+    fn rename(r#from: str, to: str) fails { std.sys.IoError } {
+        pair_boundary(index, cut, "rename ${r#from} $to")?
+        std.sys.Fs.rename(r#from, to)?
+        pair_boundary(index, cut, "published")?
+    }
+    ..
+}
+
+priv fn pair_visible_at(cut: u64, index: std.sync.Atomic<u64>) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let first: Vec<u8> = [0, 255]
+    let second: Vec<u8> = [7, 0, 9]
+    let offer = DrillOffer { run: "Pair7", first: binary_plan("T1", first), second: binary_plan("T2", second) }
+    std.sys.Fs.create_dir("public")?
+    std.sys.Fs.write("T1.bin", first)?
+    std.sys.Fs.write("T2.bin", second)?
+    let success = try {
+        provide { PairCut(index, cut) } {
+            if !drill_publish(offer)? { fail std.sys.IoError { kind: .Invalid, path: "offer" } }
+        }
+        true
+    } catch {
+        std.sys.IoError { kind: .TimedOut, .. } => false,
+        _ => ?
+    }
+    let expected = if success { cut } else { cut + 1 }
+    if success != (cut == PAIR_STEPS.len()) || index.load(.Relaxed) != expected {
+        fail std.sys.IoError { kind: .Invalid, path: "cut" }
+    }
+    let entries = std.sys.Fs.list("public")?
+    if cut < PAIR_STEPS.len() - 1 { return entries.is_empty() }
+    entries.len() == 3 && std.sys.Fs.read("public/T1.bin")? == first &&
+        std.sys.Fs.read("public/T2.bin")? == second && std.sys.Fs.read("public/run")? == std.bytes.of_str("Pair7")
+}
+
+impl verify.Model<u64, u64> for PairVisibility {
+    fn init(_m: PairVisibility, mut out: Vec<u64>) { out.push(0) }
+    fn actions(_m: PairVisibility, cut: u64, mut out: Vec<u64>) {
+        if cut < PAIR_STEPS.len() { out.push(cut + 1) }
+    }
+    fn step(_m: PairVisibility, _cut: u64, next: u64) -> Option<u64> { .Some(next) }
+    fn check(_m: PairVisibility, cut: u64, mut broken: Vec<verify.FailureId>) {
+        provide { std.sys.MemFs } {
+            let visible = pair_visible_at(cut, std.sync.Atomic.new(0u64)) catch {
+                std.sys.IoError { path, .. } => {
+                    broken.push(verify.FailureId.invariant("publication trace", .Custom("cut $cut at $path")))
+                    return
+                }
+            }
+            if !visible {
+                broken.push(verify.FailureId.invariant("pair", .Custom("empty until rename then exact pair and run at cut $cut")))
+            }
+        }
+    }
+}
+
+test "binary publication exposes only the verified pair and run at every preparation cut" {
+    let proof = verify.spec<PairVisibility, u64, u64>(PairVisibility {}).try_explore(verify.ExploreOptions {})
+    proof.verdict.assert_proved()
+    assert proof.space.is_exhausted()
+    // mkdir + two sets of nine file operations + marker + both sides
+    // of rename = 22 interruptions, followed by one uninterrupted run.
+    assert proof.space.states_len() == 23 && proof.space.generated_edges() == 22
+}
