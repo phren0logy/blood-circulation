@@ -1,18 +1,36 @@
 namespace link_lab
 
-priv const IROH_HELP: str = "usage: circulation-link iroh-plan RUN SENDER_ID RECEIVER_ID direct|relay DIGEST < EXPORT\n       circulation-link iroh-send RUN SENDER_ID RECEIVER_ID direct|relay DIGEST PLAN_DIGEST NODE SOCKET [DIRECT_ADDR] < EXPORT\n       circulation-link iroh-receive DIR PLAN_DIGEST SENDER_ID direct|relay OBSERVED_ID OBSERVED_ROUTE\nUse parts start with an independently reviewed plan. Only parts accept saves a file. No application import.\n"
+priv const IROH_HELP: str = "usage: circulation-link iroh-plan RUN SENDER_ID RECEIVER_ID direct|relay DIGEST < EXPORT\n       circulation-link iroh-review RUN SENDER_ID RECEIVER_ID direct|relay DIGEST PLAN_DIGEST LENGTH < PLAN\n       circulation-link iroh-send RUN SENDER_ID RECEIVER_ID direct|relay DIGEST PLAN_DIGEST NODE SOCKET [DIRECT_ADDR] < EXPORT\n       circulation-link iroh-receive DIR PLAN_DIGEST SENDER_ID direct|relay OBSERVED_ID OBSERVED_ROUTE\niroh-review checks plan metadata before parts start. Supply independent expectations and a byte length.\nReview exits 0 for matching metadata, 1 for I/O failure, 2 for usage, 3 for refusal.\nOnly parts accept saves a file. No application import.\n"
 
 // Keep the complete route-bound digest within the existing 48-byte label.
 priv fn endpoint_label(route: str, id: str) -> str {
     std.enc.base64_str(std.hash.blake3(std.bytes.of_str("$route:$id")), .UrlNoPad)
 }
 
-priv fn paired_plan(args: Vec<str>, data: str) -> Option<ChunkManifest> {
+priv fn paired_decision(args: Vec<str>) -> Option<Decision> {
     let route = args[4]
     if (route != "direct" && route != "relay") || args[2] == args[3] ||
         !pair_protocol.valid_peer(args[2]) || !pair_protocol.valid_peer(args[3]) { return .None }
-    freeze_chunks(Decision { run: args[1].clone(), sender: endpoint_label(route,args[2]),
-        receiver: endpoint_label(route,args[3]), digest: args[5].clone() },data)
+    .Some(Decision { run: args[1].clone(), sender: endpoint_label(route,args[2]),
+        receiver: endpoint_label(route,args[3]), digest: args[5].clone() })
+}
+
+priv fn paired_plan(args: Vec<str>, data: str) -> Option<ChunkManifest> {
+    freeze_chunks(paired_decision(args)?,data)
+}
+
+priv fn iroh_review(args: Vec<str>) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if args.len() != 8 { return 2 }
+    let pin = args[6]
+    if pin.len() != 64 || !std.enc.is_lower_hex(pin) { return 2 }
+    let length = std.num.parse_u64(args[7]) ?? { return 2 }
+    let expected = paired_decision(args) ?? { return REFUSED }
+    let plan = read_plan(pin)? ?? { return REFUSED }
+    if plan.review.run != expected.run || plan.review.sender != expected.sender ||
+        plan.review.receiver != expected.receiver || plan.review.digest != expected.digest ||
+        plan.length != length { return REFUSED }
+    std.sys.Stdio.write_out("{\"length\":${plan.length},\"count\":${plan.hashes.len()}}\n")?
+    0
 }
 
 @derive(std.Json)

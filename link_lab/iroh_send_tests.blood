@@ -77,3 +77,94 @@ test "Iroh sender binds the route and exact export and rejects ambiguous replies
     assert !checked_route("p","relay",report)
     assert !checked_route("q","direct",report)
 }
+
+// Build the received JSON independently of the planner and review code.
+// The piece hashes are invented metadata for an export that is absent.
+priv const REVIEW_DIGEST: str = "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85"
+
+priv fn review_fixture(route: str) -> str {
+    let source = std.bytes.of_str("$route:${std.text.repeat("1",64)}")
+    let dest = std.bytes.of_str("$route:${std.text.repeat("2",64)}")
+    let sender = std.enc.base64_str(std.hash.blake3(source), .UrlNoPad)
+    let receiver = std.enc.base64_str(std.hash.blake3(dest), .UrlNoPad)
+    let first = std.text.repeat("3",64)
+    let second = std.text.repeat("4",64)
+    "{\"review\":{\"run\":\"review-01\",\"sender\":\"$sender\",\"receiver\":\"$receiver\",\"digest\":\"$REVIEW_DIGEST\"},\"length\":65537,\"hashes\":[\"$first\",\"$second\"]}"
+}
+
+priv fn review_args(route: str, raw: [u8]) -> Vec<str> {
+    let pin = std.enc.hex_32(std.hash.blake3(raw))
+    ["iroh-review","review-01",std.text.repeat("1",64),std.text.repeat("2",64),route.clone(),REVIEW_DIGEST,pin,"65537"]
+}
+
+priv fn review_control(args: Vec<str>, raw: [u8], code: u8, output: str)
+    needs { std.test.Asserts } fails { std.sys.IoError, std.Malformed } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.write_text("untouched","seed")?
+        std.sys.Stdio.Capture.feed(raw)
+        assert iroh_review(args)? == code
+        assert std.sys.Stdio.Capture.stdout_text()? == output
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        assert std.sys.Fs.list(".")?.len() == 1
+        assert std.sys.Fs.read_text("untouched")? == "seed"
+    }
+}
+
+test "Iroh review prints only length and piece count on both routes" {
+    for route in ["direct","relay"] {
+        let raw = std.bytes.of_str(review_fixture(route))
+        review_control(review_args(route,raw),raw,0,"{\"length\":65537,\"count\":2}\n")?
+    }
+}
+
+test "Iroh review refuses each differing expectation without writes" {
+    let raw = std.bytes.of_str(review_fixture("direct"))
+    let args = review_args("direct",raw)
+    let changes: Vec<(u64,str)> = [
+        (1,"review-02"),(2,std.text.repeat("5",64)),(3,std.text.repeat("6",64)),(4,"relay"),
+        (5,std.text.repeat("7",64)),(6,std.text.repeat("8",64)),(7,"65538")
+    ]
+    for (index,value) in changes {
+        let different = args.clone()
+        different[index] = value.clone()
+        review_control(different,raw,3,"")?
+    }
+}
+
+test "Iroh review refuses malformed plans and distinguishes usage errors" {
+    let canonical = review_fixture("direct")
+    let raw = std.bytes.of_str(canonical)
+    let args = review_args("direct",raw)
+    review_control(args.slice(0,7),raw,2,"")?
+    for (index,value) in [(6u64,"bad-pin"),(7u64,"18446744073709551616")] {
+        let malformed = args.clone()
+        malformed[index] = value.clone()
+        review_control(malformed,raw,2,"")?
+    }
+    for (index,value) in [(2u64,"bad-id"),(3u64,args[2].clone()),(4u64,"offline")] {
+        let malformed = args.clone()
+        malformed[index] = value.clone()
+        review_control(malformed,raw,3,"")?
+    }
+    for bad in ["","{","$canonical\n",canonical.replace("65537","65536")] {
+        let bytes = std.bytes.of_str(bad)
+        review_control(review_args("direct",bytes),bytes,3,"")?
+    }
+    let invalid_utf8: Vec<u8> = [255]
+    review_control(review_args("direct",invalid_utf8),invalid_utf8,3,"")?
+}
+
+test "Iroh review uses the bounded parts reader" {
+    provide { std.sys.Stdio.Capture } {
+        let oversized = std.text.repeat("x",8194)
+        let args = review_args("direct",oversized)
+        std.sys.Stdio.Capture.feed_text(oversized)
+        let result = iroh_review(args) catch {
+            std.sys.IoError { kind: .Invalid, .. } => 1,
+            _ => ?
+        }
+        assert result == 1
+        assert std.sys.Stdio.Capture.stdin_left() == 1
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+    }
+}

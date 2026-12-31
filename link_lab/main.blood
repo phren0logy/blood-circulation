@@ -229,6 +229,11 @@ priv fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.
         "pair" => provide { std.sys.Unix.Live } { pair_session(args)? },
         "--pair-offer" => provide { std.sys.Unix.Live } { pair_offer(args)? },
         "iroh-plan" | "iroh-send" | "iroh-help" => iroh_command(args)?,
+        "iroh-review" => {
+            let code = iroh_review(args)?
+            if code == REFUSED { std.sys.Stdio.eprintln("iroh-review refused. Check the independent plan expectations.") }
+            code
+        },
         "iroh-receive" => iroh_parts(args)?,
         "--iroh-test" => iroh_handler(args)?,
         "--iroh-approve-test" | "--iroh-withdraw-test" => local_job_decision(args)?,

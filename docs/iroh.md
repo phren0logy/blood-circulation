@@ -27,11 +27,19 @@ socket, address, output name or approval from the file.
    ASCII letters, digits, hyphens or underscores. Run
    `circulation-link iroh-plan RUN SENDER_ID RECEIVER_ID direct DIGEST < EXPORT`
    into a fresh private plan file. The labels are base64url BLAKE3 digests
-   of the route, a colon and each endpoint ID. Verify both IDs, route, run,
-   length and digest independently. Retain the exact plan's BLAKE3 digest
-   (`PIN`) separately. Never approve a pin just because it arrived.
-3. On the receiver, run `circulation-link parts start PIN NEW_DIR < PLAN`
-   once. Configure the adapter to invoke
+   of the route, a colon and each endpoint ID. Independently confirm the
+   run, both IDs, route, export digest and export length in bytes. Use
+   `circulation-link offline-digest RUN < PLAN` on the trusted plan and
+   retain its exact digest (`PIN`) separately from the received plan.
+3. On the receiver, run
+   `circulation-link iroh-review RUN SENDER_ID RECEIVER_ID direct DIGEST PIN LENGTH < PLAN`
+   with those independent expectations. The command checks the canonical
+   plan and its pin. Exit 0 reports only the agreed byte length and piece
+   count as JSON.
+   Payload verification, peer authentication and transfer approval are
+   separate steps. Stop on any nonzero exit. For a separately authorized
+   transfer, run `circulation-link parts start PIN NEW_DIR < PLAN` once
+   with the same pin and plan. Configure the adapter to invoke
    `circulation-link iroh-receive DIR PIN SENDER_ID direct` with the
    authenticated ID and observed route appended. Keep the same receiver
    key, allowlist and store across restarts.
