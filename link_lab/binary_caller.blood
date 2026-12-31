@@ -79,20 +79,22 @@ Exit codes: 0 success, 1 I/O failure or timeout (outcome may be unknown),
 
 priv const DESTINATION_PATH_LIMIT: u64 = 4096
 
-priv struct PeerBinding {
-    id: str
-    sender: str
-    receiver: str
+/// Expected transfer ID and peers, supplied independently of the checkpoint.
+pub struct PeerBinding {
+    pub id: str
+    pub sender: str
+    pub receiver: str
 }
 
-priv struct ResumeScope {
-    binding: PeerBinding
-    attempt: u64
-    pin: str
+/// The proposed attempt must exceed the saved counter. Use the reviewed plan pin.
+pub struct ResumeScope {
+    pub binding: PeerBinding
+    pub attempt: u64
+    pub pin: str
 }
 
 @derive(Copy, Eq)
-priv enum ResumeFailure {
+pub enum ResumeFailure {
     Closed
     Binding
     Source
@@ -102,11 +104,21 @@ priv enum ResumeFailure {
     Route
 }
 
+/// Unmarked means the whole file matches but the staging record is absent.
+@derive(Copy, Eq)
+pub enum DestinationState { Absent, Unmarked, Staged }
+
+/// Zero-based missing indices and their payload size in bytes. Even with no
+/// pieces missing, only Staged means the verified destination has a record.
+pub struct ReceiverProgress {
+    pub missing: Vec<u64>
+    pub remaining_bytes: u64
+    pub destination: DestinationState
+}
+
 priv struct ReceiverReady {
     plan: ChunkManifest
-    missing: Vec<u64>
-    remaining: u64
-    copy: str
+    progress: ReceiverProgress
 }
 
 priv struct SenderReady {
@@ -293,7 +305,8 @@ priv fn check_sender_ready(store: str, source_path: str, scope: ResumeScope) -> 
 
 priv fn check_receiver_ready(store: str, destination: str, scope: ResumeScope) -> Result<ReceiverReady, ResumeFailure>
     needs { std.sys.Fs } fails { std.sys.IoError } {
-    if scope.binding.sender == scope.binding.receiver || !store_directory(store)? { return .Err(.Binding) }
+    if !valid_operand_path(store) || scope.binding.sender == scope.binding.receiver ||
+        !store_directory(store)? { return .Err(.Binding) }
     if store_is_sealed(store)? { return .Err(.Closed) }
     let .Some(plan) = load_saved_manifest(store, scope)? else { return .Err(.Binding) }
     let .Some(target) = canonical_target_path(destination)? else { return .Err(.Destination) }
@@ -315,9 +328,22 @@ priv fn check_receiver_ready(store: str, destination: str, scope: ResumeScope) -
     }
     let .Some(state) = checked else { return .Err(.Pieces) }
     if !counter_available(store, scope.attempt)? { return .Err(.Counter) }
-    let copy = if state.recorded { "staged" } else if state.present { "unmarked" } else { "absent" }
-    let remaining = remaining_piece_bytes(plan.length, state.missing.view_of())
-    .Ok(ReceiverReady { plan, missing: state.missing, remaining, copy })
+    let progress = ReceiverProgress {
+        remaining_bytes: remaining_piece_bytes(plan.length, state.missing.view_of()),
+        missing: state.missing,
+        destination: if state.recorded { .Staged } else if state.present { .Unmarked } else { .Absent },
+    }
+    .Ok(ReceiverReady { plan, progress })
+}
+
+/// Experimental local preflight for a stopped, privately owned receiver.
+/// Supply the store and destination bound by resume init. Reads only, without
+/// reserving the attempt or contacting a peer. Grants no release or import.
+/// On refusal or I/O failure preserve both paths for review. Source and Route
+/// failures apply only to other resume operations.
+pub fn preflight_receiver(store: str, destination: str, scope: ResumeScope) -> Result<ReceiverProgress, ResumeFailure>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    check_receiver_ready(store, destination, scope)?.map { move ready => ready.progress }
 }
 
 priv fn report_resume_failure(role: str, preflight: bool, failure: ResumeFailure) -> u8 needs { std.sys.Stdio } {
@@ -553,9 +579,14 @@ priv fn resume_dispatch(args: Vec<str>) -> u8
                 .Err(failure) => report_resume_failure("send", true, failure),
             }
         }
-        return match check_receiver_ready(args[3], args[4], scope)? {
-            .Ok(ready) => {
-                std.sys.Stdio.write_out("Local receive checks passed for attempt ${scope.attempt}: missing ${std.json.encode(ready.missing)} (${ready.remaining} bytes remaining), destination ${ready.copy}. No attempt reserved.\n")?
+        return match preflight_receiver(args[3], args[4], scope)? {
+            .Ok(progress) => {
+                let copy = match progress.destination {
+                    .Absent => "absent",
+                    .Unmarked => "unmarked",
+                    .Staged => "staged",
+                }
+                std.sys.Stdio.write_out("Local receive checks passed for attempt ${scope.attempt}: missing ${std.json.encode(progress.missing)} (${progress.remaining_bytes} bytes remaining), destination $copy. No attempt reserved.\n")?
                 0
             },
             .Err(failure) => report_resume_failure("receive", true, failure),

@@ -148,6 +148,60 @@ test "binary cli help explains independent resume inputs mailbox retry and refus
     }
 }
 
+test "receiver preflight distinguishes missing payload from an unfinished local stage without spending an attempt" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let data = caller_fixture()
+        let plan = binary_plan("cairn", data, "kite", "arch")
+        let scope = ResumeScope {
+            binding: PeerBinding { id: "cairn", sender: "kite", receiver: "arch" },
+            attempt: 2,
+            pin: binary_pin(plan),
+        }
+        let store = "checkpoint"
+        let dest = "landing/item.bin"
+        std.sys.Fs.create_dir("landing")?
+        let (init, _, _) = drill_capture(
+            ["resume", "init", store.clone(), dest.clone(), "cairn", "kite", "arch", scope.pin.clone()],
+            std.bytes.of_str(std.json.encode(plan)),
+        )?
+        assert init == 0 && reserve_lookup("$store/counter", 1)?
+        std.sys.Fs.write("$store/1", data.slice(CHUNK_BYTES, 2 * CHUNK_BYTES))?
+
+        let partial = preflight_receiver(store, dest, scope)?.value()?
+        assert partial.missing == [0, 2] && partial.remaining_bytes == 65539 && partial.destination == .Absent
+        let stale = ResumeScope { attempt: 1, ..scope.clone() }
+        assert preflight_receiver(store, dest, stale)?.err() == .Some(.Counter)
+        assert preflight_receiver(store, "landing/other.bin", scope)?.err() == .Some(.Destination)
+        assert preflight_receiver("$store/", dest, scope)?.err() == .Some(.Binding)
+        assert std.sys.Fs.list(store)?.len() == 4 && std.sys.Fs.read("$store/counter")? == counter_bytes(1)
+        assert std.sys.Fs.read("$store/1")?.view_of() == data[CHUNK_BYTES..2 * CHUNK_BYTES]
+
+        std.sys.Fs.write("$store/0", data.slice(0, CHUNK_BYTES))?
+        std.sys.Fs.write("$store/2", data.slice(2 * CHUNK_BYTES, data.len()))?
+        let complete = preflight_receiver(store, dest, scope)?.value()?
+        assert complete.missing.is_empty() && complete.remaining_bytes == 0 && complete.destination == .Absent
+        assert std.sys.Fs.list("landing")?.is_empty()
+
+        std.sys.Fs.write(dest, data)?
+        let file = std.sys.Fs.stat(dest)?.file_id()
+        let unmarked = preflight_receiver(store, dest, scope)?.value()?
+        assert unmarked.destination == .Unmarked && !std.sys.Fs.exists("$store/staged")?
+        let (code, out, _) = drill_capture(["resume", "preflight", "receive", store.clone(), dest.clone(),
+            "cairn", "kite", "arch", "2", scope.pin.clone()])?
+        assert code == 0 && out == "Local receive checks passed for attempt 2: missing [] (0 bytes remaining), destination unmarked. No attempt reserved.\n"
+        assert !std.sys.Fs.exists("$store/staged")?
+
+        std.sys.write_text("$store/staged", plan.review.digest)?
+        let staged = preflight_receiver(store, dest, scope)?.value()?
+        assert staged.destination == .Staged && staged.missing.is_empty() && staged.remaining_bytes == 0
+        assert std.sys.Fs.stat(dest)?.file_id() == file && std.sys.Fs.read(dest)? == data
+        std.sys.Fs.remove(dest)?
+        assert preflight_receiver(store, dest, scope)?.err() == .Some(.Destination)
+        assert !std.sys.Fs.exists(dest)? && std.sys.Fs.read_text("$store/staged")? == plan.review.digest
+        assert std.sys.Fs.read("$store/counter")? == counter_bytes(1)
+    }
+}
+
 test "independent binary caller resumes sparse progress recovers lost reply and refuses path drift" {
     let mail_log = std.sync.Mutex.new(Transcript {})
     defer { let _ = std.sync.Mutex.into_inner(move mail_log) }
