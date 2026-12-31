@@ -54,10 +54,36 @@ test "outage drill refuses a shared PID, extra interface or used directory witho
     }
 }
 
+test "outage probe reports silent contact without exposing paths or announcing a result" {
+    assert !drill_advice("/private/leaf").contains("private")
+    assert drill_advice(UNKNOWN_BODY) == UNKNOWN_BODY
+    provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv, std.sys.Stdio.Capture } {
+        std.sim.Env.seed(0)
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let handshake = "HELLO REPLY RESULT=OK VERSION=3.1\nSTREAM STATUS RESULT=OK\n"
+        // A wrong peer must stop immediately. Silence has a separate budget.
+        let trial = Trial { port: 17613, target: 17614, publish: true, recovery: true }
+        let lab = Lab { prefix: "", dir: "", clock: std.time.Timer.start() }
+        provide { TrialBridge(listener, "$handshake${handshake}private-other\n") } {
+            let result = try await_transfer(lab, trial, "private", "receiver", 0)
+            assert result is .Err(e) && e.path == "unexpected SAM or peer reply"
+            assert !std.sys.Stdio.Capture.stdout_text()?.contains("silent")
+        }
+        provide { TrialBridge(listener, "$handshake$handshake") } {
+            let result = try await_transfer(lab, trial, "private", "receiver", 0)
+            assert result is .Err(e) && drill_advice(e.path).starts_with("contact budget exhausted")
+            let progress = std.sys.Stdio.Capture.stdout_text()?
+            assert progress.contains("contact silent stage=peer body_sent=false")
+            assert !progress.contains("private") && !progress.contains("checked_sum")
+        }
+    }
+}
+
 test "outage probe retries a refused connect but stops for good once a body is written" {
     assert before_body("peer") && before_body(REFUSED)
     assert !before_body("body") && !before_body("wrong body") && !before_body("checked")
-    provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv } {
+    provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv, std.sys.Stdio.Capture } {
         std.sim.Env.seed(0)
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
         defer std.sys.Net.close_quiet(move listener)
@@ -69,9 +95,14 @@ test "outage probe retries a refused connect but stops for good once a body is w
         provide { TrialBridge(listener, replies) } {
             let trial = Trial { port: 17613, target: 17614, publish: true, recovery: true }
             let clock = std.time.Timer.start()
-            let result = try await_transfer(trial, "sender", "receiver", 60000)
+            let lab = Lab { prefix: "", dir: "", clock }
+            let result = try await_transfer(lab, trial, "sender", "receiver", 60000)
             assert result is .Err(e) && e.path == "body outcome unknown. Check with the receiver before retrying. No release or import performed."
             assert clock.elapsed_ms() >= 2000
+            let progress = std.sys.Stdio.Capture.stdout_text()?
+            assert progress.contains("contact refused stage=connect body_sent=false")
+            assert progress.contains("contact attempt=2")
+            assert !progress.contains("checked_sum")
         }
         assert std.sim.NetCtrl.open_socket_count() == 1
     }

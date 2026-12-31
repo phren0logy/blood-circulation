@@ -132,8 +132,9 @@ cmp pad/item desk/out
 
 ## Fixed-frame SAM probe
 
-A checked reply confirms the invented frame only. There is no durable
-receiver checkpoint, application import or automatic retry in this client.
+A checked reply confirms the invented frame and its fixed calculation only.
+This probe has no durable receiver checkpoint, application import or
+automatic body retry.
 
 For a refused connect, the client reports that this stream sent no payload.
 It recognizes `CANT_REACH_PEER` with or without router details and keeps
@@ -296,7 +297,12 @@ publication and opens three streams. The first and third check the peer,
 exchange the two lines and time a [fixed transfer](../link_lab/i2p_transfer.blood).
 The body consists of 4,096 copies of `invented fig`, each followed by its
 zero-based index as a big-endian 32-bit integer. The receiver compares all
-65,536 bytes before replying `checked fig`. On the middle stream the sender
+65,536 bytes, then [sums the IDs divisible by seven](../link_lab/fig.blood)
+from the received bytes. It replies `checked fig sum=1199835`. The sender
+independently checks the exact line using `7 × 585 × 586 / 2`. Only then
+does it print `checked_sum=1199835`. A wrong or missing result leaves the
+sender unconfirmed. Earlier trials below used a fixed acknowledgment
+without a sum. On the middle stream the sender
 shuts down its write side after 4,096 bytes. The receiver must see exactly
 that prefix followed by EOF. A timeout, reset or different prefix fails
 the trial. A fresh stream starts from byte zero with the same sessions.
@@ -340,8 +346,9 @@ namespace, directories, logs, ZIP and temporary binaries after the trial.
 
 ### Proved for bounded frames
 
-The [SAM proof](../link_lab/i2p_tests.blood) runs the actual receiver on
-fresh ordered SimNet streams with seed 0. Only a complete matching
+The [SAM proof](../link_lab/i2p_tests.blood) runs the actual receive loop on
+fresh ordered SimNet streams with seed 0. A test reply replaces the sum
+for the four-byte model. Only a complete matching
 fixed-size frame may earn a reply. A matching prefix at clean EOF returns
 its length. Changed bytes fail. With reliable writes, each of two streams
 takes any of five cuts of a four-byte frame (including complete) or three
@@ -363,7 +370,7 @@ before the next dial. Only the setup line reaches stdout. Stderr distinguishes
 the two outcomes without printing router details.
 
 **Observed in SimNet.** The 64 KiB test resets the stream after the receiver
-writes `checked fig` and before the sender reads it. The transfer fails.
+writes the calculated reply and before the sender reads it. The transfer fails.
 The sender cannot tell from that error whether the receiver checked the
 body. The test closes both sockets and explicitly sends the invented body
 from byte zero on a fresh pair. Success confirms only the second trial.
@@ -395,6 +402,36 @@ only address from loopback while the router and its SAM sessions stay up.
 The drill keeps destination keys in memory and reuses them after a restart,
 so both sides return under the same destination. The checked transfer after
 each repair starts from byte zero on a new stream.
+
+Follow the timestamps from `contact attempt` to the checked reply.
+`contact refused` records an explicit connect refusal. `contact silent`
+names the last stage without a usable reply, for example `stage=peer`
+after a successful local connect. Both report `body_sent=false` for that
+attempt. Wait while the drill retries contact. If the contact budget runs
+out, check router readiness before starting a new drill.
+
+An `unconfirmed` sender write is only a local observation. Wait for
+`receiver_end` and the sender's reply status. The deliberate crash may
+leave only the prefix at the receiver. Only the fixed fixture is repeated.
+If the drill stops with an unknown outcome, check the receiver before
+retrying. A later `recovered` line confirms only the new copy.
+
+### Observed with the calculated reply on 2026-12-31
+
+One isolated 14-router run used `14 13 0 receiver-crash-renew` with
+i2pd 3.0.0 and Blood 0.0.29 (`60aab0c7`, dev build). Both endpoints
+logged two-hop settings in each direction. Both 65,536-byte transfers
+returned the checked sum 1,199,835. The first took 70.916 ms through
+the reply. During the interrupted stream the sender's socket accepted
+the remaining 61,440 bytes, but the receiver stopped at 4,096 bytes
+and no result was confirmed. With both sessions renewed, the fresh
+transfer took 74.558 ms through the reply. Recovery took 18.842 s
+from repair, with no refused or silent attempts. The complete drill
+took 137.494 s on one host. This run did not exercise public routing.
+
+Base `440f1ef` plus the calculated reply and progress changes. SHA-256
+prefixes for `i2p_outage.blood`, `i2p_transfer.blood` and `fig.blood`
+were `c6351b17f0a4`, `6726bc6bb572` and `e8f44df18d6d` respectively.
 
 ### Observed on 2026-12-29
 
@@ -430,7 +467,7 @@ Every fault had already lasted 81 to 91 seconds while the broken stream ended.
 - **One restarted sender failed four probes first.** In the 88.3-second run
   the restarted router logged messages it could not decrypt. This fits the
   receiver still using the old encryption session. The drill counts these
-  failures as `silent` but does not record which step failed.
+  failures as `silent`. That version did not record which step failed.
 
 For a held session, treat a missing peer after `OK` like a refused connect
 only if the application knows it has written no body. A real sender cannot

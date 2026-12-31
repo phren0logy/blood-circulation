@@ -124,9 +124,30 @@ test "SAM full-size fixture, cut and fresh stream use distinct indexed bytes" {
             std.sys.Net.set_nonblocking(client, true)?
             std.sys.Net.set_nonblocking(server, true)?
             let report = transfer(client, server, cut)?
-            if cut { assert report == "interrupted_bytes=4096 eof=true" }
-            else { assert report.starts_with("bytes=65536 transfer_us=") }
+            if cut {
+                assert report == "interrupted_bytes=4096 eof=true"
+                assert std.sys.Net.readable(client)? == 0
+            } else { assert report.ends_with(" checked_sum=1199835") }
         }
+    }
+}
+
+priv layer WrongSum: std.sys.Net needs { std.sys.Net } {
+    fn send(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        assert bytes == std.bytes.of_str("checked fig sum=1199835\n").view_of()
+        std.sys.Net.send(fd, "checked fig sum=1199834\n")?
+    }
+    ..
+}
+
+test "SAM wrong result cannot confirm a matching frame" {
+    provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv, WrongSum } {
+        std.sim.Env.seed(0)
+        let (client, server) = std.sim.SimNet.pair()?
+        defer std.sys.Net.close_quiet(move client)
+        defer std.sys.Net.close_quiet(move server)
+        let result = try transfer(client, server, false)
+        assert result is .Err(e) && e.path == UNKNOWN_BODY
     }
 }
 
@@ -140,7 +161,7 @@ priv fn reset_simulated_socket(fd: std.os.Fd) needs { std.sim.NetCtrl } fails { 
 // complete reply has been queued, before the sender can read it.
 priv layer ResetAfterReply: std.sys.Net needs { std.sys.Net, std.sim.NetCtrl } {
     fn send(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
-        assert bytes == std.bytes.of_str("checked fig\n").view_of()
+        assert bytes == std.bytes.of_str("checked fig sum=1199835\n").view_of()
         std.sys.Net.send(fd, bytes)?
         reset_simulated_socket(fd)?
     }
@@ -174,7 +195,7 @@ test "an overfull SAM buffer cannot earn a reply" {
         defer std.sys.Net.close_quiet(move client)
         defer std.sys.Net.close_quiet(move server)
         let prefix = std.bytes.Bytes.from_vec(std.bytes.of_str("abcde"))
-        let result = try receive_rest(server, mut prefix, "abcd", std.time.Timer.start())
+        let result = try receive_rest(server, mut prefix, "abcd", std.time.Timer.start(), fig_reply)
         assert result is .Err(e) && e.path == "wrong body"
         assert std.sys.Net.readable(client)? == 0
     }
@@ -204,7 +225,7 @@ priv fn check_split(index: u64, input: [u8], split: u64, reset_reply: bool) -> b
     prefix.push_bytes(input[0..split])
     std.sys.Net.send(client, input[split..input.len()])?
     std.sys.Net.shutdown_write(client)?
-    let result = try receive_rest(server, mut prefix, "abcd", std.time.Timer.start())
+    let result = try receive_rest(server, mut prefix, "abcd", std.time.Timer.start(), { _ => .Some("checked fig") })
     if reset_reply {
         if !(result is .Ok(4)) || std.sys.Net.readable(client)? != "checked fig\n".len() { return false }
         reset_simulated_socket(server)?
@@ -299,7 +320,7 @@ priv layer TrialBridge(listener: std.os.Fd, replies: str): std.sys.Net
     fn send(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
         if offset.load(.Relaxed) < replies.len() { return }
         std.sys.Net.send(fd,bytes)?
-        if bytes == std.bytes.of_str("checked fig\n").view_of() {
+        if bytes == std.bytes.of_str("checked fig sum=1199835\n").view_of() {
             reset_simulated_socket(fd)?
         }
     }

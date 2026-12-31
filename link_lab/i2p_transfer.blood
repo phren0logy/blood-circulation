@@ -10,11 +10,20 @@ priv fn fixture() -> std.bytes.Bytes {
     move buf
 }
 
+priv fn fig_reply(body: [u8]) -> Option<str> {
+    let sum = link_lab.fig_sum(body) ?? { return .None }
+    .Some("checked fig sum=$sum")
+}
+
+// The sender knows the multiples of seven are 0, 7, ..., 7 * 585.
+priv const EXPECTED_SUM: u64 = 7 * 585 * 586 / 2
+
 // A short count requires a matching prefix followed by EOF. Only a complete
 // fixed-size frame earns the reply, even when a previous stream was good.
 // The outage drill has already read a prefix from this same stream.
 // Recheck it along with the remaining bytes before issuing a reply.
-priv fn receive_rest(fd: std.os.Fd, mut buf: std.bytes.Bytes, expected: [u8], timer: std.time.Timer) -> u64
+priv fn receive_rest(fd: std.os.Fd, mut buf: std.bytes.Bytes, expected: [u8], timer: std.time.Timer,
+                     reply: ([u8]) -> Option<str>) -> u64
     needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
     if buf.len() > expected.len() { fail std.sys.io_of(std.os.EINVAL, "wrong body") }
     while buf.len() < expected.len() {
@@ -22,7 +31,10 @@ priv fn receive_rest(fd: std.os.Fd, mut buf: std.bytes.Bytes, expected: [u8], ti
         if sam_read(fd, mut buf, room, timer, "body")? == 0 { break }
     }
     if buf.view_of() != expected[0..buf.len()] { fail std.sys.io_of(std.os.EINVAL, "wrong body") }
-    if buf.len() == expected.len() { sam_write(fd, "checked fig")? }
+    if buf.len() == expected.len() {
+        let line = reply(buf.view_of()) ?? { fail std.sys.io_of(std.os.EINVAL, "invalid fixture") }
+        sam_write(fd, line)?
+    }
     buf.len()
 }
 
@@ -42,11 +54,13 @@ priv fn send_body(fd: std.os.Fd, body: std.bytes.Bytes, timer: std.time.Timer)
     }
 }
 
+priv const UNKNOWN_BODY: str = "body outcome unknown. Check with the receiver before retrying. No release or import performed."
+
 priv fn transfer(outgoing: std.os.Fd, incoming: std.os.Fd, interrupt: bool) -> str
     needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
     // After attempting a write even a lost reply can hide a complete delivery.
     transfer_body(outgoing,incoming,interrupt) catch {
-        std.sys.IoError { kind, .. } => fail std.sys.IoError { kind, path: "body outcome unknown. Check with the receiver before retrying. No release or import performed." },
+        std.sys.IoError { kind, .. } => fail std.sys.IoError { kind, path: UNKNOWN_BODY.clone() },
     }
 }
 
@@ -59,9 +73,9 @@ priv fn transfer_body(outgoing: std.os.Fd, incoming: std.os.Fd, interrupt: bool)
     send_body(outgoing, body, timer)?
     if interrupt { std.sys.Net.shutdown_write(outgoing)? }
     let buf = std.bytes.Bytes.with_capacity(expected.len())
-    let n = receive_rest(incoming, mut buf, expected.view_of(), timer)?
+    let n = receive_rest(incoming, mut buf, expected.view_of(), timer, fig_reply)?
     if n != body.len() { fail std.sys.io_of(std.os.EIO, "unexpected length") }
     if interrupt { return "interrupted_bytes=$n eof=true" }
-    sam_expect(outgoing, "checked", "checked fig")?
-    "bytes=$n transfer_us=${timer.elapsed_ns() / 1000}"
+    sam_expect(outgoing, "checked", "checked fig sum=$EXPECTED_SUM")?
+    "bytes=$n transfer_us=${timer.elapsed_ns() / 1000} checked_sum=$EXPECTED_SUM"
 }
