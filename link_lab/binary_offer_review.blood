@@ -1,0 +1,39 @@
+namespace link_lab
+
+// The text manifest requires longer IDs and excludes the 5 MiB T1.
+// drill_pair checks the binary IDs, lengths and piece counts.
+priv fn review_binary_hashes(plan: ChunkManifest) -> bool {
+    if plan.review.sender != "source" || plan.review.receiver != "target" ||
+        plan.review.digest.len() != 64 || !std.enc.is_lower_hex(plan.review.digest) { return false }
+    for hash in plan.hashes {
+        if hash.len() != 64 || !std.enc.is_lower_hex(hash) { return false }
+    }
+    true
+}
+
+priv fn review_binary_offer(args: Vec<str>) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if args.len() != 2 {
+        std.sys.Stdio.eprintln("usage: blood run link_lab.binary_offer_review.main -- RUN EXPECTED_PIN < offer (3 on refusal)")
+        return 2
+    }
+    let run = args[0]
+    let pin = args[1]
+    if !drill_run(run) || pin.len() != 64 || !std.enc.is_lower_hex(pin) { return REFUSED }
+    let raw = std.sys.Stdio.read_all_bytes(8192) catch {
+        std.sys.IoError { kind: .Invalid, .. } => { return REFUSED },
+        _ => ?
+    }
+    if chunk_hash(raw.view_of()) != pin { return REFUSED }
+    let text = raw.to_str() ?? { return REFUSED }
+    let offer = std.json.decode<DrillOffer>(text) ?? { return REFUSED }
+    if offer.run != run || !drill_pair(offer) || !review_binary_hashes(offer.first) ||
+        !review_binary_hashes(offer.second) || std.json.encode(offer) != text { return REFUSED }
+    let first = offer.first
+    let second = offer.second
+    std.sys.Stdio.write_out("T1 ${first.length} ${first.review.digest}\nT2 ${second.length} ${second.review.digest}\n")?
+    0
+}
+
+pub fn link_lab.binary_offer_review.main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    review_binary_offer(std.os.args()) ?? 1
+}

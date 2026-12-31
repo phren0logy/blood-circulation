@@ -1,0 +1,50 @@
+namespace link_lab
+
+test "binary offer review prints only ordered whole file comparisons and refuses silently" {
+    let pin = "261ec08c1bbf70d452bd5e84c9c14cde443f74ce8729d23bb98128ad5e08b383"
+    let large = trial_bytes(80)
+    let small = trial_bytes(2)
+    let first = binary_plan("T1", large)
+    let second = binary_plan("T2", small)
+    let offer = DrillOffer { run: "Trial1", first: first.clone(), second: second.clone() }
+    let text = std.json.encode(offer)
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text(text)
+        assert review_binary_offer(["Trial1", pin.clone()])? == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "T1 5242880 ${chunk_hash(large)}\nT2 131072 ${chunk_hash(small)}\n"
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.feed_text(text)
+        assert review_binary_offer(["Other", pin.clone()])? == 3
+        std.sys.Stdio.Capture.feed_text(text)
+        assert review_binary_offer(["Trial1", first.review.digest.clone()])? == 3
+        offer.second.hashes[1] = first.hashes[2].clone()
+        std.sys.Stdio.Capture.feed_text(std.json.encode(offer))
+        assert review_binary_offer(["Trial1", pin.clone()])? == 3
+        assert std.sys.Stdio.Capture.stdout_bytes().is_empty()
+        assert std.sys.Stdio.Capture.stderr_bytes().is_empty()
+    }
+
+    // A matching hash alone cannot make malformed input a drill offer.
+    let reversed = DrillOffer { run: "Trial1", first: second.clone(), second: first.clone() }
+    offer.second.hashes[1] = "bad"
+    let bad_piece = std.json.encode(offer)
+    offer.second = second.clone()
+    offer.first.review.receiver = "other"
+    let bad_peer = std.json.encode(offer)
+    offer.first = first.clone()
+    offer.second.review.digest = "${second.review.digest[0..63]}\n"
+    for input in [std.json.encode(reversed), bad_piece, bad_peer, std.json.encode(offer), "$text\n", "{"] {
+        provide { std.sys.Stdio.Capture } {
+            std.sys.Stdio.Capture.feed_text(input)
+            assert review_binary_offer(["Trial1", chunk_hash(std.bytes.of_str(input))])? == 3
+            assert std.sys.Stdio.Capture.stdout_bytes().is_empty()
+            assert std.sys.Stdio.Capture.stderr_bytes().is_empty()
+        }
+    }
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed(Vec.filled(8200, 255u8))
+        assert review_binary_offer(["Trial1", pin.clone()])? == 3
+        assert std.sys.Stdio.Capture.stdin_left() == 7
+        assert std.sys.Stdio.Capture.stdout_bytes().is_empty()
+    }
+}
