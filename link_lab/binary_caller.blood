@@ -1,6 +1,6 @@
 namespace link_lab
 
-priv const BINARY_CLI_USAGE: str = "usage: --help\n       resume prepare NEW_STORE SOURCE ID FROM TO [DIGEST]\n       resume init NEW_STORE DESTINATION ID FROM TO PIN [DIGEST] < PLAN\n       resume receive-file STORE DESTINATION ID FROM TO ATTEMPT PIN DIGEST < ENVELOPE\n       resume preflight send STORE SOURCE ID FROM TO ATTEMPT PIN\n       resume preflight receive STORE DESTINATION ID FROM TO ATTEMPT PIN\n       resume preflight receive-json STORE DESTINATION ID FROM TO ATTEMPT PIN\n       resume stream send STORE SOURCE ID FROM TO ATTEMPT PIN\n       resume stream receive STORE DESTINATION ID FROM TO ATTEMPT PIN\n       resume stream query STORE SOURCE ID FROM TO ATTEMPT PIN\n       resume stream answer STORE DESTINATION ID FROM TO ATTEMPT PIN\n       resume send STORE SOURCE MAIL ID FROM TO ATTEMPT PIN\n       resume receive STORE DESTINATION MAIL ID FROM TO ATTEMPT PIN\n       resume query STORE SOURCE MAIL ID FROM TO ATTEMPT PIN\n       resume answer STORE DESTINATION MAIL ID FROM TO ATTEMPT PIN\n       fixture | prepare RUN MAIL | send|receive RUN MAIL 1|2 PIN | deny RUN MAIL 2 PIN | inspect RUN PIN | pieces RUN PIN | preflight send|receive RUN PIN\nExit codes: 0 success, 1 I/O failure or timeout, 2 usage error, 3 refused or unconfirmed."
+priv const BINARY_CLI_USAGE: str = "usage: --help\n       resume prepare NEW_STORE SOURCE ID FROM TO [DIGEST]\n       resume init NEW_STORE DESTINATION ID FROM TO PIN [DIGEST] < PLAN\n       resume receive-file STORE DESTINATION ID FROM TO ATTEMPT PIN DIGEST < ENVELOPE\n       resume preflight send STORE SOURCE ID FROM TO ATTEMPT PIN\n       resume preflight receive STORE DESTINATION ID FROM TO ATTEMPT PIN\n       resume preflight receive-json STORE DESTINATION ID FROM TO ATTEMPT PIN\n       resume inspect-pair TX SOURCE RX DEST ID FROM TO PIN\n       resume stream send STORE SOURCE ID FROM TO ATTEMPT PIN\n       resume stream receive STORE DESTINATION ID FROM TO ATTEMPT PIN\n       resume stream query STORE SOURCE ID FROM TO ATTEMPT PIN\n       resume stream answer STORE DESTINATION ID FROM TO ATTEMPT PIN\n       resume send STORE SOURCE MAIL ID FROM TO ATTEMPT PIN\n       resume receive STORE DESTINATION MAIL ID FROM TO ATTEMPT PIN\n       resume query STORE SOURCE MAIL ID FROM TO ATTEMPT PIN\n       resume answer STORE DESTINATION MAIL ID FROM TO ATTEMPT PIN\n       fixture | prepare RUN MAIL | send|receive RUN MAIL 1|2 PIN | deny RUN MAIL 2 PIN | inspect RUN PIN | pieces RUN PIN | preflight send|receive RUN PIN\nExit codes: 0 success, 1 I/O failure or timeout, 2 usage error, 3 refused or unconfirmed."
 
 priv const BINARY_CLI_HELP: str = """
 Binary transfer CLI for mailbox or stream staging (up to 5,242,880 bytes in 65,536-byte pieces).
@@ -42,6 +42,19 @@ Independent single-transfer commands (no fixed directory layout):
       unmarked or staged). Zero remaining bytes alone do not confirm staging.
       Usage errors and failed checks leave stdout empty. Check the exit status
       before reading the result. Diagnostics go to stderr.
+
+  resume inspect-pair TX SOURCE RX DEST ID FROM TO PIN
+      Read-only local check of stopped disjoint sender (TX, frozen SOURCE) and
+      receiver (RX, bound DEST) checkpoints against ID, FROM, TO and PIN, plus
+      cross-path and file isolation and both 8-byte big-endian counters. Success
+      writes one compact JSON line to stdout with version 1, sender_counter,
+      receiver_counter, next_attempt (max counter + 1 without u64 overflow),
+      missing, remaining_bytes and destination (absent, unmarked or staged).
+      All pieces with an absent or unmarked copy are never reported as staged;
+      a valid report lets the caller stop and review. Contacts no peer, starts
+      no child, writes nothing, reserves no attempt and grants no authority,
+      release or import. Refuses conflicts or exhausted counters with exit 3
+      and empty stdout.
 
   resume stream send STORE SOURCE ID FROM TO ATTEMPT PIN
   resume stream receive STORE DESTINATION ID FROM TO ATTEMPT PIN
@@ -667,6 +680,7 @@ priv fn resume_send_exchange(dropped: std.cell.Cell<bool>, store: str, scope: Re
 priv fn resume_dispatch(args: Vec<str>) -> u8
     needs { std.sys.Fs, DrillRoute, std.sys.Stdio } fails { std.sys.IoError } {
     let .Some(op) = args.get_view(1) else { return 2 }
+    if op == "inspect-pair" { return inspect_pair_dispatch(args)? }
     if op == "stream" { return stream_exchange(args)? }
     if op == "prepare" {
         let .Some(expected_digest) = parse_optional_digest(args.view_of(), 7) else { return 2 }
@@ -774,6 +788,8 @@ priv fn resume_command(args: Vec<str>) -> u8 needs { std.sys.Fs, DrillRoute, std
                 "Store setup failed due to I/O error. Check whether the directory was partially created before retrying with a fresh path."
             } else if op == "preflight" {
                 "Local resume preflight unknown after I/O error. No attempt was reserved. Keep both peers stopped and preserve the store."
+            } else if op == "inspect-pair" {
+                "Local pair inspection unknown after I/O error. No files changed and no attempt was reserved. Keep both peers stopped and preserve both stores, the frozen source and the destination."
             } else if op == "stream" {
                 "Resume stream I/O failed or framing was invalid. The attempt may be spent and staging is unknown. Stop both peers, preserve both stores and the destination, and run resume preflight before a higher attempt on a fresh stream."
             } else if op == "send" {

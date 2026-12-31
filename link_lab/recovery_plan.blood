@@ -1,0 +1,368 @@
+namespace link_lab
+
+/// Distinct failure classes for read-only inspection of a stopped transfer pair.
+@derive(Copy, Eq)
+pub enum PairInspectionFailure {
+    Closed
+    Binding
+    Isolation
+    Source
+    Destination
+    Pieces
+    Counter
+}
+
+/// Named checkpoint and file paths for read-only inspection of a stopped transfer pair.
+pub struct PairPaths {
+    pub tx_store: str
+    pub source_path: str
+    pub rx_store: str
+    pub destination: str
+}
+
+/// Verified read-only state across stopped sender and receiver checkpoints.
+/// Even when `missing` is empty and `remaining_bytes` is zero, only
+/// `DestinationState.Staged` indicates a verified destination file with a
+/// matching `staged` marker. Proposing `next_attempt` reserves nothing and
+/// grants no authority, release or import.
+pub struct PairRecoveryPlan {
+    pub sender_counter: u64
+    pub receiver_counter: u64
+    pub next_attempt: u64
+    pub progress: ReceiverProgress
+}
+
+@derive(std.Json)
+priv struct PairInspectionReport {
+    version: u64
+    sender_counter: u64
+    receiver_counter: u64
+    next_attempt: u64
+    missing: Vec<u64>
+    remaining_bytes: u64
+    destination: str
+}
+
+priv fn path_has_nul(path: str) -> bool {
+    for i in 0..path.len() {
+        if path.byte(i) == 0 { return true }
+    }
+    false
+}
+
+priv fn valid_recovery_operand(path: str) -> bool {
+    valid_operand_path(path) && !path_has_nul(path)
+}
+
+priv fn directory_stat(dir: str) -> Option<std.sys.Stat>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let info = std.sys.Fs.lstat(dir) catch {
+        std.sys.IoError { kind: .NotFound, .. } |
+        std.sys.IoError { kind: .NotDir, .. } |
+        std.sys.IoError { kind: .Invalid, .. } => { return .None },
+        _ => ?
+    }
+    if info.kind != .Dir { return .None }
+    .Some(info)
+}
+
+priv fn regular_file_stat(path: str) -> Option<std.sys.Stat>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let info = std.sys.Fs.lstat(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } |
+        std.sys.IoError { kind: .NotDir, .. } |
+        std.sys.IoError { kind: .Invalid, .. } => { return .None },
+        _ => ?
+    }
+    if info.kind != .File { return .None }
+    .Some(info)
+}
+
+@derive(Copy)
+priv enum OptionalRegularStat {
+    Absent
+    Regular { info: std.sys.Stat }
+    Conflict
+}
+
+priv fn optional_regular_file_stat(path: str) -> OptionalRegularStat
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let info = std.sys.Fs.lstat(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => { return .Absent },
+        std.sys.IoError { kind: .NotDir, .. } |
+        std.sys.IoError { kind: .Invalid, .. } => { return .Conflict },
+        _ => ?
+    }
+    if info.kind == .File { .Regular { info } } else { .Conflict }
+}
+
+priv fn record_unique_file_id(mut seen: Vec<std.sys.FileId>, info: std.sys.Stat) -> bool {
+    if info.file_id() is .Some(id) {
+        if seen.contains(id) { return false }
+        seen.push(id)
+    }
+    true
+}
+
+priv fn read_saved_counter_be(store: str) -> Option<(u64, std.sys.Stat)>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "$store/counter"
+    let .Some(info) = regular_file_stat(path)? else { return .None }
+    let saved = std.sys.Fs.read_regular_bounded_nofollow(path, 8) catch {
+        std.sys.IoError { kind: .NotFound, .. } |
+        std.sys.IoError { kind: .NotDir, .. } |
+        std.sys.IoError { kind: .Invalid, .. } |
+        std.sys.IoError { kind: .IsDir, .. } => { return .None },
+        _ => ?
+    }
+    if saved.len() != 8 { return .None }
+    .Some((std.bytes.load_u64_be(saved.view_of(), 0), info))
+}
+
+priv fn map_sender_failure(failure: ResumeFailure) -> PairInspectionFailure {
+    match failure {
+        .Closed => .Closed,
+        .Binding => .Binding,
+        .Source => .Source,
+        .Destination => .Destination,
+        .Pieces => .Pieces,
+        .Counter => .Counter,
+        .Route => .Isolation,
+    }
+}
+
+priv fn map_receiver_failure(failure: ResumeFailure) -> PairInspectionFailure {
+    match failure {
+        .Closed => .Closed,
+        .Binding => .Binding,
+        .Source => .Source,
+        .Destination => .Destination,
+        .Pieces => .Pieces,
+        .Counter => .Counter,
+        .Route => .Isolation,
+    }
+}
+
+/// Read-only inspection of stopped, disjoint sender and receiver checkpoints
+/// against an independently reviewed peer binding and plan pin. Verifies both
+/// saved plans, the frozen source bytes, bound destination and staging marker,
+/// retained pieces, cross-path and file-identity isolation, and both 8-byte
+/// big-endian counters, proposing `max(sender_counter, receiver_counter) + 1`
+/// without `u64` overflow. Writes nothing, reserves no attempt, starts no
+/// process, contacts no peer, and grants no authority, release or import.
+pub fn inspect_recovery_pair(
+    paths: PairPaths,
+    binding: PeerBinding,
+    pin: str,
+) -> Result<PairRecoveryPlan, PairInspectionFailure>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let tx_store = paths.tx_store
+    let source_path = paths.source_path
+    let rx_store = paths.rx_store
+    let destination = paths.destination
+    if !valid_recovery_operand(tx_store) || !valid_recovery_operand(rx_store) {
+        return .Err(.Binding)
+    }
+    if !valid_recovery_operand(source_path) {
+        return .Err(.Source)
+    }
+    if !valid_recovery_operand(destination) {
+        return .Err(.Destination)
+    }
+    if !label_valid(binding.id) || !label_valid(binding.sender) || !label_valid(binding.receiver) ||
+        binding.sender == binding.receiver || !valid_hex_digest(pin) {
+        return .Err(.Binding)
+    }
+    let .Some(tx_dir_stat) = directory_stat(tx_store)? else { return .Err(.Binding) }
+    let .Some(rx_dir_stat) = directory_stat(rx_store)? else { return .Err(.Binding) }
+
+    let dir_ids: Vec<std.sys.FileId> = []
+    if !record_unique_file_id(mut dir_ids, tx_dir_stat) ||
+        !record_unique_file_id(mut dir_ids, rx_dir_stat) ||
+        !disjoint_subpath(tx_store, rx_store)? {
+        return .Err(.Isolation)
+    }
+    if store_is_sealed(tx_store)? || store_is_sealed(rx_store)? {
+        return .Err(.Closed)
+    }
+
+    let .Some(tx_plan_stat) = regular_file_stat("$tx_store/plan")? else { return .Err(.Binding) }
+    let .Some(rx_plan_stat) = regular_file_stat("$rx_store/plan")? else { return .Err(.Binding) }
+    let .Some(source_stat) = regular_file_stat(source_path)? else { return .Err(.Source) }
+    let .Some(rx_dest_binding_stat) = regular_file_stat("$rx_store/destination")? else {
+        return .Err(.Destination)
+    }
+    let staged_stat: Option<std.sys.Stat> = match optional_regular_file_stat("$rx_store/staged")? {
+        .Absent => .None,
+        .Regular { info } => .Some(info),
+        .Conflict => { return .Err(.Destination) },
+    }
+    let dest_stat: Option<std.sys.Stat> = match optional_regular_file_stat(destination)? {
+        .Absent => .None,
+        .Regular { info } => .Some(info),
+        .Conflict => { return .Err(.Destination) },
+    }
+
+    let real_tx = std.path.resolve(tx_store)?
+    let real_rx = std.path.resolve(rx_store)?
+    let tx_prefix = if real_tx == "/" { "/" } else { "$real_tx/" }
+    let rx_prefix = if real_rx == "/" { "/" } else { "$real_rx/" }
+    let .Some(real_source) = canonical_target_path(source_path)? else { return .Err(.Source) }
+    let .Some(real_dest) = canonical_target_path(destination)? else { return .Err(.Destination) }
+
+    if !file_outside_dir(source_path, tx_store)? ||
+        real_source == real_tx || real_source.starts_with(tx_prefix) {
+        return .Err(.Source)
+    }
+    if !file_outside_dir(destination, rx_store)? ||
+        real_dest == real_rx || real_dest.starts_with(rx_prefix) {
+        return .Err(.Destination)
+    }
+    if !file_outside_dir(source_path, rx_store)? ||
+        real_source == real_rx || real_source.starts_with(rx_prefix) ||
+        !file_outside_dir(destination, tx_store)? ||
+        real_dest == real_tx || real_dest.starts_with(tx_prefix) ||
+        real_source == real_dest {
+        return .Err(.Isolation)
+    }
+
+    let tx_counter = read_saved_counter_be(tx_store)?
+    let rx_counter = read_saved_counter_be(rx_store)?
+    let probe_attempt = if tx_counter is .Some((tx_val, _)) {
+        if rx_counter is .Some((rx_val, _)) {
+            let top = std.num.max(tx_val, rx_val)
+            if top < std.u64.MAX { top + 1 } else { std.u64.MAX }
+        } else {
+            std.u64.MAX
+        }
+    } else {
+        std.u64.MAX
+    }
+    let scope = ResumeScope {
+        binding: binding.clone(),
+        attempt: probe_attempt,
+        pin: pin.clone(),
+    }
+
+    let tx_ready = match check_sender_ready(tx_store, source_path, scope)? {
+        .Ok(ready) => move ready,
+        .Err(failure) => { return .Err(map_sender_failure(failure)) },
+    }
+    let .Some(rx_preview) = load_saved_manifest(rx_store, scope)? else {
+        return .Err(.Binding)
+    }
+    if std.json.encode(tx_ready.plan) != std.json.encode(rx_preview) {
+        return .Err(.Binding)
+    }
+    let piece_stats: Vec<std.sys.Stat> = []
+    for i in 0..rx_preview.hashes.len() {
+        match optional_regular_file_stat("$rx_store/$i")? {
+            .Absent => (),
+            .Regular { info } => piece_stats.push(info),
+            .Conflict => { return .Err(.Pieces) },
+        }
+    }
+    let rx_ready = match check_receiver_ready(rx_store, destination, scope)? {
+        .Ok(ready) => move ready,
+        .Err(failure) => { return .Err(map_receiver_failure(failure)) },
+    }
+    if std.json.encode(tx_ready.plan) != std.json.encode(rx_ready.plan) {
+        return .Err(.Binding)
+    }
+
+    let .Some((sender_counter, tx_counter_stat)) = tx_counter else {
+        return .Err(.Counter)
+    }
+    let .Some((receiver_counter, rx_counter_stat)) = rx_counter else {
+        return .Err(.Counter)
+    }
+    let max_counter = std.num.max(sender_counter, receiver_counter)
+    if max_counter == std.u64.MAX {
+        return .Err(.Counter)
+    }
+    let next_attempt = max_counter + 1
+    if next_attempt <= sender_counter || next_attempt <= receiver_counter || scope.attempt != next_attempt {
+        return .Err(.Counter)
+    }
+
+    let file_ids: Vec<std.sys.FileId> = []
+    for st in [tx_plan_stat, tx_counter_stat, source_stat, rx_plan_stat, rx_counter_stat, rx_dest_binding_stat] {
+        if !record_unique_file_id(mut file_ids, st) { return .Err(.Isolation) }
+    }
+    if staged_stat is .Some(st) {
+        if !record_unique_file_id(mut file_ids, st) { return .Err(.Isolation) }
+    }
+    if dest_stat is .Some(st) {
+        if !record_unique_file_id(mut file_ids, st) { return .Err(.Isolation) }
+    }
+    for st in piece_stats {
+        if !record_unique_file_id(mut file_ids, st) { return .Err(.Isolation) }
+    }
+
+    if rx_ready.progress.destination == .Staged &&
+        (!rx_ready.progress.missing.is_empty() ||
+            rx_ready.progress.remaining_bytes != 0 ||
+            staged_stat.is_none() ||
+            dest_stat.is_none()) {
+        return .Err(.Destination)
+    }
+
+    .Ok(PairRecoveryPlan {
+        sender_counter,
+        receiver_counter,
+        next_attempt,
+        progress: rx_ready.progress,
+    })
+}
+
+priv fn report_pair_inspection_failure(failure: PairInspectionFailure) -> u8
+    needs { std.sys.Stdio } {
+    let detail = match failure {
+        .Closed => "Local pair inspection refused: a checkpoint is closed or expired. No files changed and no attempt was reserved. Keep both peers stopped, preserve both stores and do not retry this transfer.",
+        .Binding => "Local pair inspection refused: saved plan, store directory or approved peer binding mismatch. No files changed and no attempt was reserved. Keep both peers stopped, preserve both stores and recheck the transfer ID, peers and plan pin.",
+        .Isolation => "Local pair inspection refused: sender and receiver stores, counters or file paths alias or overlap. No files changed and no attempt was reserved. Keep both peers stopped and preserve separate disjoint directories and files for review.",
+        .Source => "Local pair inspection refused: frozen source file is missing, non-regular, inside a store or disagrees with the saved sender plan. No files changed and no attempt was reserved. Keep both peers stopped and preserve the sender store and frozen source for review.",
+        .Destination => "Local pair inspection refused: receiver destination or staged marker conflicts with the bound path or saved plan. No files changed and no attempt was reserved. Keep both peers stopped and preserve the receiver store and destination for review.",
+        .Pieces => "Local pair inspection refused: retained receiver pieces conflict with the saved plan or destination state. No files changed and no attempt was reserved. Keep both peers stopped and preserve the receiver store and destination for inspection.",
+        .Counter => "Local pair inspection refused: a saved counter is missing, malformed, non-regular or exhausted at the u64 limit. No files changed and no attempt was reserved. Keep both peers stopped, preserve both stores and never reset or recreate counters.",
+    }
+    std.sys.Stdio.eprintln(detail)
+    REFUSED
+}
+
+priv fn inspect_pair_dispatch(args: Vec<str>) -> u8
+    needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if args.len() != 10 || args[0] != "resume" || args[1] != "inspect-pair" ||
+        !valid_recovery_operand(args[2]) || !valid_recovery_operand(args[3]) ||
+        !valid_recovery_operand(args[4]) || !valid_recovery_operand(args[5]) {
+        return 2
+    }
+    let .Some(binding) = parse_peer_binding(args.view_of(), 6) else { return 2 }
+    let paths = PairPaths {
+        tx_store: args[2].clone(),
+        source_path: args[3].clone(),
+        rx_store: args[4].clone(),
+        destination: args[5].clone(),
+    }
+    match inspect_recovery_pair(paths, binding, args[9])? {
+        .Ok(plan) => {
+            let destination = match plan.progress.destination {
+                .Absent => "absent",
+                .Unmarked => "unmarked",
+                .Staged => "staged",
+            }
+            let report = std.json.encode(PairInspectionReport {
+                version: 1,
+                sender_counter: plan.sender_counter,
+                receiver_counter: plan.receiver_counter,
+                next_attempt: plan.next_attempt,
+                missing: plan.progress.missing,
+                remaining_bytes: plan.progress.remaining_bytes,
+                destination,
+            })
+            std.sys.Stdio.write_out("$report\n")?
+            0
+        },
+        .Err(failure) => report_pair_inspection_failure(failure),
+    }
+}
