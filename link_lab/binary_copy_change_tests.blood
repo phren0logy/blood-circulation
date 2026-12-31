@@ -1,0 +1,40 @@
+namespace link_lab
+
+test "pair publication refuses a same-length receiver change after verification" {
+    let first: Vec<u8> = [0, 255]
+    let second: Vec<u8> = [7, 0, 9]
+    let offer = DrillOffer { run: "Pair7", first: binary_plan("T1", first), second: binary_plan("T2", second) }
+    for changed in [false, true] {
+        provide { std.sys.MemFs } {
+            std.sys.Fs.create_dir("public")?
+            std.sys.Fs.write("T1.bin", first)?
+            std.sys.Fs.write("T2.bin", second)?
+            assert binary_copy("T1.bin", offer.first)? == .Some(true)
+            assert binary_copy("T2.bin", offer.second)? == .Some(true)
+
+            let source = second.clone()
+            if changed {
+                source[1] = 1
+                std.sys.Fs.write("T2.bin", source)?
+            }
+            let published = drill_publish(offer)?
+            assert std.sys.Fs.read("T1.bin")? == first
+            assert std.sys.Fs.read("T2.bin")? == source
+            if changed {
+                assert !published
+                assert std.sys.Fs.list("public")?.is_empty()
+                assert std.sys.Fs.list("pending")?.len() == 2
+                assert std.sys.Fs.read("pending/T1.bin")? == first
+                assert std.sys.Fs.read("pending/T2.bin")? == source
+                assert !std.sys.Fs.exists("pending/run")?
+            } else {
+                assert published
+                assert !std.sys.Fs.exists("pending")?
+                assert std.sys.Fs.list("public")?.len() == 3
+                assert std.sys.Fs.read("public/T1.bin")? == first
+                assert std.sys.Fs.read("public/T2.bin")? == second
+                assert std.sys.Fs.read_text("public/run")? == "Pair7"
+            }
+        }
+    }
+}
