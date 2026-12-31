@@ -33,11 +33,12 @@ a path on the other, a replica, a shared queue or a particular transport.
   from permission and reject stale completions. A completed write says
   nothing about what the other machine still holds.
 
-There is a further gap even on one disk. With publication enabled,
-`binary_status` reconstructs and writes the complete file again. It never
-checks an existing assembled copy. A zero-piece retry can therefore hide
-a changed file. The [existing proof](../CLAIMS.md#binary-transfer-example)
-covers one retry with intact pieces and a trusted local carrier.
+On one disk, `binary_status` checks the assembled file on retry. It
+preserves an exact copy, refuses to replace changed bytes and reports
+failure if a previously recorded copy has disappeared. The
+[local proof](../CLAIMS.md#binary-transfer-example) assumes one owner
+and an intact staging record. A sender on another machine still needs
+a fresh answer tied to its own request.
 
 ## Smallest proposed interface
 
