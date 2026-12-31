@@ -310,3 +310,65 @@ priv fn one_way_partial_repair(sender: std.r#test.TempDir, outgoing: std.r#test.
     assert std.sys.Fs.read("$slot.bin")? == expected
     assert std.sys.Fs.read("$slot/staged")? == std.bytes.of_str(plan.review.digest)
 }
+
+@target(os: "linux")
+test "one way refuses a different approved tail for a partial or staged transfer" {
+    provide { std.sys.Host } {
+        let original = std.r#test.TempDir.new_in("/tmp", "original")?
+        defer std.r#test.TempDir.close_quiet(move original)
+        let alternate = std.r#test.TempDir.new_in("/tmp", "alternate")?
+        defer std.r#test.TempDir.close_quiet(move alternate)
+        let receiver = std.r#test.TempDir.new_in("/tmp", "receiver")?
+        defer std.r#test.TempDir.close_quiet(move receiver)
+        let fresh = std.r#test.TempDir.new_in("/tmp", "fresh")?
+        defer std.r#test.TempDir.close_quiet(move fresh)
+
+        let data = trial_bytes(1)
+        data.push(17)
+        let changed = data.clone()
+        changed[65536] = 18
+        let a = binary_plan("A", data)
+        let other = binary_plan("A", changed)
+        let accept = one_way_review(binary_pin(a))
+        let approve_other = one_way_review(binary_pin(other))
+        assert data.len() == 65537 && accept.pin != approve_other.pin
+        provide { OutgoingFiles(alternate) } {
+            OneWayCarrier.post(.None, std.bytes.of_str(std.json.encode(other)))?
+            OneWayCarrier.post(.Some(0), changed[0..65536])?
+            OneWayCarrier.post(.Some(1), [18u8])?
+        }
+        assert one_way_receive(fresh, alternate, other, approve_other)?.get()?.is_empty()
+        assert std.sys.Fs.read(fresh.join("A.bin")?)? == changed
+
+        provide { OutgoingFiles(original) } {
+            OneWayCarrier.post(.None, std.bytes.of_str(std.json.encode(a)))?
+            OneWayCarrier.post(.Some(0), data[0..65536])?
+            assert one_way_receive(receiver, original, a, accept)?.get()? == [1u64]
+            OneWayCarrier.post(.Some(1), [17u8])?
+        }
+        let slot = receiver.join("A")?
+        let first = std.sys.Fs.stat("$slot/0")?.file_id()
+        assert first.is_some() && std.sys.Fs.read("$slot/0")?.view_of() == data[0..65536]
+        let medium = expiry_files(alternate)?
+        for staged in [false, true] {
+            let before = expiry_files(receiver)?
+            let directory = std.sys.Fs.stat(slot)?
+            assert std.sys.Fs.read("$slot/counter")? == Vec.filled(8, 0u8)
+            assert std.sys.Fs.list(slot)?.len() == (if staged { 5 } else { 3 })
+            assert std.sys.Fs.exists("$slot.bin")? == staged
+            assert std.sys.Fs.exists("$slot/staged")? == staged
+            assert one_way_receive(receiver, alternate, other, approve_other)?.is_none()
+            assert expiry_files(receiver)? == before
+            assert std.sys.Fs.stat(slot)? == directory
+            assert std.sys.Fs.list(receiver.path())?.len() == (if staged { 2 } else { 1 })
+            assert expiry_files(alternate)? == medium
+
+            assert one_way_receive(receiver, original, a, accept)?.get()?.is_empty()
+            assert std.sys.Fs.stat("$slot/0")?.file_id() == first
+            assert std.sys.Fs.read("$slot/1")? == [17u8]
+            assert std.sys.Fs.read("$slot.bin")? == data
+            assert std.sys.Fs.read("$slot/staged")? == std.bytes.of_str(a.review.digest)
+            if staged { assert expiry_files(receiver)? == before }
+        }
+    }
+}
