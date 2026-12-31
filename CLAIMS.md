@@ -318,6 +318,27 @@ unchanged caller selection, collision-free hashes and a trusted local
 carrier to the same peer. The fresh attempt number doubles as the query
 challenge. IDs are fixed within a fresh disposable directory.
 
+**Proved after a lost answer.** With one serialized owner, intact private
+metadata and pieces, a stable filesystem supporting hard links and the
+same hash assumptions, only an exact assembled copy confirms on retry.
+The [lost-answer proof](link_lab/binary_resume_tests.blood) exhausts four
+SimFs fixtures and eight edges for one two-byte selection. An exact copy
+keeps its identity and needs no pieces. Same-length edits and oversized
+occupants remain untouched. A missing recorded copy stays missing. All
+three refusals return `None`. A fresh approved query still consumes its
+attempt number. On Blood 0.0.28 the original publisher at `85054a5` failed
+at the initial state. Removing the recorded-loss check failed after one
+transition.
+
+**Observed with injected errors.** First publication links flushed bytes
+without replacement, syncs the parent and checks the reopened copy before
+saving the staging digest durably. A failed file flush permits a new first
+publication. Two consecutive failed directory syncs left the same visible
+copy unconfirmed. A successful retry recorded it without replacement.
+This assumes only the owner publishes files and the staging record cannot
+be rolled back. There is no automatic repair, application acceptance or
+physical power-loss claim.
+
 **Checked in memory.** Run `blood test --engine native -k 'binary staging'`.
 With a first attempt limited to one piece, `stage_binary` preserves the
 exact bytes for lengths 1, 65,535, 65,536, 65,537 and 5,242,880. Empty
