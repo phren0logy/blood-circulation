@@ -304,6 +304,40 @@ contention, authentication or protection from writers bypassing the lock.
 
 ## Binary transfer example
 
+### Disjoint binary endpoints
+
+**Proved on Blood 0.0.28.** The [in-process adapter](link_lab/binary_endpoint_adapter_tests.blood)
+binds a status to the entire independently retained plan, attempt and
+opening or closing query. For the [endpoint proof](link_lab/binary_endpoint_tests.blood),
+two IDs have identical 65,537-byte selections. Each receiver slot can
+hold any subset of two intact pieces. The 16 combinations and 64 bit
+flips exhaust these initial conditions. For each ID the receiver reports
+the expected holes and publishes only a complete copy. The sender's
+status check accepts its own second answer and refuses the first or
+either answer for the other ID. Keying by payload digest alone broke
+this invariant at the initial state.
+
+**Observed in MemFs.** Run `BLOOD_NO_VERDICT_CACHE=1 blood test --engine native -k 'binary endpoint'`.
+The sender and receiver have separate directories, plans and durable
+attempt counters. After losing A's final reply and B's acknowledgement
+for piece 0, a new adapter confirmed A without a put or file replacement.
+B sent only its three-byte tail. In the 80-piece trial B received 1 then
+0 before interruption and sent only 2–79 on retry. Substituting A's fresh
+staged answer for B's partial answer blocked completion. Other checks
+cover denied access, stale attempts, changed plans, invalid indices and
+a damaged assembled copy. Trusting the staging record alone failed the
+damaged-copy assertion.
+
+Assume serialized ownership, intact metadata, collision-free digests,
+fixed local IDs and peers, one trusted synchronous exchange at a time
+and permission fixed for each adapter lifetime. Reopening drops volatile
+state. The [two-machine design](docs/binary-endpoints.md) remains a
+proposal. These typed calls exercise no wire encoding, network identity,
+process isolation, mid-attempt permission changes or physical power loss.
+The 5 MiB bound remains in force. Staging never releases or imports data.
+
+### Single-store binary trial
+
 **Proved for one retry.** With intact saved pieces and a single owner, a
 refused route or reused attempt makes no query or write. A fresh approved
 attempt sends exactly the missing indices and returns a staging answer

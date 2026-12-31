@@ -58,16 +58,20 @@ priv fn publish_binary(store: str, plan: ChunkManifest, body: [u8], present: boo
     true
 }
 
+priv fn binary_matches(store: str, plan: ChunkManifest) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let expected = std.bytes.of_str(std.json.encode(plan))
+    let saved = std.sys.Fs.read_regular_bounded_nofollow("$store/plan", expected.len()) catch {
+        std.sys.IoError { kind: .Invalid, .. } | std.sys.IoError { kind: .NotFound, .. } => { return false },
+        _ => ?
+    }
+    saved.view_of() == expected.view_of()
+}
+
 // Verify every retained piece and any prior publication before reporting
 // progress. Only the final check may publish.
 priv fn binary_status(store: str, plan: ChunkManifest, publish: bool = false) -> Option<Vec<u64>>
     needs { std.sys.Fs } fails { std.sys.IoError } {
-    let expected = std.bytes.of_str(std.json.encode(plan))
-    let saved = std.sys.Fs.read_regular_bounded_nofollow("$store/plan", expected.len()) catch {
-        std.sys.IoError { kind: .Invalid, .. } | std.sys.IoError { kind: .NotFound, .. } => { return .None },
-        _ => ?
-    }
-    if saved.view_of() != expected.view_of() { return .None }
+    if !binary_matches(store, plan)? { return .None }
     let recorded = std.sys.Fs.exists("$store/staged")?
     if recorded {
         let marker = std.sys.Fs.read_regular_bounded_nofollow("$store/staged", 64)?
