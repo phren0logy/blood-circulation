@@ -19,19 +19,16 @@ priv fn parent_dir(path: str) -> str {
     if raw.is_empty() { "." } else { raw }
 }
 
-priv fn prepare_binary_store(store: str, plan: ChunkManifest) needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn prepare_binary_store(store: str, plan: ChunkManifest, parent: str = "") needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = if parent.is_empty() { parent_dir(store) } else { parent }
     std.sys.Fs.create_dir_mode(store, 448)?
-    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent_dir(store)))?
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?
     std.sys.Fs.write_durable("$store/plan", std.bytes.of_str(std.json.encode(plan)), .Stable)?
     std.sys.Fs.write_durable("$store/counter", Vec.filled(8, 0u8).view_of(), .Stable)?
 }
 
 priv fn prepare_binary(root: str, plan: ChunkManifest) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let store = "$root/${plan.review.run}"
-    std.sys.Fs.create_dir_mode(store, 448)?
-    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(root))?
-    std.sys.Fs.write_durable("$store/plan", std.bytes.of_str(std.json.encode(plan)), .Stable)?
-    std.sys.Fs.write_durable("$store/counter", Vec.filled(8, 0u8).view_of(), .Stable)?
+    prepare_binary_store("$root/${plan.review.run}", plan, root)?
 }
 
 // The private staging record survives removal of the assembled file. Assume

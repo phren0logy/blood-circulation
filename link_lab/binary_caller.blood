@@ -1,6 +1,6 @@
 namespace link_lab
 
-priv const BINARY_CLI_USAGE: str = "usage: --help\n       resume prepare NEW_STORE SOURCE ID FROM TO\n       resume init NEW_STORE ID FROM TO PIN < PLAN\n       resume preflight send STORE SOURCE ID FROM TO ATTEMPT PIN\n       resume preflight receive STORE DESTINATION ID FROM TO ATTEMPT PIN\n       resume send STORE SOURCE MAIL ID FROM TO ATTEMPT PIN\n       resume receive STORE DESTINATION MAIL ID FROM TO ATTEMPT PIN\n       fixture | prepare RUN MAIL | send|receive RUN MAIL 1|2 PIN | deny RUN MAIL 2 PIN | inspect RUN PIN | pieces RUN PIN | preflight send|receive RUN PIN\nExit codes: 0 success, 1 I/O failure or timeout, 2 usage error, 3 refused or unconfirmed."
+priv const BINARY_CLI_USAGE: str = "usage: --help\n       resume prepare NEW_STORE SOURCE ID FROM TO\n       resume init NEW_STORE DESTINATION ID FROM TO PIN < PLAN\n       resume preflight send STORE SOURCE ID FROM TO ATTEMPT PIN\n       resume preflight receive STORE DESTINATION ID FROM TO ATTEMPT PIN\n       resume send STORE SOURCE MAIL ID FROM TO ATTEMPT PIN\n       resume receive STORE DESTINATION MAIL ID FROM TO ATTEMPT PIN\n       fixture | prepare RUN MAIL | send|receive RUN MAIL 1|2 PIN | deny RUN MAIL 2 PIN | inspect RUN PIN | pieces RUN PIN | preflight send|receive RUN PIN\nExit codes: 0 success, 1 I/O failure or timeout, 2 usage error, 3 refused or unconfirmed."
 
 priv const BINARY_CLI_HELP: str = """
 Binary transfer CLI for offline local-mailbox staging (up to 5,242,880 bytes in 65,536-byte pieces).
@@ -11,46 +11,63 @@ Independent single-transfer commands (no fixed directory layout):
       with plan and zero counter, and print the 64-hex BLAKE3 plan PIN on stdout.
       Spends no attempt and sends nothing.
 
-  resume init NEW_STORE ID FROM TO PIN < PLAN
+  resume init NEW_STORE DESTINATION ID FROM TO PIN < PLAN
       Verify canonical plan bytes from stdin (up to 8192 bytes) against ID, FROM,
-      TO and PIN, then create private NEW_STORE with plan and zero counter.
-      Spends no attempt and opens no source or destination file.
+      TO and PIN, check absent DESTINATION outside NEW_STORE, and create
+      private NEW_STORE with plan, zero counter and local destination binding.
+      Local paths stay out of STORE/plan, PIN and wire packets. Spends no attempt.
 
   resume preflight send STORE SOURCE ID FROM TO ATTEMPT PIN
   resume preflight receive STORE DESTINATION ID FROM TO ATTEMPT PIN
       Read-only local check of saved STORE/plan, approved peers, STORE/counter
-      (< ATTEMPT), frozen SOURCE or retained pieces (0..N-1), STORE/staged and
-      DESTINATION. Receive preflight reports missing piece indices, remaining
-      payload bytes and destination state (absent, unmarked or staged).
-      Contacts no mailbox, writes nothing and reserves no attempt.
+      (< ATTEMPT), frozen SOURCE (outside STORE) or locally bound DESTINATION
+      (outside STORE), retained pieces (0..N-1) and STORE/staged. Receive preflight
+      reports missing piece indices, remaining payload bytes and destination state
+      (absent, unmarked or staged). Contacts no mailbox, writes nothing and reserves
+      no attempt.
 
   resume receive STORE DESTINATION MAIL ID FROM TO ATTEMPT PIN
   resume send STORE SOURCE MAIL ID FROM TO ATTEMPT PIN
-      Resume one transfer across existing directory MAIL. Start receive before send
-      (each mailbox wait allows 2 seconds). Rechecks local state first; a changed
-      peer TO, changed SOURCE, or occupied/changed/symlink DESTINATION stops before
-      spending ATTEMPT or writing files. An accepted opening reserves ATTEMPT in
-      STORE/counter (irreversible; never reset counters), discloses PIN and missing
-      piece bytes through plaintext MAIL (no peer authentication), saves verified
-      pieces in receiver STORE, and links DESTINATION + STORE/staged without
-      replacing existing files. Confirming staging grants no release or import.
-      On exit 1 or 3, stop both peers, preserve stores and DESTINATION, and run
-      resume preflight before choosing a higher ATTEMPT.
+      Resume one transfer across a fresh empty directory MAIL. Start receive before
+      send. Rechecks local state first; SOURCE or DESTINATION inside STORE or MAIL,
+      a changed peer TO, changed SOURCE, or any DESTINATION path other than the one
+      bound at resume init (even an absent path during partial progress or another
+      file with identical bytes after completion) stops before spending ATTEMPT or
+      writing files. An accepted opening reserves ATTEMPT in STORE/counter
+      (irreversible; never reset counters), discloses PIN and missing piece bytes
+      through plaintext MAIL (no peer authentication), saves verified pieces in
+      receiver STORE, and links DESTINATION + STORE/staged without replacing
+      existing files. Confirming staging grants no release or import.
+
+Mailbox timeouts, stale packets and retry recovery:
+  Use a fresh empty MAIL directory for every attempt and retry. Each mailbox frame
+  wait allows 2 seconds; if a peer is absent or stops early, the waiting peer times
+  out with exit 1 after its opening attempt may already be spent. An interrupted or
+  timed-out run can leave stale request or reply files in that MAIL directory that
+  would misdirect or block a retry. Never delete files from STORE, DESTINATION or a
+  failed MAIL directory: stop both peers, preserve all directories for inspection,
+  run resume preflight, and supply a new empty MAIL directory with a higher ATTEMPT.
 
 Inputs:
   ID, FROM, TO   1-48 ASCII letters, digits, '-' or '_' (FROM must differ from TO).
   ATTEMPT        Positive decimal integer strictly greater than saved STORE/counter.
   PIN            64 lowercase hex BLAKE3 digest of canonical STORE/plan JSON.
-  STORE, MAIL    Existing directories (NEW_STORE must not exist yet; disjoint paths).
-  DESTINATION    Absent regular-file path in an existing directory outside STORE and
-                 MAIL, or an existing regular file matching the exact whole digest.
+  STORE, MAIL    Existing disjoint directories (NEW_STORE must not exist yet; use a
+                 fresh empty MAIL directory per attempt).
+  SOURCE         Existing regular file (1..=5242880 bytes) outside STORE and MAIL.
+  DESTINATION    Regular-file path bound at resume init in an existing directory
+                 outside STORE and MAIL; must not exist yet at resume init, and on
+                 preflight or receive must be absent or match the exact whole digest
+                 once all pieces are saved.
 
-Example (invented local paths; start receiver first):
+Example (invented local paths; start receiver first, fresh empty mailbox per attempt):
   pin=$$(binary_cli resume prepare /tmp/t/tx /tmp/t/item.bin xfer1 pad1 desk1)
-  binary_cli resume init /tmp/t/rx xfer1 pad1 desk1 "$$pin" < /tmp/t/tx/plan
+  binary_cli resume init /tmp/t/rx /tmp/t/out.bin xfer1 pad1 desk1 "$$pin" < /tmp/t/tx/plan
   binary_cli resume preflight receive /tmp/t/rx /tmp/t/out.bin xfer1 pad1 desk1 1 "$$pin"
-  binary_cli resume receive /tmp/t/rx /tmp/t/out.bin /tmp/t/mail xfer1 pad1 desk1 1 "$$pin" &
-  rx=$$!; binary_cli resume send /tmp/t/tx /tmp/t/item.bin /tmp/t/mail xfer1 pad1 desk1 1 "$$pin"; wait "$$rx"
+  mkdir -p /tmp/t/mail-1
+  binary_cli resume receive /tmp/t/rx /tmp/t/out.bin /tmp/t/mail-1 xfer1 pad1 desk1 1 "$$pin" &
+  rx=$$!; binary_cli resume send /tmp/t/tx /tmp/t/item.bin /tmp/t/mail-1 xfer1 pad1 desk1 1 "$$pin"; wait "$$rx"
+  # After an interrupted attempt, preserve /tmp/t/mail-1, preflight, and retry with /tmp/t/mail-2 and ATTEMPT 2.
 
 Fixed two-file drill commands (run inside disposable sender/receiver directories):
   fixture | prepare RUN MAIL | send|receive RUN MAIL 1|2 PIN | deny RUN MAIL 2 PIN
@@ -59,6 +76,8 @@ Fixed two-file drill commands (run inside disposable sender/receiver directories
 Exit codes: 0 success, 1 I/O failure or timeout (outcome may be unknown),
             2 usage error (nothing changed), 3 local refusal or unconfirmed exchange.
 """
+
+priv const DESTINATION_PATH_LIMIT: u64 = 4096
 
 priv struct PeerBinding {
     id: str
@@ -183,6 +202,41 @@ priv fn store_is_sealed(store: str) -> bool needs { std.sys.Fs } fails { std.sys
     std.sys.Fs.exists("$store/closed")? || std.sys.Fs.exists("$store/expired")?
 }
 
+priv fn canonical_target_path(path: str) -> Option<str>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !valid_operand_path(path) { return .None }
+    let name = std.path.file_name(path) catch { NotFound { .. } => { return .None } }
+    let parent = parent_dir(path)
+    if !store_directory(parent)? { return .None }
+    .Some(std.path.join(std.path.resolve(parent)?, name))
+}
+
+priv fn file_outside_dir(file_path: str, dir_path: str) -> bool
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent = parent_dir(file_path)
+    if !store_directory(parent)? || !store_directory(dir_path)? { return false }
+    let real_dir = std.path.resolve(dir_path)?
+    let real_parent = std.path.resolve(parent)?
+    let prefix = if real_dir == "/" { "/" } else { "$real_dir/" }
+    real_parent != real_dir && !real_parent.starts_with(prefix)
+}
+
+priv fn bound_destination_matches(store: str, target: str) -> bool
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    if target.is_empty() || target.len() > DESTINATION_PATH_LIMIT { return false }
+    let info = std.sys.Fs.lstat("$store/destination") catch {
+        std.sys.IoError { kind: .NotFound, .. } | std.sys.IoError { kind: .Invalid, .. } => { return false },
+        _ => ?
+    }
+    if info.kind != .File { return false }
+    let saved = std.sys.Fs.read_regular_bounded_nofollow("$store/destination", DESTINATION_PATH_LIMIT) catch {
+        std.sys.IoError { kind: .NotFound, .. } | std.sys.IoError { kind: .Invalid, .. } |
+            std.sys.IoError { kind: .IsDir, .. } => { return false },
+        _ => ?
+    }
+    saved.view_of() == std.bytes.of_str(target).view_of()
+}
+
 priv fn load_saved_manifest(store: str, scope: ResumeScope) -> Option<ChunkManifest>
     needs { std.sys.Fs } fails { std.sys.IoError } {
     let raw = std.sys.Fs.read_regular_bounded_nofollow("$store/plan", PLAN_LIMIT) catch {
@@ -219,6 +273,7 @@ priv fn check_sender_ready(store: str, source_path: str, scope: ResumeScope) -> 
     if peers.sender == peers.receiver || !store_directory(store)? { return .Err(.Binding) }
     if store_is_sealed(store)? { return .Err(.Closed) }
     let .Some(plan) = load_saved_manifest(store, scope)? else { return .Err(.Binding) }
+    if !file_outside_dir(source_path, store)? { return .Err(.Source) }
     let source_info = std.sys.Fs.lstat(source_path) catch {
         std.sys.IoError { kind: .NotFound, .. } | std.sys.IoError { kind: .Invalid, .. } => { return .Err(.Source) },
         _ => ?
@@ -241,13 +296,11 @@ priv fn check_receiver_ready(store: str, destination: str, scope: ResumeScope) -
     if scope.binding.sender == scope.binding.receiver || !store_directory(store)? { return .Err(.Binding) }
     if store_is_sealed(store)? { return .Err(.Closed) }
     let .Some(plan) = load_saved_manifest(store, scope)? else { return .Err(.Binding) }
-    let dest_parent = parent_dir(destination)
-    if !store_directory(dest_parent)? { return .Err(.Destination) }
-    let real_store = std.path.resolve(store)?
-    let real_parent = std.path.resolve(dest_parent)?
-    let prefix = if real_store == "/" { "/" } else { "$real_store/" }
-    if real_parent == real_store || real_parent.starts_with(prefix) { return .Err(.Destination) }
-    if destination_copy(destination, plan)?.is_none() { return .Err(.Destination) }
+    let .Some(target) = canonical_target_path(destination)? else { return .Err(.Destination) }
+    if !file_outside_dir(destination, store)? || !bound_destination_matches(store, target)? ||
+        destination_copy(destination, plan)?.is_none() {
+        return .Err(.Destination)
+    }
     let staged_info: Option<std.sys.Stat> = try { .Some(std.sys.Fs.lstat("$store/staged")?) } catch {
         std.sys.IoError { kind: .NotFound, .. } => .None,
         _ => ?
@@ -272,32 +325,28 @@ priv fn report_resume_failure(role: str, preflight: bool, failure: ResumeFailure
     let detail = match failure {
         .Closed => "$phase refused: checkpoint is closed. No files changed and no attempt reserved. Keep the checkpoint intact and do not retry this transfer.",
         .Binding => "$phase refused: saved plan or approved peer binding mismatch. No files changed and no attempt reserved. Preserve the store and recheck the transfer ID, sender, destination peer and pin.",
-        .Source => "$phase refused: source file disagrees with the saved plan. No files changed and no attempt reserved. Preserve the store and verify the frozen source file.",
-        .Destination => "$phase refused: destination conflicts with the saved checkpoint or staged record. No files changed and no attempt reserved. Preserve both the checkpoint and destination for review.",
+        .Source => "$phase refused: source file disagrees with the saved plan or lies inside the store or mailbox. No files changed and no attempt reserved. Preserve the store and keep the frozen source outside the store and mailbox.",
+        .Destination => "$phase refused: destination conflicts with the bound destination path, saved checkpoint or staged record. No files changed and no attempt reserved. Preserve both the checkpoint and destination for review.",
         .Pieces => "$phase refused: retained checkpoint pieces conflict with the saved plan. No files changed and no attempt reserved. Preserve the checkpoint for inspection.",
-        .Counter => "$phase refused: requested attempt is unavailable in the saved counter. No files changed and no attempt reserved. Choose a higher attempt number and never reset counters.",
-        .Route => "$phase refused: mailbox directory or route packet capacity is unusable. No files changed and no attempt reserved. Provide an existing disjoint mailbox directory with capacity for 64 KiB pieces.",
+        .Counter => "$phase refused: requested attempt is unavailable in the saved counter. No files changed and no attempt reserved. Choose a higher attempt number with a fresh empty mailbox and never reset counters.",
+        .Route => "$phase refused: mailbox directory or route packet capacity is unusable. No files changed and no attempt reserved. Provide a fresh empty disjoint mailbox directory with capacity for 64 KiB pieces.",
     }
     std.sys.Stdio.eprintln(detail)
     REFUSED
 }
 
-priv fn destination_outside_mail(destination: str, mail: str) -> bool
-    needs { std.sys.Fs } fails { std.sys.IoError } {
-    let real_mail = std.path.resolve(mail)?
-    let real_parent = std.path.resolve(parent_dir(destination))?
-    let prefix = if real_mail == "/" { "/" } else { "$real_mail/" }
-    real_parent != real_mail && !real_parent.starts_with(prefix)
-}
-
-priv fn check_mail_ready(store: str, mail: str, binding_len: u64) -> bool
-    needs { std.sys.Fs, DrillRoute } fails { std.sys.IoError } {
-    store_directory(mail)? && disjoint_subpath(store, mail)? && resume_fits(DrillRoute.capacity(), binding_len)
-}
-
 priv fn resume_prepare(store: str, source_path: str, peers: PeerBinding) -> u8
     needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
-    if peers.sender == peers.receiver || std.sys.Fs.exists(store)? || !store_directory(parent_dir(store))? {
+    let .Some(prospective_store) = canonical_target_path(store)? else {
+        std.sys.Stdio.eprintln("Sender store preparation refused. Nothing was created or reserved. Use a new store path in an existing directory and distinct sender and destination peers.")
+        return REFUSED
+    }
+    let .Some(resolved_source) = canonical_target_path(source_path)? else {
+        std.sys.Stdio.eprintln("Sender store preparation refused. Nothing was created or reserved. Supply a non-empty regular source file up to 5242880 bytes.")
+        return REFUSED
+    }
+    if peers.sender == peers.receiver || std.sys.Fs.exists(store)? ||
+        resolved_source == prospective_store || resolved_source.starts_with("$prospective_store/") {
         std.sys.Stdio.eprintln("Sender store preparation refused. Nothing was created or reserved. Use a new store path in an existing directory and distinct sender and destination peers.")
         return REFUSED
     }
@@ -329,10 +378,23 @@ priv fn resume_prepare(store: str, source_path: str, peers: PeerBinding) -> u8
     0
 }
 
-priv fn resume_init(store: str, peers: PeerBinding, pin: str) -> u8
+priv fn resume_init(store: str, destination: str, peers: PeerBinding, pin: str) -> u8
     needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
-    if peers.sender == peers.receiver || std.sys.Fs.exists(store)? || !store_directory(parent_dir(store))? {
+    let .Some(prospective_store) = canonical_target_path(store)? else {
         std.sys.Stdio.eprintln("Receiver store initialization refused. Nothing was created or reserved. Use a new store path in an existing directory and distinct sender and destination peers.")
+        return REFUSED
+    }
+    if peers.sender == peers.receiver || std.sys.Fs.exists(store)? {
+        std.sys.Stdio.eprintln("Receiver store initialization refused. Nothing was created or reserved. Use a new store path in an existing directory and distinct sender and destination peers.")
+        return REFUSED
+    }
+    let .Some(target) = canonical_target_path(destination)? else {
+        std.sys.Stdio.eprintln("Receiver store initialization refused. Nothing was created or reserved. Supply a destination file path in an existing directory outside the store.")
+        return REFUSED
+    }
+    if target.len() > DESTINATION_PATH_LIMIT || target == prospective_store ||
+        target.starts_with("$prospective_store/") || prospective_store.starts_with("$target/") {
+        std.sys.Stdio.eprintln("Receiver store initialization refused. Nothing was created or reserved. Supply a destination file path in an existing directory outside the store.")
         return REFUSED
     }
     let raw = std.sys.Stdio.read_all_bytes(PLAN_LIMIT) catch {
@@ -346,7 +408,12 @@ priv fn resume_init(store: str, peers: PeerBinding, pin: str) -> u8
         std.sys.Stdio.eprintln("Receiver store initialization refused. Nothing was created or reserved. Verify the canonical plan, transfer ID, peers and pin.")
         return REFUSED
     }
+    if std.sys.Fs.exists(destination)? || destination_copy(destination, plan)? != .Some(false) {
+        std.sys.Stdio.eprintln("Receiver store initialization refused. Nothing was created or reserved. Supply a destination path that does not exist yet.")
+        return REFUSED
+    }
     prepare_binary_store(store, plan)?
+    std.sys.Fs.write_durable("$store/destination", std.bytes.of_str(target), .Stable)?
     std.sys.Stdio.write_out("Prepared receiver store (${plan.length} bytes, ${plan.hashes.len()} pieces). No attempt reserved.\n")?
     0
 }
@@ -358,29 +425,29 @@ priv fn resume_receive_exchange(store: str, destination: str, scope: ResumeScope
     provide { DestinationBinary(store, plan, destination) } {
         let open_packet = DrillRoute.read(.Request, binding.len() + limit)?
         let .Some(open_frame) = bound_frame(open_packet, binding, limit) else {
-            std.sys.Stdio.eprintln("Resume receive refused an unexpected opening packet before reserving the attempt. Local checkpoint and destination are unchanged. Stop both peers and recheck the agreed pin and mailbox.")
+            std.sys.Stdio.eprintln("Resume receive refused an unexpected opening packet before reserving the attempt. Local checkpoint and destination are unchanged. Stop both peers, preserve the mailbox and recheck the agreed pin.")
             return REFUSED
         }
         let .Some(open_query) = wire_query(open_frame) else {
-            std.sys.Stdio.eprintln("Resume receive refused a malformed opening frame before reserving the attempt. Local checkpoint and destination are unchanged. Stop both peers and recheck the mailbox.")
+            std.sys.Stdio.eprintln("Resume receive refused a malformed opening frame before reserving the attempt. Local checkpoint and destination are unchanged. Stop both peers and preserve the mailbox for inspection.")
             return REFUSED
         }
         if open_frame[0] != WIRE_OPEN || open_query.closing || open_query.pin != scope.pin || open_query.number != scope.attempt {
-            std.sys.Stdio.eprintln("Resume receive refused a mismatched opening attempt or pin before reserving the attempt. Local checkpoint and destination are unchanged. Stop both peers and recheck the agreed attempt and pin.")
+            std.sys.Stdio.eprintln("Resume receive refused a mismatched opening attempt or pin before reserving the attempt. Local checkpoint and destination are unchanged. Stop both peers, preserve the mailbox and use a fresh empty mailbox on retry.")
             return REFUSED
         }
         let .Some(open_reply) = wire_exchange(open_frame)? else {
-            std.sys.Stdio.eprintln("Resume receive stopped while opening the attempt. Destination staging is unconfirmed. Stop both peers, preserve the checkpoint and destination, and run resume preflight before a higher attempt.")
+            std.sys.Stdio.eprintln("Resume receive stopped while opening the attempt. Destination staging is unconfirmed. Stop both peers, preserve the checkpoint, destination and mailbox, and run resume preflight before a higher attempt.")
             return REFUSED
         }
         let .Some(status) = wire_status(open_query, open_reply) else {
-            std.sys.Stdio.eprintln("Resume receive stopped while encoding status. Destination staging is unconfirmed. Stop both peers, preserve the checkpoint and destination, and run resume preflight before a higher attempt.")
+            std.sys.Stdio.eprintln("Resume receive stopped while encoding status. Destination staging is unconfirmed. Stop both peers, preserve the checkpoint, destination and mailbox, and run resume preflight before a higher attempt.")
             return REFUSED
         }
         DrillRoute.post(.Reply, bound_packet(binding, open_reply))?
         if status.missing.is_empty() {
             if destination_copy(destination, plan)? != .Some(true) {
-                std.sys.Stdio.eprintln("Resume receive could not verify the destination after opening status. Stop both peers and preserve the checkpoint and destination for review.")
+                std.sys.Stdio.eprintln("Resume receive could not verify the destination after opening status. Stop both peers and preserve the checkpoint, destination and mailbox for review.")
                 return REFUSED
             }
             std.sys.Stdio.write_out("Confirmed staged destination for attempt ${scope.attempt}: received 0 pieces (0 payload bytes). No application import performed.\n")?
@@ -389,35 +456,35 @@ priv fn resume_receive_exchange(store: str, destination: str, scope: ResumeScope
         for expected_index in status.missing {
             let put_packet = DrillRoute.read(.Request, binding.len() + limit)?
             let .Some(put_frame) = bound_frame(put_packet, binding, limit) else {
-                std.sys.Stdio.eprintln("Resume receive stopped on a misbound piece packet during the active attempt. Earlier verified pieces remain saved; destination staging is unconfirmed. Stop both peers and run resume preflight before a higher attempt.")
+                std.sys.Stdio.eprintln("Resume receive stopped on a misbound piece packet during the active attempt. Earlier verified pieces remain saved; destination staging is unconfirmed. Stop both peers, preserve the mailbox and run resume preflight before a higher attempt.")
                 return REFUSED
             }
             let .Some(put_query) = wire_query(put_frame) else {
-                std.sys.Stdio.eprintln("Resume receive stopped on a malformed piece frame during the active attempt. Earlier verified pieces remain saved; destination staging is unconfirmed. Stop both peers and run resume preflight before a higher attempt.")
+                std.sys.Stdio.eprintln("Resume receive stopped on a malformed piece frame during the active attempt. Earlier verified pieces remain saved; destination staging is unconfirmed. Stop both peers, preserve the mailbox and run resume preflight before a higher attempt.")
                 return REFUSED
             }
             if put_query.closing || put_query.pin != scope.pin || put_query.number != scope.attempt ||
                 wire_index(put_frame) != .Some(expected_index) {
-                std.sys.Stdio.eprintln("Resume receive stopped on an out-of-order or mismatched piece during the active attempt. Earlier verified pieces remain saved; destination staging is unconfirmed. Stop both peers and run resume preflight before a higher attempt.")
+                std.sys.Stdio.eprintln("Resume receive stopped on an out-of-order or mismatched piece during the active attempt. Earlier verified pieces remain saved; destination staging is unconfirmed. Stop both peers, preserve the mailbox and run resume preflight before a higher attempt.")
                 return REFUSED
             }
             let .Some(ack) = wire_exchange(put_frame)? else {
-                std.sys.Stdio.eprintln("Resume receive rejected a corrupt piece during the active attempt. Verified pieces remain saved; destination staging is unconfirmed. Stop both peers and run resume preflight before a higher attempt.")
+                std.sys.Stdio.eprintln("Resume receive rejected a corrupt piece during the active attempt. Verified pieces remain saved; destination staging is unconfirmed. Stop both peers, preserve the mailbox and run resume preflight before a higher attempt.")
                 return REFUSED
             }
             DrillRoute.post(.Reply, bound_packet(binding, ack))?
         }
         let close_packet = DrillRoute.read(.Request, binding.len() + limit)?
         let .Some(close_frame) = bound_frame(close_packet, binding, limit) else {
-            std.sys.Stdio.eprintln("Resume receive stopped on a misbound closing request. Verified pieces remain saved; destination staging is unconfirmed. Stop both peers and run resume preflight before a higher attempt.")
+            std.sys.Stdio.eprintln("Resume receive stopped on a misbound closing request. Verified pieces remain saved; destination staging is unconfirmed. Stop both peers, preserve the mailbox and run resume preflight before a higher attempt.")
             return REFUSED
         }
         let .Some(close_query) = wire_query(close_frame) else {
-            std.sys.Stdio.eprintln("Resume receive stopped on a malformed closing request. Verified pieces remain saved; destination staging is unconfirmed. Stop both peers and run resume preflight before a higher attempt.")
+            std.sys.Stdio.eprintln("Resume receive stopped on a malformed closing request. Verified pieces remain saved; destination staging is unconfirmed. Stop both peers, preserve the mailbox and run resume preflight before a higher attempt.")
             return REFUSED
         }
         if close_frame[0] != WIRE_CLOSE || !close_query.closing || close_query.pin != scope.pin || close_query.number != scope.attempt {
-            std.sys.Stdio.eprintln("Resume receive stopped on a mismatched closing request. Verified pieces remain saved; destination staging is unconfirmed. Stop both peers and run resume preflight before a higher attempt.")
+            std.sys.Stdio.eprintln("Resume receive stopped on a mismatched closing request. Verified pieces remain saved; destination staging is unconfirmed. Stop both peers, preserve the mailbox and run resume preflight before a higher attempt.")
             return REFUSED
         }
         let .Some(close_reply) = wire_exchange(close_frame)? else {
@@ -425,11 +492,11 @@ priv fn resume_receive_exchange(store: str, destination: str, scope: ResumeScope
             return REFUSED
         }
         let .Some(final_status) = wire_status(close_query, close_reply) else {
-            std.sys.Stdio.eprintln("Resume receive failed to verify closing status. Stop both peers and run resume preflight before a higher attempt.")
+            std.sys.Stdio.eprintln("Resume receive failed to verify closing status. Stop both peers, preserve the mailbox and run resume preflight before a higher attempt.")
             return REFUSED
         }
         if !final_status.missing.is_empty() || destination_copy(destination, plan)? != .Some(true) {
-            std.sys.Stdio.eprintln("Resume receive finished with incomplete destination verification. Stop both peers and preserve the checkpoint and destination for review.")
+            std.sys.Stdio.eprintln("Resume receive finished with incomplete destination verification. Stop both peers and preserve the checkpoint, destination and mailbox for review.")
             return REFUSED
         }
         DrillRoute.post(.Reply, bound_packet(binding, close_reply))?
@@ -446,7 +513,7 @@ priv fn resume_send_exchange(dropped: std.cell.Cell<bool>, store: str, scope: Re
         endpoint_send_plan(store, ready.plan, ready.source.view_of(), scope.attempt, true, mut sent)?
     }
     if !ok {
-        std.sys.Stdio.eprintln("Resume send unconfirmed or refused after reserving the attempt. Peer staging remains unknown. Stop both peers, preserve both stores and run resume preflight before trying a higher attempt.")
+        std.sys.Stdio.eprintln("Resume send unconfirmed or refused after reserving the attempt. Peer staging remains unknown. Stop both peers, preserve both stores and the mailbox, run resume preflight, and use a fresh empty mailbox for a higher attempt.")
         return REFUSED
     }
     let sent_bytes = remaining_piece_bytes(ready.plan.length, sent.view_of())
@@ -465,11 +532,11 @@ priv fn resume_dispatch(args: Vec<str>) -> u8
         return resume_prepare(args[2], args[3], peers)?
     }
     if op == "init" {
-        if args.len() != 7 || !valid_operand_path(args[2]) {
+        if args.len() != 8 || !valid_operand_path(args[2]) || !valid_operand_path(args[3]) {
             return 2
         }
-        let .Some(peers) = parse_peer_binding(args.view_of(), 3) else { return 2 }
-        return resume_init(args[2], peers, args[6])?
+        let .Some(peers) = parse_peer_binding(args.view_of(), 4) else { return 2 }
+        return resume_init(args[2], args[3], peers, args[7])?
     }
     if op == "preflight" {
         if args.len() != 10 || (args[2] != "send" && args[2] != "receive") ||
@@ -504,7 +571,13 @@ priv fn resume_dispatch(args: Vec<str>) -> u8
             .Ok(checked) => move checked,
             .Err(failure) => { return report_resume_failure("send", false, failure) },
         }
-        if !check_mail_ready(args[2], args[4], scope.pin.len())? {
+        if !store_directory(args[4])? || !disjoint_subpath(args[2], args[4])? {
+            return report_resume_failure("send", false, .Route)
+        }
+        if !file_outside_dir(args[3], args[4])? {
+            return report_resume_failure("send", false, .Source)
+        }
+        if !resume_fits(DrillRoute.capacity(), scope.pin.len()) {
             return report_resume_failure("send", false, .Route)
         }
         return resume_send_exchange(std.cell.Cell.new(false), args[2], scope, ready)?
@@ -513,11 +586,14 @@ priv fn resume_dispatch(args: Vec<str>) -> u8
         .Ok(checked) => move checked,
         .Err(failure) => { return report_resume_failure("receive", false, failure) },
     }
-    if !check_mail_ready(args[2], args[4], scope.pin.len())? {
+    if !store_directory(args[4])? || !disjoint_subpath(args[2], args[4])? {
         return report_resume_failure("receive", false, .Route)
     }
-    if !destination_outside_mail(args[3], args[4])? {
+    if !file_outside_dir(args[3], args[4])? {
         return report_resume_failure("receive", false, .Destination)
+    }
+    if !resume_fits(DrillRoute.capacity(), scope.pin.len()) {
+        return report_resume_failure("receive", false, .Route)
     }
     resume_receive_exchange(args[2], args[3], scope, ready.plan)?
 }
@@ -531,9 +607,9 @@ priv fn resume_command(args: Vec<str>) -> u8 needs { std.sys.Fs, DrillRoute, std
             } else if op == "preflight" {
                 "Local resume preflight unknown after I/O error. No attempt was reserved. Keep both peers stopped and preserve the store."
             } else if op == "send" {
-                "Resume send failed due to I/O error or mailbox timeout. The attempt may have been spent and peer staging is unknown. Stop both peers, preserve both stores and run resume preflight before trying a higher attempt."
+                "Resume send failed due to I/O error or mailbox timeout. The attempt may have been spent and peer staging is unknown. Stop both peers, preserve both stores and the mailbox, run resume preflight, and use a fresh empty mailbox for a higher attempt."
             } else {
-                "Resume receive failed due to I/O error or mailbox timeout. Verified pieces remain in the checkpoint; destination staging may be incomplete. Stop both peers, preserve the checkpoint and destination, and run resume preflight before trying a higher attempt."
+                "Resume receive failed due to I/O error or mailbox timeout. Verified pieces remain in the checkpoint; destination staging may be incomplete. Stop both peers, preserve the checkpoint, destination and mailbox, run resume preflight, and use a fresh empty mailbox for a higher attempt."
             }
             std.sys.Stdio.eprintln(msg)
             1
