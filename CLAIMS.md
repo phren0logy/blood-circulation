@@ -307,14 +307,23 @@ contention, authentication or protection from writers bypassing the lock.
 **Proved for one retry.** With intact saved pieces and a single owner, a
 refused route or reused attempt makes no query or write. A fresh approved
 attempt sends exactly the missing indices and returns a staging answer
-bound to that attempt and delivery. The [example](link_lab/binary_resume_tests.blood)
-runs the actual retry on MemFs for every subset of two distinct 64 KiB
-pieces, both permission decisions and both counter cases. The 16 states
+bound to that attempt and delivery. Publication requires every piece and
+a matching whole length and digest. The [proof](link_lab/binary_resume_tests.blood)
+runs the actual retry on MemFs for every subset of two pieces, both
+permission decisions and both counter cases. Each state covers a full
+second piece and a short final piece in separate examples. The 16 states
 and 64 bit flips enumerate inputs independently, not crash histories.
 Assume a private store, successful stable writes, an intact counter,
 unchanged caller selection, collision-free hashes and a trusted local
 carrier to the same peer. The fresh attempt number doubles as the query
 challenge. IDs are fixed within a fresh disposable directory.
+
+**Checked in memory.** Run `blood test --engine native -k 'binary staging'`.
+With a first attempt limited to one piece, `stage_binary` preserves the
+exact bytes for lengths 1, 65,535, 65,536, 65,537 and 5,242,880. Empty
+and oversized inputs are refused. Rounding down the piece count made
+the boundary test fail. The [two-machine protocol](docs/binary-endpoints.md)
+is still a proposal. These tests use one private directory.
 
 **Observed on disk.** Run `blood test --engine native -k 'binary resume'`
 with generated data or set `CIRCULATION_LARGE` and `CIRCULATION_SMALL`
@@ -327,6 +336,28 @@ approved route recover the first answer without resending data and send
 only piece 1 of the small file. The test compares all reopened bytes.
 Separate MemFs checks reject conflicting descriptions and damaged pieces.
 
-This test-only example simulates restart and route approval. It establishes
-no process crash or power-loss guarantee, live authentication, retention,
-release or application action. It leaves the text checkpoint format alone.
+The proof checks publication for each initial subset and again after
+retry. Removing the completeness guard violated the invariant at the
+initial state. A separate SimFs test interrupts the temporary file flush,
+checks that the final name is absent and retries from the saved pieces.
+
+**Observed across processes with Blood 0.0.28 (#de7e0ab5).** Run the
+[example](link_lab/binary.blood) twice with the same two immutable inputs
+in the order above. Choose a new directory under a trusted private parent.
+
+```sh
+blood run --offline link_lab.binary.main -- start DIRECTORY LARGE SMALL
+blood run --offline link_lab.binary.main -- resume DIRECTORY LARGE SMALL
+```
+
+The [receiver](link_lab/binary_resume.blood) creates DIRECTORY and keeps
+piece stores T1 and T2 there. After start, only T1.bin is published.
+After resume, both T1.bin and T2.bin matched their respective inputs.
+The second process reassembles T1 locally without resending pieces.
+Each complete file uses a stable sibling temporary write, atomic rename
+and parent flush. A failed parent flush may leave a visible complete
+file without a successful reply. Use a fresh directory for another run.
+
+The interruption is a planned stop. The routes and lost reply are
+simulated. This establishes no process-kill or power-loss guarantee,
+live authentication, retention, release or application action.
