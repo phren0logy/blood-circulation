@@ -304,16 +304,19 @@ Five offline checks narrow what remains to be tested.
   in separate processes on one host. The drill above uses the same
   mailbox approach for a pair of files.
 - The [paired replay](../link_lab/binary_endpoint_adapter_tests.blood)
-  selects an in-memory route inside the drill. The CLI still uses the
-  mailbox. Both routes carry the offer and complete request and reply
-  packets. The drill checks sizes, the approved pin and the transfer
-  binding independently of the route. In separate in-memory filesystems,
-  the receiver processes a fixed sequence and the sender reproduces every
-  request using the actual replies. Denial makes no route calls. A fresh
-  approved attempt sends no T1 payload and only T2 piece 1. Replaying
-  those replies under a different run with identical plans stops at the
-  T1 open, leaving T2's attempt unused. This checks a recorded sequence
-  without testing concurrent delivery.
+  switches both endpoints from the CLI mailbox on attempt 1 to an
+  in-memory route on attempt 2. Each endpoint keeps its own in-memory
+  filesystem across attempts. The test copies the original offer to the
+  second route and supplies the same approved run and pin throughout.
+  A scripted peer feeds and drains the mailbox one packet at a time.
+  The receiver runs both attempts first. The sender then replays the
+  receiver’s actual replies and must reproduce every request byte for
+  byte, 84 through the mailbox and four through memory. Between attempts
+  the sender checks a denial with zero route calls. The approved retry
+  sends no T1 payload and only T2 piece 1. Replaying its replies under
+  another run with identical plans stops at the T1 open and leaves T2’s
+  attempt unused. This deterministic test covers offline substitution.
+  The CLI still uses only the mailbox. Concurrent delivery is untested here.
 
 **Next experiment.** Run the checks below through two approved adapters,
 then repeat on separate machines for each supported adapter. Withdraw
