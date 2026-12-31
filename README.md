@@ -8,16 +8,10 @@ adds nothing.
 
 <picture>
   <source media="(prefers-reduced-motion: reduce)" srcset="docs/media/circulation.png">
-  <img src="docs/media/circulation.gif" width="900" alt="A receiver approves a file transfer, but Circulation keeps the existing tags.txt unchanged.">
+  <img src="docs/media/circulation.gif" width="960" alt="Bread on the phone and tea on the laptop appear on both shopping lists, once each.">
 </picture>
 
-[Open the silent GIF (18 seconds, 3.0 MiB)](docs/media/circulation.gif?raw=true)
-
-In this [offline handoff](docs/paired-link.md#stage-from-an-application),
-the sender reviews an invented `tags.txt` and uses `stage-file` to prepare a
-local copy. You move it privately. The receiver approves the save, but a
-different `tags.txt` already exists. Both originals stay intact. The app
-still decides what to import.
+[Open the silent GIF (16 seconds, 0.46 MiB)](docs/media/circulation.gif?raw=true)
 
 The [core library](replica.blood) works in memory. Your app handles files,
 network connections and permissions.
