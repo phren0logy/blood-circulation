@@ -26,6 +26,18 @@ priv layer RestartMeter(payload: std.cell.Cell<u64>): BinaryLink needs { BinaryL
     }
 }
 
+// Count decoded status frames before LocalBinary can reject a repeated open.
+priv layer RestartStatusMeter(opens: std.cell.Cell<u64>, closes: std.cell.Cell<u64>): BinaryLink needs { BinaryLink } {
+    fn status(q: BinaryQuery) -> Option<BinaryReply> fails { std.sys.IoError } {
+        if q.closing { closes.set(closes.get() + 1) } else { opens.set(opens.get() + 1) }
+        BinaryLink.status(q)?
+    }
+
+    fn put(q: BinaryQuery, index: u64, data: [u8]) -> Option<str> fails { std.sys.IoError } {
+        BinaryLink.put(q, index, data)?
+    }
+}
+
 // Exact contents of both private roots after the first piece, before publication.
 priv fn restart_partial(sender: str, receiver: str, plan: Vec<u8>, first: [u8], attempt: u8)
     needs { std.sys.Fs, std.r#test.Asserts } fails { std.sys.IoError } {
@@ -47,11 +59,13 @@ test "binary restart recreates wire adapters on disk and retries only the missin
         defer std.r#test.TempDir.close_quiet(move source)
         let target = std.r#test.TempDir.with_prefix("binary-target")?
         defer std.r#test.TempDir.close_quiet(move target)
-        restart_transfer(source.path(), target.path(), std.cell.Cell.new(0u64), std.cell.Cell.new(true))?
+        restart_transfer(source.path(), target.path(), std.cell.Cell.new(0u64), std.cell.Cell.new(true),
+            std.cell.Cell.new(0u64), std.cell.Cell.new(0u64))?
     }
 }
 
-priv fn restart_transfer(sender: str, receiver: str, payload: std.cell.Cell<u64>, allowed: std.cell.Cell<bool>)
+priv fn restart_transfer(sender: str, receiver: str, payload: std.cell.Cell<u64>, allowed: std.cell.Cell<bool>,
+    opens: std.cell.Cell<u64>, closes: std.cell.Cell<u64>)
     needs { std.sys.Fs, std.r#test.Asserts } fails { std.sys.IoError, std.Malformed, std.json.Bad, NotFound } {
     let data = Vec.filled(65539, 0u8)
     data[0] = 255
@@ -88,24 +102,37 @@ priv fn restart_transfer(sender: str, receiver: str, payload: std.cell.Cell<u64>
     // Withdraw permission after a successful open while the receiver
     // is still active and would accept this exact tail and closing query.
     payload.set(0)
-    provide { LocalBinary("$receiver/A", plan, true), RestartMeter(payload), WireBinary, RestartPermission(allowed) } {
+    provide { LocalBinary("$receiver/A", plan, true), RestartMeter(payload), RestartStatusMeter(opens, closes),
+        WireBinary, RestartPermission(allowed) } {
         assert reserve_lookup("$sender/A/counter", 2)?
         let q = BinaryQuery { pin: binary_pin(plan), number: 2 }
         assert BinaryLink.status(q)?.get()?.missing == [1u64]
+        assert opens.get() == 1 && closes.get() == 0
         restart_partial(sender, receiver, saved, data[0..65536], 2)?
         allowed.set(false)
-        assert BinaryLink.put(q, 1, [0u8,255,128])?.is_none()
+        opens.set(0)
+        let repeated = BinaryLink.status(q)?
+        assert opens.get() == 0
+        assert repeated.is_none()
+        restart_partial(sender, receiver, saved, data[0..65536], 2)?
+        let ack = BinaryLink.put(q, 1, [0u8,255,128])?
         assert payload.get() == 0
+        assert ack.is_none()
         restart_partial(sender, receiver, saved, data[0..65536], 2)?
         q.closing = true
-        assert BinaryLink.status(q)?.is_none()
+        let final = BinaryLink.status(q)?
+        assert closes.get() == 0
+        assert opens.get() == 0 && payload.get() == 0
+        assert final.is_none()
         restart_partial(sender, receiver, saved, data[0..65536], 2)?
     }
 
     allowed.set(true)
-    provide { LocalBinary("$receiver/A", plan, true), RestartMeter(payload), WireBinary, RestartPermission(allowed) } {
+    provide { LocalBinary("$receiver/A", plan, true), RestartMeter(payload), RestartStatusMeter(opens, closes),
+        WireBinary, RestartPermission(allowed) } {
         assert endpoint_send("$sender/A", "A", data, 3, true, mut sent)?
     }
+    assert opens.get() == 1 && closes.get() == 1
     assert sent == [1u64] && payload.get() == 3
     assert std.sys.Fs.read("$receiver/A/1")? == [0u8,255,128]
     assert std.sys.Fs.read("$receiver/A.bin")? == data
