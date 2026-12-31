@@ -1,0 +1,72 @@
+namespace link_lab
+
+// Complete packets, measured independently of the adapter's frame constants.
+priv fn exact_capacity(size: u64) -> DrillCapacity {
+    let fit = PacketLimits { offer: size, request: 65683, reply: 779 }
+    DrillCapacity { sender: fit, receiver: fit }
+}
+
+priv fn short_routes(size: u64) -> Vec<DrillCapacity> {
+    let fit = exact_capacity(size).sender
+    let routes: Vec<DrillCapacity> = []
+    for short in [
+        PacketLimits { offer: size - 1, request: 65683, reply: 779 },
+        PacketLimits { offer: size, request: 65682, reply: 779 },
+        PacketLimits { offer: size, request: 65683, reply: 778 },
+    ] {
+        routes.push(DrillCapacity { sender: short, receiver: fit })
+        routes.push(DrillCapacity { sender: fit, receiver: short })
+    }
+    routes
+}
+
+test "paired preparation refuses either short endpoint before provisioning or posting" {
+    let log = std.sync.Mutex.new(Transcript {})
+    defer { let _ = std.sync.Mutex.into_inner(move log) }
+    check_prepare_capacity(log)?
+}
+
+priv fn check_prepare_capacity(log: std.sync.Mutex<Transcript>)
+    needs { std.r#test.Asserts } fails { std.sys.IoError, std.NotFound } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, MemoryRoute(log) } {
+        assert drill_command(["fixture"])? == 0
+        let offer = std.bytes.of_str(std.json.encode(drill_selection("Kite")?.get()?))
+        for route in short_routes(offer.len()) {
+            log.with { mut t => t.capacity = route }
+            assert !drill_prepare("Kite")?
+            assert log.with { t => t.posts == 0 }
+            assert std.sys.Fs.list(".")?.len() == 2
+        }
+        log.with { mut t => t.capacity = exact_capacity(offer.len()) }
+        assert drill_prepare("Kite")?
+        assert log.with { t => t.posts == 1 && t.offer == offer }
+        provide { std.sys.MemFs } {
+            std.sys.Fs.create_dir("public")?
+            for route in short_routes(offer.len()) {
+                log.with { mut t => t.capacity = route }
+                assert !drill_round("Kite", chunk_hash(offer), 1, true)?
+                assert std.sys.Fs.list(".")?.len() == 1
+                assert std.sys.Fs.list("public")?.is_empty()
+                assert log.with { t => t.posts == 1 && t.request == 0 }
+            }
+        }
+    }
+}
+
+// Run on each side of the paired replay, leaving its exact-fit retry ready.
+priv fn check_retry_capacity(log: std.sync.Mutex<Transcript>, pin: str, receiving: bool)
+    needs { std.r#test.Asserts, std.sys.Fs, DrillRoute } fails { std.sys.IoError } {
+    let size = log.with { t => t.offer.len() }
+    let posts = log.with { t => t.posts }
+    let consumed = log.with { t => t.request }
+    for route in short_routes(size) {
+        log.with { mut t => t.capacity = route }
+        assert !drill_round("Trial1", pin, 2, receiving)?
+        assert log.with { t => t.posts == posts && t.reply == 0 && t.request == consumed }
+        for id in ["T1", "T2"] {
+            assert std.sys.Fs.read("$id/counter")? == [0u8,0,0,0,0,0,0,1]
+        }
+        if receiving { assert std.sys.Fs.list("public")?.is_empty() }
+    }
+    log.with { mut t => t.capacity = exact_capacity(size) }
+}

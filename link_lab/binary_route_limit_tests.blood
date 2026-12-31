@@ -2,6 +2,7 @@ namespace link_lab
 
 // Return the whole packet even when the caller requested a smaller read.
 priv layer UnboundedRoute(data: Vec<u8>): DrillRoute {
+    fn capacity() -> DrillCapacity { mailbox_capacity() }
     fn empty() -> bool { false }
     fn post(kind: DrillMessage, packet: [u8]) {}
     fn read(kind: DrillMessage, limit: u64) -> std.bytes.Bytes {

@@ -321,6 +321,20 @@ Five offline checks narrow what remains to be tested.
 Only the offer and bound packets travel through the route. Both endpoints
 keep their approved pin, plans and attempt counters locally. The sender
 keeps the originals. The receiver keeps its pieces and controls publication.
+
+Each offline route supplies local byte limits for both endpoints. Preparation
+and each round check the smaller limit for each packet type before posting,
+creating slots or reserving an attempt. The offer must fit as encoded, up to
+8,192 bytes. The route must also carry a 65,683-byte request and a 779-byte
+reply, including the 64-byte offer pin and two-byte transfer ID in each.
+These are the mailbox defaults. Even a shorter retry must support the full
+pair. The drill never resizes pieces or negotiates limits with a peer.
+
+The [capacity checks](../link_lab/binary_capacity_tests.blood) shorten each
+limit by one byte at either endpoint. The paired replay checks that refusal
+leaves both counters unchanged and posts nothing, then completes the same
+retry with exactly enough room. Route approval remains a separate decision.
+
 The [size checks](../link_lab/binary_route_limit_tests.blood) use a route
 that ignores requested read limits. Even with a matching pin, an 8,193-byte
 offer leaves both slots absent. A request one byte over the packet limit

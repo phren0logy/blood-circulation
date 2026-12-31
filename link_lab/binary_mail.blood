@@ -20,13 +20,45 @@ priv fn peer_take(path: str, limit: u64) -> std.bytes.Bytes
 @derive(Copy)
 priv enum DrillMessage { Offer, Request, Reply }
 
+priv const DRILL_OFFER: u64 = 8192
+priv const DRILL_REQUEST_FRAME: u64 = WIRE_HEADER + 8 + CHUNK_BYTES
+priv const DRILL_REPLY_FRAME: u64 = WIRE_HEADER + 8 * WIRE_PIECES
+// Both transfers bind the 64-byte offer pin and a two-byte transfer ID.
+priv const DRILL_BINDING: u64 = 64 + 2
+
+@derive(Copy)
+priv struct PacketLimits { offer: u64, request: u64, reply: u64 }
+
+@derive(Copy)
+priv struct DrillCapacity { sender: PacketLimits, receiver: PacketLimits }
+
+priv fn mailbox_capacity() -> DrillCapacity {
+    let limits = PacketLimits {
+        offer: DRILL_OFFER,
+        request: DRILL_BINDING + DRILL_REQUEST_FRAME,
+        reply: DRILL_BINDING + DRILL_REPLY_FRAME,
+    }
+    DrillCapacity { sender: limits, receiver: limits }
+}
+
+// Local configuration for the whole pair, including on a shorter retry.
+priv fn drill_fits(capacity: DrillCapacity, offer: u64) -> bool {
+    offer <= DRILL_OFFER &&
+        offer <= std.num.min(capacity.sender.offer, capacity.receiver.offer) &&
+        DRILL_BINDING + DRILL_REQUEST_FRAME <= std.num.min(capacity.sender.request, capacity.receiver.request) &&
+        DRILL_BINDING + DRILL_REPLY_FRAME <= std.num.min(capacity.sender.reply, capacity.receiver.reply)
+}
+
 priv service DrillRoute {
+    fn capacity() -> DrillCapacity
     fn empty() -> bool fails { std.sys.IoError }
     fn post(kind: DrillMessage, packet: [u8]) fails { std.sys.IoError }
     fn read(kind: DrillMessage, limit: u64) -> std.bytes.Bytes fails { std.sys.IoError }
 }
 
 priv layer DrillMailbox(mail: str): DrillRoute needs { std.sys.Fs, std.sys.Clock } {
+    fn capacity() -> DrillCapacity { mailbox_capacity() }
+
     fn empty() -> bool fails { std.sys.IoError } { std.sys.Fs.list(mail)?.is_empty() }
 
     fn post(kind: DrillMessage, packet: [u8]) fails { std.sys.IoError } {
@@ -74,7 +106,7 @@ priv fn bound_frame(packet: [u8], binding: str, limit: u64) -> Option<Vec<u8>> {
 priv fn bound_request(binding: str, request: [u8], dropped: std.cell.Cell<bool>) -> Vec<u8>
     needs { DrillRoute } fails { std.sys.IoError } {
     DrillRoute.post(.Request, bound_packet(binding, request))?
-    let limit = WIRE_HEADER + 8 * WIRE_PIECES
+    let limit = DRILL_REPLY_FRAME
     let packet = DrillRoute.read(.Reply, binding.len() + limit)?
     let reply = bound_frame(packet, binding, limit) ?? { return [] }
     dropped.set(reply.is_empty())

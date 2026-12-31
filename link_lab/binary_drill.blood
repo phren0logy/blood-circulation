@@ -31,6 +31,7 @@ priv fn drill_prepare(run: str) -> bool
     if !DrillRoute.empty()? { return false }
     let offer = drill_selection(run)? ?? { return false }
     let bytes = std.bytes.of_str(std.json.encode(offer))
+    if !drill_fits(DrillRoute.capacity(), bytes.len()) { return false }
     let pin = chunk_hash(bytes)
     prepare_binary(".", offer.first)?
     prepare_binary(".", offer.second)?
@@ -82,7 +83,7 @@ priv fn drill_receive(pin: str, plan: ChunkManifest, round: u64) -> bool
     needs { std.sys.Fs, DrillRoute } fails { std.sys.IoError } {
     let id = plan.review.run
     let binding = "$pin$id"
-    let limit = WIRE_HEADER + 8 + CHUNK_BYTES
+    let limit = DRILL_REQUEST_FRAME
     let indices = drill_indices(id, round)
     let close = (id == "T1") == (round == 1)
     let last = indices.len() + (if close { 1 } else { 0 })
@@ -164,8 +165,9 @@ priv fn drill_inspect(run: str, pin: str) -> DrillVisibility needs { std.sys.Fs 
 
 priv fn drill_round(run: str, pin: str, round: u64, receiving: bool) -> bool
     needs { std.sys.Fs, DrillRoute } fails { std.sys.IoError } {
-    let bytes = DrillRoute.read(.Offer, 8192)?
-    if bytes.len() > 8192 || chunk_hash(bytes) != pin { return false }
+    let capacity = DrillRoute.capacity()
+    let bytes = DrillRoute.read(.Offer, DRILL_OFFER)?
+    if !drill_fits(capacity, bytes.len()) || chunk_hash(bytes) != pin { return false }
     let text = bytes.to_str() catch { std.Malformed { .. } => { return false } }
     let offer: DrillOffer = std.json.decode(text) catch { std.json.Bad { .. } => { return false } }
     if offer.run != run || !drill_pair(offer) { return false }

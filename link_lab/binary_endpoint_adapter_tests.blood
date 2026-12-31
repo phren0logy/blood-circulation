@@ -61,11 +61,14 @@ priv struct Transcript {
     request: u64 = 0,
     reply: u64 = 0,
     calls: u64 = 0,
+    posts: u64 = 0,
+    capacity: DrillCapacity = mailbox_capacity(),
 }
 
 // Drive the other side of a single-slot mailbox one packet at a time.
 // The offer stays in the mailbox for both roles.
 priv layer ScriptedPeer(log: std.sync.Mutex<Transcript>): DrillRoute needs { DrillRoute } {
+    fn capacity() -> DrillCapacity { DrillRoute.capacity() }
     fn empty() -> bool fails { std.sys.IoError } { DrillRoute.empty()? }
 
     fn post(kind: DrillMessage, packet: [u8]) fails { std.sys.IoError } {
@@ -95,6 +98,10 @@ priv layer ScriptedPeer(log: std.sync.Mutex<Transcript>): DrillRoute needs { Dri
 }
 
 priv layer MemoryRoute(log: std.sync.Mutex<Transcript>): DrillRoute {
+    fn capacity() -> DrillCapacity {
+        log.with { mut t => t.calls += 1; t.capacity }
+    }
+
     fn empty() -> bool {
         log.with { mut t => t.calls += 1; t.offer.is_empty() }
     }
@@ -102,6 +109,7 @@ priv layer MemoryRoute(log: std.sync.Mutex<Transcript>): DrillRoute {
     fn post(kind: DrillMessage, packet: [u8]) {
         log.with { mut t =>
             t.calls += 1
+            t.posts += 1
             match kind {
                 .Offer => { t.offer = packet.to_vec() },
                 .Request => t.requests.push(packet.to_vec()),
@@ -173,9 +181,12 @@ priv fn replay_pair(mail: std.sync.Mutex<Transcript>, log: std.sync.Mutex<Transc
             assert drill_round("Trial1", pin, 1, true)?
             assert std.sys.Fs.list("public")?.is_empty()
             assert mail.with { t => t.request == 84 && t.replies.len() == 84 }
+            let fit = exact_capacity(offer.len()).sender
+            assert mail.with { t => t.requests[1].len() == fit.request && t.replies[0].len() == fit.reply }
             provide { MemoryRoute(log) } {
                 DrillRoute.post(.Offer, offer)?
                 for packet in second { DrillRoute.post(.Request, packet)? }
+                check_retry_capacity(log, pin, true)?
                 assert drill_round("Trial1", pin, 2, true)?
             }
             assert std.sys.Fs.read_text("public/run")? == "Trial1"
@@ -193,6 +204,7 @@ priv fn replay_pair(mail: std.sync.Mutex<Transcript>, log: std.sync.Mutex<Transc
             assert drill_deny("Trial1", pin)?
             assert log.with { t => t.calls == before }
             log.with { mut t => t.requests.clear() }
+            check_retry_capacity(log, pin, false)?
             assert drill_round("Trial1", pin, 2, false)?
             assert log.with { t => t.requests == second && t.reply == 4 }
 
