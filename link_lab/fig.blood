@@ -1,5 +1,15 @@
 namespace link_lab
 
+// 4096 distinct 16-byte records. No input path, store or caller data.
+pub fn fig_fixture() -> std.bytes.Bytes {
+    let body = std.bytes.Bytes.with_capacity(65536)
+    for i in 0..4096 {
+        body.push_str("invented fig")
+        body.push_u32_be(i.to_u32())
+    }
+    move body
+}
+
 // Only the complete ordered synthetic fixture is eligible for this calculation.
 pub fn fig_sum(body: [u8]) -> Option<u64> {
     if body.len() != 65536 { return .None }

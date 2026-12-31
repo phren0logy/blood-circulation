@@ -1,15 +1,5 @@
 namespace link_lab.fig_trial
 
-// A separate lab entry point. No file, checkpoint or application input.
-priv fn fixture() -> std.bytes.Bytes {
-    let body = std.bytes.Bytes.with_capacity(65536)
-    for i in 0..4096 {
-        body.push_str("invented fig")
-        body.push_u32_be(i.to_u32())
-    }
-    move body
-}
-
 // Only the trusted adapter appends the authenticated peer and sampled path.
 // The SSH control is a distinct local invocation without adapter arguments.
 priv fn approved(args: Vec<str>) -> bool {
@@ -20,7 +10,7 @@ priv fn approved(args: Vec<str>) -> bool {
 
 priv fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     if args.len() == 1 && args[0] == "emit" {
-        std.sys.Stdio.write_out(fixture().view_of())?
+        std.sys.Stdio.write_out(link_lab.fig_fixture().view_of())?
         return 0
     }
     if !approved(args) { return 3 }

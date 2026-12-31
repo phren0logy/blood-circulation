@@ -1,15 +1,5 @@
 namespace link_lab.i2p
 
-// 4096 distinct 16-byte records. No input path, store or caller data.
-priv fn fixture() -> std.bytes.Bytes {
-    let buf = std.bytes.Bytes.with_capacity(65536)
-    for i in 0..4096 {
-        buf.push_str("invented fig")
-        buf.push_u32_be(i.to_u32())
-    }
-    move buf
-}
-
 priv fn fig_reply(body: [u8]) -> Option<str> {
     let sum = link_lab.fig_sum(body) ?? { return .None }
     .Some("checked fig sum=$sum")
@@ -66,8 +56,8 @@ priv fn transfer(outgoing: std.os.Fd, incoming: std.os.Fd, interrupt: bool) -> s
 
 priv fn transfer_body(outgoing: std.os.Fd, incoming: std.os.Fd, interrupt: bool) -> str
     needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
-    let expected = fixture()
-    let body = fixture()
+    let expected = link_lab.fig_fixture()
+    let body = link_lab.fig_fixture()
     if interrupt { body.truncate(4096) }
     let timer = std.time.Timer.start()
     send_body(outgoing, body, timer)?

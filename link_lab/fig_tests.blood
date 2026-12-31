@@ -1,7 +1,7 @@
 namespace link_lab.fig_trial
 
 test "only the exact ordered fig fixture earns its sum" {
-    let body = fixture()
+    let body = link_lab.fig_fixture()
     // Arithmetic progression from zero to 4095 in steps of seven.
     assert link_lab.fig_sum(body.view_of()) == .Some(4095 * 586 / 2)
     assert link_lab.fig_sum(body.view_range(0,65535)) == .None

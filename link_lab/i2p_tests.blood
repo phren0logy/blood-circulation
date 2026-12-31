@@ -109,7 +109,7 @@ test "SAM requests two hops both ways and only the receiver publishes" {
 }
 
 test "SAM full-size fixture, cut and fresh stream use distinct indexed bytes" {
-    let body = fixture()
+    let body = link_lab.fig_fixture()
     assert body.len() == 65536
     assert body.view_of()[0..12] == std.bytes.of_str("invented fig").view_of()
     assert body.view_of()[4095] == 255

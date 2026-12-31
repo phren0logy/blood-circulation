@@ -229,7 +229,7 @@ priv fn interrupted(lab: Lab, trial: Trial, mut a: Side, mut b: Side, case: Case
     needs { std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
     let pair = open_pair(trial, a.name, b.name)?
     defer close_pair(move pair)
-    let body = fixture()
+    let body = link_lab.fig_fixture()
     std.sys.Net.send(pair.outgoing, body.view_of()[0..4096])?
     let got = std.bytes.Bytes.new()
     let timer = std.time.Timer.start()
