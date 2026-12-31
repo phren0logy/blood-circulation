@@ -19,40 +19,67 @@ test "binary drill refuses another run and publishes the exact pair only after r
                 }
             } else if role == "refuse" {
                 assert binary_drill(["receive", "Other", "../mail", "1", pin.clone()]) == 3
+            } else if role == "damaged" {
+                assert phase == "2"
+                assert binary_drill(["receive", "Trial1", "../mail", "2", pin.clone()]) == 3
             } else {
                 assert role == "receive" || role == "send"
                 assert phase == "1" || phase == "2"
                 assert binary_drill([role.clone(), "Trial1", "../mail", phase.clone(), pin.clone()]) == 0
             }
         } else {
-            let root = std.r#test.TempDir.with_prefix("binary-drill")?
-            defer std.r#test.TempDir.close_quiet(move root)
-            let sender = root.join("sender")?
-            let receiver = root.join("receiver")?
-            let public = root.join("receiver/public")?
-            let marker = root.join("mail/phase")?
-            std.sys.Fs.create_dir(sender)?
-            std.sys.Fs.make_dir_all(public)?
-            std.sys.Fs.create_dir(root.join("mail")?)?
-            std.sys.write_text(marker, "setup")?
-            let _ = std.sys.Process.run(peer_command(sender, "prepare", "setup"))?
-            assert std.sys.Fs.read_text("$sender/pin")? == pin
-            std.sys.write_text(marker, "wrong")?
-            let _ = std.sys.Process.run(peer_command(receiver, "refuse", "wrong"))?
-            assert !std.sys.Fs.exists("$receiver/T1")?
-            assert !std.sys.Fs.exists("$receiver/T2")?
-            assert std.sys.Fs.list(receiver)?.len() == 1
+            for damaged in [false, true] {
+                let root = std.r#test.TempDir.with_prefix("binary-drill")?
+                defer std.r#test.TempDir.close_quiet(move root)
+                let sender = root.join("sender")?
+                let receiver = root.join("receiver")?
+                let public = root.join("receiver/public")?
+                let marker = root.join("mail/phase")?
+                std.sys.Fs.create_dir(sender)?
+                std.sys.Fs.make_dir_all(public)?
+                std.sys.Fs.create_dir(root.join("mail")?)?
+                std.sys.write_text(marker, "setup")?
+                let _ = std.sys.Process.run(peer_command(sender, "prepare", "setup"))?
+                assert std.sys.Fs.read_text("$sender/pin")? == pin
+                std.sys.write_text(marker, "wrong")?
+                let _ = std.sys.Process.run(peer_command(receiver, "refuse", "wrong"))?
+                assert !std.sys.Fs.exists("$receiver/T1")?
+                assert !std.sys.Fs.exists("$receiver/T2")?
+                assert std.sys.Fs.list(receiver)?.len() == 1
 
-            std.sys.write_text(marker, "1")?
-            peer_round(sender, receiver, "1")?
-            assert std.sys.Fs.list(public)?.is_empty()
+                std.sys.write_text(marker, "1")?
+                peer_round(sender, receiver, "1")?
+                assert std.sys.Fs.list(public)?.is_empty()
 
-            std.sys.write_text(marker, "2")?
-            peer_round(sender, receiver, "2")?
-            assert std.sys.Fs.list(public)?.len() == 3
-            assert std.sys.Fs.read_text("$public/run")? == "Trial1"
-            for name in ["T1.bin", "T2.bin"] {
-                assert std.sys.Fs.read("$public/$name")? == std.sys.Fs.read("$sender/$name")?
+                std.sys.write_text(marker, "2")?
+                if damaged {
+                    let path = "$receiver/T1.bin"
+                    let data = std.sys.Fs.read(path)?
+                    assert data == std.sys.Fs.read("$sender/T1.bin")?
+                    let plan = binary_plan("T1", data)
+                    assert std.sys.Fs.read_text("$receiver/T1/staged")? == plan.review.digest
+                    assert data[0] == 255
+                    data[0] = 0
+                    std.sys.Fs.write_atomic(path, data)?
+
+                    // Queue the sender's exact open. A refused open gets no reply.
+                    let q = BinaryQuery { pin: binary_pin(plan), number: 2 }
+                    let request = root.join("mail/request")?
+                    peer_post(request, "${pin}T1", wire_header(q, WIRE_OPEN))?
+                    let _ = std.sys.Process.run(peer_command(receiver, "damaged", "2"))?
+                    assert !std.sys.Fs.exists(request)?
+                    assert !std.sys.Fs.exists(root.join("mail/reply")?)?
+                    assert std.sys.Fs.read("$receiver/T1/counter")? == [0u8,0,0,0,0,0,0,2]
+                    assert std.sys.Fs.read(path)? == data
+                    assert std.sys.Fs.list(public)?.is_empty()
+                    continue
+                }
+                peer_round(sender, receiver, "2")?
+                assert std.sys.Fs.list(public)?.len() == 3
+                assert std.sys.Fs.read_text("$public/run")? == "Trial1"
+                for name in ["T1.bin", "T2.bin"] {
+                    assert std.sys.Fs.read("$public/$name")? == std.sys.Fs.read("$sender/$name")?
+                }
             }
         }
     }
