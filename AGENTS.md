@@ -19,9 +19,8 @@ and `BLOOD_TOOLCHAIN` unset, including in CI. On a new host follow
 [package setup](README.md#package-setup) before offline checks. Verify
 the installed skill matches the pin before using it.
 
-Before implementing a feature or helper, check the current standard library
-with `blood guide std`, `blood map --sig` and `blood show --docs`. Check
-`blood guide packages` for existing Blood packages too. Prefer provided
+Follow [Before writing Blood code](#before-writing-blood-code) for every
+implementation. See `blood guide packages` for package guidance.
 tools wherever possible. Follow [the upgrade checklist](docs/upgrading.md)
 with each official release and look for local implementations
 the new release can replace.
@@ -170,6 +169,21 @@ Test across repositories and report the verified revisions, decisions and
 remaining gaps. Avoid acknowledgement loops. Rewrite across boundaries
 when that simplifies reasoning, and remove obsolete APIs and adapters in
 the same change.
+
+## Before writing Blood code
+
+For every implementation task, including fixes, tests and small helpers,
+check the pinned release before the first code edit. Follow its skill.
+Use `blood guide list` and the relevant guide or command help to check
+built-in tooling. Consult `blood guide std`, search typed signatures with
+`blood map --sig 'std.*keyword*'` and check official packages with
+`blood pkg search keyword`. Substitute terms from the task. Inspect likely
+matches with `blood show --docs` or the matching package guidance.
+
+Prefer a suitable existing capability. In the handoff record the searches,
+what you reused or why a local implementation was needed. One line is
+enough. Repeat for a new need or compiler change. A search never authorizes
+adding a dependency or changing the toolchain.
 
 ## Development privacy
 
