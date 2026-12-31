@@ -314,7 +314,7 @@ isolation for two transfers with identical bytes. In the larger example,
 one transfer resumes without sending a piece and the other sends indices
 2 through 79. A separate test sends just the three-byte final piece.
 
-Five offline checks narrow what remains to be tested.
+Six offline checks narrow what remains to be tested.
 
 - The [wire tests](../link_lab/binary_wire_tests.blood) reject oversized
   requests and replies for another delivery or attempt.
@@ -342,6 +342,25 @@ Five offline checks narrow what remains to be tested.
   another run with identical plans stops at the T1 open and leaves T2’s
   attempt unused. This deterministic test covers offline substitution.
   The CLI still uses only the mailbox. Concurrent delivery is untested here.
+- The [withdrawal drill](../link_lab/binary_withdrawal_tests.blood) keeps
+  the real T2 acknowledgement before the CLI would simulate loss. When
+  the receiver’s stable write of piece 0 returns in memory, T1 is staged,
+  T2 lacks piece 1 and the public directory is empty. The test withdraws
+  the old route’s permission before forwarding the acknowledgement. It
+  then dispatches a T2 piece 1 request queued while permission still held.
+  The permitted control posts both packets (199 and 65,683 bytes). The
+  receiver does not consume that extra request.
+
+In the withdrawal case, the route below the test guard records the offer,
+84 requests and 83 replies, including T1’s 66-byte empty reply. Neither
+direction adds a frame or byte after withdrawal, even when the queued
+request runs again after a separate route gets approval. Replaying the
+actual replies leaves the sender waiting for the missing T2 answer until
+a simulated timeout. The outcome remains unknown. With the original offer
+and both retained stores, attempt 2 sends no T1 payload and only T2 piece 1.
+The test checks both published files and the run marker. This is a single
+offline schedule with simulated permission. It establishes no live
+enforcement, recall of packets already sent or power-loss durability.
 
 Only the offer and bound packets travel through the route. Both endpoints
 keep their approved pin, plans and attempt counters locally. The sender

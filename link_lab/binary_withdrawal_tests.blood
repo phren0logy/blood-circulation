@@ -1,0 +1,165 @@
+namespace link_lab
+
+// MemoryRoute below this layer records every forwarded packet, including
+// offers and binding-only replies. Permission belongs to one route.
+priv layer PostPermission(allowed: std.cell.Cell<bool>, refused: std.cell.Cell<u64>): DrillRoute needs { DrillRoute } {
+    fn post(kind: DrillMessage, packet: [u8]) fails { std.sys.IoError } {
+        if !allowed.get() {
+            refused.set(refused.get() + 1)
+            return
+        }
+        DrillRoute.post(kind, packet)?
+    }
+    ..
+}
+
+priv fn withdrawal_partial() needs { std.sys.Fs, std.r#test.Asserts } fails { std.sys.IoError } {
+    assert std.sys.Fs.list("public")?.is_empty()
+    assert std.sys.Fs.read("T1.bin")? == trial_bytes(80)
+    assert std.sys.Fs.read("T1/staged")? == std.bytes.of_str(chunk_hash(trial_bytes(80)))
+    assert std.sys.Fs.read("T2/0")? == trial_bytes(1)
+    assert std.sys.Fs.list("T2")?.len() == 3
+    assert !std.sys.Fs.exists("T2/1")? && !std.sys.Fs.exists("T2.bin")?
+    for id in ["T1", "T2"] {
+        assert std.sys.Fs.read("$id/counter")? == [0u8,0,0,0,0,0,0,1]
+    }
+}
+
+// The last put has returned from LocalBinary, but its reply has not yet
+// reached the permission check. The permitted control takes this same path.
+priv layer AtPieceAck(log: std.sync.Mutex<Transcript>, allowed: std.cell.Cell<bool>, withdraw: bool): DrillRoute
+    needs { DrillRoute, std.sys.Fs, std.r#test.Asserts } {
+    fn post(kind: DrillMessage, packet: [u8]) fails { std.sys.IoError } {
+        if kind is .Reply && (log.with { t => t.request == 84 }) {
+            assert allowed.get()
+            withdrawal_partial()?
+            let data = trial_bytes(2)
+            let q = BinaryQuery { pin: binary_pin(binary_plan("T2", data)), number: 1 }
+            let ack = bound_frame(packet, "${RESUME_PIN}T2", DRILL_REPLY_FRAME) ?? []
+            assert wire_ack(q, 0, data[0..65536], ack).is_some()
+            check_old_posts(log, false)
+            if withdraw { allowed.set(false) }
+        }
+        DrillRoute.post(kind, packet)?
+    }
+    ..
+}
+
+priv fn check_old_posts(log: std.sync.Mutex<Transcript>, forwarded: bool)
+    needs { std.r#test.Asserts } {
+    log.with { t =>
+        let requests: u64 = 0
+        let replies: u64 = 0
+        for packet in t.requests { requests += packet.len() }
+        for packet in t.replies { replies += packet.len() }
+        // Three status requests, 81 puts. T1 has ten single-digit indices,
+        // seventy two-digit indices and a binding-only closing reply.
+        assert t.replies.len() == (if forwarded { 84 } else { 83 })
+        assert replies == 779 + 10 * 199 + 70 * 200 + 66 + 155 + (if forwarded { 199 } else { 0 })
+        assert t.replies[81].len() == 66
+        assert t.requests.len() == (if forwarded { 85 } else { 84 })
+        assert requests == 3 * 139 + 81 * 65683 + (if forwarded { 65683 } else { 0 })
+        assert t.posts == 1 + t.requests.len() + t.replies.len()
+        assert chunk_hash(t.offer) == RESUME_PIN
+    }
+}
+
+// Replay is a comparison only. Never retransmit the recorded requests or
+// manufacture a bound empty packet to stand in for a missing answer.
+priv layer ComparePosts(log: std.sync.Mutex<Transcript>): DrillRoute needs { DrillRoute, std.r#test.Asserts } {
+    fn post(kind: DrillMessage, packet: [u8]) {
+        assert kind is .Request
+        log.with { t =>
+            assert packet == t.requests[t.reply].view_of()
+        }
+    }
+
+    fn read(kind: DrillMessage, limit: u64) -> std.bytes.Bytes fails { std.sys.IoError } {
+        if kind is .Reply && (log.with { t => t.reply == t.replies.len() }) {
+            fail std.sys.IoError { kind: .TimedOut, path: "reply" }
+        }
+        DrillRoute.read(kind, limit)?
+    }
+    ..
+}
+
+test "binary paired withdrawal gates the durable piece reply and queued tail independently" {
+    for withdraw in [true, false] {
+        let old = std.sync.Mutex.new(Transcript {})
+        defer { let _ = std.sync.Mutex.into_inner(move old) }
+        let fresh = std.sync.Mutex.new(Transcript {})
+        defer { let _ = std.sync.Mutex.into_inner(move fresh) }
+        provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+            withdrawal_pair(old, fresh, std.cell.Cell.new(true), std.cell.Cell.new(false),
+                std.cell.Cell.new(0u64), withdraw)?
+        }
+    }
+}
+
+priv fn withdrawal_pair(old: std.sync.Mutex<Transcript>, fresh: std.sync.Mutex<Transcript>,
+    allowed: std.cell.Cell<bool>, approved: std.cell.Cell<bool>, refused: std.cell.Cell<u64>, withdraw: bool)
+    needs { std.sys.Fs, std.sys.Stdio, std.r#test.Asserts } fails { std.sys.IoError, std.Malformed, NotFound } {
+    let first = trial_requests(RESUME_PIN, 1)?
+    let second = trial_requests(RESUME_PIN, 2)?
+    provide { MemoryRoute(old), PostPermission(allowed, refused) } {
+        assert drill_command(["fixture"])? == 0
+        assert drill_prepare("Trial1")?
+        let offer = DrillRoute.read(.Offer, DRILL_OFFER)?.into_vec()
+        assert chunk_hash(offer) == RESUME_PIN
+        for packet in first { DrillRoute.post(.Request, packet)? }
+        let data = std.sys.Fs.read("T2.bin")?
+        let q = BinaryQuery { pin: binary_pin(binary_plan("T2", data)), number: 1 }
+        assert allowed.get()
+        let tail = wire_piece(q, 1, data[65536..]).get()?
+        let queued = bound_packet("${RESUME_PIN}T2", tail)
+        provide { std.sys.MemFs } {
+            std.sys.Fs.create_dir("public")?
+            provide { AtPieceAck(old, allowed, withdraw) } {
+                assert drill_round("Trial1", RESUME_PIN, 1, true, false)?
+            }
+            DrillRoute.post(.Request, queued)?
+            check_old_posts(old, !withdraw)
+            assert refused.get() == (if withdraw { 2 } else { 0 })
+            assert allowed.get() == !withdraw
+            withdrawal_partial()?
+            if withdraw {
+                assert !approved.get()
+                approved.set(true)
+                DrillRoute.post(.Request, queued)?
+                check_old_posts(old, false)
+                assert refused.get() == 3
+                provide { MemoryRoute(fresh), PostPermission(approved, std.cell.Cell.new(0u64)) } {
+                    DrillRoute.post(.Offer, offer)?
+                    for packet in second { DrillRoute.post(.Request, packet)? }
+                    assert drill_round("Trial1", RESUME_PIN, 2, true)?
+                }
+                assert std.sys.Fs.read_text("public/run")? == "Trial1"
+                assert std.sys.Fs.read("public/T1.bin")? == trial_bytes(80)
+                assert std.sys.Fs.read("public/T2.bin")? == trial_bytes(2)
+            }
+        }
+        // In the control the ACK advances the sender to the queued tail.
+        // No receiver consumes that extra put, so its reply is absent too.
+        provide { ComparePosts(old) } {
+            let timed_out = try {
+                let _ = drill_round("Trial1", RESUME_PIN, 1, false)?
+                false
+            } catch { std.sys.IoError { kind: .TimedOut, .. } => true, _ => ? }
+            assert timed_out
+            assert old.with { t => t.reply == t.replies.len() }
+        }
+        if withdraw {
+            assert drill_deny("Trial1", RESUME_PIN)?
+            provide { MemoryRoute(fresh), ComparePosts(fresh) } {
+                assert drill_round("Trial1", RESUME_PIN, 2, false)?
+                fresh.with { t =>
+                    assert t.request == 4 && t.reply == 4 && t.posts == 9
+                    assert t.offer == offer && t.requests == second
+                    assert t.replies[0].len() == 139 && t.replies[1].len() == 147
+                    assert t.replies[2].len() == 199 && t.replies[3].len() == 139
+                }
+            }
+            check_old_posts(old, false)
+        }
+    }
+}

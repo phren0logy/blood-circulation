@@ -79,7 +79,7 @@ priv fn drill_deny(run: str, pin: str) -> bool
 
 // Reject a different schedule before dispatch. LocalBinary checks the plan,
 // counter and payload. Only a successfully handled request can lose its reply.
-priv fn drill_receive(pin: str, plan: ChunkManifest, round: u64) -> bool
+priv fn drill_receive(pin: str, plan: ChunkManifest, round: u64, drop_ack: bool = true) -> bool
     needs { std.sys.Fs, DrillRoute } fails { std.sys.IoError } {
     let id = plan.review.run
     let binding = "$pin$id"
@@ -103,7 +103,8 @@ priv fn drill_receive(pin: str, plan: ChunkManifest, round: u64) -> bool
                 let status = wire_status(q, reply) ?? { return false }
                 if !status.missing.is_empty() { return false }
             }
-            if round == 1 && step == last { reply.clear() }
+            // The withdrawal drill needs the actual T2 acknowledgement before simulated loss.
+            if round == 1 && step == last && (close || drop_ack) { reply.clear() }
             DrillRoute.post(.Reply, bound_packet(binding, reply))?
         }
     }
@@ -170,7 +171,7 @@ priv fn drill_inspect(run: str, pin: str, pieces: bool) -> DrillInspection needs
     .Visible
 }
 
-priv fn drill_round(run: str, pin: str, round: u64, receiving: bool) -> bool
+priv fn drill_round(run: str, pin: str, round: u64, receiving: bool, drop_ack: bool = true) -> bool
     needs { std.sys.Fs, DrillRoute } fails { std.sys.IoError } {
     let capacity = DrillRoute.capacity()
     let bytes = DrillRoute.read(.Offer, DRILL_OFFER)?
@@ -199,7 +200,7 @@ priv fn drill_round(run: str, pin: str, round: u64, receiving: bool) -> bool
     }
     for plan in [offer.first.clone(), offer.second.clone()] {
         if receiving {
-            if !drill_receive(pin, plan, round)? { return false }
+            if !drill_receive(pin, plan, round, drop_ack)? { return false }
         } else if !drill_send_bound(std.cell.Cell.new(false), pin, plan, round, true)? { return false }
     }
     !receiving || round == 1 || drill_publish(offer)?
