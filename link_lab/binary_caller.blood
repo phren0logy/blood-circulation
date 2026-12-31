@@ -420,7 +420,7 @@ priv fn report_resume_failure(role: str, preflight: bool, failure: ResumeFailure
         .Source => "$phase refused: source file disagrees with the saved plan or lies inside the store or mailbox. No files changed and no attempt reserved. Preserve the store and keep the frozen source outside the store and any mailbox.",
         .Destination => "$phase refused: destination conflicts with the bound destination path, saved checkpoint or staged record. No files changed and no attempt reserved. Preserve both the checkpoint and destination for review.",
         .Pieces => "$phase refused: retained checkpoint pieces conflict with the saved plan. No files changed and no attempt reserved. Preserve the checkpoint for inspection.",
-        .Counter => "$phase refused: requested attempt is unavailable in the saved counter. No files changed and no attempt reserved. Choose a higher attempt number with a fresh stream or empty mailbox and never reset counters.",
+        .Counter => "$phase refused: requested attempt is unavailable or the saved counter is unusable. No files changed and no attempt reserved. Keep both peers stopped, preserve the store, and never reset or recreate counters; use a higher attempt on a fresh stream or empty mailbox only if both saved counters are usable and you have fresh approval.",
         .Route => "$phase refused: mailbox directory or route packet capacity is unusable. No files changed and no attempt reserved. Provide a fresh empty disjoint mailbox directory with capacity for 64 KiB pieces.",
     }
     std.sys.Stdio.eprintln(detail)
