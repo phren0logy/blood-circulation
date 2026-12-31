@@ -54,13 +54,14 @@ An ordinary stream receiver can stage a file in response to `query`.
 
 ### Fresh private local mailbox
 
-For offline recovery on one host (or across a carried private local
-directory after both stream endpoints have stopped), create a fresh empty
+For offline recovery on one host, stop both stream endpoints first.
+Both local processes must share the same directory concurrently.
+Create a fresh empty
 `0700` directory `MAIL` disjoint from both stores, `SOURCE` and
 `DESTINATION`, and start `resume answer` before `resume query`.
 
 ```sh
-mkdir -m 0700 /tmp/fern/mail-2
+mkdir -m 0700 /tmp/fern/mail-2 || exit 1
 /tmp/fern/binary_cli resume answer /tmp/fern/rx /tmp/fern/out.bin /tmp/fern/mail-2 parcel1 pad1 desk1 2 "$pin" &
 rx=$!; tx_rc=0; rx_rc=0
 /tmp/fern/binary_cli resume query /tmp/fern/tx /tmp/fern/item.bin /tmp/fern/mail-2 parcel1 pad1 desk1 2 "$pin" || tx_rc=$?
@@ -167,7 +168,14 @@ and relaxing the stale-reply attempt check in
 assertions in [mail_status_tests.blood](mail_status_tests.blood); restoring
 both passed all 10 focused native tests.
 
-These are `observed` in-process `MemFs` checks only. They introduce no new
+In a separate local run, two CLI processes reported both pieces missing
+on attempt 1. A simulated stream delivered 65,539 bytes on attempt 2
+but discarded the final reply. A fresh mailbox query and answer on
+attempt 3 both exited 0 with zero payload bytes. The destination matched
+the source and both destination and marker retained their file identities
+and modification times.
+
+These local observations introduce no new
 wire tags, store files or proofs and establish no peer authentication on
 local directories, multi-user OS ACL enforcement, live network or SSH
 authentication, OS process isolation, power-loss durability, retention
