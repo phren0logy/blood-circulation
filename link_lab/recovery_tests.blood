@@ -691,6 +691,9 @@ test "recovery help usage and pre-exchange refusals spend no counter create no m
         assert abs_i_code == 0
         let (abs_code, abs_out, abs_err, _) = capture_sim_recovery(ctrl, base, abs_reviewed.view_of())?
         assert abs_code == 3 && abs_out == "" && abs_err.contains("without a verified staged destination")
+        assert abs_err.contains("Delivery staging is unfinished, not a lost reply")
+        assert abs_err.contains("status-only confirmation never writes the destination or staged marker")
+        assert abs_err.contains("stage-file and receive-file are unavailable")
         assert_redacted_output(abs_err, pin, paths)
         assert !std.sys.Fs.exists(paths.new_mail)?
 
@@ -702,6 +705,8 @@ test "recovery help usage and pre-exchange refusals spend no counter create no m
         assert unm_i_code == 0
         let (unm_code, unm_out, unm_err, _) = capture_sim_recovery(ctrl, base, unm_reviewed.view_of())?
         assert unm_code == 3 && unm_out == "" && unm_err.contains("without a verified staged destination")
+        assert unm_err.contains("(unmarked)") && unm_err.contains("Delivery staging is unfinished, not a lost reply")
+        assert unm_err.contains("stage-file and receive-file are unavailable")
         assert_redacted_output(unm_err, pin, paths)
         assert !std.sys.Fs.exists(paths.new_mail)?
         assert std.sys.Fs.read("sender-root/tx/counter")? == counter_u64_bytes(0)
@@ -757,6 +762,8 @@ test "recovery distinguishes verified staged verified partial and fail-closed am
         )?
         assert c1 == 4 && o1 == ""
         assert e1.contains("verified partial: 1 missing pieces (65536 payload bytes remaining, 0 payload bytes transferred)")
+        assert e1.contains("Delivery is unfinished, not a lost reply")
+        assert e1.contains("stage-file and receive-file are unavailable")
         assert_redacted_output(e1, pin, p1)
         assert std.sys.Fs.exists("boxes/m1")? && std.sys.Fs.list("boxes/m1")?.is_empty()
         assert std.sys.Fs.read("left/tx/counter")? == counter_u64_bytes(1)
@@ -998,6 +1005,72 @@ test "recovery distinguishes verified staged verified partial and fail-closed am
         assert c12 == 0 && e12 == "" && o12.contains("Recovery confirmation staged")
         assert std.sys.Fs.read("left/tx/counter")? == counter_u64_bytes(12)
         assert std.sys.Fs.read("right/rx/counter")? == counter_u64_bytes(12)
+
+        // 5. UTF-8 8+-char transfer offers stage-file + receive-file route change on partial and unstaged-complete checkpoints.
+        std.sys.Fs.make_dir_all("utf8-src")?
+        std.sys.Fs.make_dir_all("utf8-out")?
+        let utf8_body = "${std.text.repeat("m", PIECE_MAX_BYTES)}tail-utf8\n"
+        let utf8_bytes = std.bytes.of_str(utf8_body)
+        std.sys.Fs.write("utf8-src/note.md", utf8_bytes)?
+        let (up_code, up_out, _) = capture_drill(
+            ["resume", "prepare", "left/tx_utf8", "utf8-src/note.md", TEST_ID, TEST_FROM, TEST_TO],
+        )?
+        assert up_code == 0
+        let utf8_pin = up_out.trim()
+        let (ui_code, _, _) = capture_drill(
+            ["resume", "init", "right/rx_utf8", "utf8-out/note.md", TEST_ID, TEST_FROM, TEST_TO, utf8_pin.clone()],
+            std.sys.Fs.read("left/tx_utf8/plan")?.view_of(),
+        )?
+        assert ui_code == 0
+        std.sys.Fs.write_durable("right/rx_utf8/0", utf8_bytes.view_of()[..PIECE_MAX_BYTES], .Stable)?
+
+        let utf8_partial_paths = RecoveryPaths {
+            cli: TEST_CLI,
+            tx_store: "left/tx_utf8",
+            source_path: "utf8-src/note.md",
+            rx_store: "right/rx_utf8",
+            dest_path: "utf8-out/note.md",
+            new_mail: "boxes/m_utf8_1",
+        }
+        let (_, utf8_rev_part, _) = simulate_inspect_pair_on_fs([
+            "resume", "inspect-pair", utf8_partial_paths.tx_store.clone(), utf8_partial_paths.source_path.clone(),
+            utf8_partial_paths.rx_store.clone(), utf8_partial_paths.dest_path.clone(), TEST_ID, TEST_FROM, TEST_TO, utf8_pin.clone(),
+        ])
+        let (uc1, uo1, ue1, _) = capture_sim_recovery(
+            ctrl,
+            build_confirm_args(utf8_partial_paths, test_binding(), utf8_pin, "1"),
+            utf8_rev_part.view_of(),
+        )?
+        assert uc1 == 4 && uo1 == ""
+        assert ue1.contains("Delivery is unfinished, not a lost reply")
+        assert ue1.contains("circulation-link stage-file and resume receive-file")
+        assert !ue1.contains("unavailable")
+        assert_redacted_output(ue1, utf8_pin, utf8_partial_paths)
+
+        std.sys.Fs.write_durable("right/rx_utf8/1", utf8_bytes.view_of()[PIECE_MAX_BYTES..], .Stable)?
+        let utf8_unm_paths = RecoveryPaths {
+            cli: TEST_CLI,
+            tx_store: "left/tx_utf8",
+            source_path: "utf8-src/note.md",
+            rx_store: "right/rx_utf8",
+            dest_path: "utf8-out/note.md",
+            new_mail: "boxes/m_utf8_2",
+        }
+        let (_, utf8_rev_abs, _) = simulate_inspect_pair_on_fs([
+            "resume", "inspect-pair", utf8_unm_paths.tx_store.clone(), utf8_unm_paths.source_path.clone(),
+            utf8_unm_paths.rx_store.clone(), utf8_unm_paths.dest_path.clone(), TEST_ID, TEST_FROM, TEST_TO, utf8_pin.clone(),
+        ])
+        let (uc2, uo2, ue2, _) = capture_sim_recovery(
+            ctrl,
+            build_confirm_args(utf8_unm_paths, test_binding(), utf8_pin, "2"),
+            utf8_rev_abs.view_of(),
+        )?
+        assert uc2 == 3 && uo2 == ""
+        assert ue2.contains("Delivery staging is unfinished, not a lost reply")
+        assert ue2.contains("circulation-link stage-file and resume receive-file")
+        assert !ue2.contains("unavailable")
+        assert !std.sys.Fs.exists("boxes/m_utf8_2")?
+        assert_redacted_output(ue2, utf8_pin, utf8_unm_paths)
     }
 }
 

@@ -20,16 +20,82 @@ pub struct PairPaths {
     pub destination: str
 }
 
+/// Distinguishes a durably staged copy (where an unconfirmed sender lost
+/// only the closing reply) from unfinished delivery on a stopped receiver.
+@derive(Copy, Eq)
+pub enum DeliveryState {
+    /// Zero missing pieces, zero remaining bytes, and verified `DESTINATION`
+    /// with a matching `STORE/staged` marker. Stop without resending, or
+    /// confirm status to an unconfirmed sender with zero payload bytes.
+    Staged
+    /// One or more pieces remain missing and `DESTINATION` is absent.
+    /// Requires an approved transfer attempt above both counters.
+    MissingPieces
+    /// All pieces are saved locally, but `DESTINATION` or `STORE/staged`
+    /// is still absent or unmarked. Status-only callers must refuse; finish
+    /// staging on an approved transfer attempt above both counters.
+    UnstagedComplete
+}
+
 /// Verified read-only state across stopped sender and receiver checkpoints.
 /// Even when `missing` is empty and `remaining_bytes` is zero, only
 /// `DestinationState.Staged` indicates a verified destination file with a
-/// matching `staged` marker. Proposing `next_attempt` reserves nothing and
+/// matching `staged` marker. `offline_envelope` reports whether the frozen
+/// source and transfer labels also satisfy `circulation-link stage-file` and
+/// `resume receive-file` limits (`8..=48` character ID and `1..=4,194,304`
+/// valid UTF-8 bytes). Proposing `next_attempt` reserves nothing and
 /// grants no authority, release or import.
 pub struct PairRecoveryPlan {
     pub sender_counter: u64
     pub receiver_counter: u64
     pub next_attempt: u64
     pub progress: ReceiverProgress
+    pub offline_envelope: bool
+}
+
+/// Classifies stopped receiver progress so callers distinguish a lost reply
+/// after completed staging from missing pieces or unfinished staging.
+pub fn classify_delivery_state(progress: ReceiverProgress) -> DeliveryState {
+    if !progress.missing.is_empty() {
+        return .MissingPieces
+    }
+    match progress.destination {
+        .Staged => .Staged,
+        .Absent | .Unmarked => .UnstagedComplete,
+    }
+}
+
+priv fn plan_supports_offline_envelope(plan: ChunkManifest, source_bytes: [u8]) -> bool {
+    if plan.length == 0 || plan.length > OFFLINE_LIMIT || source_bytes.len() != plan.length {
+        return false
+    }
+    let .Some(header) = offline_header(Decision {
+        run: plan.review.run.clone(),
+        sender: plan.review.sender.clone(),
+        receiver: plan.review.receiver.clone(),
+        digest: plan.review.digest.clone(),
+    }) else {
+        return false
+    }
+    if header.len() + plan.length > ENVELOPE_LIMIT {
+        return false
+    }
+    (try std.bytes.validate_utf8(source_bytes)).is_ok()
+}
+
+/// Read-only check whether a prepared sender store and frozen source also
+/// satisfy `circulation-link stage-file` and `resume receive-file` limits
+/// (`8..=48` character transfer ID and `1..=4,194,304` valid UTF-8 bytes)
+/// so an operator can finish an unfinished transfer via an offline envelope
+/// under separate approval. Reserves no attempt and writes nothing.
+pub fn supports_offline_envelope(
+    store: str,
+    source_path: str,
+    scope: ResumeScope,
+) -> Result<bool, ResumeFailure> needs { std.sys.Fs } fails { std.sys.IoError } {
+    check_sender_ready(store, source_path, scope)?.map { move ready =>
+        plan_supports_offline_envelope(ready.plan, ready.source.view_of())
+    }
 }
 
 @derive(std.Json)
@@ -234,6 +300,7 @@ pub fn inspect_recovery_pair(
         .Ok(ready) => move ready,
         .Err(failure) => { return .Err(map_pair_failure(failure)) },
     }
+    let offline_envelope = plan_supports_offline_envelope(tx_ready.plan, tx_ready.source.view_of())
     let .Some(rx_preview) = load_saved_manifest(rx_store, scope)? else {
         return .Err(.Binding)
     }
@@ -283,6 +350,7 @@ pub fn inspect_recovery_pair(
         receiver_counter,
         next_attempt,
         progress: rx_ready.progress,
+        offline_envelope,
     })
 }
 

@@ -50,13 +50,30 @@ reformat the numbers.
 
 For the original attempt 1 examples, compare these outcomes.
 
-- After the lost reply, expect both counters at 1, next attempt 2,
-  an empty missing list and a staged destination.
-- After the [piece interruption](../docs/i2p.md#restart-after-a-piece-is-cut-short)
-  instead, expect index 1 missing, three bytes remaining and an absent
-  destination. The receiver still has the first piece.
-- If no pieces are missing but the destination is absent or unmarked,
-  stop. The saved pieces alone cannot confirm staging.
+- **Lost reply** (`missing` empty, `remaining_bytes` 0, `destination`
+  `"staged"`): after the lost reply on attempt 1, expect both counters at
+  1 and `next_attempt` 2. Staging is already complete; stop without
+  resending, or confirm status on attempt 2 with zero payload bytes via
+  `recovery confirm` or a fresh paired stream (`resume stream query` and
+  `resume stream answer`).
+- **Unfinished pieces** (non-empty `missing`, `destination` `"absent"`):
+  after the [piece interruption](../docs/i2p.md#restart-after-a-piece-is-cut-short),
+  expect `[1]` missing, three bytes remaining and an absent destination
+  while piece 0 stays saved. Obtain fresh approval to transfer missing
+  pieces on `next_attempt` via `resume receive` and `resume send` in a
+  new empty private mailbox, `resume stream send` and `resume stream
+  receive` on a fresh stream, or [`resume receive-file`](parcel_receive.md)
+  from an approved `circulation-link stage-file` envelope when the source
+  is valid UTF-8 up to 4 MiB and the transfer ID has 8–48 characters.
+- **Unfinished staging with all pieces present** (`missing` empty,
+  `remaining_bytes` 0, `destination` `"absent"` or `"unmarked"`): saved
+  pieces alone cannot confirm staging, and status-only `recovery confirm`
+  or `query`/`answer` refuses without writing `DESTINATION` or
+  `STORE/staged`. Review the receiver store and destination, then obtain
+  fresh approval to complete staging on `next_attempt` (zero missing
+  piece bytes) via mailbox `resume receive` and `resume send`, stream
+  `resume stream send` and `resume stream receive`, or an eligible
+  `stage-file` envelope with `resume receive-file`.
 
 ## Confirm only with fresh approval
 
@@ -84,8 +101,8 @@ and failures go to stderr. Check the exit code before using the result.
 
 | Exit | What to do |
 | --- | --- |
-| 0 | Staging confirmed. Stop without resending. |
-| 4 | Pieces are missing. Review the result before separately approving any transfer on a higher attempt. |
-| 3 | Confirmation refused. Review the inputs and checkpoint evidence. |
+| 0 | Lost or unconfirmed reply recovered: staging is confirmed with zero payload bytes. Stop without resending. |
+| 4 | Unfinished delivery: pieces are missing and zero payload bytes crossed. Re-run `inspect-pair` and obtain fresh approval to finish on a higher attempt via a new empty mailbox, a fresh paired stream, or an eligible `stage-file` UTF-8 envelope with `resume receive-file`. |
+| 3 | Confirmation refused before exchange. Review the inputs and checkpoint evidence; if all pieces are present with an `absent` or `unmarked` destination, finish staging on an approved transfer attempt rather than retrying `recovery confirm`. |
 | 2 | Check the command arguments. |
-| 1 | Outcome unknown. Preserve the mailbox and both stores. Stop both peers before inspecting again. |
+| 1 | Outcome unknown. Preserve the mailbox and both stores, stop both peers, and re-run `inspect-pair` before any higher approved status check; do not resend payload while status is unknown. |

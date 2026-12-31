@@ -580,3 +580,128 @@ test "inspect-pair refuses POSIX symlinks and hard-linked files on SystemFs with
         assert ok_out == "{\"version\":1,\"sender_counter\":0,\"receiver_counter\":0,\"next_attempt\":1,\"missing\":[0,1],\"remaining_bytes\":65539,\"destination\":\"absent\"}\n"
     }
 }
+
+test "classify_delivery_state and offline_envelope distinguish lost reply unfinished delivery and route limits" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        for dir in ["route/src", "route/tx", "route/rx", "route/out", "route/mail", "/envelopes"] {
+            std.sys.Fs.make_dir_all(dir)?
+        }
+
+        // 1. Eligible UTF-8 transfer (8..=48-char ID, <= 4 MiB valid UTF-8): partial -> stage-file/receive-file route change -> mailbox status confirm.
+        let utf8_text = "${std.text.repeat("u", CHUNK_BYTES)}ø-tail\n"
+        let utf8_bytes = std.bytes.of_str(utf8_text)
+        let utf8_digest = payload_digest(utf8_text)
+        let utf8_src = "route/src/note.md"
+        let utf8_tx = "route/tx/utf8_slot"
+        let utf8_rx = "route/rx/utf8_slot"
+        let utf8_dst = "route/out/note.md"
+        std.sys.Fs.write(utf8_src, utf8_bytes)?
+
+        let utf8_binding = PeerBinding { id: "parcel-08", sender: "pad-east", receiver: "desk-west" }
+        let (p_code, p_out, _) = drill_capture(
+            ["resume", "prepare", utf8_tx.clone(), utf8_src.clone(), utf8_binding.id.clone(), utf8_binding.sender.clone(), utf8_binding.receiver.clone(), utf8_digest.clone()],
+        )?
+        assert p_code == 0
+        let utf8_pin = p_out.trim()
+        let (i_code, _, _) = drill_capture(
+            ["resume", "init", utf8_rx.clone(), utf8_dst.clone(), utf8_binding.id.clone(), utf8_binding.sender.clone(), utf8_binding.receiver.clone(), utf8_pin.clone(), utf8_digest.clone()],
+            std.sys.Fs.read("$utf8_tx/plan")?.view_of(),
+        )?
+        assert i_code == 0
+        std.sys.Fs.write_durable("$utf8_tx/counter", counter_u64_be(1).view_of(), .Stable)?
+        std.sys.Fs.write_durable("$utf8_rx/counter", counter_u64_be(1).view_of(), .Stable)?
+        std.sys.Fs.write_durable("$utf8_rx/0", utf8_bytes.view_of()[..CHUNK_BYTES], .Stable)?
+        let saved_p0_id = std.sys.Fs.lstat("$utf8_rx/0")?.file_id()
+
+        let utf8_paths = PairPaths {
+            tx_store: utf8_tx.clone(),
+            source_path: utf8_src.clone(),
+            rx_store: utf8_rx.clone(),
+            destination: utf8_dst.clone(),
+        }
+        let partial_plan = inspect_recovery_pair(utf8_paths, utf8_binding, utf8_pin)?.value()?
+        assert classify_delivery_state(partial_plan.progress) == .MissingPieces
+        assert partial_plan.offline_envelope
+        assert partial_plan.next_attempt == 2 && partial_plan.progress.missing == [1u64]
+
+        // Switch route to offline stage-file + receive-file on attempt 2 (saves only piece 1, advances only receiver counter).
+        provide { std.sys.Stdio.Capture } {
+            std.sys.Stdio.Capture.feed_text(utf8_text)
+            assert offline(["stage-file", utf8_binding.id.clone(), utf8_binding.sender.clone(), utf8_binding.receiver.clone(), utf8_digest.clone(), "/envelopes/parcel08.env"])? == 0
+        }
+        let env_bytes = std.sys.Fs.read("/envelopes/parcel08.env")?
+        let (rf_code, rf_out, rf_err) = drill_capture(
+            ["resume", "receive-file", utf8_rx.clone(), utf8_dst.clone(), utf8_binding.id.clone(), utf8_binding.sender.clone(), utf8_binding.receiver.clone(), "2", utf8_pin.clone(), utf8_digest.clone()],
+            env_bytes.view_of(),
+        )?
+        assert rf_code == 0 && rf_err == "" && rf_out.contains("received 1 pieces")
+        assert std.sys.Fs.lstat("$utf8_rx/0")?.file_id() == saved_p0_id
+        let staged_dst_id = std.sys.Fs.lstat(utf8_dst)?.file_id()
+        let staged_mark_id = std.sys.Fs.lstat("$utf8_rx/staged")?.file_id()
+
+        // Pair inspection now classifies as Staged (sender at 1, receiver at 2 -> next_attempt 3).
+        let staged_plan = inspect_recovery_pair(utf8_paths, utf8_binding, utf8_pin)?.value()?
+        assert classify_delivery_state(staged_plan.progress) == .Staged
+        assert staged_plan.sender_counter == 1 && staged_plan.receiver_counter == 2 && staged_plan.next_attempt == 3
+
+        // Confirm status to sender on attempt 3 via mailbox query/answer with 0 payload bytes and preserved FileIds.
+        let confirm_run = run_mail_status_pair(
+            "route/mail",
+            ["resume", "query", utf8_tx.clone(), utf8_src.clone(), "route/mail", utf8_binding.id.clone(), utf8_binding.sender.clone(), utf8_binding.receiver.clone(), "3", utf8_pin.clone()],
+            ["resume", "answer", utf8_rx.clone(), utf8_dst.clone(), "route/mail", utf8_binding.id.clone(), utf8_binding.sender.clone(), utf8_binding.receiver.clone(), "3", utf8_pin.clone()],
+        )?
+        assert confirm_run.tx_code == 0 && confirm_run.rx_code == 0
+        assert std.sys.Fs.lstat(utf8_dst)?.file_id() == staged_dst_id
+        assert std.sys.Fs.lstat("$utf8_rx/staged")?.file_id() == staged_mark_id
+
+        // Also check UnstagedComplete for both Absent and Unmarked destination states.
+        std.sys.Fs.remove("$utf8_rx/staged")?
+        let unmarked_plan = inspect_recovery_pair(utf8_paths, utf8_binding, utf8_pin)?.value()?
+        assert classify_delivery_state(unmarked_plan.progress) == .UnstagedComplete
+        assert unmarked_plan.progress.destination == .Unmarked
+        std.sys.Fs.remove(utf8_dst)?
+        let absent_plan = inspect_recovery_pair(utf8_paths, utf8_binding, utf8_pin)?.value()?
+        assert classify_delivery_state(absent_plan.progress) == .UnstagedComplete
+        assert absent_plan.progress.destination == .Absent
+
+        // 2. Ineligible offline-envelope cases: <8-char ID, invalid UTF-8 binary, and >4 MiB UTF-8 payload.
+        let short_src = "route/src/short.txt"
+        std.sys.write_text(short_src, "hello\n")?
+        let short_bind = PeerBinding { id: "xfer-07", sender: "pad-east", receiver: "desk-west" }
+        let (_, sp_out, _) = drill_capture(["resume", "prepare", "route/tx/short", short_src.clone(), short_bind.id.clone(), short_bind.sender.clone(), short_bind.receiver.clone()])?
+        let short_pin = sp_out.trim()
+        let _ = drill_capture(["resume", "init", "route/rx/short", "route/out/short.txt", short_bind.id.clone(), short_bind.sender.clone(), short_bind.receiver.clone(), short_pin.clone()], std.sys.Fs.read("route/tx/short/plan")?.view_of())?
+        let short_plan = inspect_recovery_pair(
+            PairPaths { tx_store: "route/tx/short", source_path: short_src, rx_store: "route/rx/short", destination: "route/out/short.txt" },
+            short_bind,
+            short_pin,
+        )?.value()?
+        assert !short_plan.offline_envelope
+
+        let bin_src = "route/src/raw.bin"
+        std.sys.Fs.write(bin_src, [0u8, 255, 128])?
+        let bin_bind = PeerBinding { id: "binary08", sender: "pad-east", receiver: "desk-west" }
+        let (_, bp_out, _) = drill_capture(["resume", "prepare", "route/tx/bin", bin_src.clone(), bin_bind.id.clone(), bin_bind.sender.clone(), bin_bind.receiver.clone()])?
+        let bin_pin = bp_out.trim()
+        let _ = drill_capture(["resume", "init", "route/rx/bin", "route/out/raw.bin", bin_bind.id.clone(), bin_bind.sender.clone(), bin_bind.receiver.clone(), bin_pin.clone()], std.sys.Fs.read("route/tx/bin/plan")?.view_of())?
+        let bin_plan = inspect_recovery_pair(
+            PairPaths { tx_store: "route/tx/bin", source_path: bin_src, rx_store: "route/rx/bin", destination: "route/out/raw.bin" },
+            bin_bind,
+            bin_pin,
+        )?.value()?
+        assert !bin_plan.offline_envelope
+
+        let big_src = "route/src/over4m.txt"
+        std.sys.Fs.write(big_src, Vec.filled(OFFLINE_LIMIT + 1, 'a'))?
+        let big_bind = PeerBinding { id: "over4mib", sender: "pad-east", receiver: "desk-west" }
+        let (_, gp_out, _) = drill_capture(["resume", "prepare", "route/tx/big", big_src.clone(), big_bind.id.clone(), big_bind.sender.clone(), big_bind.receiver.clone()])?
+        let big_pin = gp_out.trim()
+        let _ = drill_capture(["resume", "init", "route/rx/big", "route/out/over4m.txt", big_bind.id.clone(), big_bind.sender.clone(), big_bind.receiver.clone(), big_pin.clone()], std.sys.Fs.read("route/tx/big/plan")?.view_of())?
+        let big_plan = inspect_recovery_pair(
+            PairPaths { tx_store: "route/tx/big", source_path: big_src, rx_store: "route/rx/big", destination: "route/out/over4m.txt" },
+            big_bind,
+            big_pin,
+        )?.value()?
+        assert !big_plan.offline_envelope
+    }
+}

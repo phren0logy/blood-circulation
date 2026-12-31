@@ -124,15 +124,29 @@ store layout:
 
 Require two zero exits before treating staging as confirmed:
 
-- **Exit 0:** Confirmed staged (`missing []`, verified regular destination
-  and `STORE/staged` marker, zero payload bytes, no staging writes, no
-  release, collection or import).
-- **Exit 3:** Refused or partial. Missing pieces are reported on stderr
-  with zero payload transferred; transfer them only with fresh approval via
-  ordinary `send` and `receive` on a higher attempt and fresh stream or
-  empty mailbox. Also returned for `absent`/`unmarked` empty-missing
-  states, path-isolation or local readiness refusals, and stale, misbound
-  or malformed frames.
+- **Exit 0:** Lost or unconfirmed reply recovered — confirmed staged
+  (`missing []`, verified regular destination and `STORE/staged` marker,
+  zero payload bytes, no staging writes). Stop without resending; grants
+  no release, collection or import.
+- **Exit 3:** Unfinished delivery or refusal:
+  - Matching `partial` reports with missing piece indices mean delivery
+    is unfinished (zero payload transferred). Re-run `resume preflight`
+    (or `resume inspect-pair` on one host) and transfer missing pieces
+    only with fresh approval on a higher attempt via `resume stream send`
+    and `receive` on a fresh stream, `resume receive` and `send` in a
+    fresh empty private mailbox, or [`resume receive-file`](parcel_receive.md)
+    from an approved `stage-file` UTF-8 envelope (`1..=4,194,304` UTF-8
+    bytes and `8..=48`-character transfer ID).
+  - If all pieces are present locally with an `absent` or `unmarked`
+    destination, delivery staging is unfinished and `answer` refuses
+    before reading a request or reserving the receiver counter (while a
+    paired `query` may spend the sender attempt and exit 1 on EOF or
+    timeout). Stop both peers, check **both** counters with `resume
+    preflight` or `inspect-pair`, and complete staging on an approved
+    transfer attempt above both counters rather than repeating `query`
+    and `answer`.
+  - Also returned for path-isolation or local readiness refusals, and
+    stale, misbound or malformed frames.
 - **Exit 2:** Usage error; no files changed and no attempt reserved.
 - **Exit 1:** I/O, symlink, timeout or framing error (including any request
   to `answer` over 137 bytes, rejected before reading the body); attempt

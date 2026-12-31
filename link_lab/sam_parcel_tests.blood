@@ -607,6 +607,8 @@ test "sam parcel relays two IoChild endpoints for partial resume drop-final quer
         )?
         assert q_code == 4 && q_out == ""
         assert q_err.contains("partial: 1 of 3 pieces missing (65536 payload bytes remaining, 0 payload bytes sent)")
+        assert q_err.contains("Delivery is unfinished, not a lost reply")
+        assert q_err.contains("stage-file and receive-file are unavailable")
         assert q_err.contains("no release, collection, import, or work responsibility")
         assert_no_private_leak(q_err, pin, main_paths)
         assert_all_children_reaped(pids_partial)
@@ -642,6 +644,8 @@ test "sam parcel relays two IoChild endpoints for partial resume drop-final quer
         )?
         assert d_code == 1 && d_out == ""
         assert d_err.contains("outcome unknown") && d_err.contains("no release, collection, import, or work responsibility")
+        assert d_err.contains("either a lost closing reply or unfinished delivery")
+        assert d_err.contains("check status first on a higher approved attempt via query or a fresh empty private mailbox before resending payload")
         assert_no_private_leak(d_err, pin, main_paths)
         assert_all_children_reaped(pids_drop)
         assert std.sys.Fs.read("$tx_dir/counter")? == counter_u64_bytes(3)
@@ -721,6 +725,11 @@ test "sam parcel relays two IoChild endpoints for partial resume drop-final quer
                 budget,
             )?
             assert f_code == 1 && f_out == "" && f_err.contains("outcome unknown")
+            if mode_name == "query" {
+                assert f_err.contains("Zero payload bytes were sent, no staging writes were performed")
+            } else {
+                assert f_err.contains("check status first on a higher approved attempt")
+            }
             assert_no_private_leak(f_err, pin2, fault_paths)
             assert_all_children_reaped(fault_pids)
             if fault_kind == "payload_on_query" {
@@ -826,7 +835,7 @@ test "sam parcel relays two IoChild endpoints for partial resume drop-final quer
         )?
         assert ic_code == 0
         let cut_paths = ParcelPaths {
-            cli: self_exe,
+            cli: self_exe.clone(),
             tx_store: tx_cut_dir.clone(),
             source_path: cut_src,
             rx_store: rx_cut_dir.clone(),
@@ -927,5 +936,50 @@ test "sam parcel relays two IoChild endpoints for partial resume drop-final quer
         assert std.sys.Fs.read("$rx_cut_dir/1")? == cut_data.slice(PIECE_MAX_BYTES, cut_data.len())
         assert std.sys.Fs.read(dest_cut)? == cut_data
         assert std.sys.Fs.exists("$rx_cut_dir/staged")?
+
+        // 8. UTF-8 8+-char parcel distinguishes unstaged-complete refusal (exit 3) and advertises stage-file/receive-file route change.
+        let utf8_src = root.join("parcel_utf8.md")?
+        let utf8_tx = root.join("tx_utf8")?
+        let utf8_rx = root.join("rx_utf8")?
+        let utf8_dest = "$out_dir/parcel_utf8_out.md"
+        let utf8_bytes = std.bytes.of_str("${std.text.repeat("w", PIECE_MAX_BYTES)}tail\n")
+        std.sys.Fs.write(utf8_src, utf8_bytes)?
+        let (pu_code, pu_out, _) = capture_drill(
+            ["resume", "prepare", utf8_tx.clone(), utf8_src.clone(), TEST_ID, TEST_FROM, TEST_TO],
+        )?
+        assert pu_code == 0
+        let utf8_pin = pu_out.trim()
+        let (iu_code, _, _) = capture_drill(
+            ["resume", "init", utf8_rx.clone(), utf8_dest.clone(), TEST_ID, TEST_FROM, TEST_TO, utf8_pin.clone()],
+            std.sys.Fs.read("$utf8_tx/plan")?.view_of(),
+        )?
+        assert iu_code == 0
+        std.sys.Fs.write_durable("$utf8_rx/0", utf8_bytes.view_of()[..PIECE_MAX_BYTES], .Stable)?
+        std.sys.Fs.write_durable("$utf8_rx/1", utf8_bytes.view_of()[PIECE_MAX_BYTES..], .Stable)?
+
+        let utf8_paths = ParcelPaths {
+            cli: self_exe,
+            tx_store: utf8_tx.clone(),
+            source_path: utf8_src,
+            rx_store: utf8_rx.clone(),
+            dest_path: utf8_dest.clone(),
+        }
+        let pids_unstaged = std.sync.Mutex.new(Vec.new<u32>())
+        defer { let _ = std.sync.Mutex.into_inner(move pids_unstaged) }
+        let (uns_code, uns_out, uns_err) = run_self_case(
+            runner_args,
+            "none",
+            marker_file,
+            pids_unstaged,
+            build_cli_args(utf8_paths, "query", "1", utf8_pin, bind_v1, bind_v1),
+        )?
+        assert uns_code == 3 && uns_out == ""
+        assert uns_err.contains("Delivery staging is unfinished, not a lost reply")
+        assert uns_err.contains("status-only query never writes the destination or staged marker")
+        assert uns_err.contains("circulation-link stage-file and resume receive-file")
+        assert_no_private_leak(uns_err, utf8_pin, utf8_paths)
+        assert pids_unstaged.with { list => list.is_empty() }
+        assert std.sys.Fs.read("$utf8_tx/counter")? == counter_u64_bytes(0)
+        assert std.sys.Fs.read("$utf8_rx/counter")? == counter_u64_bytes(0)
     }
 }

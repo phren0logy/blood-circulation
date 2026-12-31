@@ -1,6 +1,6 @@
 namespace link_lab
 
-priv const IROH_HELP: str = "usage: circulation-link iroh-plan RUN SENDER_ID RECEIVER_ID direct|relay DIGEST < EXPORT\n       circulation-link iroh-review RUN SENDER_ID RECEIVER_ID direct|relay DIGEST PLAN_DIGEST LENGTH < PLAN\n       circulation-link iroh-query RUN SENDER_ID RECEIVER_ID direct|relay DIGEST PLAN_DIGEST NODE SOCKET [DIRECT_ADDR] < EXPORT\n       circulation-link iroh-send RUN SENDER_ID RECEIVER_ID direct|relay DIGEST PLAN_DIGEST NODE SOCKET [DIRECT_ADDR] < EXPORT\n       circulation-link iroh-receive DIR PLAN_DIGEST SENDER_ID direct|relay OBSERVED_ID OBSERVED_ROUTE\niroh-review checks plan metadata before parts start. Supply independent expectations and a byte length.\niroh-query sends one pin-only status query without uploading pieces. Exit 0 prints checked missing indices, 1 means status unknown or I/O failure, 2 usage, 3 refusal.\nReview exits 0 for matching metadata, 1 for I/O failure, 2 for usage, 3 for refusal.\nOnly parts accept saves a file. No application import.\n"
+priv const IROH_HELP: str = "usage: circulation-link iroh-plan RUN SENDER_ID RECEIVER_ID direct|relay DIGEST < EXPORT\n       circulation-link iroh-review RUN SENDER_ID RECEIVER_ID direct|relay DIGEST PLAN_DIGEST LENGTH < PLAN\n       circulation-link iroh-query RUN SENDER_ID RECEIVER_ID direct|relay DIGEST PLAN_DIGEST NODE SOCKET [DIRECT_ADDR] < EXPORT\n       circulation-link iroh-send RUN SENDER_ID RECEIVER_ID direct|relay DIGEST PLAN_DIGEST NODE SOCKET [DIRECT_ADDR] < EXPORT\n       circulation-link iroh-receive DIR PLAN_DIGEST SENDER_ID direct|relay OBSERVED_ID OBSERVED_ROUTE\niroh-review checks plan metadata before parts start. Supply independent expectations and a byte length.\niroh-query sends one pin-only status query without uploading pieces. Exit 0 prints [] when all pieces are present (lost receipt or prior completion; do not rerun iroh-send) or ascending missing indices when delivery is unfinished (authorize iroh-send on the same route and PLAN_DIGEST; changing direct and relay changes PLAN_DIGEST and requires a new plan review and checkpoint). Exit 1 means status unknown or I/O failure, 2 usage, 3 refusal.\nReview exits 0 for matching metadata, 1 for I/O failure, 2 for usage, 3 for refusal.\nOnly parts accept saves a file. No application import.\n"
 
 // Keep the complete route-bound digest within the existing 48-byte label.
 priv fn endpoint_label(route: str, id: str) -> str {
@@ -155,16 +155,16 @@ priv fn report_query(args: Vec<str>, count: u64) -> u8
     match status {
         .Empty => {
             std.sys.Stdio.write_out("[]\n")?
-            std.sys.Stdio.eprintln("Receiver reports no missing pieces. Durable staging and release unknown. No application import performed.")
+            std.sys.Stdio.eprintln("Receiver reports no missing pieces (all $count pieces present; lost receipt or prior completion). Do not rerun iroh-send. Durable staging and release unknown; stop the handler, inspect the receiver checkpoint and destination, and run parts accept locally only if open and separately approved. No application import performed.")
             0
         },
         .Partial { missing } => {
             std.sys.Stdio.write_out("${std.json.encode(missing)}\n")?
-            std.sys.Stdio.eprintln("Receiver reports ${missing.len()} of $count pieces missing. No pieces sent. Durable staging and release unknown.")
+            std.sys.Stdio.eprintln("Receiver reports ${missing.len()} of $count pieces missing: delivery is unfinished, not a lost final reply. No pieces sent. Durable staging and release unknown; obtain separate authorization before running iroh-send on the same route and plan pin to send only missing pieces (switching direct and relay changes the route-bound plan pin and requires a new plan review and checkpoint).")
             0
         },
         .Unknown => {
-            std.sys.Stdio.eprintln("Receiver status unknown. No pieces sent. Check the receiver before a new authorized attempt.")
+            std.sys.Stdio.eprintln("Receiver status unknown. No pieces sent. Inspect the receiver checkpoint with parts missing (stop if closed) and check adapter readiness before a new authorized iroh-query on the same route and plan pin; do not rerun iroh-send while status is unknown.")
             1
         },
     }
@@ -230,7 +230,7 @@ priv fn iroh_command(args: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Stdi
     if !route_ready(args,card) { return REFUSED }
     let complete = provide { LivePieces } { send_missing(args,data,plan.hashes.len()) ?? false }
     if !complete {
-        std.sys.Stdio.eprintln("Delivery uncertain. Check the receiver before a new authorized attempt.")
+        std.sys.Stdio.eprintln("Delivery uncertain (either a lost receipt or unfinished pieces). Do not resend blindly: inspect the receiver with parts missing (stop if closed), or obtain fresh approval to run iroh-query on the same route and plan pin before any new authorized iroh-send (switching direct and relay changes the route-bound plan pin and requires a new plan review and checkpoint).")
         return 1
     }
     std.sys.Stdio.eprintln("Receiver reports all pieces present. Release unknown. No application import performed.")

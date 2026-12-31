@@ -7,9 +7,9 @@ namespace link_lab
 // length-framed wire packet; on a mailbox, exit-0 confirmation goes to stdout.
 priv fn refuse_query_reply(attempt: u64, reason: str, mailbox: bool) -> u8 needs { std.sys.Stdio } {
     let msg = if mailbox {
-        "Resume query refused $reason after reserving attempt $attempt. Zero payload bytes sent; peer staging remains unknown. Stop both peers, preserve both stores, the destination and the mailbox, and run resume preflight before an approved higher attempt in a fresh empty mailbox."
+        "Resume query refused $reason after reserving attempt $attempt. Zero payload bytes sent; peer staging remains unknown. Stop both peers, preserve both stores, the destination and the mailbox, and run resume preflight before an approved higher status attempt in a fresh empty mailbox or on a fresh stream."
     } else {
-        "Stream status query refused $reason after reserving attempt $attempt. Zero payload bytes sent; peer staging remains unknown. Stop both peers, preserve both stores and the destination, and run resume preflight before a higher attempt on a fresh stream."
+        "Stream status query refused $reason after reserving attempt $attempt. Zero payload bytes sent; peer staging remains unknown. Stop both peers, preserve both stores and the destination, and run resume preflight before an approved higher status attempt on a fresh stream or in a fresh empty private mailbox."
     }
     std.sys.Stdio.eprintln(msg)
     REFUSED
@@ -17,9 +17,9 @@ priv fn refuse_query_reply(attempt: u64, reason: str, mailbox: bool) -> u8 needs
 
 priv fn refuse_answer_open(reason: str, mailbox: bool) -> u8 needs { std.sys.Stdio } {
     let msg = if mailbox {
-        "Resume answer refused $reason before reserving the attempt. Local checkpoint and destination are unchanged. Stop both peers, preserve both stores, the destination and the mailbox, and run resume preflight before an approved higher attempt in a fresh empty mailbox."
+        "Resume answer refused $reason before reserving the attempt. Local checkpoint and destination are unchanged. Stop both peers, preserve both stores, the destination and the mailbox, and run resume preflight before an approved higher status attempt in a fresh empty mailbox or on a fresh stream."
     } else {
-        "Stream status answer refused $reason before reserving the attempt. Local checkpoint and destination are unchanged. Stop both peers, preserve both stores and the destination, and run resume preflight before a higher attempt on a fresh stream."
+        "Stream status answer refused $reason before reserving the attempt. Local checkpoint and destination are unchanged. Stop both peers, preserve both stores and the destination, and run resume preflight before an approved higher status attempt on a fresh stream or in a fresh empty private mailbox."
     }
     std.sys.Stdio.eprintln(msg)
     REFUSED
@@ -76,17 +76,18 @@ priv fn stream_status_query(store: str, source_path: str, scope: ResumeScope, ma
     if !reply.missing.is_empty() {
         let remaining = remaining_piece_bytes(ready.plan.length, reply.missing.view_of())
         let partial = if mailbox {
-            "Resume query partial for attempt ${scope.attempt}: missing ${std.json.encode(reply.missing)} ($remaining payload bytes remaining). Destination is not staged and 0 payload bytes were sent. Preserve the mailbox and run resume preflight before approved send and receive in a fresh empty mailbox on a higher attempt."
+            "Resume query partial for attempt ${scope.attempt}: missing ${std.json.encode(reply.missing)} ($remaining payload bytes remaining). Delivery is unfinished, not a lost reply: destination is not staged and 0 payload bytes were sent. Preserve the mailbox and run resume preflight before an approved higher transfer attempt via resume receive and send in a fresh empty mailbox, resume stream send and receive on a fresh stream, or resume receive-file from an approved stage-file UTF-8 envelope."
         } else {
-            "Stream status query partial for attempt ${scope.attempt}: missing ${std.json.encode(reply.missing)} ($remaining payload bytes remaining). Destination is not staged and 0 payload bytes were sent. Run resume preflight before approved send and receive on a higher attempt."
+            "Stream status query partial for attempt ${scope.attempt}: missing ${std.json.encode(reply.missing)} ($remaining payload bytes remaining). Delivery is unfinished, not a lost reply: destination is not staged and 0 payload bytes were sent. Run resume preflight before an approved higher transfer attempt via resume stream send and receive on a fresh stream, resume receive and send in a fresh empty private mailbox, or resume receive-file from an approved stage-file UTF-8 envelope."
         }
         std.sys.Stdio.eprintln(partial)
         return REFUSED
     }
-    let confirmed = "Confirmed staging for attempt ${scope.attempt}: missing [] (0 payload bytes sent). No release, collection or import performed.\n"
     if mailbox {
+        let confirmed = "Confirmed staging for attempt ${scope.attempt}: missing [] (0 payload bytes sent). No release, collection or import performed.\n"
         std.sys.Stdio.write_out(confirmed)?
     } else {
+        let confirmed = "Confirmed staging for attempt ${scope.attempt}: missing [] (0 payload bytes sent). Delivery is already staged (only confirmation was missing); stop without resending. No release, collection or import performed.\n"
         std.sys.Stdio.write_err_bytes_no_sigpipe(std.bytes.of_str(confirmed))?
     }
     0
@@ -111,11 +112,12 @@ priv fn stream_status_answer(store: str, destination: str, scope: ResumeScope, m
     if !resume_fits(DrillRoute.capacity(), scope.pin.len()) {
         return report_resume_failure(role, false, .Route)
     }
-    if ready.progress.missing.is_empty() && ready.progress.destination != .Staged {
+    if classify_delivery_state(ready.progress) == .UnstagedComplete {
+        let copy_state = if ready.progress.destination == .Unmarked { "unmarked" } else { "absent" }
         let unmarked = if mailbox {
-            "Resume answer refused: all pieces are present locally, but destination staging is absent or unmarked. No files changed and no attempt reserved. Preserve the checkpoint, destination and mailbox, and run resume preflight before completing staging on an approved receive attempt."
+            "Resume answer refused: all pieces are present locally, but destination staging is absent or unmarked ($copy_state). Delivery staging is unfinished, not a lost reply, and status-only answer never writes the destination or staged marker. No files changed and no receiver attempt reserved (a paired query may have spent the sender attempt). Stop both peers, preserve both stores, destination and mailbox, check both counters with resume preflight or inspect-pair, and complete staging on an approved higher transfer attempt via resume receive and send in a fresh empty mailbox, resume stream send and receive on a fresh stream, or resume receive-file."
         } else {
-            "Stream status answer refused: all pieces are present locally, but destination staging is absent or unmarked. No files changed and no attempt reserved. Preserve the checkpoint and destination and run resume preflight before completing staging on an approved receive attempt."
+            "Stream status answer refused: all pieces are present locally, but destination staging is absent or unmarked ($copy_state). Delivery staging is unfinished, not a lost reply, and status-only answer never writes the destination or staged marker. No files changed and no receiver attempt reserved (a paired query may have spent the sender attempt). Stop both peers, preserve both stores and destination, check both counters with resume preflight or inspect-pair, and complete staging on an approved higher transfer attempt via resume stream send and receive on a fresh stream, resume receive and send in a fresh empty private mailbox, or resume receive-file."
         }
         std.sys.Stdio.eprintln(unmarked)
         return REFUSED
@@ -166,10 +168,11 @@ priv fn stream_status_answer(store: str, destination: str, scope: ResumeScope, m
         }
         let reply = wire_header(open_query, WIRE_PARTS)
         DrillRoute.post_status(.Reply, bound_packet(scope.pin, reply))?
-        let confirmed = "Confirmed staged destination for attempt ${scope.attempt}: missing [] (0 payload bytes accepted). No staging writes or application import performed.\n"
         if mailbox {
+            let confirmed = "Confirmed staged destination for attempt ${scope.attempt}: missing [] (0 payload bytes accepted). No staging writes or application import performed.\n"
             std.sys.Stdio.write_out(confirmed)?
         } else {
+            let confirmed = "Confirmed staged destination for attempt ${scope.attempt}: missing [] (0 payload bytes accepted). Delivery is already staged; stop without resending. No staging writes or application import performed.\n"
             std.sys.Stdio.write_err_bytes_no_sigpipe(std.bytes.of_str(confirmed))?
         }
         return 0
@@ -184,9 +187,9 @@ priv fn stream_status_answer(store: str, destination: str, scope: ResumeScope, m
     DrillRoute.post_status(.Reply, bound_packet(scope.pin, reply))?
     let remaining = remaining_piece_bytes(ready.plan.length, state.missing.view_of())
     let partial = if mailbox {
-        "Resume answer partial for attempt ${scope.attempt}: missing ${std.json.encode(state.missing)} ($remaining payload bytes remaining). Destination is not staged, 0 payload bytes were accepted and no staging writes were performed. Preserve the mailbox and run resume preflight before approved send and receive in a fresh empty mailbox on a higher attempt."
+        "Resume answer partial for attempt ${scope.attempt}: missing ${std.json.encode(state.missing)} ($remaining payload bytes remaining). Delivery is unfinished, not a lost reply: destination is not staged, 0 payload bytes were accepted and no staging writes were performed. Preserve the mailbox and run resume preflight before an approved higher transfer attempt via resume receive and send in a fresh empty mailbox, resume stream send and receive on a fresh stream, or resume receive-file from an approved stage-file UTF-8 envelope."
     } else {
-        "Stream status answer partial for attempt ${scope.attempt}: missing ${std.json.encode(state.missing)} ($remaining payload bytes remaining). Destination is not staged, 0 payload bytes were accepted and no staging writes were performed. Run resume preflight before approved send and receive on a higher attempt."
+        "Stream status answer partial for attempt ${scope.attempt}: missing ${std.json.encode(state.missing)} ($remaining payload bytes remaining). Delivery is unfinished, not a lost reply: destination is not staged, 0 payload bytes were accepted and no staging writes were performed. Run resume preflight before an approved higher transfer attempt via resume stream send and receive on a fresh stream, resume receive and send in a fresh empty private mailbox, or resume receive-file from an approved stage-file UTF-8 envelope."
     }
     std.sys.Stdio.eprintln(partial)
     REFUSED

@@ -25,7 +25,8 @@ Independent single-transfer commands (no fixed directory layout):
       independent file digest. Requires an 8-48 character ID and up to 4 MiB
       of UTF-8. Reads the whole envelope and saves only missing pieces.
       Spends a receiver attempt. Sender status stays unknown until checked
-      separately. No release or import.
+      separately on an ATTEMPT above both saved counters via resume stream
+      query/answer or resume query/answer (0 payload bytes). No release or import.
 
   resume preflight send STORE SOURCE ID FROM TO ATTEMPT PIN
   resume preflight receive STORE DESTINATION ID FROM TO ATTEMPT PIN
@@ -51,10 +52,13 @@ Independent single-transfer commands (no fixed directory layout):
       receiver_counter, next_attempt (max counter + 1 without u64 overflow),
       missing, remaining_bytes and destination (absent, unmarked or staged).
       All pieces with an absent or unmarked copy are never reported as staged;
-      a valid report lets the caller stop and review. Contacts no peer, starts
-      no child, writes nothing, reserves no attempt and grants no authority,
-      release or import. Refuses conflicts or exhausted counters with exit 3
-      and empty stdout.
+      missing:[] with destination:"staged" distinguishes a lost reply (confirm
+      with 0 payload bytes or stop without resending) from unfinished delivery
+      (non-empty missing, or missing:[] with absent/unmarked destination, which
+      requires an approved transfer attempt on next_attempt because status-only
+      query/answer never stages). Contacts no peer, starts no child, writes
+      nothing, reserves no attempt and grants no authority, release or import.
+      Refuses conflicts or exhausted counters with exit 3 and empty stdout.
 
   resume stream send STORE SOURCE ID FROM TO ATTEMPT PIN
   resume stream receive STORE DESTINATION ID FROM TO ATTEMPT PIN
@@ -64,18 +68,26 @@ Independent single-transfer commands (no fixed directory layout):
       for summaries and diagnostics. No mailbox, network setup or internal timeout.
       The launcher must enforce deadlines, propagate EOF and check both exits.
       On interruption stop both peers, preserve both stores and the destination,
-      run resume preflight locally and retry with a higher ATTEMPT on a new stream.
+      run resume preflight (or inspect-pair on one host), and check status first
+      on a higher ATTEMPT via resume stream query/answer on a fresh stream (or
+      resume answer/query in a fresh empty private mailbox) before resending so
+      a lost closing reply confirms staging with 0 payload bytes while unfinished
+      delivery resumes missing pieces over stream, mailbox, or receive-file.
       An attempt may be spent even if staging is unknown. Never reset counters.
 
   resume stream query STORE SOURCE ID FROM TO ATTEMPT PIN
   resume stream answer STORE DESTINATION ID FROM TO ATTEMPT PIN
-      To check staging after a lost reply, use a fresh approved stream and
-      a higher ATTEMPT. The trusted launcher must pair query with answer.
-      The opening packet is the same as for a transfer. Mixing roles can
-      cause send to transmit file bytes or receive to stage a file.
-      This pair spends an attempt without sending file bytes or staging a copy.
-      Check both exits. Exit 0 confirms staging only. Exit 3 can mean pieces
-      are missing. Get fresh approval before resending anything.
+      To check staging after a lost or uncertain reply, use a fresh approved
+      stream and an ATTEMPT above both saved counters. The trusted launcher must
+      pair query with answer. The opening packet is the same as for a transfer.
+      Mixing roles can cause send to transmit file bytes or receive to stage a
+      file. This pair spends an attempt without sending file bytes or staging a
+      copy. Check both exits: two zero exits confirm staging (stop without
+      resending); two matching partial exit-3 reports show unfinished delivery
+      (get fresh approval for a higher ATTEMPT via stream send/receive, mailbox
+      receive/send, or receive-file when UTF-8 <= 4 MiB with an 8-48 character ID);
+      an absent/unmarked complete-pieces refusal on answer also requires an
+      approved transfer attempt above both counters to finish staging.
 
   resume receive STORE DESTINATION MAIL ID FROM TO ATTEMPT PIN
   resume send STORE SOURCE MAIL ID FROM TO ATTEMPT PIN
@@ -99,9 +111,12 @@ Independent single-transfer commands (no fixed directory layout):
       MAIL so status checks cannot mix with ordinary send or receive frames, and
       discloses PIN and missing indices in plaintext MAIL with no peer authentication.
       Spends ATTEMPT without sending payload bytes or writing DESTINATION or
-      STORE/staged. Check both exits: exit 0 confirms staging only (no release,
-      collection or import), and exit 3 refuses or reports missing pieces (obtain
-      fresh approval before resending anything on a higher attempt).
+      STORE/staged. Check both exits: two exit-0 results confirm staging (stop
+      without resending; no release, collection or import), two matching partial
+      exit-3 reports mean delivery is unfinished (obtain fresh approval for a
+      higher ATTEMPT via mailbox receive/send, stream send/receive, or
+      receive-file when eligible), and an absent/unmarked complete-pieces refusal
+      requires a higher approved transfer attempt to finish staging.
 
 Mailbox timeouts, stale packets and retry recovery:
   Use a fresh empty MAIL directory for every attempt and retry. Each mailbox frame
@@ -669,7 +684,7 @@ priv fn resume_send_exchange(dropped: std.cell.Cell<bool>, store: str, scope: Re
         endpoint_send_plan(store, ready.plan, ready.source.view_of(), scope.attempt, true, mut sent)?
     }
     if !ok {
-        std.sys.Stdio.eprintln("Resume send unconfirmed or refused after reserving the attempt. Peer staging remains unknown. Stop both peers, preserve both stores and the mailbox, run resume preflight, and use a fresh empty mailbox for a higher attempt.")
+        std.sys.Stdio.eprintln("Resume send unconfirmed or refused after reserving the attempt. Peer staging remains unknown (either a lost closing reply or unfinished delivery). Stop both peers, preserve both stores, the destination and the mailbox, run resume preflight (or inspect-pair on one host), and check status first on an approved higher attempt via resume answer and query in a fresh empty mailbox or resume stream query and answer on a fresh stream before resending.")
         return REFUSED
     }
     let sent_bytes = remaining_piece_bytes(ready.plan.length, sent.view_of())
@@ -791,15 +806,24 @@ priv fn resume_command(args: Vec<str>) -> u8 needs { std.sys.Fs, DrillRoute, std
             } else if op == "inspect-pair" {
                 "Local pair inspection unknown after I/O error. No files changed and no attempt was reserved. Keep both peers stopped and preserve both stores, the frozen source and the destination."
             } else if op == "stream" {
-                "Resume stream I/O failed or framing was invalid. The attempt may be spent and staging is unknown. Stop both peers, preserve both stores and the destination, and run resume preflight before a higher attempt on a fresh stream."
+                let sub = args.get_cloned(2) ?? ""
+                if sub == "query" {
+                    "Resume stream query failed due to I/O error or invalid framing. Zero payload bytes were sent, the attempt may be spent and peer staging remains unknown. Stop both peers, preserve both stores and the destination, and run resume preflight before an approved higher status attempt on a fresh stream or in a fresh empty private mailbox."
+                } else if sub == "answer" {
+                    "Resume stream answer failed due to I/O error or invalid framing. No staging writes were performed, the attempt may be spent and sender confirmation remains unknown. Stop both peers, preserve the checkpoint and destination, and run resume preflight before an approved higher status attempt on a fresh stream or in a fresh empty private mailbox."
+                } else if sub == "send" {
+                    "Resume stream send failed due to I/O error or invalid framing. The attempt may be spent and peer staging is unknown (either a lost closing reply or unfinished delivery). Stop both peers, preserve both stores and the destination, run resume preflight (or inspect-pair on one host), and check status first on an approved higher attempt via resume stream query and answer on a fresh stream or resume answer and query in a fresh empty private mailbox before resending."
+                } else {
+                    "Resume stream receive failed due to I/O error or invalid framing. Verified pieces remain in the checkpoint, the attempt may be spent and destination staging or the closing reply may be incomplete. Stop both peers, preserve the checkpoint and destination, and run resume preflight receive: if destination is staged, confirm status to the sender on a higher attempt without resending; if unfinished, complete delivery on an approved higher attempt via a fresh stream, fresh empty mailbox, or receive-file."
+                }
             } else if op == "send" {
-                "Resume send failed due to I/O error or mailbox timeout. The attempt may have been spent and peer staging is unknown. Stop both peers, preserve both stores and the mailbox, run resume preflight, and use a fresh empty mailbox for a higher attempt."
+                "Resume send failed due to I/O error or mailbox timeout. The attempt may have been spent and peer staging is unknown (either a lost closing reply or unfinished delivery). Stop both peers, preserve both stores, the destination and the mailbox, run resume preflight (or inspect-pair on one host), and check status first on an approved higher attempt via resume answer and query in a fresh empty mailbox or resume stream query and answer on a fresh stream before resending."
             } else if op == "query" {
-                "Resume query failed due to I/O error or mailbox timeout. Zero payload bytes were sent, the attempt may have been spent and peer staging remains unknown. Stop both peers, preserve both stores, the destination and the mailbox, run resume preflight, and use a fresh empty mailbox for a higher attempt."
+                "Resume query failed due to I/O error or mailbox timeout. Zero payload bytes were sent, the attempt may have been spent and peer staging remains unknown. Stop both peers, preserve both stores, the destination and the mailbox, run resume preflight, and retry status confirmation on an approved higher attempt in a fresh empty mailbox or on a fresh stream."
             } else if op == "answer" {
-                "Resume answer failed due to I/O error or mailbox timeout. No staging writes were performed, the attempt may have been spent and sender status remains unknown. Stop both peers, preserve the checkpoint, destination and mailbox, run resume preflight, and use a fresh empty mailbox for a higher attempt."
+                "Resume answer failed due to I/O error or mailbox timeout. No staging writes were performed, the attempt may have been spent and sender status remains unknown. Stop both peers, preserve the checkpoint, destination and mailbox, run resume preflight, and retry status confirmation on an approved higher attempt in a fresh empty mailbox or on a fresh stream."
             } else {
-                "Resume receive failed due to I/O error or mailbox timeout. Verified pieces remain in the checkpoint; destination staging may be incomplete. Stop both peers, preserve the checkpoint, destination and mailbox, run resume preflight, and use a fresh empty mailbox for a higher attempt."
+                "Resume receive failed due to I/O error or mailbox timeout. Verified pieces remain in the checkpoint; destination staging or the closing reply may be incomplete. Stop both peers, preserve the checkpoint, destination and mailbox, and run resume preflight receive: if destination is staged, confirm status on a higher attempt without resending; if unfinished, complete delivery on an approved higher attempt in a fresh empty mailbox, on a fresh stream, or via receive-file."
             }
             std.sys.Stdio.eprintln(msg)
             1

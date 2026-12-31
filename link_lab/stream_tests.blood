@@ -209,6 +209,8 @@ test "stream status query and answer recover lost final reply for a staged desti
             rx1_replies[..cut],
         )?
         assert tx1_code == 1 && tx1_out == tx1_stream.view_of()
+        assert tx1_err.contains("either a lost closing reply or unfinished delivery")
+        assert tx1_err.contains("check status first")
         assert_private_stderr(tx1_err, pin)
         assert std.sys.Fs.read("left/tx/counter")? == counter_bytes(1)
 
@@ -236,6 +238,8 @@ test "stream status query and answer recover lost final reply for a staged desti
         assert exchange.tx_code == 0 && exchange.rx_code == 0
         assert exchange.tx_wire.len() == 141
         assert exchange.rx_wire == expected_rx2 && exchange.rx_wire.len() == 141
+        assert exchange.tx_err.contains("Delivery is already staged") && exchange.tx_err.contains("stop without resending")
+        assert exchange.rx_err.contains("Delivery is already staged") && exchange.rx_err.contains("stop without resending")
         assert_private_stderr(exchange.tx_err, pin)
         assert_private_stderr(exchange.rx_err, pin)
         assert std.sys.Fs.read("left/tx/counter")? == counter_bytes(2)
@@ -274,6 +278,9 @@ test "stream status reports partial without payload and never confirms or create
         assert partial_ex.tx_code == 3 && partial_ex.rx_code == 3
         assert partial_ex.tx_wire.len() == 141
         assert partial_ex.rx_wire == expected_parts2 && partial_ex.rx_wire.len() == 149
+        assert partial_ex.tx_err.contains("Delivery is unfinished, not a lost reply")
+        assert partial_ex.tx_err.contains("fresh empty private mailbox") && partial_ex.tx_err.contains("receive-file")
+        assert partial_ex.rx_err.contains("Delivery is unfinished, not a lost reply")
         assert_private_stderr(partial_ex.tx_err, pin)
         assert_private_stderr(partial_ex.rx_err, pin)
         assert std.sys.Fs.read("left/tx/counter")? == counter_bytes(2)
@@ -309,6 +316,8 @@ test "stream status reports partial without payload and never confirms or create
         let open3_pkt = stream_framed_packet(bound_packet(pin, wire_header(q3, WIRE_OPEN)))
         let (absent_code, absent_out, absent_err, _) = capture_stream(answer3, open3_pkt.view_of())?
         assert absent_code == 3 && absent_out.is_empty()
+        assert absent_err.contains("(absent)") && absent_err.contains("Delivery staging is unfinished, not a lost reply")
+        assert absent_err.contains("a paired query may have spent the sender attempt")
         assert_private_stderr(absent_err, pin)
         assert std.sys.Fs.read("right/rx/counter")? == counter_bytes(2)
         assert !std.sys.Fs.exists("right/copy.bin")? && !std.sys.Fs.exists("right/rx/staged")?
@@ -320,6 +329,7 @@ test "stream status reports partial without payload and never confirms or create
         assert unmarked_preflight.missing.is_empty() && unmarked_preflight.destination == .Unmarked
         let (unmarked_code, unmarked_out, unmarked_err, _) = capture_stream(answer3, open3_pkt.view_of())?
         assert unmarked_code == 3 && unmarked_out.is_empty()
+        assert unmarked_err.contains("(unmarked)") && unmarked_err.contains("Delivery staging is unfinished, not a lost reply")
         assert_private_stderr(unmarked_err, pin)
         assert std.sys.Fs.read("right/rx/counter")? == counter_bytes(2)
         assert !std.sys.Fs.exists("right/rx/staged")?

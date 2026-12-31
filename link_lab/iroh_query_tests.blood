@@ -147,6 +147,8 @@ test "Iroh query reports empty missing set on both routes with one pin-only quer
         assert code == 0
         assert out == "[]\n"
         assert err.contains("no missing pieces")
+        assert err.contains("Do not rerun iroh-send")
+        assert err.contains("parts accept")
         assert err.contains("Durable staging and release unknown")
         assert err.contains("No application import performed")
         assert trace == "SQ"
@@ -170,6 +172,9 @@ test "Iroh query reports checked partial missing indices without uploading or re
     assert code == 0
     assert out == "[0,2]\n"
     assert err.contains("2 of 3 pieces missing")
+    assert err.contains("delivery is unfinished, not a lost final reply")
+    assert err.contains("same route and plan pin")
+    assert err.contains("switching direct and relay changes the route-bound plan pin")
     assert err.contains("No pieces sent")
     assert err.contains("Durable staging and release unknown")
     assert trace == "SQ"
@@ -202,6 +207,8 @@ test "Iroh query treats missing, I/O error, and malformed replies as unknown wit
         assert out == ""
         assert err.contains("Receiver status unknown")
         assert err.contains("No pieces sent")
+        assert err.contains("parts missing")
+        assert err.contains("do not rerun iroh-send while status is unknown")
         assert !err.contains("untrusted-adapter-secret")
         assert trace == "SQ"
         assert_no_private_fields(err, data, pin)

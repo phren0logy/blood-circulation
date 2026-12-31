@@ -85,15 +85,20 @@ socket, address, output name or approval from the file.
    with the same reviewed arguments and frozen export as `iroh-send`. It
    reuses the same local validation, route constraints and adapter preflight,
    then sends one 64-byte pin-only query and never puts or retries. Exit 0
-   prints the checked missing indices (`[]` when none are reported missing, or
-   a strictly ascending list when partial). Exit 1 means status is unknown
-   or I/O failed. Discard any partial output. Exit 2 means bad arguments and
-   exit 3 means refusal. A query reply establishes neither durable staging nor
-   release. Get separate authorization before
-   repeating `iroh-send` to query the receiver and send only missing
-   pieces. For `iroh-send`, exit 2 means bad arguments, 3 means refusal, and
-   0 means the receiver reported no gaps; it cannot establish that anyone
-   saved or imported the file.
+   prints `[]` when no pieces are missing (a lost receipt or prior
+   completion — do not rerun `iroh-send`; stop the handler, inspect the
+   destination, and run `parts accept` locally only if the checkpoint is
+   open and separately approved), or a strictly ascending list when
+   delivery is unfinished (obtain separate authorization before running
+   `iroh-send` on the **same** route and `PIN` to send only missing
+   pieces; switching `direct` and `relay` changes the route-bound `PIN`
+   and requires a new plan review and receiver checkpoint). Exit 1 means
+   status is unknown or I/O failed; discard any partial output and do not
+   rerun `iroh-send` while status is unknown. Exit 2 means bad arguments
+   and exit 3 means refusal. A query reply establishes neither durable
+   staging nor release. For `iroh-send`, exit 2 means bad arguments, 3
+   means refusal, and 0 means the receiver reported no gaps; it cannot
+   establish that anyone saved or imported the file.
 6. Stop the handler. Review the destination separately. If the checkpoint
    is closed, stop after local inspection, even with prior approval.
    If it is open, get local approval before running

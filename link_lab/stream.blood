@@ -61,7 +61,12 @@ priv layer StreamReports(role: str): std.sys.Stdio needs { std.sys.Stdio } {
     }
 
     fn eprintln(_message: str) {
-        std.sys.Stdio.eprintln("Stream $role refused or unconfirmed. The attempt may be spent and staging is unknown. Stop both peers, preserve both stores and the destination, and run resume preflight before a higher attempt on a fresh stream.")
+        let msg = if role == "send" {
+            "Stream send refused or unconfirmed. The attempt may be spent and peer staging is unknown (either a lost closing reply or unfinished delivery). Stop both peers, preserve both stores and the destination, run resume preflight (or inspect-pair on one host), and check status first on an approved higher attempt via resume stream query and answer on a fresh stream or resume answer and query in a fresh empty private mailbox before resending."
+        } else {
+            "Stream receive refused or unconfirmed. Verified pieces remain in the checkpoint, the attempt may be spent and destination staging or the closing reply may be incomplete. Stop both peers, preserve both stores and the destination, and run resume preflight receive: if destination is staged, confirm status on a higher attempt without resending; if unfinished, complete delivery on an approved higher attempt via a fresh stream, fresh empty mailbox, or receive-file."
+        }
+        std.sys.Stdio.eprintln(msg)
     }
     ..
 }

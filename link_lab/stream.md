@@ -109,15 +109,26 @@ command sends file bytes. The exchange spends attempt 2.
 Never pair a status role with a transfer role. Their opening frames
 look alike. A transfer role can send bytes or stage a file.
 
-- If both exit 0, staging is confirmed. Stop here. This gives no evidence
-  that an application accepted a job or imported the file.
-- If both report matching missing indices and exit 3, the copy is partial.
-  Check both stores again. Only with separate approval, pair `send` and
-  `receive` on another fresh stream using a higher attempt, here 3.
-- Exit 3 alone can also mean refusal. On disagreement, timeout or an
-  incomplete answer, keep the outcome unknown. Stop and review the
-  [status rules](stream_status.md). Never reset counters, repeat setup,
-  discard pieces or replace an occupied destination.
+- If both exit 0, a lost reply is confirmed and staging is complete.
+  Stop without resending. This gives no evidence that an application
+  accepted a job or imported the file.
+- If both report matching missing indices and exit 3, delivery is
+  unfinished. Check both stores again. Only with separate approval on a
+  higher attempt (here 3), finish transferring missing pieces on another
+  fresh stream (`resume stream send` and `receive`), in a fresh empty
+  private mailbox on one host (`resume receive` and `send`), or via
+  [`resume receive-file`](parcel_receive.md) from an approved
+  `stage-file` UTF-8 envelope (up to 4 MiB with an 8–48 character ID).
+- If all pieces are saved on the receiver without a verified `staged`
+  marker (`absent` or `unmarked`), delivery staging is unfinished:
+  `answer` refuses with exit 3 without reserving the receiver counter
+  while `query` may spend the sender counter and exit 1 on EOF. Stop
+  both peers, check both counters, and finish staging on an approved
+  transfer attempt above both counters rather than repeating `query`.
+- Exit 3 alone can also mean conflict or frame refusal. On disagreement,
+  timeout or an incomplete answer, keep the outcome unknown. Stop and
+  review the [status rules](stream_status.md). Never reset counters,
+  repeat setup, discard pieces or replace an occupied destination.
 
 ## Switch carriers after mailbox staging
 

@@ -67,12 +67,20 @@ Simulated binding record rules:
 Boundaries and exit codes:
   - Offline pipe simulation only: no network, router, adapter, LeaseSet publication,
     credentials, fallback, release, collection, import or work responsibility.
-  - 0 staged:  verified receiver staging only; grants no release, import or work responsibility.
+  - 0 staged:  verified receiver staging only (for query, confirms a lost closing reply
+               with 0 payload bytes; stop without resending). Grants no release, import
+               or work responsibility.
   - 1 unknown: I/O failure, framing violation, stall deadline, cut-piece truncated body or
-               drop-final lost reply; attempt may be spent and sender confirmation remains unknown.
+               drop-final lost reply; attempt may be spent and sender confirmation remains
+               unknown. Inspect with resume preflight or inspect-pair, and run query (or
+               mailbox status confirmation) on a higher approved attempt before resending.
   - 2 usage:   invalid CLI arguments; nothing started, reserved or modified.
-  - 3 refused: binding or local preflight refusal; no child started, counter spent or disclosure.
-  - 4 partial: query confirmed missing pieces with 0 payload bytes sent; not staged.
+  - 3 refused: binding or local preflight refusal (including all-pieces-present absent or
+               unmarked checkpoints on query, which require an approved transfer attempt to
+               finish staging); no child started, counter spent or disclosure.
+  - 4 partial: query confirmed unfinished delivery (missing pieces with 0 payload bytes sent);
+               not staged. Resume missing pieces on a higher approved attempt via send, a
+               fresh empty private mailbox, or an eligible stage-file UTF-8 envelope.
 """
 
 @derive(Copy, Eq)
@@ -114,9 +122,10 @@ priv enum WireFault {
 
 priv enum Outcome {
     Staged { mode: Mode, pieces_sent: u64, payload_bytes: u64 }
-    Partial { missing_count: u64, total_pieces: u64, remaining_bytes: u64 }
+    Partial { missing_count: u64, total_pieces: u64, remaining_bytes: u64, offline_envelope: bool }
+    UnstagedComplete { unmarked: bool, offline_envelope: bool }
     Refused { reason: str }
-    Unknown { reason: str }
+    Unknown { reason: str, query_only: bool }
     Usage
 }
 
@@ -469,12 +478,12 @@ priv fn finish_endpoint(
     }
 }
 
-priv fn fault_to_unknown(fault: WireFault) -> Outcome {
+priv fn fault_to_unknown(fault: WireFault, query_only: bool) -> Outcome {
     match fault {
-        .TimedOut => .Unknown { reason: "child stream timed out before confirmation" },
-        .UnexpectedEof => .Unknown { reason: "child stream closed before confirmation" },
-        .Framing => .Unknown { reason: "child stream violated bounded wire framing" },
-        .Io => .Unknown { reason: "child stream I/O failed before confirmation" },
+        .TimedOut => .Unknown { reason: "child stream timed out before confirmation", query_only },
+        .UnexpectedEof => .Unknown { reason: "child stream closed before confirmation", query_only },
+        .Framing => .Unknown { reason: "child stream violated bounded wire framing", query_only },
+        .Io => .Unknown { reason: "child stream I/O failed before confirmation", query_only },
     }
 }
 
@@ -496,16 +505,18 @@ priv fn endpoint_args(op: str, store: str, file_path: str, scope: link_lab.Resum
 priv fn relay_children(
     req: Request,
     counts: link_lab.SenderCounts,
+    offline_envelope: bool,
     budget_ns: u64,
 ) -> Outcome needs { EndpointSpawn, std.sys.Process, std.sys.Clock } {
-    let tx_op = if req.mode == .Query { "query" } else { "send" }
-    let rx_op = if req.mode == .Query { "answer" } else { "receive" }
+    let query_only = req.mode == .Query
+    let tx_op = if query_only { "query" } else { "send" }
+    let rx_op = if query_only { "answer" } else { "receive" }
     let rx = EndpointSpawn.spawn(
         req.cli,
         endpoint_args(rx_op, req.rx_store, req.dest_path, req.scope),
         budget_ns,
     ) catch {
-        std.sys.IoError { .. } => { return .Unknown { reason: "receiver endpoint failed to start" } }
+        std.sys.IoError { .. } => { return .Unknown { reason: "receiver endpoint failed to start", query_only } }
     }
     defer std.sys.IoChild.abort(move rx)
     let tx = EndpointSpawn.spawn(
@@ -513,7 +524,7 @@ priv fn relay_children(
         endpoint_args(tx_op, req.tx_store, req.source_path, req.scope),
         budget_ns,
     ) catch {
-        std.sys.IoError { .. } => { return .Unknown { reason: "sender endpoint failed to start" } }
+        std.sys.IoError { .. } => { return .Unknown { reason: "sender endpoint failed to start", query_only } }
     }
     defer std.sys.IoChild.abort(move tx)
 
@@ -531,15 +542,15 @@ priv fn relay_children(
         deadline_ns,
     ) {
         .Ok(pkt) => move pkt,
-        .Err(fault) => { return fault_to_unknown(fault) },
+        .Err(fault) => { return fault_to_unknown(fault, query_only) },
     }
     if !verify_wire_header(open_req.view_of(), req.scope.pin, req.scope.attempt, WIRE_OPEN) {
-        return .Unknown { reason: "opening wire frame failed header validation" }
+        return .Unknown { reason: "opening wire frame failed header validation", query_only }
     }
     if write_bounded_packet(mut rx, open_req.view_of(), timer, deadline_ns) is .Err(fault) {
-        return fault_to_unknown(fault)
+        return fault_to_unknown(fault, query_only)
     }
-    if req.mode == .Query {
+    if query_only {
         rx.close_stdin()
     }
 
@@ -553,7 +564,7 @@ priv fn relay_children(
         deadline_ns,
     ) {
         .Ok(pkt) => move pkt,
-        .Err(fault) => { return fault_to_unknown(fault) },
+        .Err(fault) => { return fault_to_unknown(fault, query_only) },
     }
     let .Some(missing) = decode_missing_indices(
         open_reply.view_of(),
@@ -562,35 +573,36 @@ priv fn relay_children(
         WIRE_PARTS,
         counts.pieces,
     ) else {
-        return .Unknown { reason: "opening status reply failed wire validation" }
+        return .Unknown { reason: "opening status reply failed wire validation", query_only }
     }
 
-    if req.mode == .Query {
+    if query_only {
         if write_bounded_packet(mut tx, open_reply.view_of(), timer, deadline_ns) is .Err(fault) {
-            return fault_to_unknown(fault)
+            return fault_to_unknown(fault, true)
         }
         let rx_code = match finish_endpoint(mut rx, mut rx_reader, timer, deadline_ns) {
             .Ok(code) => code,
-            .Err(fault) => { return fault_to_unknown(fault) },
+            .Err(fault) => { return fault_to_unknown(fault, true) },
         }
         let tx_code = match finish_endpoint(mut tx, mut tx_reader, timer, deadline_ns) {
             .Ok(code) => code,
-            .Err(fault) => { return fault_to_unknown(fault) },
+            .Err(fault) => { return fault_to_unknown(fault, true) },
         }
         if missing.is_empty() {
             if rx_code == 0 && tx_code == 0 {
                 return .Staged { mode: .Query, pieces_sent: 0, payload_bytes: 0 }
             }
-            return .Unknown { reason: "query endpoints exited nonzero after empty missing list" }
+            return .Unknown { reason: "query endpoints exited nonzero after empty missing list", query_only: true }
         }
         if rx_code == EXIT_REFUSED && tx_code == EXIT_REFUSED {
             return .Partial {
                 missing_count: missing.len(),
                 total_pieces: counts.pieces,
                 remaining_bytes: remaining_bytes_for(counts.length, missing.view_of()),
+                offline_envelope,
             }
         }
-        return .Unknown { reason: "query endpoints disagreed on partial status exit" }
+        return .Unknown { reason: "query endpoints disagreed on partial status exit", query_only: true }
     }
 
     if missing.is_empty() {
@@ -599,46 +611,46 @@ priv fn relay_children(
             tx.close_stdin()
             let _ = finish_endpoint(mut rx, mut rx_reader, timer, deadline_ns)
             let _ = finish_endpoint(mut tx, mut tx_reader, timer, deadline_ns)
-            return .Unknown { reason: "opening status reply listed no missing pieces for cut-piece" }
+            return .Unknown { reason: "opening status reply listed no missing pieces for cut-piece", query_only: false }
         }
         if req.mode == .DropFinal {
             let rx_code = match finish_endpoint(mut rx, mut rx_reader, timer, deadline_ns) {
                 .Ok(code) => code,
-                .Err(fault) => { return fault_to_unknown(fault) },
+                .Err(fault) => { return fault_to_unknown(fault, false) },
             }
             let tx_code = match finish_endpoint(mut tx, mut tx_reader, timer, deadline_ns) {
                 .Ok(code) => code,
-                .Err(fault) => { return fault_to_unknown(fault) },
+                .Err(fault) => { return fault_to_unknown(fault, false) },
             }
             if rx_code == 0 && tx_code != 0 {
-                return .Unknown { reason: "closing confirmation discarded after verified receiver stage" }
+                return .Unknown { reason: "closing confirmation discarded after verified receiver stage", query_only: false }
             }
-            return .Unknown { reason: "drop-final endpoints exited unexpectedly on staged store" }
+            return .Unknown { reason: "drop-final endpoints exited unexpectedly on staged store", query_only: false }
         }
         if write_bounded_packet(mut tx, open_reply.view_of(), timer, deadline_ns) is .Err(fault) {
-            return fault_to_unknown(fault)
+            return fault_to_unknown(fault, false)
         }
         let rx_code = match finish_endpoint(mut rx, mut rx_reader, timer, deadline_ns) {
             .Ok(code) => code,
-            .Err(fault) => { return fault_to_unknown(fault) },
+            .Err(fault) => { return fault_to_unknown(fault, false) },
         }
         let tx_code = match finish_endpoint(mut tx, mut tx_reader, timer, deadline_ns) {
             .Ok(code) => code,
-            .Err(fault) => { return fault_to_unknown(fault) },
+            .Err(fault) => { return fault_to_unknown(fault, false) },
         }
         if rx_code == 0 && tx_code == 0 {
             return .Staged { mode: .Send, pieces_sent: 0, payload_bytes: 0 }
         }
-        return .Unknown { reason: "transfer endpoints exited nonzero on already-staged check" }
+        return .Unknown { reason: "transfer endpoints exited nonzero on already-staged check", query_only: false }
     }
 
     if req.mode == .CutPiece &&
         (missing.len() < 2 || expected_piece_bytes(counts.length, missing[1]) < 2) {
-        return .Unknown { reason: "opening status reply lacked two cuttable missing pieces" }
+        return .Unknown { reason: "opening status reply lacked two cuttable missing pieces", query_only: false }
     }
 
     if write_bounded_packet(mut tx, open_reply.view_of(), timer, deadline_ns) is .Err(fault) {
-        return fault_to_unknown(fault)
+        return fault_to_unknown(fault, false)
     }
 
     let sent_bytes: u64 = 0
@@ -655,10 +667,10 @@ priv fn relay_children(
             deadline_ns,
         ) {
             .Ok(pkt) => move pkt,
-            .Err(fault) => { return fault_to_unknown(fault) },
+            .Err(fault) => { return fault_to_unknown(fault, false) },
         }
         if !verify_put_packet(put_req.view_of(), req.scope.pin, req.scope.attempt, expected_idx, piece_len) {
-            return .Unknown { reason: "piece frame disagreed with requested missing index" }
+            return .Unknown { reason: "piece frame disagreed with requested missing index", query_only: false }
         }
         if req.mode == .CutPiece && piece_step == 1 {
             let cut_payload_len = piece_len / 2
@@ -669,27 +681,28 @@ priv fn relay_children(
                 timer,
                 deadline_ns,
             ) is .Err(fault) {
-                return fault_to_unknown(fault)
+                return fault_to_unknown(fault, false)
             }
             rx.close_stdin()
             tx.close_stdin()
             let rx_code = match finish_endpoint(mut rx, mut rx_reader, timer, deadline_ns) {
                 .Ok(code) => code,
-                .Err(fault) => { return fault_to_unknown(fault) },
+                .Err(fault) => { return fault_to_unknown(fault, false) },
             }
             let tx_code = match finish_endpoint(mut tx, mut tx_reader, timer, deadline_ns) {
                 .Ok(code) => code,
-                .Err(fault) => { return fault_to_unknown(fault) },
+                .Err(fault) => { return fault_to_unknown(fault, false) },
             }
             if rx_code != 0 && tx_code != 0 {
                 return .Unknown {
                     reason: "second piece body truncated and pipe closed before acknowledgement",
+                    query_only: false,
                 }
             }
-            return .Unknown { reason: "cut-piece endpoints exited unexpectedly" }
+            return .Unknown { reason: "cut-piece endpoints exited unexpectedly", query_only: false }
         }
         if write_bounded_packet(mut rx, put_req.view_of(), timer, deadline_ns) is .Err(fault) {
-            return fault_to_unknown(fault)
+            return fault_to_unknown(fault, false)
         }
         let ack_prefix = std.bytes.of_str("${req.scope.pin}${req.scope.pin}:${req.scope.attempt}:$expected_idx:")
         let ack_body_len = ack_prefix.len() + PIN_BYTES
@@ -702,13 +715,13 @@ priv fn relay_children(
             deadline_ns,
         ) {
             .Ok(pkt) => move pkt,
-            .Err(fault) => { return fault_to_unknown(fault) },
+            .Err(fault) => { return fault_to_unknown(fault, false) },
         }
         if !verify_piece_ack(ack_reply.view_of(), ack_prefix.view_of()) {
-            return .Unknown { reason: "piece acknowledgement failed wire validation" }
+            return .Unknown { reason: "piece acknowledgement failed wire validation", query_only: false }
         }
         if write_bounded_packet(mut tx, ack_reply.view_of(), timer, deadline_ns) is .Err(fault) {
-            return fault_to_unknown(fault)
+            return fault_to_unknown(fault, false)
         }
         sent_bytes += piece_len
         piece_step += 1
@@ -723,13 +736,13 @@ priv fn relay_children(
         deadline_ns,
     ) {
         .Ok(pkt) => move pkt,
-        .Err(fault) => { return fault_to_unknown(fault) },
+        .Err(fault) => { return fault_to_unknown(fault, false) },
     }
     if !verify_wire_header(close_req.view_of(), req.scope.pin, req.scope.attempt, WIRE_CLOSE) {
-        return .Unknown { reason: "closing request failed wire validation" }
+        return .Unknown { reason: "closing request failed wire validation", query_only: false }
     }
     if write_bounded_packet(mut rx, close_req.view_of(), timer, deadline_ns) is .Err(fault) {
-        return fault_to_unknown(fault)
+        return fault_to_unknown(fault, false)
     }
     rx.close_stdin()
 
@@ -742,7 +755,7 @@ priv fn relay_children(
         deadline_ns,
     ) {
         .Ok(pkt) => move pkt,
-        .Err(fault) => { return fault_to_unknown(fault) },
+        .Err(fault) => { return fault_to_unknown(fault, false) },
     }
     let .Some(final_missing) = decode_missing_indices(
         close_reply.view_of(),
@@ -751,37 +764,37 @@ priv fn relay_children(
         WIRE_FINAL,
         counts.pieces,
     ) else {
-        return .Unknown { reason: "closing stage reply failed wire validation" }
+        return .Unknown { reason: "closing stage reply failed wire validation", query_only: false }
     }
     if !final_missing.is_empty() {
-        return .Unknown { reason: "closing stage reply still listed missing pieces" }
+        return .Unknown { reason: "closing stage reply still listed missing pieces", query_only: false }
     }
 
     if req.mode == .DropFinal {
         let rx_code = match finish_endpoint(mut rx, mut rx_reader, timer, deadline_ns) {
             .Ok(code) => code,
-            .Err(fault) => { return fault_to_unknown(fault) },
+            .Err(fault) => { return fault_to_unknown(fault, false) },
         }
         let tx_code = match finish_endpoint(mut tx, mut tx_reader, timer, deadline_ns) {
             .Ok(code) => code,
-            .Err(fault) => { return fault_to_unknown(fault) },
+            .Err(fault) => { return fault_to_unknown(fault, false) },
         }
         if rx_code == 0 && tx_code != 0 {
-            return .Unknown { reason: "closing reply discarded after verified receiver stage" }
+            return .Unknown { reason: "closing reply discarded after verified receiver stage", query_only: false }
         }
-        return .Unknown { reason: "drop-final endpoints exited unexpectedly" }
+        return .Unknown { reason: "drop-final endpoints exited unexpectedly", query_only: false }
     }
 
     if write_bounded_packet(mut tx, close_reply.view_of(), timer, deadline_ns) is .Err(fault) {
-        return fault_to_unknown(fault)
+        return fault_to_unknown(fault, false)
     }
     let rx_code = match finish_endpoint(mut rx, mut rx_reader, timer, deadline_ns) {
         .Ok(code) => code,
-        .Err(fault) => { return fault_to_unknown(fault) },
+        .Err(fault) => { return fault_to_unknown(fault, false) },
     }
     let tx_code = match finish_endpoint(mut tx, mut tx_reader, timer, deadline_ns) {
         .Ok(code) => code,
-        .Err(fault) => { return fault_to_unknown(fault) },
+        .Err(fault) => { return fault_to_unknown(fault, false) },
     }
     if rx_code == 0 && tx_code == 0 {
         return .Staged {
@@ -790,7 +803,7 @@ priv fn relay_children(
             payload_bytes: sent_bytes,
         }
     }
-    .Unknown { reason: "transfer endpoints exited nonzero after closing reply" }
+    .Unknown { reason: "transfer endpoints exited nonzero after closing reply", query_only: false }
 }
 
 priv fn evaluate_parcel(args: [str], budget_ns: u64) -> Outcome
@@ -827,6 +840,12 @@ priv fn evaluate_parcel(args: [str], budget_ns: u64) -> Outcome
             return .Refused { reason: "sender checkpoint, frozen source, pin or attempt check refused" }
         },
     }
+    let offline_envelope = match link_lab.supports_offline_envelope(req.tx_store, req.source_path, req.scope)? {
+        .Ok(supported) => supported,
+        .Err(_) => {
+            return .Refused { reason: "sender checkpoint, frozen source, pin or attempt check refused" }
+        },
+    }
     let rx_progress = match link_lab.preflight_receiver(req.rx_store, req.dest_path, req.scope)? {
         .Ok(ready) => ready,
         .Err(_) => {
@@ -836,8 +855,11 @@ priv fn evaluate_parcel(args: [str], budget_ns: u64) -> Outcome
     if !paths_isolated(req)? {
         return .Refused { reason: "sender and receiver stores or file operands overlap" }
     }
-    if req.mode == .Query && rx_progress.missing.is_empty() && rx_progress.destination != .Staged {
-        return .Refused { reason: "receiver holds all pieces without a verified staged destination marker" }
+    if req.mode == .Query && link_lab.classify_delivery_state(rx_progress) == .UnstagedComplete {
+        return .UnstagedComplete {
+            unmarked: rx_progress.destination == .Unmarked,
+            offline_envelope,
+        }
     }
     if req.mode == .CutPiece &&
         (rx_progress.missing.len() < 2 ||
@@ -846,7 +868,7 @@ priv fn evaluate_parcel(args: [str], budget_ns: u64) -> Outcome
             reason: "cut-piece requires at least two missing pieces and at least two bytes in the second piece",
         }
     }
-    relay_children(req, counts, budget_ns)
+    relay_children(req, counts, offline_envelope, budget_ns)
 }
 
 priv fn run_sam_parcel(args: [str], budget_ns: u64 = DEFAULT_BUDGET_NS) -> u8
@@ -857,13 +879,29 @@ priv fn run_sam_parcel(args: [str], budget_ns: u64 = DEFAULT_BUDGET_NS) -> u8
         }
         return EXIT_STAGED
     }
+    let query_mode = args.len() > 1 && args[1] == "query"
     let outcome = evaluate_parcel(args, budget_ns) catch {
-        std.sys.IoError { .. } => .Unknown { reason: "local filesystem check failed with an I/O error" }
+        std.sys.IoError { .. } => .Unknown {
+            reason: "local filesystem check failed with an I/O error",
+            query_only: query_mode,
+        }
     }
     match outcome {
         .Usage => {
             std.sys.Stdio.eprintln(SAM_PARCEL_USAGE)
             EXIT_USAGE
+        },
+        .UnstagedComplete { unmarked, offline_envelope } => {
+            let copy_state = if unmarked { "unmarked" } else { "absent" }
+            let route_hint = if offline_envelope {
+                "send on a fresh stream, resume receive and send in a fresh empty private mailbox, or circulation-link stage-file and resume receive-file"
+            } else {
+                "send on a fresh stream or resume receive and send in a fresh empty private mailbox (stage-file and receive-file are unavailable for non-UTF-8 payloads, files over 4 MiB, or transfer IDs under 8 characters)"
+            }
+            std.sys.Stdio.eprintln(
+                "SAM simulated parcel refused: receiver holds all pieces without a verified staged destination marker ($copy_state). Delivery staging is unfinished, not a lost reply, and status-only query never writes the destination or staged marker. No child started, no attempt reserved, and no bytes disclosed; preserve both stores and destination, inspect with resume preflight, and finish staging on an approved transfer attempt via $route_hint, with no release, collection, import, or work responsibility."
+            )
+            EXIT_REFUSED
         },
         .Refused { reason } => {
             std.sys.Stdio.eprintln(
@@ -871,15 +909,25 @@ priv fn run_sam_parcel(args: [str], budget_ns: u64 = DEFAULT_BUDGET_NS) -> u8
             )
             EXIT_REFUSED
         },
-        .Partial { missing_count, total_pieces, remaining_bytes } => {
+        .Partial { missing_count, total_pieces, remaining_bytes, offline_envelope } => {
+            let route_hint = if offline_envelope {
+                "send on a fresh stream, resume receive and send in a fresh empty private mailbox, or circulation-link stage-file and resume receive-file"
+            } else {
+                "send on a fresh stream or resume receive and send in a fresh empty private mailbox (stage-file and receive-file are unavailable for non-UTF-8 payloads, files over 4 MiB, or transfer IDs under 8 characters)"
+            }
             std.sys.Stdio.eprintln(
-                "SAM simulated query partial: $missing_count of $total_pieces pieces missing ($remaining_bytes payload bytes remaining, 0 payload bytes sent). Destination is not staged; no release, collection, import, or work responsibility."
+                "SAM simulated query partial: $missing_count of $total_pieces pieces missing ($remaining_bytes payload bytes remaining, 0 payload bytes sent). Delivery is unfinished, not a lost reply, and destination is not staged; preserve both stores and destination, inspect with resume preflight, and obtain fresh approval for a higher attempt via $route_hint, with no release, collection, import, or work responsibility."
             )
             EXIT_PARTIAL
         },
-        .Unknown { reason } => {
+        .Unknown { reason, query_only } => {
+            let guidance = if query_only {
+                "Zero payload bytes were sent, no staging writes were performed, an attempt may be spent, and sender confirmation remains unknown; stop both peers, preserve both stores and destination, inspect with resume preflight (or inspect-pair), and retry status confirmation on a higher approved attempt via query or a fresh empty private mailbox"
+            } else {
+                "Attempt may be spent and sender confirmation remains unknown (either a lost closing reply or unfinished delivery); stop both peers, preserve both stores and destination, inspect with resume preflight (or inspect-pair), and check status first on a higher approved attempt via query or a fresh empty private mailbox before resending payload"
+            }
             std.sys.Stdio.eprintln(
-                "SAM simulated parcel outcome unknown: $reason. Attempt may be spent and sender confirmation remains unknown; preserve both stores and destination, inspect with preflight before a higher approved attempt, and assume no release, collection, import, or work responsibility."
+                "SAM simulated parcel outcome unknown: $reason. $guidance, and assume no release, collection, import, or work responsibility."
             )
             EXIT_UNKNOWN
         },
