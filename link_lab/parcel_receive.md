@@ -22,7 +22,7 @@ with `resume preflight receive` before supplying an `ATTEMPT` strictly higher
 than `STORE/counter`:
 
 ```sh
-/tmp/fern/binary_cli resume receive-file /tmp/fern/rx /tmp/fern/out.md parcel-01 pad1 desk1 2 "$pin" "$digest" < /tmp/fern/parcel.env
+/tmp/parcel-demo/binary_cli resume receive-file /tmp/parcel-demo/rx /tmp/parcel-demo/out.bin parcel-01 pad1 desk1 2 "$PIN" "$DIGEST" < /tmp/parcel-demo/pending.env
 ```
 
 ## Verification order, reservations and exit codes
@@ -66,8 +66,8 @@ the sender's outcome stays unknown. When an authenticated route is available
 under fresh approval, run `resume preflight send` and
 `resume preflight receive` for an `ATTEMPT` strictly higher than **both**
 saved counters, then pair `resume stream query` with `resume stream answer`
-([stream_status.md](stream_status.md)) or `resume send` with `resume receive`
-([stream.md](stream.md)) to confirm staging with zero payload bytes.
+([stream_status.md](stream_status.md)) to check staging with zero payload
+bytes. Ordinary send and receive commands may transfer missing pieces.
 
 ## Local evidence and limits
 

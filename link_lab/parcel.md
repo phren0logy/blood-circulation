@@ -54,6 +54,9 @@ Keep the same ID, labels and reviewed digest. Use a fresh absolute path.
 circulation-link stage-file parcel-01 pad1 desk1 "$DIGEST" /tmp/parcel-demo/pending.env < /tmp/parcel-demo/item.bin
 ```
 
+Carry only the approved envelope to the initialized receiver. Use
+[`resume receive-file`](parcel_receive.md) with the same reviewed digest
+and plan pin to fill missing pieces in the stream checkpoint.
 Creating the envelope leaves remote staging unknown. Never infer release,
 collection or import from staging. The receiving application must verify
 the original file digest and decide whether to accept the exact file.

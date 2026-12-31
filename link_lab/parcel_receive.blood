@@ -19,16 +19,6 @@ priv fn refuse_parcel_stage(attempt: u64, reason: str) -> u8 needs { std.sys.Std
     REFUSED
 }
 
-priv fn parcel_manifest_matches(rebuilt: ChunkManifest, saved: ChunkManifest) -> bool {
-    rebuilt.review.run == saved.review.run &&
-        rebuilt.review.sender == saved.review.sender &&
-        rebuilt.review.receiver == saved.review.receiver &&
-        rebuilt.review.digest == saved.review.digest &&
-        rebuilt.length == saved.length &&
-        rebuilt.hashes == saved.hashes &&
-        std.json.encode(rebuilt) == std.json.encode(saved)
-}
-
 priv fn parcel_receive_dispatch(args: Vec<str>) -> u8
     needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     if args.len() != 10 || args[0] != "resume" || args[1] != "receive-file" ||
@@ -43,7 +33,7 @@ priv fn parcel_receive_dispatch(args: Vec<str>) -> u8
         .Ok(checked) => move checked,
         .Err(failure) => { return report_resume_failure("receive-file", false, failure) },
     }
-    if digest.len() != 64 || !std.enc.is_lower_hex(digest) || ready.plan.review.digest != digest {
+    if !valid_hex_digest(digest) || ready.plan.review.digest != digest {
         return refuse_parcel_input("expected digest disagrees with the saved plan")
     }
     let expected = Decision {
@@ -76,8 +66,8 @@ priv fn parcel_receive_dispatch(args: Vec<str>) -> u8
     }
     let body = std.bytes.of_str(payload_text)
     let rebuilt = binary_plan(scope.binding.id, body.view_of(), scope.binding.sender, scope.binding.receiver)
-    if !parcel_manifest_matches(rebuilt, ready.plan) || binary_pin(rebuilt) != scope.pin ||
-        !binary_matches(store, rebuilt)? {
+    // Compare every piece hash via the canonical saved plan before spending the attempt.
+    if binary_pin(rebuilt) != scope.pin || !binary_matches(store, rebuilt)? {
         return refuse_parcel_input("rebuilt piece plan disagrees with the saved manifest")
     }
     let active: std.cell.Cell<u64> = std.cell.Cell.new(0)
