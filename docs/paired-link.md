@@ -607,9 +607,26 @@ a temporary sibling. Do not power-cycle a working host for this check.
 Stop writers first. Confirm the private run directory and intended
 destination from the independent review. Inspect regular files without
 following links. A temporary-looking name, timestamp or matching content
-cannot establish ownership. Compare device and inode on Linux, or use
-Blood's `Stat.file_id()` when both identities are available. Stop for
-review if a path is unexpected, symbolic or of uncertain ownership.
+cannot establish ownership. Stop for review if a path is unexpected,
+symbolic or of uncertain ownership.
+
+From the checkout, name the destination first and one known leftover
+second. For example, with two independently selected names in a private
+directory, run
+
+```sh
+blood --frozen run link_lab.release_identity.main -- /private/run/released /private/run/.leftover
+```
+
+Keep all parent directories trusted and both names stable throughout
+the two separate metadata lookups. The tool does not follow a final
+symbolic link, scan the directory, read file contents or change either
+file. It compares Blood's `Stat.file_id()` for regular files and prints
+`same file` or `distinct files` (exit 0). A missing path, failed lookup,
+nonregular entry or missing identity gives `identity unavailable` on
+stderr (exit 3). Exit 2 means wrong argument count and exit 1 means
+output failed. Discard partial output on failure. No result establishes
+ownership, approval or successful release.
 
 The [publication drill](../workflow/publication.blood) also tests a
 symbolic link from the destination to the complete pre-link leftover.

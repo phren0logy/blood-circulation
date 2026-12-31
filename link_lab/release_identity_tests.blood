@@ -1,0 +1,56 @@
+namespace link_lab.release_identity
+
+priv fn expect(args: Vec<str>, status: u8, output: str, diagnostic: str) needs { std.sys.Fs } fails { std.Malformed } {
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+        for arg in args { std.sys.Env.Test.push_arg(arg) }
+        assert run() == status
+        assert std.sys.Stdio.Capture.stdout_text()? == output
+        assert std.sys.Stdio.Capture.stderr_text()? == diagnostic
+    }
+}
+
+test "release identity distinguishes hard links from independent equal copies" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("release-identity")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dest = tmp.join("destination")?
+        let alias = tmp.join("linked leftover")?
+        let copy = tmp.join("copy")?
+        std.sys.write_text(dest, "blue")?
+        std.sys.write_text(copy, "blue")?
+        std.sys.Fs.link_os(std.path.OsPath.from_str(dest), std.path.OsPath.from_str(alias))?
+        expect([dest.clone(), alias], 0, "same file\n", "")?
+        expect([dest.clone(), copy], 0, "distinct files\n", "")?
+    }
+}
+
+test "release identity refuses links on either side and missing or nonregular evidence" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("release-refusal")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dest = tmp.join("destination")?
+        let link = tmp.join("link")?
+        let missing = tmp.join("absent")?
+        std.sys.write_text(dest, "green")?
+        std.sys.Fs.symlink(dest, link)?
+        let before = std.sys.Fs.stat(dest)?.file_id()
+        let message = "identity unavailable\n"
+        expect([link.clone(), dest.clone()], 3, "", message)?
+        expect([dest.clone(), link.clone()], 3, "", message)?
+        expect([dest.clone(), tmp.path()], 3, "", message)?
+        expect([missing.clone(), dest.clone()], 3, "", message)?
+        expect([missing.clone(), link.clone()], 3, "", message)?
+        assert !std.sys.Fs.exists(missing)?
+        assert std.sys.Fs.stat(link)?.kind == .Symlink
+        assert std.sys.Fs.stat(dest)?.file_id() == before
+        assert std.sys.Fs.read_text(dest)? == "green"
+    }
+}
+
+test "release identity requires exactly two selected paths" {
+    provide { std.sys.MemFs } {
+        let usage = "usage: release_identity DESTINATION LEFTOVER (exit 3 if identity unavailable)\n"
+        expect(["destination"], 2, "", usage)?
+        expect(["destination", "leftover", "extra"], 2, "", usage)?
+    }
+}
