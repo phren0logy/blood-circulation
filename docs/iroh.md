@@ -100,8 +100,24 @@ and file were refused with the missing set still `[1]`. The authorized
 retry sent the tail and got `[]`. An occupied output stayed intact.
 Separate acceptance reproduced both a split UTF-8 example ending in CRLF
 and the [67,691-byte Marrow export](#reviewed-marrow-export-across-two-hosts).
-No application import ran. The [sender proof](../link_lab/iroh_send_tests.blood)
-covers one piece. Transport and process behavior are observations.
+No application import ran.
+
+**Proved** separately with the [sender tests](../link_lab/iroh_send_tests.blood)
+and Blood 0.0.28. The three-piece proof uses one fixed pin, two 65,536-byte
+pieces and a three-byte tail. A scripted adapter starts with piece 1 retained
+and reports `[0,2]`. It compares every query and put byte for byte against
+independently built frames. `send_missing` sends piece 0 then piece 2.
+Losing either receipt after a save stops that call with a failure. After
+a lost receipt for piece 0, an explicit retry queries again, gets `[2]`
+and sends only the tail. After a lost tail receipt, the retry only queries.
+
+The proof exhausts 16 cases and 64 edges by varying both receipt losses
+and four outcomes for the last query. Only `[]` succeeds. Silence and
+`[]` with a newline both fail. The fourth outcome is a reported gap
+(`[2]` on a final check) or duplicate indices (`[2,2]` on a retry).
+Both fail. Calls are serialized in fault-free MemFs.
+The script models saves and assumes authorization for each call. It cannot
+establish receiver durability, live transport behavior, release or import.
 
 ## What the comparison established
 

@@ -59,6 +59,85 @@ test "Iroh sender stops on uncertainty and only reports completion after an empt
     assert proof.space.generated_edges() == 160
 }
 
+// The middle piece is already present. Each call must query first, send
+// only the requested frames in order and stop at a lost receipt. Only []
+// can complete a call. A retry is a separate decision by the test caller.
+// Build whole expected frames without the sender's chunk size or slicer.
+priv layer SparsePieces(bits: u64, pin: Vec<u8>, first: Vec<u8>, tail: Vec<u8>): PieceLink needs { std.sys.Fs } {
+    fn exchange(_args: Vec<str>, frame: [u8]) -> Option<str> fails { std.sys.IoError } {
+        let trace = std.sys.Fs.read_text("trace") ?? { return .None }
+        let action = if frame == pin.view_of() { "Q" }
+            else if frame == first.view_of() { "0" }
+            else if frame == tail.view_of() { "2" }
+            else { "!" }
+        std.sys.write_text("trace","$trace$action")?
+        if action == "!" { return .None }
+        if action == "Q" {
+            if trace.is_empty() { return .Some("[0,2]") }
+            if trace == "Q0" { return .Some("[2]") }
+            return match bits >> 2 {
+                0 => .Some("[]"),
+                1 => .None,
+                2 => .Some("[]\n"),
+                // A final check can report a gap. A retry must reject duplicate indices.
+                _ if bits & 2 == 0 => .Some("[2]"),
+                _ => .Some("[2,2]"),
+            }
+        }
+        // Record the save before dropping either receipt.
+        if (action == "0" && bits & 1 != 0) || (action == "2" && bits & 2 != 0) { return .None }
+        .Some(std.enc.hex_32(std.hash.blake3(frame)))
+    }
+}
+
+priv fn sparse_sender_case(bits: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let pin = std.text.repeat("ab",32)
+    let args: Vec<str> = ["","","","","","",pin.clone()]
+    let first = "<${std.text.repeat("r",65534)}>"
+    let middle = std.text.repeat("m",65536)
+    let data = "$first$middle!\r\n"
+    std.sys.write_text("trace","")?
+    let first_frame = std.bytes.of_str("$pin\x00$first")
+    let tail_frame = std.bytes.of_str("$pin\x02!\r\n")
+    provide { SparsePieces(bits,std.bytes.of_str(pin),first_frame,tail_frame) } {
+        if bits & 1 != 0 {
+            if send_missing(args,data,3)? || std.sys.Fs.read_text("trace")? != "Q0" { return false }
+        }
+        let through_tail = if bits & 1 == 0 { "Q02" } else { "Q0Q2" }
+        if bits & 2 != 0 {
+            if send_missing(args,data,3)? || std.sys.Fs.read_text("trace")? != through_tail { return false }
+        }
+        let done = send_missing(args,data,3)?
+        done == (bits >> 2 == 0) && std.sys.Fs.read_text("trace")? == "${through_tail}Q"
+    }
+}
+
+@derive(Copy)
+priv struct SparseSenderCases {}
+
+impl verify.Model<u64,u64> for SparseSenderCases {
+    fn init(_m: SparseSenderCases, mut out: Vec<u64>) { out.push(0) }
+    fn actions(_m: SparseSenderCases, _s: u64, mut out: Vec<u64>) {
+        for bit in 0..4 { out.push(bit) }
+    }
+    fn step(_m: SparseSenderCases, s: u64, bit: u64) -> Option<u64> { .Some(s ^ (1 << bit)) }
+    fn check(_m: SparseSenderCases, bits: u64, mut broken: Vec<verify.FailureId>) {
+        provide { std.sys.MemFs } {
+            if !(sparse_sender_case(bits) ?? false) {
+                broken.push(verify.FailureId.invariant("Iroh", .Custom("exact sparse frames, fresh retry query and empty completion")))
+            }
+        }
+    }
+}
+
+test "Iroh sender queries again after sparse saves and sends only missing frames" {
+    let proof = verify.spec<SparseSenderCases,u64,u64>(SparseSenderCases {}).try_explore(verify.ExploreOptions {})
+    proof.verdict.assert_proved()
+    assert proof.space.is_exhausted()
+    assert proof.space.states_len() == 16
+    assert proof.space.generated_edges() == 64
+}
+
 test "Iroh sender binds the route and exact export and rejects ambiguous replies" {
     let args: Vec<str> = ["iroh-plan","resume-01",std.text.repeat("a",64),std.text.repeat("b",64),"direct",payload_digest("abc\n")]
     let .Some(plan) = paired_plan(args,"abc\n") else { assert false; return }

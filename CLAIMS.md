@@ -188,12 +188,17 @@ associativity violation and a trace showing distinct outer operands.
   outstanding lookups, withdrawal and a 30-day outage at seed 43. Blood tapes
   sampled 16 plans with seed 42. This is separate from the two-writer proof.
 * **Proved** for the [Iroh sender](link_lab/iroh_send_tests.blood).
-  One piece, trusted adapter and honest missing set. Across 32 states
-  and 160 edges, the sender skips a saved piece, stops on duplicate indices
-  or a lost or stale receipt and reports completion only on an empty query.
-  The model checks the exact sequence of queries and puts. The
+  The one-piece proof exhausts 32 states and 160 edges. The sender skips
+  a saved piece and stops on duplicate indices or a lost or stale receipt.
+  The three-piece proof exhausts 16 states and 64 bit flips. With piece 1
+  retained, `send_missing` sends exactly piece 0 then the three-byte tail.
+  Loss of either or both receipts stops each affected call. Each explicit
+  retry queries first and skips saved pieces. Only an exact `[]` completes
+  a call. Both proofs check frame bytes and order with a scripted adapter,
+  serialized calls and fault-free MemFs. They assume a fixed export and pin.
+  Actual retention and truthful reports depend on the receiver. The
   [restart trials](docs/iroh.md#resume-one-reviewed-file) observed two
-  pieces on loopback. Neither result guarantees release or application import.
+  pieces on loopback. No transport, release or application import guarantee.
 * **Proved** for the [Iroh piece handler](link_lab/iroh_parts_tests.blood).
   Only a matching peer, route, plan pin and piece earn a receipt. The
   32 configurations and 160 edges vary those four checks and prior save
