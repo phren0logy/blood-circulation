@@ -1,47 +1,45 @@
 namespace lease_lab
 
-priv struct DrillFailure {
-    stage: str
-    detail: str
-    uncertain: str
-    next_action: str
-}
+priv const RERUN_HINT: str = "Rerun `blood run lease_lab.main` for a fresh disposable fixture."
 
-priv fn format_failure(f: DrillFailure) -> str {
-    "lease_lab [${f.stage}]: ${f.detail}. Uncertain: ${f.uncertain}. Next: ${f.next_action}."
-}
-
-priv fn format_sql_error(stage: str, err: sql.Error) -> str {
-    match err {
-        .Usage => "lease_lab [$stage]: SQL usage error (invalid SQL call, parameter binding, or transaction misuse). Uncertain: whether the active disposable SQLite transaction committed or rolled back is unknown. Next: check the SQL statement and transaction usage in lease_lab/jobs.blood and rerun `blood run lease_lab.main` on a fresh disposable fixture.",
-        .NotFound => "lease_lab [$stage]: SQL query returned no matching row where one was expected. Uncertain: the disposable queue, edits, or receipts table may be missing prior phase rows. Next: rerun `blood run lease_lab.main` from setup without reusing an incomplete fixture.",
-        .Busy | .Timeout => "lease_lab [$stage]: SQLite database was busy or timed out ($err). Uncertain: whether the interrupted statement took effect is unknown. Next: ensure no stray lease_lab child holds the disposable database and rerun `blood run lease_lab.main`.",
-        .Syntax { at } => "lease_lab [$stage]: SQL syntax error at byte offset $at. Uncertain: the statement did not execute, while earlier writes in the fixture remain as left. Next: fix the SQL query in lease_lab/jobs.blood and rerun `blood run lease_lab.main`.",
-        _ => "lease_lab [$stage]: SQL operation failed ($err). Uncertain: the disposable SQLite database state may be incomplete or rolled back. Next: rerun `blood run lease_lab.main` on a fresh temporary directory and inspect the failing phase."
-    }
-}
-
-priv fn format_io_error(stage: str, kind: std.sys.IoKind) -> str {
-    "lease_lab [$stage]: filesystem or process I/O failed (${kind.message()}). Uncertain: local disposable fixture files or child process state may be incomplete. Next: verify temporary directory permissions and process limits, then rerun `blood run lease_lab.main`."
-}
-
-priv fn phase_stage(role: str) -> str {
-    match role {
-        "setup" => "phase setup",
-        "publish" => "phase publish",
-        "first" => "phase first",
-        "early" => "phase early",
-        "retry" => "phase retry",
-        "final" => "phase final",
-        _ => "phase (unknown)",
-    }
-}
+priv struct Invalid { msg: str, rerun: bool = true }
 
 @derive(Copy)
 priv struct RollbackProbe {}
 
 @derive(std.Json)
 priv struct Reply { job: i64, attempt: i64, payload: str }
+
+priv fn format_invalid(msg: str, rerun: bool) -> str {
+    if rerun { "lease_lab $msg $RERUN_HINT" } else { "lease_lab $msg" }
+}
+
+priv fn sql_error_message(stage: str, err: sql.Error) -> str {
+    let reason = match err {
+        .Usage => "invalid SQL call, parameter binding, or transaction misuse; active transaction state is uncertain",
+        .NotFound => "expected row missing from disposable queue, edits, or receipts table",
+        .Busy | .Timeout => "SQLite busy or timed out; whether the statement took effect is uncertain",
+        .Syntax { at } => "SQL syntax error at byte $at; statement did not run",
+        .Constraint | .UniqueViolation | .ForeignKeyViolation => "SQL constraint failed; disposable database state may be inconsistent",
+        .Transaction => "SQLite transaction failed; commit or rollback state is uncertain",
+        .Decode => "failed to decode SQLite column value",
+        .Connection => "could not open or keep the disposable SQLite connection",
+        .MigrationMismatch { .. } => "SQLite schema version mismatch",
+        .Internal => "internal SQLite error; disposable database state is uncertain",
+    }
+    "lease_lab [$stage]: $reason. $RERUN_HINT"
+}
+
+priv fn io_error_message(stage: str, kind: std.sys.IoKind) -> str {
+    "lease_lab [$stage]: I/O failed (${kind.message()}); disposable fixture or child state may be incomplete. $RERUN_HINT"
+}
+
+priv fn phase_stage(role: str) -> str {
+    match role {
+        "setup" | "publish" | "first" | "early" | "retry" | "final" => "phase $role",
+        _ => "phase (unknown)",
+    }
+}
 
 priv fn edit() -> str {
     let source = circulation.Replica.new(1)
@@ -69,136 +67,39 @@ priv fn confirm(reply: Reply) -> bool needs { sql.Db } fails { sql.Error } {
     }?
 }
 
-priv fn deliver(job: hemocyte.Job) needs { sql.Db, std.sys.Fs, std.sys.Stdio, MeterReport } fails { DrillFailure, sql.Error, std.sys.IoError } {
+priv fn deliver(job: hemocyte.Job) needs { sql.Db, std.sys.Fs, std.sys.Stdio, MeterReport } fails { Invalid, sql.Error, std.sys.IoError } {
     let stage = "deliver attempt ${job.attempt}"
-    let body = job.read<str>() ?? {
-        fail DrillFailure {
-            stage: stage.clone()
-            detail: "failed to decode queued job payload as text"
-            uncertain: "the queued job and receiver snapshot were left unchanged by this handler"
-            next_action: "rerun `blood run lease_lab.main` and check the hemocyte job encoding"
-        }
-    }
-    if body != edit() || job.id != 1 {
-        fail DrillFailure {
-            stage: stage.clone()
-            detail: "claimed job ${job.id} did not match expected drill job 1 and payload"
-            uncertain: "the receiver snapshot was not updated and the lease remains active"
-            next_action: "rerun `blood run lease_lab.main` on a fresh disposable fixture"
-        }
-    }
-    let target = storage.load_snapshot("receiver") ?? {
-        fail DrillFailure {
-            stage: stage.clone()
-            detail: "failed to load the disposable receiver snapshot"
-            uncertain: "whether the receiver snapshot is missing or unreadable in the fixture is unknown"
-            next_action: "rerun `blood run lease_lab.main` and inspect setup phase output"
-        }
-    }
-    let source = circulation.Replica.restore(body) ?? {
-        fail DrillFailure {
-            stage: stage.clone()
-            detail: "failed to restore the source replica from the queued job payload"
-            uncertain: "the receiver snapshot was not modified and the job remains leased"
-            next_action: "rerun `blood run lease_lab.main` and check replica snapshot compatibility"
-        }
-    }
-    let added = target.receive(source) ?? {
-        fail DrillFailure {
-            stage: stage.clone()
-            detail: "receiver replica rejected the queued edit during merge"
-            uncertain: "the saved receiver snapshot was not overwritten and the job remains leased"
-            next_action: "rerun `blood run lease_lab.main` and verify replica merge behavior"
-        }
-    }
+    let body = job.read<str>() ?? { fail Invalid { msg: "[$stage]: could not decode job payload as text." } }
+    if body != edit() || job.id != 1 { fail Invalid { msg: "[$stage]: claimed job ${job.id} did not match expected job 1 and payload." } }
+    let target = storage.load_snapshot("receiver") ?? { fail Invalid { msg: "[$stage]: could not load disposable receiver snapshot." } }
+    let source = circulation.Replica.restore(body) ?? { fail Invalid { msg: "[$stage]: could not restore source replica from job payload." } }
+    let added = target.receive(source) ?? { fail Invalid { msg: "[$stage]: receiver rejected queued edit during merge." } }
     if target.writer_id() != 2 || target.entry_count() != 1 {
-        fail DrillFailure {
-            stage: stage.clone()
-            detail: "merged receiver had writer ${target.writer_id()} and ${target.entry_count()} entries instead of writer 2 and 1 entry"
-            uncertain: "the saved receiver snapshot was not overwritten and the lease remains active"
-            next_action: "rerun `blood run lease_lab.main` to inspect the disposable drill state"
-        }
+        fail Invalid { msg: "[$stage]: merged receiver had writer ${target.writer_id()} and ${target.entry_count()} entries (expected writer 2, 1 entry)." }
     }
     storage.save_snapshot("receiver", target)?
     let ack = Reply { job: job.id, attempt: job.attempt, payload: move body }
     if job.attempt == 1 {
-        if added != 1 {
-            fail DrillFailure {
-                stage: stage.clone()
-                detail: "attempt 1 expected to add 1 entry to receiver but added $added"
-                uncertain: "the receiver snapshot was already saved and the lease remains active"
-                next_action: "rerun `blood run lease_lab.main` on a clean temporary directory"
-            }
-        }
+        if added != 1 { fail Invalid { msg: "[$stage]: expected 1 added entry, got $added; receiver was already saved." } }
         std.sys.Stdio.eprintln("first ${MeterReport.report()}")
         let packet = std.json.encode(ack)
         std.sys.Stdio.write_out("$packet\n")?
         let wait = std.bytes.Bytes.new()
         let _ = std.sys.Stdio.read_in(mut wait)?
-        fail DrillFailure {
-            stage: stage.clone()
-            detail: "attempt 1 was not terminated by parent SIGKILL after emitting its reply"
-            uncertain: "the receiver snapshot was saved and the lease remains held until expiry"
-            next_action: "rerun `blood run lease_lab.main` so the parent controls the simulated crash"
-        }
+        fail Invalid { msg: "[$stage]: worker was not SIGKILLed by parent after sending reply; lease remains held until expiry." }
     }
     if job.attempt != 2 || added != 0 {
-        fail DrillFailure {
-            stage: stage.clone()
-            detail: "retry expected attempt 2 with 0 newly added entries but observed attempt ${job.attempt} and $added added"
-            uncertain: "the receiver snapshot was saved and no receipt was inserted yet"
-            next_action: "rerun `blood run lease_lab.main` and check lease expiry timing"
-        }
+        fail Invalid { msg: "[$stage]: retry expected attempt 2 and 0 added entries, got attempt ${job.attempt} and $added." }
     }
     let old = std.sys.Stdio.read_all_bytes(4096)?
-    let old_text = old.to_str() ?? {
-        fail DrillFailure {
-            stage: stage.clone()
-            detail: "delayed attempt 1 reply on stdin was not valid UTF-8"
-            uncertain: "no receipt was recorded and the job remains uncompleted"
-            next_action: "rerun `blood run lease_lab.main` so the parent forwards the captured reply"
-        }
-    }
-    let delayed = std.json.decode<Reply>(old_text) ?? {
-        fail DrillFailure {
-            stage: stage.clone()
-            detail: "delayed attempt 1 reply on stdin was not valid JSON Reply"
-            uncertain: "no receipt was recorded and the job remains uncompleted"
-            next_action: "rerun `blood run lease_lab.main` so the parent forwards the captured reply"
-        }
-    }
+    let old_text = old.to_str() ?? { fail Invalid { msg: "[$stage]: delayed reply on stdin was not valid UTF-8." } }
+    let delayed = std.json.decode<Reply>(old_text) ?? { fail Invalid { msg: "[$stage]: delayed reply on stdin was not valid JSON." } }
     if delayed.job != ack.job || delayed.attempt != 1 || delayed.payload != ack.payload {
-        fail DrillFailure {
-            stage: stage.clone()
-            detail: "delayed reply (job ${delayed.job}, attempt ${delayed.attempt}) did not match attempt 1 for job ${ack.job}"
-            uncertain: "no receipt was recorded and the job remains uncompleted"
-            next_action: "rerun `blood run lease_lab.main` so the parent supplies the attempt 1 reply"
-        }
+        fail Invalid { msg: "[$stage]: delayed reply (job ${delayed.job}, attempt ${delayed.attempt}) did not match attempt 1 for job ${ack.job}." }
     }
-    if confirm(delayed)? {
-        fail DrillFailure {
-            stage: stage.clone()
-            detail: "stale attempt 1 reply was accepted by receipt fencing during attempt 2"
-            uncertain: "a stale receipt may now be committed in the disposable queue database"
-            next_action: "inspect receipt fencing in lease_lab/jobs.blood before relying on lease isolation"
-        }
-    }
-    if !confirm(ack)? {
-        fail DrillFailure {
-            stage: stage.clone()
-            detail: "current attempt 2 reply was rejected by receipt fencing"
-            uncertain: "whether the job row is still live or a receipt already existed is uncertain"
-            next_action: "rerun `blood run lease_lab.main` and inspect the attempt predicate and receipts table"
-        }
-    }
-    if confirm(ack)? {
-        fail DrillFailure {
-            stage: stage.clone()
-            detail: "duplicate attempt 2 reply inserted a second receipt instead of being ignored"
-            uncertain: "receipt uniqueness in the disposable database is inconsistent"
-            next_action: "inspect the receipts primary key and INSERT OR IGNORE logic in lease_lab/jobs.blood"
-        }
-    }
+    if confirm(delayed)? { fail Invalid { msg: "[$stage]: stale attempt 1 reply was accepted during attempt 2; a stale receipt may be committed. Inspect receipt fencing in lease_lab/jobs.blood.", rerun: false } }
+    if !confirm(ack)? { fail Invalid { msg: "[$stage]: current attempt 2 reply was rejected; job or receipt state is uncertain." } }
+    if confirm(ack)? { fail Invalid { msg: "[$stage]: duplicate attempt 2 reply inserted a second receipt. Inspect receipts primary key in lease_lab/jobs.blood.", rerun: false } }
 }
 
 priv layer Deliveries: hemocyte.Handler needs { sql.Db, std.sys.Fs, std.sys.Stdio, MeterReport } {
@@ -207,33 +108,28 @@ priv layer Deliveries: hemocyte.Handler needs { sql.Db, std.sys.Fs, std.sys.Stdi
         try {
             deliver(job)?
         } catch {
-            DrillFailure { stage, detail, uncertain, next_action } => {
-                let msg = format_failure(DrillFailure { stage, detail, uncertain, next_action })
-                std.sys.Stdio.eprintln(msg)
-                fail hemocyte.Failed { why: msg }
+            Invalid { msg, rerun } => {
+                let full = format_invalid(msg, rerun)
+                std.sys.Stdio.eprintln(full)
+                fail hemocyte.Failed { why: full }
             },
             std.sys.IoError { kind, .. } => {
-                let msg = format_io_error(stage, kind)
-                std.sys.Stdio.eprintln(msg)
-                fail hemocyte.Failed { why: msg }
+                let full = io_error_message(stage, kind)
+                std.sys.Stdio.eprintln(full)
+                fail hemocyte.Failed { why: full }
             },
             e => {
-                let msg = format_sql_error(stage, e)
-                std.sys.Stdio.eprintln(msg)
-                fail hemocyte.Failed { why: msg }
+                let full = sql_error_message(stage, e)
+                std.sys.Stdio.eprintln(full)
+                fail hemocyte.Failed { why: full }
             }
         }
     }
 }
 
-priv fn phase(role: str) needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Stdio, MeterReport, std.Log } fails { sql.Error, DrillFailure, std.sys.IoError } {
+priv fn phase(role: str) needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Stdio, MeterReport, std.Log } fails { sql.Error, Invalid, std.sys.IoError } {
     if role != "setup" && role != "publish" && role != "first" && role != "early" && role != "retry" && role != "final" {
-        fail DrillFailure {
-            stage: "phase (unknown)"
-            detail: "unknown drill phase name (expected setup, publish, first, early, retry, or final)"
-            uncertain: "no database or receiver state was modified by this invocation"
-            next_action: "run `blood run lease_lab.main` without arguments to execute all phases in order"
-        }
+        fail Invalid { msg: "[phase (unknown)]: unknown phase name (expected setup, publish, first, early, retry, or final); nothing modified." }
     }
     if role == "setup" {
         hemocyte.setup()?
@@ -243,143 +139,60 @@ priv fn phase(role: str) needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Stdi
         let live = hemocyte.counts()?.live
         let edit_rows = sql"SELECT count(*) FROM edits".scalar<i64>()?
         if !aborted || live != 0 || edit_rows != 0 {
-            fail DrillFailure {
-                stage: "phase setup"
-                detail: "aborted transaction check failed (aborted=$aborted, live_jobs=$live, edit_rows=$edit_rows; expected true, 0, 0)"
-                uncertain: "the disposable database may retain partial uncommitted state"
-                next_action: "rerun `blood run lease_lab.main` on a clean temporary directory and inspect SQLite rollback"
-            }
+            fail Invalid { msg: "[phase setup]: rollback check failed (aborted=$aborted, live=$live, edits=$edit_rows; expected true, 0, 0); uncommitted state may remain." }
         }
         return
     }
     if role == "publish" {
         enqueue(false) catch {
-            RollbackProbe { .. } => fail DrillFailure {
-                stage: "phase publish"
-                detail: "publish transaction triggered an unexpected rollback probe"
-                uncertain: "the disposable queue and edits table may still be empty"
-                next_action: "rerun `blood run lease_lab.main` on a fresh temporary directory"
-            },
+            RollbackProbe { .. } => fail Invalid { msg: "[phase publish]: publish triggered unexpected rollback probe; queue may be empty." },
             e => fail e
         }
         return
     }
     let stage = phase_stage(role)
     if sql"SELECT payload FROM edits".scalar<str>()? != edit() {
-        fail DrillFailure {
-            stage: stage.clone()
-            detail: "persisted edit in edits table did not match the expected drill snapshot"
-            uncertain: "whether the publish phase committed cleanly is uncertain"
-            next_action: "rerun `blood run lease_lab.main` from setup on a fresh disposable fixture"
-        }
+        fail Invalid { msg: "[$stage]: persisted edit did not match expected drill snapshot." }
     }
     if role == "final" {
         let counts = hemocyte.counts()?
         if counts.live != 0 || counts.dead != 0 {
-            fail DrillFailure {
-                stage: "phase final"
-                detail: "queue was not empty at final check (live=${counts.live}, dead=${counts.dead}; expected 0, 0)"
-                uncertain: "the job may not have been deleted after receipt confirmation"
-                next_action: "check retry phase output and rerun `blood run lease_lab.main`"
-            }
+            fail Invalid { msg: "[phase final]: queue not empty (live=${counts.live}, dead=${counts.dead}; expected 0, 0)." }
         }
         if sql"SELECT payload FROM receipts".scalar<str>()? != edit() {
-            fail DrillFailure {
-                stage: "phase final"
-                detail: "confirmed receipt payload did not match the expected drill snapshot"
-                uncertain: "receipt persistence or fencing may have diverged"
-                next_action: "inspect retry phase output and rerun `blood run lease_lab.main`"
-            }
+            fail Invalid { msg: "[phase final]: confirmed receipt did not match expected drill snapshot." }
         }
         let expected = circulation.Replica.new(2)
-        let restored = circulation.Replica.restore(edit()) ?? {
-            fail DrillFailure {
-                stage: "phase final"
-                detail: "failed to restore the expected drill edit snapshot"
-                uncertain: "receiver snapshot comparison could not complete"
-                next_action: "rerun `blood run lease_lab.main` and check replica snapshot format"
-            }
-        }
-        let _ = expected.receive(restored) ?? {
-            fail DrillFailure {
-                stage: "phase final"
-                detail: "failed to build the expected receiver state for comparison"
-                uncertain: "receiver snapshot verification could not complete"
-                next_action: "rerun `blood run lease_lab.main` and check replica merge behavior"
-            }
-        }
-        let actual = storage.load_snapshot("receiver") ?? {
-            fail DrillFailure {
-                stage: "phase final"
-                detail: "failed to load the saved receiver snapshot for final verification"
-                uncertain: "whether the receiver snapshot was persisted durably is uncertain"
-                next_action: "check earlier phase output and rerun `blood run lease_lab.main`"
-            }
-        }
+        let restored = circulation.Replica.restore(edit()) ?? { fail Invalid { msg: "[phase final]: could not restore expected drill edit." } }
+        let _ = expected.receive(restored) ?? { fail Invalid { msg: "[phase final]: could not build expected receiver state." } }
+        let actual = storage.load_snapshot("receiver") ?? { fail Invalid { msg: "[phase final]: could not load saved receiver snapshot." } }
         if actual.snapshot() != expected.snapshot() {
-            fail DrillFailure {
-                stage: "phase final"
-                detail: "saved receiver snapshot differed from the expected post-delivery state"
-                uncertain: "the confirmed receipt and saved receiver file do not agree"
-                next_action: "inspect delivery snapshot saves and rerun `blood run lease_lab.main`"
-            }
+            fail Invalid { msg: "[phase final]: saved receiver snapshot differed from expected post-delivery state." }
         }
         return
     }
     let pre_live = hemocyte.counts()?.live
     let pre_receipts = sql"SELECT count(*) FROM receipts".scalar<i64>()?
     if pre_live != 1 || pre_receipts != 0 {
-        fail DrillFailure {
-            stage: stage.clone()
-            detail: "expected 1 live job and 0 receipts before draining, found live=$pre_live receipts=$pre_receipts"
-            uncertain: "prior drill phases may not have completed in order"
-            next_action: "rerun `blood run lease_lab.main` from setup on a fresh disposable fixture"
-        }
+        fail Invalid { msg: "[$stage]: expected 1 live job and 0 receipts before drain (got live=$pre_live, receipts=$pre_receipts)." }
     }
     provide { Deliveries } {
         let n = hemocyte.Worker { lease_ms: 1000 }.drain()?
         if role == "early" {
             let attempt = sql"SELECT attempt FROM hemocyte_jobs".scalar<i64>()?
             if n != 0 || attempt != 1 {
-                fail DrillFailure {
-                    stage: "phase early"
-                    detail: "expected 0 drained jobs and attempt 1 before lease expiry, found drained=$n attempt=$attempt"
-                    uncertain: "the lease may have expired early or been reclaimed prematurely"
-                    next_action: "rerun `blood run lease_lab.main` and check test clock advance and lease_ms"
-                }
+                fail Invalid { msg: "[phase early]: expected 0 drained and attempt 1 before lease expiry (got drained=$n, attempt=$attempt)." }
             }
-            let saved = storage.load_snapshot("receiver") ?? {
-                fail DrillFailure {
-                    stage: "phase early"
-                    detail: "failed to load receiver snapshot during early lease probe"
-                    uncertain: "whether attempt 1 persisted the receiver snapshot is uncertain"
-                    next_action: "check first phase output and rerun `blood run lease_lab.main`"
-                }
-            }
+            let saved = storage.load_snapshot("receiver") ?? { fail Invalid { msg: "[phase early]: could not load receiver snapshot." } }
             if saved.entry_count() != 1 || saved.lines("a") != ["same"] {
-                fail DrillFailure {
-                    stage: "phase early"
-                    detail: "receiver snapshot had ${saved.entry_count()} entries during early probe instead of 1 expected entry"
-                    uncertain: "attempt 1 delivery state on disk is inconsistent"
-                    next_action: "rerun `blood run lease_lab.main` on a fresh temporary directory"
-                }
+                fail Invalid { msg: "[phase early]: receiver snapshot had ${saved.entry_count()} entries (expected 1)." }
             }
         } else if role == "first" {
-            fail DrillFailure {
-                stage: "phase first"
-                detail: "first worker returned from drain (drained=$n) instead of being terminated mid-delivery"
-                uncertain: "the job lease and receiver snapshot state may be incomplete"
-                next_action: "check any delivery diagnostic above and rerun `blood run lease_lab.main`"
-            }
+            fail Invalid { msg: "[phase first]: worker returned from drain (drained=$n) instead of being terminated; see any delivery error above.", rerun: false }
         } else {
             let post_live = hemocyte.counts()?.live
             if n != 1 || post_live != 0 {
-                fail DrillFailure {
-                    stage: "phase retry"
-                    detail: "expected retry to drain 1 job and leave 0 live jobs, found drained=$n live=$post_live"
-                    uncertain: "receipt confirmation or job deletion may not have completed"
-                    next_action: "check any delivery diagnostic above and rerun `blood run lease_lab.main`"
-                }
+                fail Invalid { msg: "[phase retry]: expected 1 drained and 0 live jobs (got drained=$n, live=$post_live); see any delivery error above.", rerun: false }
             }
         }
     }
