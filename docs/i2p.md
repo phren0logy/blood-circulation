@@ -90,6 +90,46 @@ Expect exit 0 for confirmed staging. A partial query exits 4 and reports
 how much remains. Exit 2 means incorrect usage. Keep both stores intact
 on any unexpected result.
 
+### Restart after a piece is cut short
+
+Start with fresh stores from the setup above and the same invented
+binding records. Instead of `send`, use `cut-piece` for attempt 1.
+It forwards the first missing piece and interrupts the second during
+its payload. Expect exit 1. Keep both stores and the original file.
+
+```sh
+./carrier "$PWD/cli" cut-piece pad/tx pad/item desk/rx desk/out cedar724 pad desk 1 "$pin" "$approved" "$observed"
+```
+
+After both processes have stopped, check what survived. These local
+checks spend no attempt.
+
+```sh
+./cli resume preflight send pad/tx pad/item cedar724 pad desk 2 "$pin"
+./cli resume preflight receive-json desk/rx desk/out cedar724 pad desk 2 "$pin"
+```
+
+For this fixture expect only index 1 missing, three bytes remaining
+and no destination. Stop if the result differs. To exercise a changed
+receiver, supply a different simulated observation. Expect exit 3
+before either endpoint starts. Repeat the local checks to confirm
+attempt 2 remains available and the missing list is unchanged.
+
+```sh
+./carrier "$PWD/cli" send pad/tx pad/item desk/rx desk/out cedar724 pad desk 2 "$pin" "$approved" pad:desk:1:pine:elm
+```
+
+Stop on a mismatch. Never edit the approval to match the observation.
+For the successful restart, independently confirm the original binding
+again and approve the new attempt. Start fresh processes against the
+same stores. Expect one piece and three payload bytes sent.
+
+```sh
+observed=pad:desk:1:pine:oak
+./carrier "$PWD/cli" send pad/tx pad/item desk/rx desk/out cedar724 pad desk 2 "$pin" "$approved" "$observed"
+cmp pad/item desk/out
+```
+
 ## Fixed-frame SAM probe
 
 A checked reply confirms the invented frame only. There is no durable
