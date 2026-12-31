@@ -43,19 +43,23 @@ priv fn compare_snapshot_files(left_path: str, right_path: str) -> SnapshotSumma
 }
 
 priv fn compare_replicas(left: circulation.Replica, right: circulation.Replica) -> SnapshotSummary fails { CompareError } {
+    // Validated replicas keep strictly increasing unique (tick, writer) keys,
+    // so shared_entries checks every common key for collisions and its length
+    // is the exact intersection size bounded by both entry counts.
     let shared = left.shared_entries(right) catch {
         circulation.Collision { writer, tick } => { fail CompareError.Collision { writer, tick } }
     }
-    let only_in_left = count_missing(left, right)?
-    let only_in_right = count_missing(right, left)?
+    let left_entries = left.entry_count()
+    let right_entries = right.entry_count()
+    let shared_count = shared.len()
     SnapshotSummary {
         left_writer: left.writer_id()
         right_writer: right.writer_id()
-        left_entries: left.entry_count()
-        right_entries: right.entry_count()
-        shared: shared.len()
-        only_in_left
-        only_in_right
+        left_entries
+        right_entries
+        shared: shared_count
+        only_in_left: left_entries - shared_count
+        only_in_right: right_entries - shared_count
     }
 }
 
@@ -75,19 +79,6 @@ priv fn load_snapshot(side: SnapshotSide, path: str) -> circulation.Replica need
             fail CompareError.InvalidSnapshot { side, path: path.clone() }
         }
     }
-}
-
-priv fn count_missing(source: circulation.Replica, target: circulation.Replica) -> u64 fails { CompareError } {
-    let limit = if source.entry_count() == 0 { 1 } else { source.entry_count() }
-    let batches = source.batches_for(target, limit) catch {
-        circulation.Collision { writer, tick } => { fail CompareError.Collision { writer, tick } }
-        circulation.InvalidLimit {} => []
-    }
-    let total: u64 = 0
-    for batch in batches {
-        total += batch.len()
-    }
-    total
 }
 
 priv fn format_summary(summary: SnapshotSummary) -> str {
