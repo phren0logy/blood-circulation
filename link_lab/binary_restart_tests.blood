@@ -1,0 +1,113 @@
+namespace link_lab
+
+// Test-only permission on the sending side of WireBinary. LocalBinary
+// still has fixed consent. No authentication or live transport is involved.
+priv layer RestartPermission(allowed: std.cell.Cell<bool>): BinaryLink needs { BinaryLink } {
+    fn status(q: BinaryQuery) -> Option<BinaryReply> fails { std.sys.IoError } {
+        if !allowed.get() { return .None }
+        BinaryLink.status(q)?
+    }
+
+    fn put(q: BinaryQuery, index: u64, data: [u8]) -> Option<str> fails { std.sys.IoError } {
+        if !allowed.get() { return .None }
+        BinaryLink.put(q, index, data)?
+    }
+}
+
+// Count decoded payload even if the receiver refuses it or the reply is lost.
+priv layer RestartMeter(payload: std.cell.Cell<u64>): BinaryLink needs { BinaryLink } {
+    fn status(q: BinaryQuery) -> Option<BinaryReply> fails { std.sys.IoError } {
+        BinaryLink.status(q)?
+    }
+
+    fn put(q: BinaryQuery, index: u64, data: [u8]) -> Option<str> fails { std.sys.IoError } {
+        payload.set(payload.get() + data.len())
+        BinaryLink.put(q, index, data)?
+    }
+}
+
+// Exact contents of both private roots after the first piece, before publication.
+priv fn restart_partial(sender: str, receiver: str, plan: Vec<u8>, first: [u8], attempt: u8)
+    needs { std.sys.Fs, std.r#test.Asserts } fails { std.sys.IoError } {
+    for root in [sender.clone(), receiver.clone()] {
+        assert std.sys.Fs.list(root)?.len() == 1
+        assert std.sys.Fs.read("$root/A/plan")? == plan
+        assert std.sys.Fs.read("$root/A/counter")? == [0u8,0,0,0,0,0,0,attempt]
+    }
+    assert std.sys.Fs.list("$sender/A")?.len() == 2
+    assert std.sys.Fs.list("$receiver/A")?.len() == 3
+    assert std.sys.Fs.read("$receiver/A/0")?.view_of() == first
+    assert !std.sys.Fs.exists("$receiver/A/1")?
+    assert !std.sys.Fs.exists("$receiver/A.bin")?
+}
+
+test "binary restart recreates wire adapters on disk and retries only the missing tail" {
+    provide { std.sys.Host } {
+        let source = std.r#test.TempDir.with_prefix("binary-source")?
+        defer std.r#test.TempDir.close_quiet(move source)
+        let target = std.r#test.TempDir.with_prefix("binary-target")?
+        defer std.r#test.TempDir.close_quiet(move target)
+        restart_transfer(source.path(), target.path(), std.cell.Cell.new(0u64), std.cell.Cell.new(true))?
+    }
+}
+
+priv fn restart_transfer(sender: str, receiver: str, payload: std.cell.Cell<u64>, allowed: std.cell.Cell<bool>)
+    needs { std.sys.Fs, std.r#test.Asserts } fails { std.sys.IoError, std.Malformed, std.json.Bad, NotFound } {
+    let data = Vec.filled(65539, 0u8)
+    data[0] = 255
+    data[65537] = 255
+    data[65538] = 128
+    prepare_binary(sender, binary_plan("A", data))?
+    prepare_binary(receiver, binary_plan("A", data))?
+    let saved = std.sys.Fs.read("$receiver/A/plan")?
+    let sent: Vec<u64> = []
+    provide { LocalBinary("$receiver/A", binary_plan("A", data), true), RestartMeter(payload), WireBinary, LoseBinaryAnswer(false) } {
+        assert !endpoint_send("$sender/A", "A", data, 1, true, mut sent)?
+    }
+    assert sent == [0u64] && payload.get() == 65536
+    restart_partial(sender, receiver, saved, data[0..65536], 1)?
+
+    // Recreate adapters in this process. Reload receiver intent from
+    // disk and retain the sender's original frozen selection.
+    let plan: ChunkManifest = std.json.decode(std.sys.Fs.read_text("$receiver/A/plan")?)?
+    let old = BinaryQuery { pin: binary_pin(plan), number: 1 }
+    sent.clear()
+    provide { LocalBinary("$receiver/A", plan, true), WireBinary } {
+        assert BinaryLink.put(old, 1, [0u8,255,128])?.is_none()
+        restart_partial(sender, receiver, saved, data[0..65536], 1)?
+        assert BinaryLink.status(old)?.is_none()
+        restart_partial(sender, receiver, saved, data[0..65536], 1)?
+        old.closing = true
+        assert BinaryLink.status(old)?.is_none()
+        restart_partial(sender, receiver, saved, data[0..65536], 1)?
+        assert !endpoint_send("$sender/A", "A", data, 1, true, mut sent)?
+        assert sent.is_empty()
+        restart_partial(sender, receiver, saved, data[0..65536], 1)?
+    }
+
+    // Withdraw permission after a successful open while the receiver
+    // is still active and would accept this exact tail and closing query.
+    payload.set(0)
+    provide { LocalBinary("$receiver/A", plan, true), RestartMeter(payload), WireBinary, RestartPermission(allowed) } {
+        assert reserve_lookup("$sender/A/counter", 2)?
+        let q = BinaryQuery { pin: binary_pin(plan), number: 2 }
+        assert BinaryLink.status(q)?.get()?.missing == [1u64]
+        restart_partial(sender, receiver, saved, data[0..65536], 2)?
+        allowed.set(false)
+        assert BinaryLink.put(q, 1, [0u8,255,128])?.is_none()
+        assert payload.get() == 0
+        restart_partial(sender, receiver, saved, data[0..65536], 2)?
+        q.closing = true
+        assert BinaryLink.status(q)?.is_none()
+        restart_partial(sender, receiver, saved, data[0..65536], 2)?
+    }
+
+    allowed.set(true)
+    provide { LocalBinary("$receiver/A", plan, true), RestartMeter(payload), WireBinary, RestartPermission(allowed) } {
+        assert endpoint_send("$sender/A", "A", data, 3, true, mut sent)?
+    }
+    assert sent == [1u64] && payload.get() == 3
+    assert std.sys.Fs.read("$receiver/A/1")? == [0u8,255,128]
+    assert std.sys.Fs.read("$receiver/A.bin")? == data
+    assert !std.sys.Fs.exists("$sender/A.bin")?
+}
