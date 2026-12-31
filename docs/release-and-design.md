@@ -1,8 +1,5 @@
 # Design, milestones, and release guide
 
-This guide holds the design, exception, milestone, and pre-release rules
-linked from [AGENTS.md](../AGENTS.md).
-
 ## Blood-only and exceptions
 
 Applies to all code, dependencies, tests, test data generators, process

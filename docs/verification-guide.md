@@ -1,9 +1,5 @@
 # Verification, testing, and proofs
 
-This guide holds the detailed verification rules linked from
-[AGENTS.md](../AGENTS.md) and
-[the local skill](../.agents/skills/circulation-blood/SKILL.md).
-
 ## Before changing code
 
 Applies to every implementation and parallel-work task:
@@ -21,11 +17,7 @@ Applies to every implementation and parallel-work task:
 
 Applies to all code, test, fixture, and dependency changes:
 
-- Run focused native tests while editing, along with `blood check` and
-  `blood lint` (`blood test TARGET --skip-tag desktop` for a contained
-  change). Add a focused assertion only for a distinct uncovered risk.
-  Preserve required proofs, critical failure checks, and all other
-  applicable gates.
+- Run focused native tests while editing. Follow the [required checks](../.agents/skills/circulation-blood/SKILL.md#by-change-type).
 - Test observable behavior against independently derived expectations.
   Cover boundaries, invalid inputs, and unchanged state after rejected
   writes. Avoid copying production logic into the test oracle.

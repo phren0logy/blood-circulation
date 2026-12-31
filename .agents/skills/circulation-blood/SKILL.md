@@ -44,17 +44,12 @@ the first code edit:
   `blood run workflow.main -- verify` once on the combined revision with
   `BLOOD_DB` unset so the mutation step's disposable checkout gets its own
   store.
-- **Compiler upgrade or dependency change:** Follow
-  [docs/upgrading.md](../../../docs/upgrading.md) (all four pins and locks
-  together) or
-  [docs/diagnostics.md#before-relying-on-a-package](../../../docs/diagnostics.md#before-relying-on-a-package).
-  Keep pins and locked dependencies intact during unrelated work.
 
-## Linked guides
+Keep pins and locks intact during unrelated work. For each official
+release, use the [upgrade checklist](../../../docs/upgrading.md) and
+look for local code Blood can replace. Pin third-party sources, isolate
+their APIs and document replacement without archiving their source.
+Keep durable formats and regression fixtures under Circulation’s control.
 
-- Testing, proofs, parallel work, evidence hygiene, refusals, and timeouts:
-  [docs/verification-guide.md](../../../docs/verification-guide.md)
-- Design review, breaking changes, exceptions, shared milestones, overview
-  parity, README film, and `bandage` scans:
-  [docs/release-and-design.md](../../../docs/release-and-design.md)
-- Weftbook rules: [docs/weftbook.md](../../../docs/weftbook.md)
+When an operation fails, say which step failed, what changed or remains
+unknown and what the caller can safely do next. Keep private values out.

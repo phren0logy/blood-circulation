@@ -4,7 +4,7 @@
 
 Applies to every task at start and after any handoff:
 
-1. Run `blood --version` in the target workspace and confirm it matches the
+1. Run `blood --version` in each workspace and confirm it matches the
    `toolchain` pin shared by `workspace.blood` and the three lab workspaces
    (`lab/cicatrix`, `lab/diagnostics`, `lab/sera`).
 2. Read the matching release's `share/skill/SKILL.md` first
@@ -62,15 +62,10 @@ Applies to every task at start and after any handoff:
 | New or changed replication, delivery, reconciliation, or persistence guarantee | [Proof requirements](#proof-requirements) and [verification guide](docs/verification-guide.md#proof-requirements) |
 | Adopting or upgrading a third-party package | [Dependency checklist](docs/diagnostics.md#before-relying-on-a-package) and `blood guide packages` |
 | Upgrading the Blood compiler | [Upgrade checklist](docs/upgrading.md) (update all four `workspace.blood` pins and affected locks together) |
-| Milestones, API/format/cross-repo changes, or pre-release | [Release and design guide](docs/release-and-design.md) |
+| Handoff, milestones, API or format changes, cross-repo work or release | [Release and design guide](docs/release-and-design.md) |
 
 ## Proof requirements
 
-Applies to every new or changed replication, delivery, reconciliation, or
-persistence guarantee: add or extend an executable proof using Blood's
-locked `verify` package, require `Proved` (`assert_proved()`) with finite
-exhaustion (no cutoffs, inconclusive verdicts, or samples), update
-[CLAIMS.md](CLAIMS.md), and keep it in uncached
-`blood run workflow.main -- verify`. Report any missing or failed proof as
-an open requirement. Full checklist:
-[docs/verification-guide.md#proof-requirements](docs/verification-guide.md#proof-requirements).
+For changes to replication, delivery, reconciliation or persistence
+guarantees, follow the [proof rules](docs/verification-guide.md#proof-requirements).
+Require a proved verdict and update [CLAIMS.md](CLAIMS.md).
