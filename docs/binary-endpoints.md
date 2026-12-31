@@ -318,6 +318,15 @@ Five offline checks narrow what remains to be tested.
   attempt unused. This deterministic test covers offline substitution.
   The CLI still uses only the mailbox. Concurrent delivery is untested here.
 
+Only the offer and bound packets travel through the route. Both endpoints
+keep their approved pin, plans and attempt counters locally. The sender
+keeps the originals. The receiver keeps its pieces and controls publication.
+The [size checks](../link_lab/binary_route_limit_tests.blood) use a route
+that ignores requested read limits. Even with a matching pin, an 8,193-byte
+offer leaves both slots absent. A request one byte over the packet limit
+leaves the receiver counter unchanged. The sender discards an oversized
+reply before interpreting its contents.
+
 **Next experiment.** Run the checks below through two approved adapters,
 then repeat on separate machines for each supported adapter. Withdraw
 permission during an attempt and observe what crosses the route. The
