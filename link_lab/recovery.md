@@ -68,7 +68,9 @@ The mailbox exposes the pin and missing indices in plaintext and
 does not authenticate either peer.
 
 For the example, proceed only if the reviewed next attempt is 2.
-Choose a new, absent mailbox path in the private working directory.
+Choose a new, absent mailbox path under a directory with mode `0700`.
+Use a trusted absolute CLI path. Keep both executables on the same
+revision because confirmation checks the exact reports from both roles.
 
 ```sh
 ./recovery confirm "$PWD/cli" pad/tx pad/item desk/rx desk/out mail-2 cedar724 pad desk "$pin" 2 <review.json
@@ -77,6 +79,8 @@ Choose a new, absent mailbox path in the private working directory.
 Confirmation checks the report again before starting the status pair.
 If anything has changed, stop and inspect again. Do not edit the report.
 An exchange can spend an attempt even when the answer is lost.
+The command writes a staged confirmation to stdout. Partial results
+and failures go to stderr. Check the exit code before using the result.
 
 | Exit | What to do |
 | --- | --- |
