@@ -1,0 +1,83 @@
+namespace link_lab
+
+// Simulate one pending retry after a lost acknowledgement. Only the queue
+// and sender permission are test policy. Dispatch every probe independently
+// so a refused open cannot hide a forwarded put or close.
+priv struct PendingRetry { query: BinaryQuery, next: u64, source: Vec<u8> }
+
+test "binary queued fallback rechecks permission after lookup and a lost acknowledgement" {
+    for withdraw in [true, false] {
+        provide { std.sys.MemFs } {
+            queued_fallback(withdraw, std.cell.Cell.new(true), std.cell.Cell.new(0u64),
+                std.cell.Cell.new(0u64), std.cell.Cell.new(0u64))?
+        }
+    }
+}
+
+priv fn queued_fallback(withdraw: bool, allowed: std.cell.Cell<bool>, opens: std.cell.Cell<u64>,
+    closes: std.cell.Cell<u64>, payload: std.cell.Cell<u64>)
+    needs { std.sys.Fs, std.r#test.Asserts } fails { std.sys.IoError, NotFound } {
+    std.sys.Fs.create_dir("sender")?
+    std.sys.Fs.create_dir("receiver")?
+    let data = Vec.filled(65538, 37u8)
+    data[65536] = 0
+    data[65537] = 246
+    provision_pair("A", data)?
+    let plan = binary_plan("A", data)
+    let saved = std.sys.Fs.read("sender/A/plan")?
+    let sent: Vec<u64> = []
+    provide { LocalBinary("receiver/A", plan, true), RestartMeter(payload), RestartStatusMeter(opens, closes),
+        WireBinary, RestartPermission(allowed) } {
+        assert reserve_lookup("sender/A/counter", 1)?
+        let q = BinaryQuery { pin: binary_pin(plan), number: 1 }
+        assert BinaryLink.status(q)?.get()?.missing == [0u64,1]
+        provide { LoseBinaryAnswer(false) } {
+            assert BinaryLink.put(q, 0, data[0..65536])?.is_none()
+        }
+        assert opens.get() == 1 && payload.get() == 65536 && closes.get() == 0
+        restart_partial("sender", "receiver", saved, data[0..65536], 1)?
+
+        let queue: Vec<PendingRetry> = []
+        queue.push(PendingRetry { query: q.clone(), next: 2, source: data.clone() })
+        if withdraw { allowed.set(false) }
+        let retry = queue.pop()?
+        assert queue.is_empty()
+        // Even a forwarded duplicate open would return None.
+        let duplicate = BinaryLink.status(retry.query)?
+        let repeated = BinaryLink.put(retry.query, 0, retry.source[0..65536])?
+        let tail = BinaryLink.put(retry.query, 1, retry.source[65536..])?
+        retry.query.closing = true
+        let final = BinaryLink.status(retry.query)?
+        let fallback = endpoint_send("sender/A", "A", retry.source, retry.next, allowed.get(), mut sent)?
+        assert duplicate.is_none() && sent.is_empty()
+        if withdraw {
+            assert opens.get() == 1
+            assert payload.get() == 65536
+            assert closes.get() == 0
+            assert repeated.is_none() && tail.is_none() && final.is_none()
+            assert !fallback
+            restart_partial("sender", "receiver", saved, data[0..65536], 1)?
+        } else {
+            assert fallback
+            assert opens.get() == 3 && payload.get() == 131074 && closes.get() == 1
+            assert repeated.is_some() && tail.is_some() && final.get()?.missing.is_empty()
+        }
+    }
+
+    if withdraw {
+        // Discard the old active adapter before renewing permission.
+        allowed.set(true)
+        provide { LocalBinary("receiver/A", plan, true), RestartMeter(payload), RestartStatusMeter(opens, closes),
+            WireBinary, RestartPermission(allowed) } {
+            assert !endpoint_send("sender/A", "A", data, 1, allowed.get(), mut sent)?
+            assert sent.is_empty()
+            assert opens.get() == 1 && payload.get() == 65536 && closes.get() == 0
+            restart_partial("sender", "receiver", saved, data[0..65536], 1)?
+            assert endpoint_send("sender/A", "A", data, 2, allowed.get(), mut sent)?
+        }
+        assert sent == [1u64]
+        assert opens.get() == 2 && payload.get() == 65538 && closes.get() == 1
+    }
+    assert std.sys.Fs.read("receiver/A.bin")? == data
+    assert !std.sys.Fs.exists("sender/A.bin")?
+}
