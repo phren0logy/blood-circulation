@@ -1,0 +1,184 @@
+namespace link_lab
+
+// Offline, trusted and serialized like LocalBinary. Each frame is one
+// complete message. A tag, 64 hex plan pin bytes and a big-endian attempt
+// identify a query. Opening and closing status have distinct tags.
+// An attempt uses each operation/index once. No peer authentication here.
+priv const WIRE_HEADER: u64 = 73
+priv const WIRE_PIECES: u64 = BINARY_LIMIT / CHUNK_BYTES
+priv const WIRE_OPEN: u8 = 1
+priv const WIRE_CLOSE: u8 = 2
+priv const WIRE_PUT: u8 = 3
+priv const WIRE_PARTS: u8 = 4
+priv const WIRE_FINAL: u8 = 5
+
+priv fn wire_header(q: BinaryQuery, tag: u8) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(tag)
+    out.push_str(q.pin)
+    out.push_u64_be(q.number)
+    out
+}
+
+priv fn wire_query(frame: [u8]) -> Option<BinaryQuery> {
+    if frame.len() < WIRE_HEADER { return .None }
+    let pin = std.text.from_utf8_slice(frame[1..65]) catch { std.Malformed { .. } => { return .None } }
+    let number = std.bytes.load_u64_be(frame, 65)
+    if number == 0 { return .None }
+    .Some(BinaryQuery { pin, number, closing: frame[0] == WIRE_CLOSE || frame[0] == WIRE_FINAL })
+}
+
+// Only the receiver has a typed link to the provisioned slot. Put uses
+// the remaining bytes after the u64 index as the opaque piece. Its reply
+// is the endpoint's existing pin:attempt:index:digest acknowledgement.
+priv fn wire_exchange(frame: [u8]) -> Option<Vec<u8>> needs { BinaryLink } fails { std.sys.IoError } {
+    if frame.len() < WIRE_HEADER || frame.len() > WIRE_HEADER + 8 + CHUNK_BYTES { return .None }
+    if frame[0] == WIRE_PUT {
+        if frame.len() <= WIRE_HEADER + 8 { return .None }
+        let q = wire_query(frame) ?? { return .None }
+        let index = std.bytes.load_u64_be(frame, WIRE_HEADER)
+        let ack = BinaryLink.put(q, index, frame[WIRE_HEADER + 8..])? ?? { return .None }
+        return .Some(std.bytes.of_str(ack))
+    }
+    if frame.len() != WIRE_HEADER || (frame[0] != WIRE_OPEN && frame[0] != WIRE_CLOSE) { return .None }
+    let q = wire_query(frame) ?? { return .None }
+    let reply = BinaryLink.status(q)? ?? { return .None }
+    if reply.missing.len() > WIRE_PIECES { return .None }
+    let out = wire_header(reply.query, if reply.query.closing { WIRE_FINAL } else { WIRE_PARTS })
+    for i in reply.missing { out.push_u64_be(i) }
+    .Some(out.into_vec())
+}
+
+priv fn wire_status(q: BinaryQuery, frame: [u8]) -> Option<BinaryReply> {
+    if frame.len() < WIRE_HEADER || frame.len() > WIRE_HEADER + 8 * WIRE_PIECES { return .None }
+    if frame[0] != WIRE_PARTS && frame[0] != WIRE_FINAL { return .None }
+    let query = wire_query(frame) ?? { return .None }
+    let missing: Vec<u64> = []
+    let indices = std.bytes.Reader.new(frame[WIRE_HEADER..])
+    while !indices.is_empty() { missing.push(indices.u64_be() ?? { return .None }) }
+    let reply = BinaryReply { query, missing }
+    // endpoint_send also checks against the actual selected piece count.
+    if !accepts_status(q, reply, WIRE_PIECES) { return .None }
+    .Some(reply)
+}
+
+priv layer WireBinary: BinaryLink needs { BinaryLink } {
+    fn status(q: BinaryQuery) -> Option<BinaryReply> fails { std.sys.IoError } {
+        let request = wire_header(q, if q.closing { WIRE_CLOSE } else { WIRE_OPEN })
+        let response = wire_exchange(request)? ?? { return .None }
+        wire_status(q, response)
+    }
+
+    fn put(q: BinaryQuery, index: u64, data: [u8]) -> Option<str> fails { std.sys.IoError } {
+        if q.closing || data.len() > CHUNK_BYTES { return .None }
+        let request = wire_header(q, WIRE_PUT)
+        request.push_u64_be(index)
+        request.push_bytes(data)
+        let response = wire_exchange(request)? ?? { return .None }
+        let expected = piece_ack(q, index, chunk_hash(data))
+        if response.len() != expected.len() || response.view_of() != std.bytes.of_str(expected).view_of() { return .None }
+        .Some(expected)
+    }
+}
+
+test "binary wire refuses crossed and oversized requests before reservation then retries" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.create_dir("sender")?
+        std.sys.Fs.create_dir("receiver")?
+        let data = Vec.filled(65539, 0u8)
+        data[65537] = 255
+        data[65538] = 128
+        provision_pair("A", data)?
+        provision_pair("B", data)?
+        let plan = binary_plan("B", data)
+        let q = BinaryQuery { pin: binary_pin(plan), number: 1 }
+        let other = BinaryQuery { pin: binary_pin(binary_plan("A", data)), number: 1 }
+        let saved = std.sys.Fs.read("receiver/B/plan")?
+        provide { LocalBinary("receiver/B", plan, true) } {
+            assert wire_exchange(wire_header(other, WIRE_OPEN))?.is_none()
+            let oversized = wire_header(q, WIRE_OPEN)
+            oversized.push_byte(0)
+            assert wire_exchange(oversized)?.is_none()
+            assert std.sys.Fs.read("receiver/B/counter")? == Vec.filled(8, 0u8)
+            assert std.sys.Fs.read("receiver/B/plan")? == saved
+            assert std.sys.Fs.list("receiver/B")?.len() == 2
+            assert !std.sys.Fs.exists("receiver/B.bin")?
+
+            let first = wire_exchange(wire_header(q, WIRE_OPEN))?.get()?
+            assert wire_status(q, first).get()?.missing == [0u64,1]
+            let put = wire_header(q, WIRE_PUT)
+            put.push_u64_be(0)
+            put.push_bytes(data[0..65537])
+            assert wire_exchange(put)?.is_none()
+            assert std.sys.Fs.list("receiver/B")?.len() == 2
+            assert std.sys.Fs.read("receiver/B/counter")? == [0u8,0,0,0,0,0,0,1]
+            assert std.sys.Fs.read("receiver/B/plan")? == saved
+            assert !std.sys.Fs.exists("receiver/B.bin")?
+        }
+        let sent: Vec<u64> = []
+        provide { LocalBinary("receiver/B", plan, true) } {
+            provide { WireBinary } {
+                provide { LoseBinaryAnswer(false) } {
+                    assert !endpoint_send("sender/B", "B", data, 2, true, mut sent)?
+                }
+            }
+        }
+        assert sent == [0u64]
+        assert !std.sys.Fs.exists("receiver/B.bin")?
+        sent.clear()
+        provide { LocalBinary("receiver/B", plan, true) } {
+            provide { WireBinary } {
+                assert endpoint_send("sender/B", "B", data, 3, true, mut sent)?
+            }
+        }
+        assert sent == [1u64]
+        assert std.sys.Fs.read("receiver/B.bin")? == data
+        assert !std.sys.Fs.exists("receiver/A.bin")?
+        assert std.sys.Fs.read("receiver/A/counter")? == Vec.filled(8, 0u8)
+    }
+}
+
+test "binary wire rejects staged replies for identical bytes on another delivery or attempt" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.create_dir("receiver")?
+        let data: Vec<u8> = [0,255,128]
+        let plan = binary_plan("A", data)
+        prepare_binary("receiver", plan)?
+        prepare_binary("receiver", binary_plan("B", data))?
+        std.sys.Fs.write_durable("receiver/A/0", data, .Stable)?
+        let q = BinaryQuery { pin: binary_pin(plan), number: 1 }
+        provide { LocalBinary("receiver/A", plan, true) } {
+            let staged = wire_exchange(wire_header(q, WIRE_OPEN))?.get()?
+            assert wire_status(q, staged).get()?.missing.is_empty()
+            assert std.sys.Fs.read("receiver/A.bin")? == data
+            let crossed = BinaryQuery { pin: binary_pin(binary_plan("B", data)), number: 1 }
+            assert wire_status(crossed, staged).is_none()
+            q.closing = true
+            assert wire_status(q, staged).is_none()
+            q.closing = false
+            q.number = 2
+            assert wire_status(q, staged).is_none()
+            let fresh = wire_exchange(wire_header(q, WIRE_OPEN))?.get()?
+            assert wire_status(q, fresh).get()?.missing.is_empty()
+            assert wire_status(q, fresh[0..72]).is_none()
+            fresh.push(0)
+            assert wire_status(q, fresh).is_none()
+        }
+        assert !std.sys.Fs.exists("receiver/B.bin")?
+        assert std.sys.Fs.list("receiver/B")?.len() == 2
+    }
+}
+
+test "binary wire status accepts eighty ordered indices and refuses excess or duplicate entries" {
+    let q = BinaryQuery { pin: binary_pin(binary_plan("A", [1u8])), number: 1 }
+    let response = wire_header(q, WIRE_PARTS)
+    for i in 0..80 { response.push_u64_be(i) }
+    let reply = wire_status(q, response).get()?
+    assert reply.missing.len() == 80 && reply.missing[79] == 79
+    response.push_u64_be(80)
+    assert wire_status(q, response).is_none()
+    let duplicate = wire_header(q, WIRE_PARTS)
+    duplicate.push_u64_be(0)
+    duplicate.push_u64_be(0)
+    assert wire_status(q, duplicate).is_none()
+}
