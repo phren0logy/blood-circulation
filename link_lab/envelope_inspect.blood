@@ -2,17 +2,25 @@ namespace link_lab
 
 priv const INSPECT_USAGE: str = "usage: envelope_inspect RUN FROM TO DIGEST DESTINATION < PENDING (exit 3 for unverified envelope, absence or conflict, 1 for I/O failure)"
 
-priv fn inspect_envelope() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+priv const DRAFT_USAGE: str = "usage: draft_inspect RUN FROM TO DIGEST ABSOLUTE_PENDING < ORIGINAL (exit 3 for unverified original, absence or conflict, 1 for I/O failure)"
+
+@derive(Copy)
+priv enum Inspection { Draft, Release }
+
+priv fn inspect_envelope(target: Inspection) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let usage = if target is .Draft { DRAFT_USAGE } else { INSPECT_USAGE }
     let args: Vec<str> = []
     for raw in std.os.args_bytes() {
-        let arg = raw.to_str() ?? { std.sys.Stdio.eprintln(INSPECT_USAGE); return 2 }
+        let arg = raw.to_str() ?? { std.sys.Stdio.eprintln(usage); return 2 }
         args.push(move arg)
     }
-    if args.len() != 5 || args[4].is_empty() || args[4].ends_with("/") {
-        std.sys.Stdio.eprintln(INSPECT_USAGE)
+    if args.len() != 5 || args[4].is_empty() || args[4].ends_with("/") ||
+        (target is .Draft && !std.path.OsPath.from_str(args[4]).is_absolute()) {
+        std.sys.Stdio.eprintln(usage)
         return 2
     }
     let expected = Decision { run: args[0].clone(), sender: args[1].clone(), receiver: args[2].clone(), digest: args[3].clone() }
+    if target is .Draft { return inspect_draft(expected, args[4]) }
     let staged = read_export(ENVELOPE_LIMIT) ?? { std.sys.Stdio.eprintln("Envelope unavailable."); return 1 }
     let .Some(envelope) = staged else { return REFUSED }
     let data = accepted_bytes(.Some(move expected), envelope) ?? {
@@ -34,8 +42,33 @@ priv fn inspect_envelope() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio 
     0
 }
 
+priv fn inspect_draft(expected: Decision, path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let input = read_export(OFFLINE_LIMIT) ?? { std.sys.Stdio.eprintln("Original unavailable."); return 1 }
+    let .Some(original) = input else { return REFUSED }
+    let .Some(staged) = stage_offline(expected, original) else {
+        std.sys.Stdio.eprintln("Original or review not verified.")
+        return REFUSED
+    }
+    let pending = std.sys.Fs.read_regular_bounded_nofollow(path, ENVELOPE_LIMIT) catch {
+        std.sys.IoError { kind: .NotFound, .. } => { std.sys.Stdio.eprintln("Draft absent."); return REFUSED },
+        _ => { std.sys.Stdio.eprintln("Draft unavailable."); return 1 }
+    }
+    if pending.view_of() != std.bytes.of_str(staged).view_of() {
+        std.sys.Stdio.eprintln("Draft differs. Preserve both copies for review.")
+        return REFUSED
+    }
+    std.sys.Stdio.write_out("Draft bytes match. Prior staging outcome unknown.\n") ?? { return 1 }
+    0
+}
+
 namespace link_lab.envelope_inspect
 
 pub fn main() -> u8 {
-    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } { link_lab.inspect_envelope() }
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } { link_lab.inspect_envelope(.Release) }
+}
+
+namespace link_lab.draft_inspect
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } { link_lab.inspect_envelope(.Draft) }
 }

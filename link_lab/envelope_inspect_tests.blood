@@ -1,11 +1,12 @@
 namespace link_lab
 
-priv fn expect_inspection(args: Vec<str>, input: str, status: u8, diagnostic: str) needs { std.sys.Fs } fails { std.Malformed } {
+priv fn expect_inspection(args: Vec<str>, input: str, status: u8, diagnostic: str, target: Inspection = .Release) needs { std.sys.Fs } fails { std.Malformed } {
     provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
         for arg in args { std.sys.Env.Test.push_arg(arg) }
         std.sys.Stdio.Capture.feed_text(input)
-        assert inspect_envelope() == status
-        assert std.sys.Stdio.Capture.stdout_text()? == (if status == 0 { "Destination bytes match. Prior acceptance unknown.\n" } else { "" })
+        assert inspect_envelope(target) == status
+        let success = if target is .Draft { "Draft bytes match. Prior staging outcome unknown.\n" } else { "Destination bytes match. Prior acceptance unknown.\n" }
+        assert std.sys.Stdio.Capture.stdout_text()? == (if status == 0 { success } else { "" })
         assert std.sys.Stdio.Capture.stderr_text()? == diagnostic
     }
 }
@@ -60,5 +61,71 @@ test "envelope inspection requires one destination and bounds the original befor
         let oversized = std.text.repeat("a", ENVELOPE_LIMIT + 1)
         expect_inspection(args, oversized, 3, "cannot read export within $ENVELOPE_LIMIT bytes\n")?
         assert !std.sys.Fs.exists("/destination")?
+    }
+}
+
+test "sender inspects a lost stage-file result and refuses changed draft bytes without replacing either file" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("inspect-draft")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let source = tmp.join("original")?
+        let draft = tmp.join("pending")?
+        let body = "cobalt\r\n"
+        std.sys.write_text(source, body)?
+        let original_id = std.sys.Fs.stat(source)?.file_id()
+        let digest = payload_digest(body)
+        let args: Vec<str> = ["garden-01", "hill", "vale", digest.clone(), draft.clone()]
+        expect_inspection(args, body, 3, "Draft absent.\n", .Draft)?
+        assert !std.sys.Fs.exists(draft)?
+        provide { std.sys.Stdio.Capture } {
+            let stage: Vec<str> = ["stage-file", "garden-01", "hill", "vale", digest, draft.clone()]
+            std.sys.Stdio.Capture.feed_text(std.sys.Fs.read_text(source)?)
+            assert offline(stage)? == 0
+            std.sys.Stdio.Capture.feed_text(body)
+            assert offline(stage)? == 3
+        }
+        let staged = std.sys.Fs.read_text(draft)?
+        let staged_id = std.sys.Fs.stat(draft)?.file_id()
+        expect_inspection(args, std.sys.Fs.read_text(source)?, 0, "", .Draft)?
+        expect_inspection(args, "cobalt\n", 3, "Original or review not verified.\n", .Draft)?
+        let differs = "Draft differs. Preserve both copies for review.\n"
+        let wrong = args.clone()
+        wrong[2] = "ridge"
+        expect_inspection(wrong, body, 3, differs, .Draft)?
+        let link = tmp.join("alias")?
+        std.sys.Fs.symlink(draft, link)?
+        let linked = args.clone()
+        linked[4] = link.clone()
+        expect_inspection(linked, body, 1, "Draft unavailable.\n", .Draft)?
+        assert std.sys.Fs.stat(link)?.kind == .Symlink
+        assert std.sys.Fs.stat(draft)?.file_id() == staged_id
+        assert std.sys.Fs.read_text(draft)? == staged
+        let changed = staged.replace("cobalt", "indigo")
+        assert changed != staged
+        std.sys.write_text(draft, changed)?
+        let changed_id = std.sys.Fs.stat(draft)?.file_id()
+        expect_inspection(args, std.sys.Fs.read_text(source)?, 3, differs, .Draft)?
+        assert std.sys.Fs.stat(draft)?.file_id() == changed_id
+        assert std.sys.Fs.read_text(draft)? == changed
+        assert std.sys.Fs.stat(source)?.file_id() == original_id
+        assert std.sys.Fs.read_text(source)? == body
+    }
+}
+
+test "sender requires an absolute draft and allows header space only on the draft" {
+    provide { std.sys.MemFs } {
+        let body = std.text.repeat("x", OFFLINE_LIMIT)
+        let digest = payload_digest(body)
+        let args: Vec<str> = ["garden-01", "hill", "vale", digest.clone(), "pending"]
+        expect_inspection(args, "", 2, "$DRAFT_USAGE\n", .Draft)?
+        args[4] = "/pending"
+        let review = Decision { run: "garden-01", sender: "hill", receiver: "vale", digest }
+        let .Some(staged) = stage_offline(review, body) else { assert false; return }
+        std.sys.write_text("/pending", staged)?
+        expect_inspection(args, body, 0, "", .Draft)?
+        expect_inspection(args, "${body}x", 3, "cannot read export within $OFFLINE_LIMIT bytes\n", .Draft)?
+        expect_inspection(args, staged, 1, "Destination unavailable.\n")?
+        std.sys.write_text("/pending", std.text.repeat("x", ENVELOPE_LIMIT + 1))?
+        expect_inspection(args, body, 1, "Draft unavailable.\n", .Draft)?
     }
 }
