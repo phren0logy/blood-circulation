@@ -5,6 +5,33 @@ Keep [Iroh](https://github.com/n0-computer/iroh) as a candidate for
 authenticated connections across networks. Do not ship the sample
 handler. Keep Circulation's offline format and explicit receiver decision.
 
+## Review direct and relay plans offline
+
+Set `LINK` to the absolute path of the [built link lab](paired-link.md#build-and-check-locally).
+Work in a fresh, private disposable directory. Both plans describe the
+same invented three bytes (`abc` without a newline). The route changes
+the endpoint labels, so each plan has its own pin. Use the fixed
+expectations below independently of the incoming plans.
+
+```sh
+SENDER=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+RECEIVER=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+DIGEST=6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85
+DIRECT_PIN=dbc22a009a6dd1a9b842769fed9b5000fe0ed78682c211760c81ed317c98c032
+RELAY_PIN=9e38129d9acc69d2ffcd63778e6062edbf576fe627c00aee6eaa61b801da6daf
+
+printf %s abc | "$LINK" iroh-plan reed-run "$SENDER" "$RECEIVER" direct "$DIGEST" > direct.json &&
+  "$LINK" iroh-review reed-run "$SENDER" "$RECEIVER" direct "$DIGEST" "$DIRECT_PIN" 3 < direct.json &&
+  printf %s abc | "$LINK" iroh-plan reed-run "$SENDER" "$RECEIVER" relay "$DIGEST" > relay.json &&
+  "$LINK" iroh-review reed-run "$SENDER" "$RECEIVER" relay "$DIGEST" "$RELAY_PIN" 3 < relay.json
+```
+
+Each review should exit 0 and print only `{"length":3,"count":1}`.
+Repeat the first review changing only `direct` to `relay`. Keep
+`"$DIRECT_PIN"` and `direct.json`. Expect exit 3 and empty stdout.
+Review checks plan metadata only. It authenticates no peer, verifies
+no payload and grants no authority to transfer or import anything.
+
 ## Resume one reviewed file
 
 The [sender](../link_lab/iroh_send.blood) and [receiver](../link_lab/iroh_parts.blood)
