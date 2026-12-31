@@ -95,11 +95,29 @@ the first command on the sender and the second on the receiver.
 /tmp/fern/binary_cli resume preflight receive /tmp/fern/rx /tmp/fern/out.bin parcel1 pad1 desk1 2 "$pin"
 ```
 
-Stop on a conflict. After approval, repeat the paired commands with
-attempt 2 and a fresh connection (and fresh FIFO if used). Never reset
-counters, repeat setup, discard pieces or replace an occupied destination.
-The receiver reports missing indices. A matching staged copy can confirm
-again without sending payload.
+Stop on a conflict. If the checks pass, ask for status before deciding
+whether to resend. With fresh approval, have the launcher pair these
+two commands on a new stream under the [same safeguards](#pair-the-endpoints).
+Run the first on the sender and the second on the receiver. Neither
+command sends file bytes. The exchange spends attempt 2.
+
+```sh
+/tmp/fern/binary_cli resume stream query /tmp/fern/tx /tmp/fern/item.bin parcel1 pad1 desk1 2 "$pin"
+/tmp/fern/binary_cli resume stream answer /tmp/fern/rx /tmp/fern/out.bin parcel1 pad1 desk1 2 "$pin"
+```
+
+Never pair a status role with a transfer role. Their opening frames
+look alike. A transfer role can send bytes or stage a file.
+
+- If both exit 0, staging is confirmed. Stop here. This gives no evidence
+  that an application accepted a job or imported the file.
+- If both report matching missing indices and exit 3, the copy is partial.
+  Check both stores again. Only with separate approval, pair `send` and
+  `receive` on another fresh stream using a higher attempt, here 3.
+- Exit 3 alone can also mean refusal. On disagreement, timeout or an
+  incomplete answer, keep the outcome unknown. Stop and review the
+  [status rules](stream_status.md). Never reset counters, repeat setup,
+  discard pieces or replace an occupied destination.
 
 ## Switch carriers after mailbox staging
 
