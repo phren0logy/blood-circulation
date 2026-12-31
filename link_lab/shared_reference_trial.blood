@@ -1,0 +1,126 @@
+namespace link_lab
+
+// Closed world supplied by the fixture owner. No discovery or path input.
+// The pins describe the original inventory even after a holder detaches.
+@derive(std.Json)
+priv struct ReferenceInventory { a: str, b: str, queue: str, object: str }
+
+priv struct ReferenceAuthority {
+    inventory: Option<ReferenceInventory>
+    exclusive: bool
+    stopped: bool
+    disposable: bool
+    approved: bool
+    release_queue: Option<str> = .None
+}
+
+@derive(Copy, Eq)
+priv enum ReferenceAction { CloseA, CloseB, ReleaseQueue }
+
+@derive(Copy, Eq)
+priv enum ReferenceProgress { Both, Sibling, Queue, Removing, Done }
+
+// Logical bytes per successful call. An interrupted unlink never earns
+// credit on retry, even when that retry can finish recording completion.
+@derive(Copy, Eq)
+priv struct ReferenceBytes { retained: u64 = 0, reclaimed: u64 = 0, absent: u64 = 0 }
+
+priv fn reference_record(refs: ReferenceInventory, progress: ReferenceProgress) -> str {
+    let holders = match progress {
+        .Both => "A B queue",
+        .Sibling => "B queue",
+        .Queue => "queue",
+        .Removing => "none removing",
+        .Done => "none done",
+    }
+    "${std.json.encode(refs)}\n$holders\n"
+}
+
+priv fn reference_progress(root: std.r#test.TempDir, refs: ReferenceInventory) -> Option<ReferenceProgress>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let saved = std.sys.Fs.read_regular_bounded_nofollow(root.join("references")?, 512) catch {
+        std.sys.IoError { kind: .NotFound, .. } | std.sys.IoError { kind: .Invalid, .. } => { return .None },
+        _ => ?
+    }
+    for phase in [ReferenceProgress.Both, .Sibling, .Queue, .Removing, .Done] {
+        if saved.view_of() == std.bytes.of_str(reference_record(refs, phase)).view_of() { return .Some(phase) }
+    }
+    .None
+}
+
+priv fn save_references(root: std.r#test.TempDir, refs: ReferenceInventory, phase: ReferenceProgress)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_durable(root.join("references")?, reference_record(refs, phase), .Stable)?
+}
+
+// There is one backing file. Numbered checkpoint slots stay empty.
+priv fn reference_object(root: std.r#test.TempDir) -> Option<Vec<u8>>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let data = std.sys.Fs.read_regular_bounded_nofollow(root.join("object")?, CHUNK_BYTES) catch {
+        std.sys.IoError { kind: .NotFound, .. } => { return .None },
+        _ => ?
+    }
+    .Some(std.bytes.Bytes.into_vec(move data))
+}
+
+priv fn change_references(root: std.r#test.TempDir, authority: ReferenceAuthority, action: ReferenceAction)
+    -> Option<ReferenceBytes> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !authority.exclusive || !authority.stopped || !authority.disposable || !authority.approved { return .None }
+    let .Some(refs) = authority.inventory else { return .None }
+    if refs.a == refs.b || !label_valid(refs.queue) { return .None }
+    if action == .ReleaseQueue && authority.release_queue != .Some(refs.queue.clone()) { return .None }
+    let phase = reference_progress(root, refs)? ?? { return .None }
+    let first = root.join("A")?
+    let second = root.join("B")?
+    let a = checkpoint_plan(first, refs.a)? ?? { return .None }
+    let b = checkpoint_plan(second, refs.b)? ?? { return .None }
+    if a.review.run == b.review.run || a.length != b.length || a.length > CHUNK_BYTES ||
+        a.review.digest != refs.object || b.review.digest != refs.object ||
+        a.hashes != [refs.object.clone()] || b.hashes != a.hashes { return .None }
+    let left = checkpoint_state(first, a)?
+    let right = checkpoint_state(second, b)?
+    if left == .Conflict || right == .Conflict ||
+        !(read_chunk(first, a, 0)? is .Missing) || !(read_chunk(second, b, 0)? is .Missing) { return .None }
+    let data = reference_object(root)?
+    if data is .Some(bytes) {
+        if !valid_chunk(a, 0, bytes) || phase == .Done { return .None }
+    } else if phase != .Removing && phase != .Done { return .None }
+
+    // A cut may leave the next seal visible before its detachment. Only
+    // retrying that close can confirm it and advance the inventory.
+    let next = match action {
+        .CloseA => {
+            if (phase != .Both && phase != .Sibling) || right != .Open ||
+                (phase == .Sibling && left != .Closed) || !close_chunks(first, a)? { return .None }
+            ReferenceProgress.Sibling
+        },
+        .CloseB => {
+            if (phase != .Sibling && phase != .Queue) || left != .Closed ||
+                (phase == .Queue && right != .Closed) || !close_chunks(second, b)? { return .None }
+            ReferenceProgress.Queue
+        },
+        .ReleaseQueue => {
+            if left != .Closed || right != .Closed || phase == .Both || phase == .Sibling { return .None }
+            let dir = std.path.OsPath.from_str(root.path())
+            if phase == .Queue {
+                save_references(root, refs, .Removing)?
+            } else {
+                // A previous rename or unlink may still need confirmation.
+                std.sys.Fs.sync_dir_os(dir)?
+            }
+            if data.is_some() {
+                std.sys.Fs.remove(root.join("object")?)?
+                std.sys.Fs.sync_dir_os(dir)?
+            }
+            if phase != .Done { save_references(root, refs, .Done)? }
+            if data.is_some() { return .Some(ReferenceBytes { reclaimed: a.length }) }
+            return .Some(ReferenceBytes { absent: a.length })
+        },
+    }
+    if next == phase {
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(root.path()))?
+    } else {
+        save_references(root, refs, next)?
+    }
+    .Some(ReferenceBytes { retained: a.length })
+}

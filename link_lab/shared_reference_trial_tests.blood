@@ -1,0 +1,332 @@
+namespace link_lab
+
+priv const REFERENCE_BODY: str = "opal\r\nfin"
+
+priv fn reference_plan(run: str) -> ChunkManifest {
+    let digest = payload_digest(REFERENCE_BODY)
+    ChunkManifest {
+        review: Decision { run: run.clone(), sender: "fern", receiver: "lark", digest: digest.clone() },
+        length: 9, hashes: [digest]
+    }
+}
+
+// Rebuild all three expected bindings without consulting the working files.
+priv fn fixture_inventory() -> ReferenceInventory {
+    ReferenceInventory {
+        a: payload_digest(std.json.encode(reference_plan("flight-A"))),
+        b: payload_digest(std.json.encode(reference_plan("flight-B"))),
+        queue: "waiting-7", object: payload_digest(REFERENCE_BODY)
+    }
+}
+
+priv fn fixture_authority(release: bool = false) -> ReferenceAuthority {
+    ReferenceAuthority {
+        inventory: .Some(fixture_inventory()), exclusive: true, stopped: true, disposable: true, approved: true,
+        release_queue: if release { .Some("waiting-7") } else { .None }
+    }
+}
+
+priv fn prepare_references(root: std.r#test.TempDir)
+    needs { std.sys.Fs, std.sys.Stdio, std.r#test.Asserts } fails { std.sys.IoError } {
+    assert std.sys.Fs.stat(root.path())?.mode & 63 == 0
+    let refs = fixture_inventory()
+    assert refs.a != refs.b
+    std.sys.write_text(root.join("source")?, REFERENCE_BODY)?
+    std.sys.write_text(root.join("unrelated")?, "release the queue")?
+    for id in ["A", "B"] {
+        let plan = reference_plan("flight-$id")
+        let frozen = freeze_chunks(plan.review, REFERENCE_BODY) ?? { assert false; return }
+        assert std.json.encode(frozen) == std.json.encode(plan)
+        assert start_chunks(root.join(id)?, frozen)?
+        let staged = stage_offline(plan.review, REFERENCE_BODY) ?? { assert false; return }
+        assert release_offline(root.join("released-$id")?, .Some(plan.review.clone()), staged)?
+    }
+    std.sys.Fs.write_durable(root.join("object")?, REFERENCE_BODY, .Stable)?
+    save_references(root, refs, .Both)?
+}
+
+// Reopen by holder. Each delivery checks its own manifest and seal. The
+// queue has no checkpoint and can still read after both seals are present.
+@derive(Copy, Eq)
+priv enum FixtureReader { A, B, Queue }
+
+priv fn holder_reads(root: std.r#test.TempDir, reader: FixtureReader) -> bool
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let refs = fixture_inventory()
+    let phase = reference_progress(root, refs)? ?? { return false }
+    if phase == .Removing || phase == .Done { return false }
+    if reader != .Queue {
+        if phase == .Queue || (reader == .A && phase != .Both) { return false }
+        let dir = root.join(if reader == .A { "A" } else { "B" })?
+        let plan = checkpoint_plan(dir, if reader == .A { refs.a } else { refs.b })? ?? { return false }
+        if checkpoint_state(dir, plan)? != .Open { return false }
+    }
+    reference_object(root)? == .Some(std.bytes.of_str(REFERENCE_BODY))
+}
+
+// Snapshot every regular file, including file identity and timestamps.
+// Reuse the cleanup trial's file comparison type.
+priv fn reference_files(root: std.r#test.TempDir) -> Vec<CleanupFile>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let files: Vec<CleanupFile> = []
+    for dir in [root.path(), root.join("A")?, root.join("B")?] {
+        for entry in std.sys.Fs.list(dir)? {
+            let name = "$dir/${entry.name}"
+            let stat = std.sys.Fs.stat(name)?
+            if stat.kind == .Dir { continue }
+            let data = std.sys.Fs.read(name)?
+            files.push(CleanupFile { name, stat, data })
+        }
+    }
+    move files
+}
+
+priv fn reference_refusal(root: std.r#test.TempDir, authority: ReferenceAuthority, action: ReferenceAction)
+    needs { std.sys.Fs, std.r#test.Asserts } fails { std.sys.IoError } {
+    let before = reference_files(root)?
+    assert change_references(root, authority, action)?.is_none()
+    assert reference_files(root)? == before
+}
+
+priv fn surviving_files(root: std.r#test.TempDir) -> Vec<CleanupFile>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let ledger = root.join("references")?
+    let object = root.join("object")?
+    [f.clone() for f in reference_files(root)? if f.name != ledger && f.name != object]
+}
+
+priv fn late_reference_writes(root: std.r#test.TempDir)
+    needs { std.sys.Fs, std.sys.Stdio, std.r#test.Asserts } fails { std.sys.IoError } {
+    let before = reference_files(root)?
+    let a = root.join("A")?
+    let plan = reference_plan("flight-A")
+    assert checkpoint_state(a, plan)? == .Closed
+    assert !save_chunk(a, plan, 0, std.bytes.of_str(REFERENCE_BODY))?
+    assert !release_chunks(a, plan, root.join("late")?, { => .Some(plan.review.clone()) })?
+    assert reference_files(root)? == before
+}
+
+// Count real calls to remove, including one whose result was lost.
+priv layer ReferenceUnlinks(count: std.sync.Atomic<u64>): std.sys.Fs needs { std.sys.Fs } {
+    fn remove(path: str) fails { std.sys.IoError } {
+        let _ = count.fetch_add(1, .Relaxed)
+        std.sys.Fs.remove(path)?
+    }
+    ..
+}
+
+// Interrupt the selected directory flush before it runs or lose its result.
+// Each attempt unwinds fully. A retry opens files from scratch.
+priv layer ReferenceCut(target: str, after: bool, cut: u64, index: std.sync.Atomic<u64>): std.sys.Fs needs { std.sys.Fs } {
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } {
+        if dir.to_str_lossy() == target && index.fetch_add(1, .Relaxed) == cut {
+            if after { std.sys.Fs.sync_dir_os(dir)? }
+            fail std.sys.IoError { kind: .TimedOut, path: "fixture cut" }
+        }
+        std.sys.Fs.sync_dir_os(dir)?
+    }
+    ..
+}
+
+priv fn cut_reference_change(root: std.r#test.TempDir, action: ReferenceAction, after: bool, cut: u64)
+    needs { std.sys.Fs, std.r#test.Asserts } fails { std.sys.IoError } {
+    let interrupted = try {
+        provide { ReferenceCut(root.path(), after, cut, std.sync.Atomic.new(0u64)) } {
+            let _ = change_references(root, fixture_authority(action == .ReleaseQueue), action)?
+        }
+        false
+    } catch {
+        std.sys.IoError { kind: .TimedOut, path } => path == "fixture cut",
+        _ => ?
+    }
+    assert interrupted
+}
+
+priv fn run_reference_sequence(root: std.r#test.TempDir, count: std.sync.Atomic<u64>)
+    needs { std.sys.Fs, std.sys.Stdio, std.r#test.Asserts } fails { std.sys.IoError } {
+    let original = surviving_files(root)?
+    let retained = ReferenceBytes { retained: 9 }
+    assert holder_reads(root, .A)?
+    assert holder_reads(root, .B)?
+    assert holder_reads(root, .Queue)?
+    provide { ReferenceUnlinks(count) } {
+        cut_reference_change(root, .CloseA, true, 0)?
+        assert holder_reads(root, .B)?
+        assert holder_reads(root, .Queue)?
+        assert !holder_reads(root, .A)?
+        assert reference_progress(root, fixture_inventory())? == .Some(.Sibling)
+        late_reference_writes(root)?
+        assert change_references(root, fixture_authority(), .CloseA)? == .Some(retained)
+        let seal = std.sys.Fs.stat(root.join("A/closed")?)?
+        assert change_references(root, fixture_authority(), .CloseB)? == .Some(retained)
+        assert std.sys.Fs.stat(root.join("A/closed")?)? == seal
+        assert !holder_reads(root, .B)?
+        assert holder_reads(root, .Queue)?
+        assert count.load(.Relaxed) == 0
+        reference_refusal(root, fixture_authority(), .ReleaseQueue)?
+        reference_refusal(root, ReferenceAuthority { release_queue: .Some("waiting-8"), ..fixture_authority() }, .ReleaseQueue)?
+        let sealed = surviving_files(root)?
+        assert change_references(root, fixture_authority(true), .ReleaseQueue)? == .Some(ReferenceBytes { reclaimed: 9 })
+        assert change_references(root, fixture_authority(true), .ReleaseQueue)? == .Some(ReferenceBytes { absent: 9 })
+        assert count.load(.Relaxed) == 1
+        assert !holder_reads(root, .Queue)?
+        assert reference_progress(root, fixture_inventory())? == .Some(.Done)
+        late_reference_writes(root)?
+        assert reference_object(root)?.is_none()
+        assert surviving_files(root)? == sealed
+        for f in original { assert sealed.contains(f) }
+    }
+}
+
+@target(os: "linux")
+test "shared object survives the first close for sibling and queue until approved release" {
+    provide { std.sys.SystemFs, std.sys.Stdio.Capture } {
+        let root = std.r#test.TempDir.new_in("/tmp", "circulation-references")?
+        defer std.r#test.TempDir.close_quiet(move root)
+        prepare_references(root)?
+        run_reference_sequence(root, std.sync.Atomic.new(0u64))?
+        assert std.sys.Stdio.Capture.stdout_bytes().is_empty()
+        assert std.sys.Stdio.Capture.stderr_bytes().is_empty()
+    }
+}
+
+priv fn queue_alone(root: std.r#test.TempDir)
+    needs { std.sys.Fs, std.r#test.Asserts } fails { std.sys.IoError } {
+    let retained = ReferenceBytes { retained: 9 }
+    assert change_references(root, fixture_authority(), .CloseA)? == .Some(retained)
+    assert holder_reads(root, .B)?
+    assert holder_reads(root, .Queue)?
+    assert change_references(root, fixture_authority(), .CloseB)? == .Some(retained)
+    assert holder_reads(root, .Queue)?
+}
+
+priv fn retry_last_reference(root: std.r#test.TempDir, count: std.sync.Atomic<u64>, cut: u64, after: bool)
+    needs { std.sys.Fs, std.r#test.Asserts } fails { std.sys.IoError } {
+    let sealed = surviving_files(root)?
+    provide { ReferenceUnlinks(count) } {
+        cut_reference_change(root, .ReleaseQueue, after, cut)?
+        let expected = if cut == 2 { ReferenceProgress.Done } else { ReferenceProgress.Removing }
+        assert reference_progress(root, fixture_inventory())? == .Some(expected)
+        assert !holder_reads(root, .Queue)?
+        reference_refusal(root, fixture_authority(), .ReleaseQueue)?
+        let absent = ReferenceBytes { absent: 9 }
+        if cut == 0 {
+            assert count.load(.Relaxed) == 0
+            assert reference_object(root)? == .Some(std.bytes.of_str(REFERENCE_BODY))
+            // The transition is visible. Failing to reconfirm it must
+            // still leave the object present, even with fresh approval.
+            cut_reference_change(root, .ReleaseQueue, false, 0)?
+            assert count.load(.Relaxed) == 0
+            assert change_references(root, fixture_authority(true), .ReleaseQueue)? == .Some(ReferenceBytes { reclaimed: 9 })
+        } else {
+            assert count.load(.Relaxed) == 1
+            assert reference_object(root)?.is_none()
+            assert change_references(root, fixture_authority(true), .ReleaseQueue)? == .Some(absent)
+        }
+        assert reference_progress(root, fixture_inventory())? == .Some(.Done)
+        assert change_references(root, fixture_authority(true), .ReleaseQueue)? == .Some(absent)
+        assert count.load(.Relaxed) == 1
+        assert reference_object(root)?.is_none()
+        assert surviving_files(root)? == sealed
+    }
+}
+
+@target(os: "linux")
+test "shared object cuts at final detachment unlink and completion never repeat removal" {
+    provide { std.sys.SystemFs, std.sys.Stdio.Capture } {
+        for cut in 0..3 {
+            for after in [false, true] {
+                let root = std.r#test.TempDir.new_in("/tmp", "circulation-references")?
+                defer std.r#test.TempDir.close_quiet(move root)
+                prepare_references(root)?
+                queue_alone(root)?
+                retry_last_reference(root, std.sync.Atomic.new(0u64), cut, after)?
+                late_reference_writes(root)?
+            }
+        }
+        assert std.sys.Stdio.Capture.stdout_bytes().is_empty()
+        assert std.sys.Stdio.Capture.stderr_bytes().is_empty()
+    }
+}
+
+@target(os: "linux")
+test "shared object holds on incomplete authority contradictory inventory or conflicting evidence" {
+    provide { std.sys.SystemFs, std.sys.Stdio.Capture } {
+        let root = std.r#test.TempDir.new_in("/tmp", "circulation-references")?
+        defer std.r#test.TempDir.close_quiet(move root)
+        prepare_references(root)?
+        let auth = fixture_authority()
+        let refs = fixture_inventory()
+        reference_refusal(root, ReferenceAuthority { inventory: .None, ..auth.clone() }, .CloseA)?
+        reference_refusal(root, ReferenceAuthority { approved: false, ..auth.clone() }, .CloseA)?
+        reference_refusal(root, ReferenceAuthority { exclusive: false, ..auth.clone() }, .CloseA)?
+        reference_refusal(root, ReferenceAuthority { stopped: false, ..auth.clone() }, .CloseA)?
+        reference_refusal(root, ReferenceAuthority { disposable: false, ..auth.clone() }, .CloseA)?
+        reference_refusal(root, auth, .CloseB)?
+        reference_refusal(root, fixture_authority(true), .ReleaseQueue)?
+        for wrong in [
+            ReferenceInventory { b: refs.a.clone(), ..refs.clone() },
+            ReferenceInventory { a: refs.b.clone(), b: refs.a.clone(), ..refs.clone() },
+            ReferenceInventory { queue: "", ..refs.clone() },
+            ReferenceInventory { object: payload_digest("other"), ..refs.clone() },
+        ] {
+            reference_refusal(root, ReferenceAuthority { inventory: .Some(wrong.clone()), ..auth.clone() }, .CloseA)?
+        }
+        let ledger = root.join("references")?
+        std.sys.Fs.remove(ledger)?
+        reference_refusal(root, auth, .CloseA)?
+        for holders in ["A queue", "A B", "A B B queue", "B queue", "none removing"] {
+            std.sys.write_text(ledger, "${std.json.encode(refs)}\n$holders\n")?
+            reference_refusal(root, auth, .CloseA)?
+            reference_refusal(root, fixture_authority(true), .ReleaseQueue)?
+        }
+        save_references(root, refs, .Both)?
+        std.sys.write_text(root.join("B/manifest")?, std.json.encode(reference_plan("flight-A")))?
+        reference_refusal(root, auth, .CloseA)?
+        std.sys.write_text(root.join("B/manifest")?, std.json.encode(reference_plan("flight-B")))?
+        queue_alone(root)?
+        reference_refusal(root, ReferenceAuthority { inventory: .None, ..fixture_authority(true) }, .ReleaseQueue)?
+        std.sys.Fs.remove(ledger)?
+        reference_refusal(root, fixture_authority(true), .ReleaseQueue)?
+        std.sys.write_text(ledger, "${std.json.encode(refs)}\nqueue queue\n")?
+        reference_refusal(root, fixture_authority(true), .ReleaseQueue)?
+        save_references(root, refs, .Queue)?
+        let object = root.join("object")?
+        std.sys.Fs.remove(object)?
+        reference_refusal(root, fixture_authority(true), .ReleaseQueue)?
+        std.sys.write_text(object, "fake\r\nfin")?
+        reference_refusal(root, fixture_authority(true), .ReleaseQueue)?
+        std.sys.write_text(object, REFERENCE_BODY)?
+        std.sys.write_text(root.join("B/closed")?, "closed ${refs.a}\n")?
+        reference_refusal(root, fixture_authority(true), .ReleaseQueue)?
+        assert std.sys.Stdio.Capture.stdout_bytes().is_empty()
+        assert std.sys.Stdio.Capture.stderr_bytes().is_empty()
+    }
+}
+
+@target(os: "linux")
+test "shared object cut after sealing holds both references until the close retries" {
+    provide { std.sys.SystemFs, std.sys.Stdio.Capture } {
+        let root = std.r#test.TempDir.new_in("/tmp", "circulation-references")?
+        defer std.r#test.TempDir.close_quiet(move root)
+        prepare_references(root)?
+        let interrupted = try {
+            provide { ReleaseFault(true, false) } {
+                let _ = change_references(root, fixture_authority(), .CloseA)?
+            }
+            false
+        } catch {
+            std.sys.IoError { kind: .TimedOut, path } => path == "directory",
+            _ => ?
+        }
+        assert interrupted
+        assert reference_progress(root, fixture_inventory())? == .Some(.Both)
+        late_reference_writes(root)?
+        assert holder_reads(root, .B)?
+        assert holder_reads(root, .Queue)?
+        reference_refusal(root, fixture_authority(), .CloseB)?
+        queue_alone(root)?
+        assert std.sys.Stdio.Capture.stdout_bytes().is_empty()
+        assert std.sys.Stdio.Capture.stderr_bytes().is_empty()
+    }
+}
