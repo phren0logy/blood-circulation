@@ -33,13 +33,40 @@ the reviewed pin explicitly. Never derive consent from mailbox contents.
 The pin covers the run and both ordered plans. Each request and reply
 includes the pin and transfer label around the [wire frame](../link_lab/binary_wire.blood).
 
+### Review the offer before creating receiver slots
+
+Use the independently agreed run and expected pin. Pass only the exact
+offer on stdin (at most 8,192 bytes). The [review command](../link_lab/binary_offer_review.blood)
+accepts no paths and never opens the originals or provisions a receiver.
+
+```sh
+pin=261ec08c1bbf70d452bd5e84c9c14cde443f74ce8729d23bb98128ad5e08b383
+blood --frozen run link_lab.binary_offer_review.main -- Trial1 "$pin" < "$d/mail/offer" || exit 1
+```
+
+Compare both rows, in order, with byte counts and whole-file BLAKE3
+digests obtained independently from the intended originals. For the
+invented fixture expect
+
+```text
+T1 5242880 de86a74b6856782401fc8800e1c954e7029b223ad4ebd4194aa5f38a9558db72
+T2 131072 92434215d1d4d7b7d96113ff208eb89ebdee9d037507b2cab8ed8ef732b9f73b
+```
+
+Exit 0 reports what the pinned plans claim. It cannot verify the source
+bytes, authenticate the sender or grant approval. Stop if either comparison
+fails or cannot be made. Exit 1 means I/O failure, 2 means usage error and
+3 means refusal with no output. Discard any partial result on failure.
+The receiver runs separately and does not enforce this manual review.
+
+### Start the receiver and sender
+
 Run each block in the same shell. Check **both** exits before continuing.
 Each mailbox wait allows two seconds. The outer timeout caps each process
 at 30 seconds. A wrong run with the correct pin must exit 3 before either
 receiver slot exists.
 
 ```sh
-pin=261ec08c1bbf70d452bd5e84c9c14cde443f74ce8729d23bb98128ad5e08b383
 (cd "$d/receiver" && ../drill receive Other "$d/mail" 1 "$pin")
 test "$?" -eq 3 && test ! -e "$d/receiver/T1" && test ! -e "$d/receiver/T2"
 ```
