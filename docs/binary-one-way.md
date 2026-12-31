@@ -6,7 +6,7 @@ rehearsal the receiver privately stages the file. The sender learns that
 only through a separately approved status exchange.
 
 Run the [native tests](../link_lab/binary_one_way_trial_tests.blood)
-from the workspace root on Linux with the pinned Blood 0.0.28 release
+from the workspace root on Linux with the pinned Blood 0.0.29 release
 after [package setup](../README.md#package-setup).
 
 ```sh

@@ -81,6 +81,32 @@ and repeat negative controls. Report any mismatch or unsupported claim.
 Keep historical results scoped to their actual image. Never downgrade
 the workspace compiler to match an external verifier.
 
+## Blood 0.0.29 review
+
+The [release](https://github.com/anomalyco/blood/releases/tag/v0.0.29)
+kept BIR 33 and changed the store vintage to `0a10e4f8`. The four
+workspaces use compiler `60aab0c7`. The root lock moved `bsqlite`, `sql`,
+`sql.sqlite` and `verify` to `e81cbcb1`. Sera moved `cbor` and `msgpack`
+to that revision. Git pins and capability grants stayed unchanged.
+
+Rewrite previews proposed no edits. Sera's upstream one-argument
+`msgpack.Reader.new` call still works with the new optional argument.
+The [SAM tests](../link_lab/i2p_tests.blood) needed a manual change.
+SimNet now encodes a virtual socket as a negative raw descriptor.
+Passing it directly to `NetCtrl.reset_socket` gave a bad descriptor
+instead of a connection reset in three cases. Use `virtual_id()` before
+injecting a reset. No production transport or stored format changed.
+
+With 0.0.28 as the host default, the first nested `blood check` expected
+0.0.28 packages even though `blood --version` in the workspace reported
+0.0.29. For a managed POSIX installation, scope the executable search
+path to each workflow invocation after package setup.
+
+```sh
+PATH="$HOME/.blood/toolchains/v0.0.29:$PATH" BLOOD_OFFLINE=1 blood run workflow.main -- verify
+PATH="$HOME/.blood/toolchains/v0.0.29:$PATH" blood run workflow.main -- recovery
+```
+
 ## Blood 0.0.28 review
 
 The [release](https://github.com/anomalyco/blood/releases/tag/v0.0.28)

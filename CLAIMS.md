@@ -6,6 +6,32 @@ Blood release. To run just the in-workspace proofs, use
 A change to the model, its bounds or its observation function requires
 reviewing the associated claim. A partial exploration fails the proof tests.
 
+## Blood 0.0.29 upgrade observations
+
+On 2026-12-31, a clean checkout of `c1a1bda` used compiler `60aab0c7`
+and store vintage `0a10e4f8`. An empty external package cache fetched
+six dependencies without changing the lock. Both frozen checks passed,
+including offline. All 489 non-desktop tests passed.
+
+The [pinned workflow](docs/upgrading.md#blood-0029-review) ran 486
+uncached native tests and three VM tests at seeds 0–63. All nine planted
+faults triggered the intended assertions. The 74 `assert_proved()` calls
+in 48 files are static counts. The model bounds are unchanged. The
+[Oath certificates](docs/oath.md) still cover only the older BIR 32 image.
+
+The restart drills recovered all 12 exchange cuts and both publication
+cuts. The lease drill reclaimed work, refused the stale reply and
+confirmed one edit. Lint reported zero findings and the demo built
+without warnings. Recovery sampled 512 passing trials at seed 42.
+
+**Observed locally.** Seven native binary resume tests and three staging
+tests passed. The [interrupted transfer](link_lab/binary_resume_tests.blood)
+used disposable copies of the same 5,242,880-byte and 131,072-byte inputs
+as the earlier exercise. As before, the denied route carried no query,
+piece or reply. The approved retry sent no T1 pieces and only T2 piece 1.
+Both final files matched their inputs, and both input checksums still
+matched after the run. The exercise did not involve a live peer.
+
 ## Blood 0.0.28 upgrade observations
 
 On 2026-12-30, clean copies of `62ed976` with the [four pins and two

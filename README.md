@@ -38,7 +38,7 @@ permission to open anything else.**
 This runs a demo in memory, with no devices or network to set up. You need Blood
 to build anything that uses Circulation, and Clang 16 or later. Follow Blood's
 [setup steps](https://github.com/anomalyco/blood#get-started).
-The [workspace](workspace.blood) and three optional labs pin Blood 0.0.28.
+The [workspace](workspace.blood) and three optional labs pin Blood 0.0.29.
 
 ```sh
 git clone https://github.com/phren0logy/blood-circulation.git
@@ -47,7 +47,7 @@ cd blood-circulation
 
 ### Package setup
 
-On a new POSIX host, run `blood toolchain install 0.0.28` with network
+On a new POSIX host, run `blood toolchain install 0.0.29` with network
 access, then `blood --version` from the checkout. In a trusted checkout
 you can instead run `BLOOD_TOOLCHAIN_AUTO=1 blood --version` once to
 install the pin. Do this before offline or frozen checks. Leave
@@ -278,7 +278,10 @@ blood test selection_replay_tests.blood link_lab/publication_race_tests.blood li
 ```
 
 For full verification in a disposable development checkout, run
-`blood run workflow.main -- verify`. It includes [loopback UDP tests](link_lab/socket_tests.blood),
+`blood run workflow.main -- verify`. If your default compiler differs,
+use the [pinned workflow commands](docs/upgrading.md#blood-0029-review)
+so child processes also use the pinned release.
+Verification includes [loopback UDP tests](link_lab/socket_tests.blood),
 process interruptions, lint and a build of `circulation-demo`.
 See [testing](docs/testing.md) and the [handoff](HANDOFF.md) for replay.
 

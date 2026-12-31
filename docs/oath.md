@@ -2,13 +2,13 @@
 
 Blood Oath 0.7.4 proved and replayed three private production functions
 on Linux x86-64, using BIR 32, model `oath-bir-v4` and no added axioms.
-The 2026-12-30 upgrade run used fresh certificates from a disposable
-copy of Circulation `62ed976` with the updated root lock. Both negative
+The 2026-12-31 upgrade run used fresh certificates from a disposable
+copy of Circulation `c1a1bda`. Both negative
 controls were refuted again on proof and replay.
 
 The certificates cover only Oath's embedded Blood 0.0.26 image
 `ab760444` and its bundled standard library. The workspace compiler is
-Blood 0.0.28 `de7e0ab5`, still on BIR 33. No Oath certificate covers
+Blood 0.0.29 `60aab0c7`, still on BIR 33. No Oath certificate covers
 code built by the workspace compiler. All eight native caller tests
 below passed separately. Repeat the checks when Oath embeds the
 workspace compiler and compare the image and BIR again.

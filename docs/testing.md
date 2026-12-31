@@ -132,7 +132,7 @@ Copy the complete quoted token from the compiler’s rerun command, including sp
 
 ### Finite model checking
 
-The [protocol test](../conformance_tests.blood) uses [Blood’s verify package](https://github.com/anomalyco/blood/blob/v0.0.28/pkg/verify/README.md) as a test dependency. The explored case has two writers, one append each, one document and one queued batch per direction. The model tracks queue contents and checks the origin of observed and pending ticks. The test requires a proved verdict from `Spec.try_explore`, then uses `Spec.conform` to replay the edges against real replicas from fresh state.
+The [protocol test](../conformance_tests.blood) uses [Blood’s verify package](https://github.com/anomalyco/blood/blob/v0.0.29/pkg/verify/README.md) as a test dependency. The explored case has two writers, one append each, one document and one queued batch per direction. The model tracks queue contents and checks the origin of observed and pending ticks. The test requires a proved verdict from `Spec.try_explore`, then uses `Spec.conform` to replay the edges against real replicas from fresh state.
 
 The test requires an exhausted search with 22 states and 38 generated edges, under a 128-state ceiling. The model projects each side to its own, observed and queued ticks. The schedule tests check full payloads and ordering. Report a state or depth cutoff as bounded, a random campaign as sampled and an unknown result as inconclusive. Never count a non-asserting `try_*` call as a pass without checking its verdict. Record the scope and state count alongside results.
 

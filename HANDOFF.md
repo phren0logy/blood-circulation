@@ -1,5 +1,27 @@
 # Circulation handoff
 
+## Blood 0.0.29 · 2026-12-31 Pacific
+
+Circulation `c1a1bda` upgraded all four pins and two locks from
+`39fe5b7`. Each workspace used compiler `60aab0c7`, store `0a10e4f8`
+and the matching release skill. Keep the [workflow path scoped](docs/upgrading.md#blood-0029-review)
+when the host default differs. Three SAM failures reproduced before
+decoding simulated socket IDs. All 12 focused tests passed afterward.
+No live transport, capability or data format changed.
+
+The [full checks](CLAIMS.md#blood-0029-upgrade-observations) passed,
+including 486 native tests, three seeded VM tests, nine mutations,
+12 exchange interruptions, two publication cuts, lease recovery and
+512 sampled recovery trials. Lint and the demo build were clean.
+The interrupted transfer again sent only the second piece of T2 on
+retry. [Oath](docs/oath.md) still embeds Blood 0.0.26.
+
+At the documented revisions, diagnostics passed its replay test
+including the step 1 mismatch. Cicatrix passed three tests, built
+the adapter and completed the 4,096-entry flat audit and retention
+runs. Sera fetched into an empty cache without lock drift and passed
+both frozen checks, workspace check, probe lint and three tests.
+
 ## Blood 0.0.28 · 2026-12-30 Pacific
 
 The [upgrade review](docs/upgrading.md#blood-0028-review) covers the

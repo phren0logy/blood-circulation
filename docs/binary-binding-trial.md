@@ -3,7 +3,7 @@
 The [offline trial](../link_lab/binary_binding_trial_tests.blood) exercises
 the [route change example](architecture.md#what-survives-a-route-change)
 with one invented delivery, two private directories in a fresh MemFs and
-one serialized caller. Run from the workspace root with Blood 0.0.28.
+one serialized caller. Run from the workspace root with Blood 0.0.29.
 
 ```sh
 blood --frozen test --engine native link_lab/binary_binding_trial_tests.blood
