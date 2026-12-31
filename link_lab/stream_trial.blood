@@ -27,23 +27,33 @@ priv fn packet(mut peer: std.sys.IoChild) -> std.bytes.Bytes fails { std.sys.IoE
     move frame
 }
 
-priv fn finish(mut peer: std.sys.IoChild, code: u8, summary: str)
-    needs { std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+priv fn missing_indices(reply: [u8]) -> Vec<u64> {
+    assert reply.len() >= 141 && reply[68] == 4 && (reply.len() - 141) % 8 == 0
+    let missing: Vec<u64> = []
+    let at: u64 = 141
+    while at < reply.len() {
+        missing.push(std.bytes.load_u64_be(reply, at))
+        at += 8
+    }
+    missing
+}
+
+priv fn finish(mut peer: std.sys.IoChild, code: u8)
+    needs { std.sys.Process } fails { std.sys.IoError } {
     peer.close_stdin()
     let extra = std.bytes.Bytes.new()
     assert peer.read_stdout_within(mut extra, 3000000000)? == 0
     assert peer.wait_within(3000000000)? == .Some(.Code { code })
     let report = std.bytes.Bytes.new()
     while peer.read_stderr_within(mut report, 3000000000)? != 0 {}
-    assert report.to_str()?.contains(summary)
 }
 
 @derive(Copy, Eq)
 priv enum Run { Cut, Resume, Replay, Complete, LostFinal }
 
-// Verify actual request bytes independently of each CLI's status text.
+// Verify actual wire frames and exits without gating on CLI status text.
 // Cut inside the second piece after the first has been acknowledged.
-priv fn relay(t: Trial, mode: Run) needs { std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+priv fn relay(t: Trial, mode: Run) needs { std.sys.Process } fails { std.sys.IoError } {
     let attempt = match mode { .Cut | .Complete | .LostFinal => "1", .Resume => "2", .Replay => "3" }
     let tx = child(t.exe, t.sender, ["resume", "stream", "send", "tx", "seed.bin", "fern", "pad", "desk", attempt.clone(), t.pin.clone()])?
     defer std.sys.IoChild.abort(move tx)
@@ -66,18 +76,29 @@ priv fn relay(t: Trial, mode: Run) needs { std.sys.Process } fails { std.sys.IoE
             payload += bytes.len() - 149
             if mode == .Cut && index == 1 {
                 rx.write_all(bytes[..bytes.len() - 1])?
-                finish(mut rx, 1, "unknown")?
-                finish(mut tx, 1, "unknown")?
+                finish(mut rx, 1)?
+                finish(mut tx, 1)?
                 return
             }
         }
         rx.write_all(bytes[..1])?
         rx.write_all(bytes[1..])?
         let reply = packet(mut rx)?
+        if tag == 1 {
+            let expected_missing: Vec<u64> = match mode {
+                .Cut | .Complete | .LostFinal => [0, 1],
+                .Resume => [1],
+                .Replay => [],
+            }
+            assert missing_indices(reply.view_of()) == expected_missing
+        }
+        if tag == 2 {
+            assert reply.view_of().len() == 141 && reply.view_of()[68] == 5
+        }
         if mode == .LostFinal && tag == 2 {
             assert payload == 65539
-            finish(mut rx, 0, "(65539 payload bytes)")?
-            finish(mut tx, 1, "unknown")?
+            finish(mut rx, 0)?
+            finish(mut tx, 1)?
             return
         }
         tx.write_all(reply)?
@@ -87,12 +108,12 @@ priv fn relay(t: Trial, mode: Run) needs { std.sys.Process } fails { std.sys.IoE
         .Cut | .LostFinal => { assert false; return },
     }
     assert payload == expected
-    finish(mut rx, 0, "($expected payload bytes)")?
-    finish(mut tx, 0, "($expected payload bytes)")?
+    finish(mut rx, 0)?
+    finish(mut tx, 0)?
 }
 
 priv fn trial(exe: str, first: Run) needs { std.sys.Fs, std.sys.Process, std.sys.Env }
-    fails { std.sys.IoError, std.Malformed } {
+    fails { std.sys.IoError } {
     let left = std.r#test.TempDir.with_prefix("fern-pad")?
     defer std.r#test.TempDir.close_quiet(move left)
     let right = std.r#test.TempDir.with_prefix("fern-desk")?
@@ -119,7 +140,7 @@ priv fn trial(exe: str, first: Run) needs { std.sys.Fs, std.sys.Process, std.sys
         assert !std.sys.Fs.exists(right.join("rx/1")?)? && !std.sys.Fs.exists(dest)?
         let probe = child(exe, t.receiver, ["resume", "preflight", "receive", "rx", "copy.bin", "fern", "pad", "desk", "2", t.pin.clone()])?
         let status = std.sys.IoChild.close(move probe)?
-        assert status.status == .Code { code: 0 } && status.stdout.contains("missing [1] (3 bytes remaining)")
+        assert status.status == .Code { code: 0 } && status.stderr.is_empty()
         relay(t, .Resume)?
     }
     if first != .Complete {
@@ -145,7 +166,7 @@ pub fn main() -> u8 {
             std.sys.Stdio.eprintln("Stream drill passed. Full 65539 bytes, interrupted after piece 0, resumed 3 bytes, lost final reply, replayed 0.")
             0
         } catch {
-            std.sys.IoError { .. } | std.Malformed { .. } => {
+            std.sys.IoError { .. } => {
                 std.sys.Stdio.eprintln("Local stream drill failed. Check the CLI build and rerun with fresh temporary directories.")
                 1
             }
