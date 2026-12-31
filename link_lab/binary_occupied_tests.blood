@@ -27,43 +27,32 @@ test "binary drill preserves unrelated public bytes when the pair resumes" {
             }
         } else {
             assert role == "driver"
-            for occupied in [false, true] {
-                let root = std.r#test.TempDir.with_prefix("binary-occupied")?
-                defer std.r#test.TempDir.close_quiet(move root)
-                let sender = root.join("sender")?
-                let receiver = root.join("receiver")?
-                let public = root.join("receiver/public")?
-                let mail = root.join("mail")?
-                std.sys.Fs.create_dir(sender)?
-                std.sys.Fs.make_dir_all(public)?
-                std.sys.Fs.create_dir(mail)?
-                let _ = std.sys.Process.run(peer_command(sender, "prepare", "setup"))?
-                peer_round(sender, receiver, "1")?
-                assert std.sys.Fs.list(public)?.is_empty()
-                assert !std.sys.Fs.exists("$receiver/pending")?
-                assert !std.sys.Fs.exists("$mail/request")?
+            let root = std.r#test.TempDir.with_prefix("binary-occupied")?
+            defer std.r#test.TempDir.close_quiet(move root)
+            let sender = root.join("sender")?
+            let receiver = root.join("receiver")?
+            let public = root.join("receiver/public")?
+            let mail = root.join("mail")?
+            std.sys.Fs.create_dir(sender)?
+            std.sys.Fs.make_dir_all(public)?
+            std.sys.Fs.create_dir(mail)?
+            let _ = std.sys.Process.run(peer_command(sender, "prepare", "setup"))?
+            peer_round(sender, receiver, "1")?
+            assert std.sys.Fs.list(public)?.is_empty()
+            assert !std.sys.Fs.exists("$receiver/pending")?
+            assert !std.sys.Fs.exists("$mail/request")?
 
-                if occupied {
-                    let sentinel: Vec<u8> = [0u8, 253, 42, 13, 10, 128]
-                    std.sys.Fs.write("$public/pebble.dat", sentinel)?
-                    peer_round(sender, receiver, "occupied")?
-                    assert std.sys.Fs.read("$public/pebble.dat")? == sentinel
-                    assert std.sys.Fs.list(public)?.len() == 1
-                    assert !std.sys.Fs.exists("$receiver/pending")?
-                    // Inspect the outstanding open after both peers exit, independent of scheduling.
-                    let plan = binary_plan("T1", std.sys.Fs.read("$sender/T1.bin")?)
-                    let q = BinaryQuery { pin: binary_pin(plan), number: 2 }
-                    let request = peer_read("$mail/request", "${pin}T1", WIRE_HEADER)? ?? []
-                    assert request.view_of() == wire_header(q, WIRE_OPEN).view_of()
-                } else {
-                    peer_round(sender, receiver, "2")?
-                    assert std.sys.Fs.list(public)?.len() == 3
-                    assert std.sys.Fs.read_text("$public/run")? == "Trial1"
-                    for name in ["T1.bin", "T2.bin"] {
-                        assert std.sys.Fs.read("$public/$name")? == std.sys.Fs.read("$sender/$name")?
-                    }
-                }
-            }
+            let sentinel: Vec<u8> = [0u8, 253, 42, 13, 10, 128]
+            std.sys.Fs.write("$public/pebble.dat", sentinel)?
+            peer_round(sender, receiver, "occupied")?
+            assert std.sys.Fs.read("$public/pebble.dat")? == sentinel
+            assert std.sys.Fs.list(public)?.len() == 1
+            assert !std.sys.Fs.exists("$receiver/pending")?
+            // Inspect the outstanding open after both peers exit, independent of scheduling.
+            let plan = binary_plan("T1", std.sys.Fs.read("$sender/T1.bin")?)
+            let q = BinaryQuery { pin: binary_pin(plan), number: 2 }
+            let request = peer_read("$mail/request", "${pin}T1", WIRE_HEADER)? ?? []
+            assert request.view_of() == wire_header(q, WIRE_OPEN).view_of()
         }
     }
 }

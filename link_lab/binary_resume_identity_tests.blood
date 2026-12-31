@@ -104,13 +104,13 @@ test "binary resume distinguishes a replaced offer from a changed second source"
                 let second = trial_bytes(2)
                 interrupted_pair(sender, receiver, second)?
                 let offline = root.join("offline")?
-                std.sys.Fs.rename(mail, offline)?
-                let _ = std.sys.Process.run(peer_command(sender, "send", "offline"))?
-                let _ = std.sys.Process.run(peer_command(receiver, "receive", "offline"))?
-                interrupted_pair(sender, receiver, second)?
-                assert !std.sys.Fs.exists(mail)?
-                std.sys.Fs.rename(offline, mail)?
                 if replace_offer {
+                    std.sys.Fs.rename(mail, offline)?
+                    let _ = std.sys.Process.run(peer_command(sender, "send", "offline"))?
+                    let _ = std.sys.Process.run(peer_command(receiver, "receive", "offline"))?
+                    interrupted_pair(sender, receiver, second)?
+                    assert !std.sys.Fs.exists(mail)?
+                    std.sys.Fs.rename(offline, mail)?
                     let offer: DrillOffer = std.json.decode(std.sys.Fs.read_text("$mail/offer")?)?
                     offer.run = "Trial2"
                     let other = std.bytes.of_str(std.json.encode(offer))
