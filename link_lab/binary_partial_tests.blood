@@ -27,27 +27,59 @@ test "binary drill refuses a damaged retained piece of T2 before answering the r
             let args: Vec<str> = ["pieces", "Trial1", pin.clone()]
             provide { std.sys.Stdio.Capture } {
                 assert binary_drill(["pieces", "Trial1"]) == 2
-                if phase == "intact" { assert binary_drill(["pieces", "Trial2", pin.clone()]) == 3 }
+            }
+            let conflict = "Receiver state conflicts with the approved run or pair.\n"
+            provide { std.sys.Stdio.Capture } {
+                if phase != "unavailable" {
+                    assert binary_drill(["pieces", "Trial2", pin.clone()]) == 3
+                    assert std.sys.Stdio.Capture.stderr_text()? == conflict
+                }
+                assert std.sys.Stdio.Capture.stdout_text()? == ""
+            }
+            provide { std.sys.Stdio.Capture } {
                 assert binary_drill(["pieces", "Trial1", "0${pin[1..64]}"]) == 3
+                assert std.sys.Stdio.Capture.stderr_text()? == conflict
                 assert std.sys.Stdio.Capture.stdout_text()? == ""
             }
             provide { std.sys.Stdio.Capture } {
                 if phase == "intact" {
                     assert binary_drill(args) == 0
-                    assert std.sys.Stdio.Capture.stdout_text()? == "T1 missing []\nT2 missing [1]\n"
+                    assert std.sys.Stdio.Capture.stdout_text()? == "T1 missing [] private copy staged\nT2 missing [1] private copy absent\n"
                     assert std.sys.Stdio.Capture.stderr_text()? == ""
                 } else if phase == "complete" {
                     assert binary_drill(args) == 0
-                    assert std.sys.Stdio.Capture.stdout_text()? == "T1 missing []\nT2 missing []\n"
+                    assert std.sys.Stdio.Capture.stdout_text()? == "T1 missing [] private copy staged\nT2 missing [] private copy absent\n"
+                } else if phase == "unmarked" {
+                    assert binary_drill(args) == 0
+                    assert std.sys.Stdio.Capture.stdout_text()? == "T1 missing [] private copy staged\nT2 missing [] private copy unmarked\n"
+                } else if phase == "lost" || phase == "published" {
+                    let id = if phase == "lost" { "T1" } else { "T2" }
+                    assert binary_drill(args) == 3
+                    assert std.sys.Stdio.Capture.stderr_text()? == "$id private staged copy missing.\n"
+                    assert std.sys.Stdio.Capture.stdout_text()? == ""
                 } else if phase == "damaged" {
                     assert binary_drill(args) == 3
-                    assert std.sys.Stdio.Capture.stderr_text()?.contains("conflicts")
+                    assert std.sys.Stdio.Capture.stderr_text()? == conflict
                     assert std.sys.Stdio.Capture.stdout_text()? == ""
                 } else {
                     assert phase == "unavailable"
                     assert binary_drill(args) == 1
                     assert std.sys.Stdio.Capture.stderr_text()?.contains("unknown")
                     assert std.sys.Stdio.Capture.stdout_text()? == ""
+                }
+            }
+            if phase == "lost" || phase == "published" {
+                provide { std.sys.Stdio.Capture } {
+                    let code = binary_drill(["inspect", "Trial1", pin.clone()])
+                    if phase == "lost" {
+                        assert code == 3
+                        assert std.sys.Stdio.Capture.stdout_text()? == ""
+                        assert std.sys.Stdio.Capture.stderr_text()? == "Receiver publication absent. Public directory is empty.\n"
+                    } else {
+                        assert code == 0
+                        assert std.sys.Stdio.Capture.stdout_text()? == "Matching pair and run visible locally.\n"
+                        assert std.sys.Stdio.Capture.stderr_text()? == ""
+                    }
                 }
             }
         } else if role == "damaged" {
@@ -104,8 +136,39 @@ test "binary drill refuses a damaged retained piece of T2 before answering the r
                     let _ = std.sys.Process.run(peer_command(receiver, "pieces", "complete"))?
                     assert !std.sys.Fs.exists("$receiver/T2/staged")?
                     assert !std.sys.Fs.exists("$receiver/T2.bin")?
+                    std.sys.Fs.write("$receiver/T2.bin", second)?
+                    let _ = std.sys.Process.run(peer_command(receiver, "pieces", "unmarked"))?
+                    assert std.sys.Fs.read("$receiver/T2.bin")? == second
+                    assert !std.sys.Fs.exists("$receiver/T2/staged")?
+                    std.sys.Fs.remove("$receiver/T2.bin")?
+                    // A different transfer's marker cannot establish a lost copy.
+                    std.sys.write_text("$receiver/T2/staged", marker)?
+                    let _ = std.sys.Process.run(peer_command(receiver, "pieces", "damaged"))?
+                    assert std.sys.Fs.read_text("$receiver/T2/staged")? == marker
+                    assert !std.sys.Fs.exists("$receiver/T2.bin")?
+                    std.sys.Fs.remove("$receiver/T2/staged")?
+                    std.sys.Fs.rename("$receiver/T1.bin", root.join("saved")?)?
+                    let _ = std.sys.Process.run(peer_command(receiver, "pieces", "lost"))?
+                    assert !std.sys.Fs.exists("$receiver/T1.bin")?
+                    assert std.sys.Fs.read_text("$receiver/T1/staged")? == marker
+                    assert std.sys.Fs.list("$receiver/public")?.is_empty()
+                    assert std.sys.Fs.read("$receiver/T2/1")?.view_of() == second[CHUNK_BYTES..second.len()]
+                    for id in ["T1", "T2"] {
+                        assert std.sys.Fs.read("$receiver/$id/counter")? == [0u8,0,0,0,0,0,0,1]
+                    }
+                    std.sys.Fs.rename(root.join("saved")?, "$receiver/T1.bin")?
                     std.sys.Fs.remove("$receiver/T2/1")?
                     peer_round(sender, receiver, "2")?
+                    std.sys.Fs.write_atomic("$receiver/T2.bin", piece)?
+                    let _ = std.sys.Process.run(peer_command(receiver, "pieces", "damaged"))?
+                    assert std.sys.Fs.read("$receiver/T2.bin")? == piece
+                    std.sys.Fs.remove("$receiver/T2.bin")?
+                    let _ = std.sys.Process.run(peer_command(receiver, "pieces", "published"))?
+                    assert !std.sys.Fs.exists("$receiver/T2.bin")?
+                    assert std.sys.Fs.read_text("$receiver/T2/staged")? == chunk_hash(second)
+                    for id in ["T1", "T2"] {
+                        assert std.sys.Fs.read("$receiver/$id/counter")? == [0u8,0,0,0,0,0,0,2]
+                    }
                     assert std.sys.Fs.read_text("$receiver/public/run")? == "Trial1"
                     assert std.sys.Fs.read("$receiver/public/T1.bin")? == first
                     assert std.sys.Fs.read("$receiver/public/T2.bin")? == second

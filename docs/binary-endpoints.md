@@ -91,23 +91,35 @@ the independently reviewed run and pin. The mailbox can be offline.
 (cd "$d/receiver" && ../drill pieces Trial1 "$pin") || exit 1
 ```
 
-After round 1 expect these zero-based missing indices. Stop if they differ.
+After round 1 expect these zero-based missing indices and private copy
+states. Stop if either differs.
 
 ```text
-T1 missing []
-T2 missing [1]
+T1 missing [] private copy staged
+T2 missing [1] private copy absent
 ```
 
-Exit 0 means both local checks finished. An empty list means all pieces
-verified, even if no file has been assembled. The command checks the saved
-pin, canonical plans, retained pieces and any staging evidence. A wrong pin
-or damaged `T2/0` gives exit 3 (conflict). An unavailable plan gives exit 1
-(unknown). Both withhold the entire report. Exit 2 means incorrect usage.
+Exit 0 means both local checks finished. An empty list means all retained
+pieces verified against the plan. Read the private copy state separately.
+
+- `absent` means neither the whole file nor its staging marker was found.
+  With `missing []`, all pieces are present but unstaged.
+- `unmarked` means the whole file matches the plan but lacks a staging
+  marker. Treat staging as unconfirmed.
+- `staged` means both the whole file and its marker match the plan.
+
+After checking the supplied run, saved pin and both canonical plans,
+`pieces` reports a matching marker with a missing whole file on stderr
+(for example, `T2 private staged copy missing.`) and exits 3. A wrong run
+or pin, mismatched marker, corrupt whole file or damaged piece gives a
+generic conflict (exit 3). An unavailable plan gives exit 1 (unknown).
+These failures withhold both lines. Exit 2 means incorrect usage.
 
 Use a private directory with no concurrent writers. This check never
 contacts the mailbox, reserves an attempt, writes, repairs, stages or
-retries. It cannot establish retry eligibility, public visibility (use
-`inspect` below), peer receipt or application acceptance.
+retries. It cannot establish durability, retry eligibility, public visibility
+(use `inspect` below), peer receipt or application acceptance. A public
+pair can still verify after a private staged copy goes missing.
 
 If `pieces` reports a conflict or cannot finish, stop and preserve both
 directories. An empty `public` directory does not mean round 2 is available.

@@ -140,12 +140,21 @@ priv fn drill_local_plan(id: str) -> Option<ChunkManifest> needs { std.sys.Fs } 
 
 priv enum DrillInspection {
     Visible, Absent, Conflict,
-    Pieces { first: Vec<u64>, second: Vec<u64> }
+    Pieces { first: str, second: str }
+}
+
+priv fn drill_pieces(plan: ChunkManifest) -> Option<str>
+    needs { std.sys.Fs } fails { std.sys.IoError, MissingStagedCopy } {
+    let id = plan.review.run
+    let state = binary_evidence(id, plan)? ?? { return .None }
+    let copy = if state.recorded { "staged" } else if state.present { "unmarked" } else { "absent" }
+    .Some("$id missing ${std.json.encode(state.missing)} private copy $copy\n")
 }
 
 // Rebuild the sender's canonical offer from the receiver's plans and the
 // independently supplied run. Neither the marker nor the saved pin grants approval.
-priv fn drill_inspect(run: str, pin: str, pieces: bool) -> DrillInspection needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn drill_inspect(run: str, pin: str, pieces: bool) -> DrillInspection
+    needs { std.sys.Fs } fails { std.sys.IoError, MissingStagedCopy } {
     if pin.len() != 64 || std.sys.Fs.read_regular_bounded_nofollow("pin", 64)?.view_of() != std.bytes.of_str(pin).view_of() {
         return .Conflict
     }
@@ -154,8 +163,8 @@ priv fn drill_inspect(run: str, pin: str, pieces: bool) -> DrillInspection needs
     let offer = DrillOffer { run: run.clone(), first, second }
     if !drill_pair(offer) || chunk_hash(std.bytes.of_str(std.json.encode(offer))) != pin { return .Conflict }
     if pieces {
-        let first = binary_status("T1", offer.first, false)? ?? { return .Conflict }
-        let second = binary_status("T2", offer.second, false)? ?? { return .Conflict }
+        let first = drill_pieces(offer.first)? ?? { return .Conflict }
+        let second = drill_pieces(offer.second)? ?? { return .Conflict }
         return .Pieces { first, second }
     }
     let files = std.sys.Fs.list_lossless("public")?
@@ -225,6 +234,10 @@ priv fn drill_command(args: Vec<str>) -> u8
     if (args[0] == "inspect" || args[0] == "pieces") && args.len() == 3 {
         let pieces = args[0] == "pieces"
         let state: DrillInspection = drill_inspect(args[1], args[2], pieces) catch {
+            MissingStagedCopy { id } => {
+                std.sys.Stdio.eprintln("$id private staged copy missing.")
+                return 3
+            },
             std.sys.IoError { kind: .Invalid, .. } | std.sys.IoError { kind: .IsDir, .. } => .Conflict,
             _ => {
                 std.sys.Stdio.eprintln(if pieces { "Receiver pieces unknown after I/O failure." } else { "Receiver publication unknown after I/O failure." })
@@ -233,7 +246,7 @@ priv fn drill_command(args: Vec<str>) -> u8
         }
         match state {
             .Pieces { first, second } => {
-                std.sys.Stdio.write_out("T1 missing ${std.json.encode(first)}\nT2 missing ${std.json.encode(second)}\n")?
+                std.sys.Stdio.write_out("$first$second")?
                 return 0
             },
             .Visible => { std.sys.Stdio.write_out("Matching pair and run visible locally.\n")?; return 0 },
