@@ -1,5 +1,51 @@
 namespace link_lab
 
+test "parts review compares independent expectations before creating a checkpoint" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let digest = "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85"
+        let pin = "f369f3e49d4afb76c995bca30747a529006d6562434ff63422c6399ad369c913"
+        std.sys.Stdio.Capture.feed_text("abc")
+        assert parts_command(["parts","plan","parts-01","source","target",digest.clone()])? == 0
+        let plan = std.sys.Stdio.Capture.stdout_text()?
+        std.sys.Stdio.Capture.clear_stdout()
+        let args: Vec<str> = ["parts","review","parts-01","source","target",digest.clone(),pin.clone()]
+        assert parts_command(args.slice(0,6))? == 2
+        std.sys.Stdio.Capture.feed_text(plan)
+        assert parts_command(args)? == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "{\"length\":3,\"count\":1}\n"
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        std.sys.Stdio.Capture.clear_stdout()
+        let padded = "$plan\n"
+        let invalid = plan.replace("\"length\":3", "\"length\":0")
+        assert invalid != plan
+        let cases: Vec<(u64,str,str)> = [
+            (2,"parts-02",plan.clone()), (3,"other",plan.clone()), (4,"other",plan.clone()),
+            (5,pin.clone(),plan.clone()), (6,digest.clone(),plan.clone()),
+            (6,payload_digest(padded),padded), (6,payload_digest(invalid),invalid)
+        ]
+        for (index, value, input) in cases {
+            let expected = args.clone()
+            expected[index] = value.clone()
+            std.sys.Stdio.Capture.feed_text(input)
+            assert parts_command(expected)? == REFUSED
+            assert std.sys.Stdio.Capture.stdout_text()? == ""
+            assert std.sys.Stdio.Capture.stderr_text()? == "parts review refused. Check the independent labels and digests.\n"
+            std.sys.Stdio.Capture.clear_stderr()
+        }
+        std.sys.Stdio.Capture.feed(Vec.filled<u8>(8193, 32).view_of())
+        let oversized = try {
+            let _ = parts_command(args)?
+            false
+        } catch {
+            std.sys.IoError { kind: .Invalid, .. } => true,
+            _ => ?
+        }
+        assert oversized && std.sys.Stdio.Capture.stdout_text()? == ""
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        assert std.sys.Fs.list(".")?.is_empty()
+    }
+}
+
 test "parts commands pin the reviewed plan across invocations and require explicit acceptance" {
     provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Stdio.Capture } {
         let digest = "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85"

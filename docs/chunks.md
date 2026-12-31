@@ -46,7 +46,7 @@ nonzero exit, keep diagnostics private and withhold partial output. See
 exercises the full sequence with an independently pinned example.
 
 If a step exits 3, read its refusal guidance on stderr. Keep stdout for
-the manifest, raw piece or missing indices. Check the trusted plan before
+the manifest, review summary, raw piece or missing indices. Check the trusted plan before
 retrying. A piece forwarded to a pipe can still be missing on disk.
 `parts missing` reports what the receiver verified on reopening.
 
@@ -74,11 +74,15 @@ to import it.
    three labels, the whole BLAKE3 digest, byte length and ordered BLAKE3
    hashes of at most 64 pieces of 65,536 bytes each. Only the last piece
    can be shorter.
-2. Review that plan independently. Use `offline-digest RUN < PLAN` on
-   the trusted plan to obtain `PLAN_DIGEST`. Keep this separate from the
-   incoming data. Never derive approval from the received plan or the
-   checkpoint. The receiver uses `parts start PLAN_DIGEST NEW_DIR < PLAN`
-   once. It refuses to reuse an existing directory.
+2. Use `offline-digest RUN < PLAN` on the independently trusted plan to
+   obtain `PLAN_DIGEST`. The receiver keeps this pin, the expected run,
+   sender, receiver and frozen export digest separate from incoming data.
+   Before creating a directory, run
+   `parts review RUN FROM TO DIGEST PLAN_DIGEST < PLAN` on the received
+   plan. Check the reported byte length and piece count against the agreed
+   snapshot. Stop on any discrepancy. To begin a separately authorized
+   transfer, use `parts start PLAN_DIGEST NEW_DIR < PLAN` once with the
+   same pin. It rechecks the plan and refuses to reuse an existing directory.
 3. Run `parts missing PLAN_DIGEST DIR` after interruption. Its JSON array
    gives zero-based indices. For each authorized missing index, the sender
    uses `parts send RUN FROM TO DIGEST PLAN_DIGEST INDEX < EXPORT`. It rechecks the plan digest before emitting bytes. Carry the resulting
@@ -91,6 +95,30 @@ to import it.
    them in index order and verifies the whole export before using the
    [offline publisher](../link_lab/offline.blood). Confirm the result
    against the frozen original. The application decides what to do next.
+
+### Review a plan before starting
+
+In a fresh private directory with `LINK` set to the built executable,
+try the invented three-byte export from the [command test](../link_lab/parts_tests.blood).
+The receiver uses fixed expectations so nothing needs to be copied from
+the incoming plan.
+
+```sh
+DIGEST=6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85
+PLAN_DIGEST=f369f3e49d4afb76c995bca30747a529006d6562434ff63422c6399ad369c913
+printf %s abc | "$LINK" parts plan parts-01 source target "$DIGEST" > plan.json &&
+  "$LINK" parts review parts-01 source target "$DIGEST" "$PLAN_DIGEST" < plan.json
+```
+
+Expect exit 0 and only `{"length":3,"count":1}` on stdout. Changing
+`target` to `other` in the review command alone gives exit 3 with empty
+stdout and a generic diagnostic. A wrong pin or noncanonical plan also
+fails review. Incorrect usage exits 2. I/O errors, including input over
+8,192 bytes, exit 1.
+
+Review checks metadata only. It reads no payload, creates no checkpoint,
+grants no authority and records no acceptance. Never derive approval from
+the received plan or the checkpoint.
 
 ## Recovery and evidence
 

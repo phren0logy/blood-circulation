@@ -2,13 +2,14 @@ namespace link_lab
 
 // The manifest digest is supplied independently on each invocation.
 // Only accept may publish. Inspection never requests a decision.
-priv const PARTS_HELP: str = "usage: circulation-link parts plan RUN FROM TO DIGEST < EXPORT\n       circulation-link parts send RUN FROM TO DIGEST PLAN_DIGEST INDEX < EXPORT\n       circulation-link parts start PLAN_DIGEST NEW_DIR < PLAN\n       circulation-link parts missing PLAN_DIGEST DIR\n       circulation-link parts put PLAN_DIGEST DIR INDEX < PART\n       circulation-link parts inspect PLAN_DIGEST DIR OUTPUT\n       circulation-link parts accept PLAN_DIGEST DIR OUTPUT\nInspect exits 0 for an exact match, 1 for I/O failure, 2 for usage, 3 for refusal (unverified checkpoint, absent or different destination).\n"
+priv const PARTS_HELP: str = "usage: circulation-link parts plan RUN FROM TO DIGEST < EXPORT\n       circulation-link parts send RUN FROM TO DIGEST PLAN_DIGEST INDEX < EXPORT\n       circulation-link parts review RUN FROM TO DIGEST PLAN_DIGEST < PLAN\n       circulation-link parts start PLAN_DIGEST NEW_DIR < PLAN\n       circulation-link parts missing PLAN_DIGEST DIR\n       circulation-link parts put PLAN_DIGEST DIR INDEX < PART\n       circulation-link parts inspect PLAN_DIGEST DIR OUTPUT\n       circulation-link parts accept PLAN_DIGEST DIR OUTPUT\nReview exits 0 for matching metadata only, 1 for I/O failure, 2 for usage, 3 for refusal.\nInspect exits 0 for an exact match, 1 for I/O failure, 2 for usage, 3 for refusal (unverified checkpoint, absent or different destination).\n"
 
 priv fn parts_command(args: Vec<str>, cut: str = "") -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
     if args == ["parts","--help"] { std.sys.Stdio.write_out(PARTS_HELP)?; return 0 }
     if args.len() < 4 { return 2 }
     let code = match (args[1], args.len()) {
         ("plan", 6) | ("send", 8) => export_parts(args)?,
+        ("review", 7) => review_parts(args)?,
         ("inspect", 5) => { return inspect_parts(args[2], args[3], args[4])? },
         ("start", 4) | ("missing", 4) | ("put", 5) | ("accept", 5) => receive_parts(args, cut)?,
         _ => 2
@@ -16,6 +17,7 @@ priv fn parts_command(args: Vec<str>, cut: str = "") -> u8 needs { std.sys.Stdio
     if code == REFUSED {
         let hint = match args[1] {
             "plan" | "send" => "Check the reviewed export, labels and digest.",
+            "review" => "Check the independent labels and digests.",
             "start" => "Check the reviewed plan and use a new directory.",
             "accept" => "Check the plan, run parts missing and inspect the destination before retrying.",
             "put" => "Check the plan, piece index and exact bytes. Run parts missing before retrying.",
@@ -48,9 +50,30 @@ priv fn pinned_plan(raw: [u8], pin: str) -> Option<ChunkManifest> {
     .Some(std.json.decode<ChunkManifest>(std.bytes.to_str(raw) ?? { return .None }) ?? { return .None })
 }
 
+// At most 64 hashes, three 48-byte labels and fixed JSON framing.
+priv const PLAN_LIMIT: u64 = 8192
+
+priv fn read_plan(pin: str) -> Option<ChunkManifest> needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let raw = std.sys.Stdio.read_all_bytes(PLAN_LIMIT)?
+    let plan = pinned_plan(raw.view_of(), pin) ?? { return .None }
+    let canonical = manifest_bytes(plan) ?? { return .None }
+    if canonical.view_of() != raw.view_of() { return .None }
+    .Some(move plan)
+}
+
+priv fn review_parts(args: Vec<str>) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let pin = args[6]
+    if pin.len() != 64 || !std.enc.is_lower_hex(pin) { return 2 }
+    let plan = read_plan(pin)? ?? { return REFUSED }
+    if plan.review.run != args[2] || plan.review.sender != args[3] ||
+        plan.review.receiver != args[4] || plan.review.digest != args[5] { return REFUSED }
+    std.sys.Stdio.write_out("{\"length\":${plan.length},\"count\":${plan.hashes.len()}}\n")?
+    0
+}
+
 priv fn checkpoint_plan(store: str, pin: str) -> Option<ChunkManifest> needs { std.sys.Fs } fails { std.sys.IoError } {
     if store.is_empty() || pin.len() != 64 || !std.enc.is_lower_hex(pin) { return .None }
-    let raw = std.sys.Fs.read_regular_bounded_nofollow("$store/manifest",8192)?
+    let raw = std.sys.Fs.read_regular_bounded_nofollow("$store/manifest",PLAN_LIMIT)?
     pinned_plan(raw.view_of(),pin)
 }
 
@@ -86,12 +109,8 @@ priv fn receive_parts(args: Vec<str>, cut: str) -> u8 needs { std.sys.Stdio, std
     let op = args[1]
     let store = args[3]
     if store.is_empty() || args[2].len() != 64 || !std.enc.is_lower_hex(args[2]) { return 2 }
-    // At most 64 hashes, three 48-byte labels and fixed JSON framing.
     if op == "start" {
-        let raw = std.sys.Stdio.read_all_bytes(8192)?
-        let plan = pinned_plan(raw.view_of(),args[2]) ?? { return REFUSED }
-        let canonical = manifest_bytes(plan) ?? { return REFUSED }
-        if canonical.view_of() != raw.view_of() { return REFUSED }
+        let plan = read_plan(args[2])? ?? { return REFUSED }
         return if start_chunks(store,plan)? { 0 } else { REFUSED }
     }
     let plan = checkpoint_plan(store,args[2])? ?? { return REFUSED }
