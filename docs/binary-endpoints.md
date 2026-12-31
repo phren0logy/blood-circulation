@@ -1,11 +1,12 @@
 # Resume an opaque file between two machines
 
 This page covers the fixed two-file offline drill (`T1`, `T2`, and its
-public `run` marker) and the separate-machine design notes. For a
-single-file transfer over a [paired stream](../link_lab/stream.md), if a
-closing reply is lost, stop both peers, preserve both stores, and
-[check both sides locally](../link_lab/stream.md#inspect-an-uncertain-finish)
-first; then, with fresh approval and a higher attempt, have the trusted
+public `run` marker) and the separate-machine design notes.
+
+If you lost the closing reply for a single file on a [paired stream](../link_lab/stream.md),
+stop both peers, preserve both stores, and
+[check both sides locally](../link_lab/stream.md#inspect-an-uncertain-finish).
+With fresh approval and a higher attempt number, have the trusted
 launcher [pair `query` with `answer`](../link_lab/stream_status.md#pair-query-with-answer-under-fresh-approval)
 to check remote staging. Confirming staging grants no permission to
 release, collect, or import.
