@@ -1,0 +1,90 @@
+namespace link_lab
+
+// Hold the real closing reply until the receiver has returned, so the sender
+// can receive a valid T2 status even when the pair could not be published.
+priv fn relay_publication(pin: str, lost: bool)
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.r#test.Asserts }
+    fails { std.sys.IoError } {
+    let opts = std.sys.SpawnOptions.piped()
+    opts.stdin = .Null
+    opts.stdout = .Null
+    opts.stderr = .Inherit
+    let child = std.sys.spawn_io(peer_command(".", "receive", "2"), opts)?
+    forward_until_close(pin) catch { e => { child.abort(); fail e } }
+    assert child.close_exit()? == .Code { code: 0 }
+
+    let plan = binary_plan("T2", std.sys.Fs.read("T2.bin")?)
+    let q = BinaryQuery { pin: binary_pin(plan), number: 2, closing: true }
+    let final = peer_read("../mail/reply", "${pin}T2", WIRE_HEADER)? ?? []
+    assert final.view_of() == wire_header(q, WIRE_FINAL).view_of()
+    if lost { final.clear() }
+    peer_post("../out/reply", "${pin}T2", final)?
+}
+
+@target(os: "linux")
+@timeout(ms: 30000)
+test "binary pair needs both exits even when T2 closing status reaches the sender" {
+    provide { std.sys.Host } {
+        let pin = "261ec08c1bbf70d452bd5e84c9c14cde443f74ce8729d23bb98128ad5e08b383"
+        let role = std.sys.Env.var("CIRCULATION_PEER") ?? "driver"
+        let phase = std.sys.Env.var("CIRCULATION_ROUND") ?? ""
+        if role == "prepare" {
+            assert binary_drill(["fixture"]) == 0
+            assert binary_drill(["prepare", "Trial1", "../mail"]) == 0
+        } else if phase == "1" {
+            assert binary_drill([role.clone(), "Trial1", "../mail", "1", pin.clone()]) == 0
+        } else if role == "receive" && phase != "2" {
+            relay_publication(pin, phase == "lost")?
+        } else if role == "send" || role == "receive" {
+            let mail = if role == "send" { "../out" } else { "../mail" }
+            // The test workers exit successfully after recording the actual CLI results.
+            provide { std.sys.Stdio.Capture } {
+                let code = binary_drill([role.clone(), "Trial1", mail, "2", pin.clone()])
+                std.sys.Fs.write("../$role.code", [code])?
+                if code == 1 {
+                    assert std.sys.Stdio.Capture.stdout_text()? == ""
+                    assert std.sys.Stdio.Capture.stderr_text()? == "Binary drill I/O failure or timeout.\n"
+                }
+            }
+        } else {
+            assert role == "driver"
+            for scenario in ["intact", "blocked", "lost"] {
+                let root = std.r#test.TempDir.with_prefix("binary-publish")?
+                defer std.r#test.TempDir.close_quiet(move root)
+                let sender = root.join("sender")?
+                let receiver = root.join("receiver")?
+                let mail = root.join("mail")?
+                let out = root.join("out")?
+                std.sys.Fs.create_dir(sender)?
+                std.sys.Fs.make_dir_all("$receiver/public")?
+                std.sys.Fs.create_dir(mail)?
+                std.sys.Fs.create_dir(out)?
+                let _ = std.sys.Process.run(peer_command(sender, "prepare", "setup"))?
+                peer_round(sender, receiver, "1")?
+                assert std.sys.Fs.list("$receiver/public")?.is_empty()
+                assert !std.sys.Fs.exists("$receiver/pending")?
+                if scenario == "blocked" { std.sys.write_text("$receiver/pending", "reserved")? }
+                std.sys.Fs.write("$out/offer", std.sys.Fs.read("$mail/offer")?)?
+                peer_round(sender, receiver, scenario)?
+
+                let sent = std.sys.Fs.read(root.join("send.code")?)?
+                let received = std.sys.Fs.read(root.join("receive.code")?)?
+                assert sent == (if scenario == "lost" { [3u8] } else { [0u8] })
+                assert received == (if scenario == "blocked" { [1u8] } else { [0u8] })
+                if scenario == "blocked" {
+                    assert std.sys.Fs.read_text("$receiver/pending")? == "reserved"
+                    assert std.sys.Fs.list("$receiver/public")?.is_empty()
+                } else {
+                    assert !std.sys.Fs.exists("$receiver/pending")?
+                    assert std.sys.Fs.list("$receiver/public")?.len() == 3
+                    assert std.sys.Fs.read_text("$receiver/public/run")? == "Trial1"
+                    for name in ["T1.bin", "T2.bin"] {
+                        assert std.sys.Fs.read("$receiver/public/$name")? == std.sys.Fs.read("$sender/$name")?
+                    }
+                }
+                let complete = sent == [0u8] && received == [0u8]
+                assert complete == (scenario == "intact")
+            }
+        }
+    }
+}
