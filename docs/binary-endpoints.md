@@ -1,6 +1,84 @@
 # Resume an opaque file between two machines
 
-**Design proposal.** Split the binary trial at the point where the sender
+## Run the offline two-process drill
+
+Use invented bytes only. The [drill](../link_lab/binary_drill.blood)
+runs two local processes with distinct private working directories. Only
+the disposable mailbox is shared for communication. Use trusted, disjoint
+directories without links, one owner per role and one outstanding request.
+Working directories provide separation by convention, without OS isolation.
+The mailbox carries plaintext and has no peer authentication.
+
+From the workspace root on Linux, use a fresh directory for each trial.
+The fixture creates T1 (80 pieces) and T2 (two pieces), each with 65,536
+bytes per piece. Piece i contains zeros with first byte 255 − i.
+Only the sender reads the sources. For another invented pair, place files
+named T1.bin and T2.bin of exactly 5,242,880 and 131,072 bytes in the
+sender directory in place of the fixture command.
+
+```sh
+umask 077
+d=$(mktemp -d)
+blood --frozen build link_lab.binary_cli.main -o "$d/drill"
+mkdir -p "$d/sender" "$d/receiver/public" "$d/mail"
+(cd "$d/sender" && ../drill fixture)
+(cd "$d/sender" && ../drill prepare Trial1 "$d/mail")
+```
+
+Choose a run of 1–64 ASCII letters or digits. Confirm the run, intended
+pair and printed BLAKE3 pin through a trusted channel before starting
+the receiver. The pin below is independently fixed for Trial1 and the
+fixture above. Stop on mismatch. For other invented selections, supply
+the reviewed pin explicitly. Never derive consent from mailbox contents.
+The pin covers the run and both ordered plans. Each request and reply
+includes the pin and transfer label around the [wire frame](../link_lab/binary_wire.blood).
+
+Run each block in the same shell. Check **both** exits before continuing.
+Each mailbox wait allows two seconds. The outer timeout caps each process
+at 30 seconds. A wrong run with the correct pin must exit 3 before either
+receiver slot exists.
+
+```sh
+pin=261ec08c1bbf70d452bd5e84c9c14cde443f74ce8729d23bb98128ad5e08b383
+(cd "$d/receiver" && ../drill receive Other "$d/mail" 1 "$pin")
+test "$?" -eq 3 && test ! -e "$d/receiver/T1" && test ! -e "$d/receiver/T2"
+```
+
+```sh
+(cd "$d/receiver" && timeout 30 ../drill receive Trial1 "$d/mail" 1 "$pin") &
+receiver=$!
+(cd "$d/sender" && timeout 30 ../drill send Trial1 "$d/mail" 1 "$pin")
+sender_exit=$?
+wait "$receiver" && test "$sender_exit" -eq 0
+test -z "$(ls -A "$d/receiver/public")"
+```
+
+Round 1 stages T1 privately and drops its closing status. T2 stops after
+piece 0 when its acknowledgement is dropped. An empty bound reply models
+each lost answer. Exit 0 here means the planned interruption occurred.
+Restart both processes with the original directories and confirmed pin.
+
+```sh
+(cd "$d/receiver" && timeout 30 ../drill receive Trial1 "$d/mail" 2 "$pin") &
+receiver=$!
+(cd "$d/sender" && timeout 30 ../drill send Trial1 "$d/mail" 2 "$pin")
+sender_exit=$?
+wait "$receiver" && test "$sender_exit" -eq 0
+printf Trial1 | cmp - "$d/receiver/public/run"
+```
+
+Both roles check that T1 sends zero payload and T2 sends only index 1.
+The receiver rechecks the two copies and renames a prepared directory over
+the empty public directory. After both successful exits, open
+`receiver/public` by path for `T1.bin`, `T2.bin` and `run` (exact ASCII,
+no newline). This exercise makes no claim about power loss, import,
+authorization or responsibility. Exit 1 indicates I/O or timeout, 2 usage
+and 3 refusal or incomplete exchange. On unexpected failure withhold output
+and start a fresh disposable trial.
+
+## Design proposal for separate machines
+
+Split the binary trial at the point where the sender
 asks which pieces remain. Give the sender a request and reply interface.
 Give the receiver sole access to its private checkpoint and staged file.
 An approved adapter carries messages between them. Neither machine needs
@@ -11,7 +89,7 @@ a path on the other, a replica, a shared queue or a particular transport.
 - The [endpoint experiment](../link_lab/binary_endpoint_tests.blood)
   keeps the sender and receiver in different directories on one simulated
   filesystem. Each has its own plan and attempt counter. A
-  [typed adapter](../link_lab/binary_endpoint_adapter_tests.blood)
+  [typed adapter](../link_lab/binary_endpoint_adapter.blood)
   carries status requests, pieces and replies in one process. It assumes
   a trusted peer and fixed permission for the life of the adapter.
 - The [binary trial](../link_lab/binary_resume.blood) uses raw bytes.

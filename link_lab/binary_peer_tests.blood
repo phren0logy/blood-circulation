@@ -1,39 +1,5 @@
 namespace link_lab
 
-// Trusted offline mailbox. One outstanding request, consumed before reply.
-// Atomic rename publishes one complete frame. Empty replies signal no answer.
-priv fn peer_take(path: str, limit: u64) -> std.bytes.Bytes
-    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
-    let start = std.sys.Clock.now()
-    while !std.sys.Fs.exists(path)? {
-        if std.sys.Clock.now() - start >= 2000000000 {
-            fail std.sys.IoError { kind: .TimedOut, path: path.clone() }
-        }
-        std.sys.Clock.sleep(std.time.millis(1))
-    }
-    let frame = std.sys.Fs.read_regular_bounded_nofollow(path, limit)?
-    std.sys.Fs.remove(path)?
-    move frame
-}
-
-priv fn peer_request(request: [u8]) -> std.bytes.Bytes
-    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
-    std.sys.Fs.write_atomic("../mail/request", request)?
-    peer_take("../mail/reply", WIRE_HEADER + 8 * WIRE_PIECES)?
-}
-
-priv layer PeerBinary: BinaryLink needs { std.sys.Fs, std.sys.Clock } {
-    fn status(q: BinaryQuery) -> Option<BinaryReply> fails { std.sys.IoError } {
-        let request = wire_header(q, if q.closing { WIRE_CLOSE } else { WIRE_OPEN })
-        wire_status(q, peer_request(request)?)
-    }
-
-    fn put(q: BinaryQuery, index: u64, data: [u8]) -> Option<str> fails { std.sys.IoError } {
-        let request = wire_piece(q, index, data) ?? { return .None }
-        wire_ack(q, index, data, peer_request(request)?)
-    }
-}
-
 priv fn peer_receive(resume: bool, payload: std.cell.Cell<u64>)
     needs { std.sys.Fs, std.sys.Clock, std.r#test.Asserts } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     let saved = std.sys.Fs.read_text("A/plan")?
@@ -71,7 +37,7 @@ priv fn peer_receive(resume: bool, payload: std.cell.Cell<u64>)
 priv fn peer_send(resume: bool, data: [u8])
     needs { std.sys.Fs, std.sys.Clock, std.r#test.Asserts } fails { std.sys.IoError } {
     let sent: Vec<u64> = []
-    provide { PeerBinary } {
+    provide { PeerBinary("../mail", "", std.cell.Cell.new(false)) } {
         if resume {
             let old = BinaryQuery { pin: binary_pin(binary_plan("A", data)), number: 1 }
             assert BinaryLink.put(old, 1, data[65536..])?.is_none()

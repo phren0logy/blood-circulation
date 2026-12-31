@@ -1,80 +1,24 @@
 namespace link_lab
 
-// One serialized attempt, one initial query, at most one put per index
-// and one closing query. The trusted adapter supplies the peer and route.
-// The plan pin includes the transfer ID, both labels and all piece hashes.
-@derive(Eq)
-priv struct BinaryQuery { pin: str, number: u64, closing: bool = false }
-
-priv struct BinaryReply { query: BinaryQuery, missing: Vec<u64> }
-
-priv service BinaryLink {
-    fn status(q: BinaryQuery) -> Option<BinaryReply> fails { std.sys.IoError }
-    fn put(q: BinaryQuery, index: u64, data: [u8]) -> Option<str> fails { std.sys.IoError }
-}
-
-priv fn binary_pin(plan: ChunkManifest) -> str {
-    chunk_hash(std.bytes.of_str(std.json.encode(plan)))
-}
-
-priv fn piece_ack(q: BinaryQuery, index: u64, digest: str) -> str {
-    "${q.pin}:${q.number}:$index:$digest"
-}
-
-// Paths come only from local provisioning. No request creates a slot.
-// Dropping the adapter forgets permission to write under the old attempt.
-priv layer LocalBinary(store: str, plan: ChunkManifest, allowed: bool): BinaryLink needs { std.sys.Fs } {
-    let active: std.cell.Cell<u64> = std.cell.Cell.new(0)
-
-    fn status(q: BinaryQuery) -> Option<BinaryReply> fails { std.sys.IoError } {
-        if !allowed || q.number == 0 || q.pin != binary_pin(plan) || !binary_matches(store, plan)? { return .None }
-        if q.closing {
-            if active.get() != q.number { return .None }
-        } else if !reserve_lookup("$store/counter", q.number)? { return .None }
-        active.set(0)
-        let missing = binary_status(store, plan, true)? ?? { return .None }
-        if !q.closing && !missing.is_empty() { active.set(q.number) }
-        .Some(BinaryReply { query: q.clone(), missing })
-    }
-
-    fn put(q: BinaryQuery, index: u64, data: [u8]) -> Option<str> fails { std.sys.IoError } {
-        if !allowed || active.get() == 0 || q.number != active.get() || q.closing || q.pin != binary_pin(plan) ||
-            index >= plan.hashes.len() || !valid_chunk(plan, index, data) { return .None }
-        match read_chunk(store, plan, index)? {
-            .Conflict => { return .None },
-            .Intact { data: old } => { if old.view_of() != data { return .None } },
-            .Missing => std.sys.Fs.write_durable("$store/$index", data, .Stable)?,
+// The same LocalBinary adapter as the endpoint proof, behind a bound mailbox.
+test "binary drill rejects a crossed run or transfer before reservation" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.Fs.create_dir("mail")?
+        let plan = binary_plan("T1", [1u8])
+        prepare_binary(".", plan)?
+        let q = BinaryQuery { pin: binary_pin(plan), number: 1 }
+        for wrong in ["otherT1", "rightT2"] {
+            peer_post("mail/request", wrong, wire_header(q, WIRE_OPEN))?
+            assert !drill_receive("mail", "right", plan, 1)?
+            assert std.sys.Fs.read("T1/counter")? == Vec.filled(8, 0u8)
+            assert std.sys.Fs.list("T1")?.len() == 2
+            assert !std.sys.Fs.exists("mail/reply")?
         }
-        .Some(piece_ack(q, index, plan.hashes[index]))
     }
 }
 
-priv fn accepts_status(q: BinaryQuery, reply: BinaryReply, count: u64) -> bool {
-    if q != reply.query || reply.missing.len() > count { return false }
-    for i in 0..reply.missing.len() {
-        if reply.missing[i] >= count || (i > 0 && reply.missing[i-1] >= reply.missing[i]) { return false }
-    }
-    true
-}
-
-// The sender can read only its own saved selection and reservation here.
-// A missing response leaves the result unknown even after the last put.
-priv fn endpoint_send(store: str, id: str, source: [u8], number: u64, allowed: bool, mut sent: Vec<u64>) -> bool
-    needs { std.sys.Fs, BinaryLink } fails { std.sys.IoError } {
-    if !allowed || source.is_empty() || source.len() > BINARY_LIMIT { return false }
-    let plan = binary_plan(id, source)
-    if !binary_matches(store, plan)? || !reserve_lookup("$store/counter", number)? { return false }
-    let q = BinaryQuery { pin: binary_pin(plan), number }
-    let reply = BinaryLink.status(q)? ?? { return false }
-    if !accepts_status(q, reply, plan.hashes.len()) { return false }
-    if reply.missing.is_empty() { return true }
-    for i in reply.missing {
-        let start = i * CHUNK_BYTES
-        sent.push(i)
-        let ack = BinaryLink.put(q, i, source[start..std.num.min(start + CHUNK_BYTES, source.len())])? ?? { return false }
-        if ack != piece_ack(q, i, plan.hashes[i]) { return false }
-    }
-    q.closing = true
-    let final = BinaryLink.status(q)? ?? { return false }
-    accepts_status(q, final, plan.hashes.len()) && final.missing.is_empty()
+test "binary drill accepts only one through sixty four ASCII letters or digits" {
+    let full = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    assert drill_run("Z") && drill_run(full)
+    assert !drill_run("") && !drill_run("${full}0") && !drill_run("a-b") && !drill_run("é")
 }

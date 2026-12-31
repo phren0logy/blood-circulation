@@ -1,0 +1,54 @@
+namespace link_lab
+
+// Trusted offline mailbox. One outstanding request, consumed before reply.
+// Atomic rename publishes one complete frame. Empty replies signal no answer.
+priv fn peer_take(path: str, limit: u64) -> std.bytes.Bytes
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let start = std.sys.Clock.now()
+    while !std.sys.Fs.exists(path)? {
+        if std.sys.Clock.now() - start >= 2000000000 {
+            fail std.sys.IoError { kind: .TimedOut, path: path.clone() }
+        }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    let frame = std.sys.Fs.read_regular_bounded_nofollow(path, limit)?
+    std.sys.Fs.remove(path)?
+    move frame
+}
+
+priv layer PeerBinary(mail: str, binding: str, dropped: std.cell.Cell<bool>): BinaryLink needs { std.sys.Fs, std.sys.Clock } {
+    fn status(q: BinaryQuery) -> Option<BinaryReply> fails { std.sys.IoError } {
+        let request = wire_header(q, if q.closing { WIRE_CLOSE } else { WIRE_OPEN })
+        wire_status(q, peer_request(mail, binding, request, dropped)?)
+    }
+
+    fn put(q: BinaryQuery, index: u64, data: [u8]) -> Option<str> fails { std.sys.IoError } {
+        let request = wire_piece(q, index, data) ?? { return .None }
+        wire_ack(q, index, data, peer_request(mail, binding, request, dropped)?)
+    }
+}
+
+
+priv fn peer_post(path: str, binding: str, frame: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let packet = std.bytes.Bytes.new()
+    packet.push_str(binding)
+    packet.push_bytes(frame)
+    std.sys.Fs.write_atomic(path, packet)?
+}
+
+priv fn peer_read(path: str, binding: str, limit: u64) -> Option<Vec<u8>>
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let packet = peer_take(path, binding.len() + limit)?
+    if packet.len() < binding.len() || packet.view_of()[0..binding.len()] != std.bytes.of_str(binding).view_of() {
+        return .None
+    }
+    .Some(packet.view_of()[binding.len()..].to_vec())
+}
+
+priv fn peer_request(mail: str, binding: str, request: [u8], dropped: std.cell.Cell<bool>) -> Vec<u8>
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    peer_post("$mail/request", binding, request)?
+    let reply = peer_read("$mail/reply", binding, WIRE_HEADER + 8 * WIRE_PIECES)? ?? { return [] }
+    dropped.set(reply.is_empty())
+    move reply
+}

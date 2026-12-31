@@ -1,0 +1,95 @@
+namespace link_lab
+
+// Offline, trusted and serialized like LocalBinary. Each frame is one
+// complete message. A tag, 64 hex plan pin bytes and a big-endian attempt
+// identify a query. Opening and closing status have distinct tags.
+// An attempt uses each operation/index once. No peer authentication here.
+priv const WIRE_HEADER: u64 = 73
+priv const WIRE_PIECES: u64 = BINARY_LIMIT / CHUNK_BYTES
+priv const WIRE_OPEN: u8 = 1
+priv const WIRE_CLOSE: u8 = 2
+priv const WIRE_PUT: u8 = 3
+priv const WIRE_PARTS: u8 = 4
+priv const WIRE_FINAL: u8 = 5
+
+priv fn wire_header(q: BinaryQuery, tag: u8) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(tag)
+    out.push_str(q.pin)
+    out.push_u64_be(q.number)
+    out
+}
+
+priv fn wire_query(frame: [u8]) -> Option<BinaryQuery> {
+    if frame.len() < WIRE_HEADER { return .None }
+    let pin = std.text.from_utf8_slice(frame[1..65]) catch { std.Malformed { .. } => { return .None } }
+    let number = std.bytes.load_u64_be(frame, 65)
+    if number == 0 { return .None }
+    .Some(BinaryQuery { pin, number, closing: frame[0] == WIRE_CLOSE || frame[0] == WIRE_FINAL })
+}
+
+priv fn wire_index(frame: [u8]) -> Option<u64> {
+    if frame.len() <= WIRE_HEADER + 8 || frame[0] != WIRE_PUT { return .None }
+    .Some(std.bytes.load_u64_be(frame, WIRE_HEADER))
+}
+
+// Only the receiver has a typed link to the provisioned slot. Put uses
+// the remaining bytes after the u64 index as the opaque piece. Its reply
+// is the endpoint's existing pin:attempt:index:digest acknowledgement.
+priv fn wire_exchange(frame: [u8]) -> Option<Vec<u8>> needs { BinaryLink } fails { std.sys.IoError } {
+    if frame.len() < WIRE_HEADER || frame.len() > WIRE_HEADER + 8 + CHUNK_BYTES { return .None }
+    if frame[0] == WIRE_PUT {
+        let q = wire_query(frame) ?? { return .None }
+        let index = wire_index(frame) ?? { return .None }
+        let ack = BinaryLink.put(q, index, frame[WIRE_HEADER + 8..])? ?? { return .None }
+        return .Some(std.bytes.of_str(ack))
+    }
+    if frame.len() != WIRE_HEADER || (frame[0] != WIRE_OPEN && frame[0] != WIRE_CLOSE) { return .None }
+    let q = wire_query(frame) ?? { return .None }
+    let reply = BinaryLink.status(q)? ?? { return .None }
+    if reply.missing.len() > WIRE_PIECES { return .None }
+    let out = wire_header(reply.query, if reply.query.closing { WIRE_FINAL } else { WIRE_PARTS })
+    for i in reply.missing { out.push_u64_be(i) }
+    .Some(out.into_vec())
+}
+
+priv fn wire_status(q: BinaryQuery, frame: [u8]) -> Option<BinaryReply> {
+    if frame.len() < WIRE_HEADER || frame.len() > WIRE_HEADER + 8 * WIRE_PIECES { return .None }
+    if frame[0] != WIRE_PARTS && frame[0] != WIRE_FINAL { return .None }
+    let query = wire_query(frame) ?? { return .None }
+    let missing: Vec<u64> = []
+    let indices = std.bytes.Reader.new(frame[WIRE_HEADER..])
+    while !indices.is_empty() { missing.push(indices.u64_be() ?? { return .None }) }
+    let reply = BinaryReply { query, missing }
+    // endpoint_send also checks against the actual selected piece count.
+    if !accepts_status(q, reply, WIRE_PIECES) { return .None }
+    .Some(reply)
+}
+
+priv fn wire_piece(q: BinaryQuery, index: u64, data: [u8]) -> Option<std.bytes.Bytes> {
+    if q.closing || data.len() > CHUNK_BYTES { return .None }
+    let request = wire_header(q, WIRE_PUT)
+    request.push_u64_be(index)
+    request.push_bytes(data)
+    .Some(move request)
+}
+
+priv fn wire_ack(q: BinaryQuery, index: u64, data: [u8], response: [u8]) -> Option<str> {
+    let expected = piece_ack(q, index, chunk_hash(data))
+    if response.len() != expected.len() || response != std.bytes.of_str(expected).view_of() { return .None }
+    .Some(expected)
+}
+
+priv layer WireBinary: BinaryLink needs { BinaryLink } {
+    fn status(q: BinaryQuery) -> Option<BinaryReply> fails { std.sys.IoError } {
+        let request = wire_header(q, if q.closing { WIRE_CLOSE } else { WIRE_OPEN })
+        let response = wire_exchange(request)? ?? { return .None }
+        wire_status(q, response)
+    }
+
+    fn put(q: BinaryQuery, index: u64, data: [u8]) -> Option<str> fails { std.sys.IoError } {
+        let request = wire_piece(q, index, data) ?? { return .None }
+        let response = wire_exchange(request)? ?? { return .None }
+        wire_ack(q, index, data, response)
+    }
+}

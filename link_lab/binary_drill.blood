@@ -1,0 +1,161 @@
+namespace link_lab
+
+// One operator-selected, immutable pair. Only the sender opens source files.
+// The operator transfers the hash of this exact offer outside the mailbox.
+@derive(std.Json)
+priv struct DrillOffer { run: str, first: ChunkManifest, second: ChunkManifest }
+
+priv fn drill_run(run: str) -> bool {
+    if run.is_empty() || run.len() > 64 { return false }
+    for i in 0..run.len() {
+        if !std.text.is_ascii_alnum(run.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn trial_bytes(count: u64) -> Vec<u8> {
+    let data = Vec.filled(count * CHUNK_BYTES, 0u8)
+    for i in 0..count { data[i * CHUNK_BYTES] = (255 - i).to_u8() }
+    data
+}
+
+priv fn drill_prepare(run: str, mail: str) -> bool
+    needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if !std.sys.Fs.list(mail)?.is_empty() { return false }
+    let first = std.sys.Fs.read_regular_bounded_nofollow("T1.bin", BINARY_LIMIT)?
+    let second = std.sys.Fs.read_regular_bounded_nofollow("T2.bin", 131072)?
+    if first.len() != BINARY_LIMIT || second.len() != 131072 { return false }
+    let offer = DrillOffer { run: run.clone(), first: binary_plan("T1", first), second: binary_plan("T2", second) }
+    let bytes = std.bytes.of_str(std.json.encode(offer))
+    let pin = chunk_hash(bytes)
+    prepare_binary(".", offer.first)?
+    prepare_binary(".", offer.second)?
+    std.sys.write_text("pin", pin)?
+    std.sys.Fs.write_atomic("$mail/offer", bytes)?
+    std.sys.Stdio.write_out("${pin}\n")?
+    true
+}
+
+priv fn drill_indices(id: str, round: u64) -> Vec<u64> {
+    if id == "T1" {
+        if round == 1 { return [i for i in 0..80] }
+        return []
+    }
+    [round - 1]
+}
+
+priv fn drill_send(dropped: std.cell.Cell<bool>, mail: str, pin: str, plan: ChunkManifest, round: u64) -> bool
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let id = plan.review.run
+    let data = std.sys.Fs.read_regular_bounded_nofollow("$id.bin", plan.length)?
+    let sent: Vec<u64> = []
+    let ok = provide { PeerBinary(mail, "$pin$id", dropped) } {
+        endpoint_send(id, id, data, round, true, mut sent)?
+    }
+    sent == drill_indices(id, round) && ok == (round == 2) && dropped.get() == (round == 1)
+}
+
+// Reject a different schedule before dispatch. LocalBinary checks the plan,
+// counter and payload. Only a successfully handled request can lose its reply.
+priv fn drill_receive(mail: str, pin: str, plan: ChunkManifest, round: u64) -> bool
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let id = plan.review.run
+    let indices = drill_indices(id, round)
+    let close = (id == "T1") == (round == 1)
+    let last = indices.len() + (if close { 1 } else { 0 })
+    provide { LocalBinary(id, plan, true) } {
+        for step in 0..=last {
+            let frame = peer_read("$mail/request", "$pin$id", WIRE_HEADER + 8 + CHUNK_BYTES)? ?? { return false }
+            let q = wire_query(frame) ?? { return false }
+            if q.number != round { return false }
+            if step == 0 {
+                if frame[0] != WIRE_OPEN { return false }
+            } else if step <= indices.len() {
+                if wire_index(frame) != .Some(indices[step - 1]) { return false }
+            } else if frame[0] != WIRE_CLOSE { return false }
+            let reply = wire_exchange(frame)? ?? { return false }
+            if step == last && (close || indices.is_empty()) {
+                let status = wire_status(q, reply) ?? { return false }
+                if !status.missing.is_empty() { return false }
+            }
+            if round == 1 && step == last { reply.clear() }
+            peer_post("$mail/reply", "$pin$id", reply)?
+        }
+    }
+    true
+}
+
+priv fn drill_publish(offer: DrillOffer) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.create_dir_mode("pending", 448)?
+    for plan in [offer.first.clone(), offer.second.clone()] {
+        let name = "${plan.review.run}.bin"
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(name, plan.length)?
+        std.sys.Fs.write_atomic("pending/$name", bytes)?
+        if binary_copy("pending/$name", plan)? != .Some(true) { return false }
+    }
+    std.sys.write_text("pending/run", offer.run)?
+    std.sys.Fs.rename("pending", "public")?
+    true
+}
+
+priv fn drill_round(run: str, mail: str, pin: str, round: u64, receiving: bool) -> bool
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow("$mail/offer", 8192)?
+    if chunk_hash(bytes) != pin { return false }
+    let text = bytes.to_str() catch { std.Malformed { .. } => { return false } }
+    let offer: DrillOffer = std.json.decode(text) catch { std.json.Bad { .. } => { return false } }
+    if offer.run != run || offer.first.review.run != "T1" || offer.second.review.run != "T2" ||
+        offer.first.length != BINARY_LIMIT || offer.second.length != 131072 ||
+        offer.first.hashes.len() != 80 || offer.second.hashes.len() != 2 { return false }
+    if receiving {
+        if !std.sys.Fs.list("public")?.is_empty() { return false }
+        if round == 1 {
+            if std.sys.Fs.list(".")?.len() != 1 { return false }
+            prepare_binary(".", offer.first)?
+            prepare_binary(".", offer.second)?
+            std.sys.write_text("pin", pin)?
+        }
+    }
+    if std.sys.Fs.read_regular_bounded_nofollow("pin", 64)?.view_of() != std.bytes.of_str(pin).view_of() { return false }
+    for plan in [offer.first.clone(), offer.second.clone()] {
+        if receiving {
+            if !drill_receive(mail, pin, plan, round)? { return false }
+        } else if !drill_send(std.cell.Cell.new(false), mail, pin, plan, round)? { return false }
+    }
+    !receiving || round == 1 || drill_publish(offer)?
+}
+
+priv fn drill_command(args: Vec<str>) -> u8
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    if args == ["fixture"] {
+        if !std.sys.Fs.list(".")?.is_empty() { return 3 }
+        for count in [80u64,2] {
+            let name = if count == 80 { "T1.bin" } else { "T2.bin" }
+            std.sys.Fs.write_atomic(name, trial_bytes(count))?
+        }
+        return 0
+    }
+    if args.len() < 3 || !drill_run(args[1]) { return 2 }
+    if args[0] == "prepare" && args.len() == 3 {
+        return if drill_prepare(args[1], args[2])? { 0 } else { 3 }
+    }
+    if args.len() != 5 || (args[0] != "send" && args[0] != "receive") ||
+        (args[3] != "1" && args[3] != "2") { return 2 }
+    let round: u64 = if args[3] == "1" { 1 } else { 2 }
+    if !drill_round(args[1], args[2], args[4], round, args[0] == "receive")? { return 3 }
+    if round == 1 {
+        std.sys.Stdio.write_out("Round 1 interrupted as planned. Both outcomes unknown to sender.\n")?
+    } else {
+        std.sys.Stdio.write_out("Round 2 verified T1 zero payload, T2 piece 1 only.\n")?
+    }
+    0
+}
+
+pub fn binary_drill(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let code = drill_command(args) catch { std.sys.IoError { .. } => { std.sys.Stdio.eprintln("Binary drill I/O failure or timeout."); return 1 } }
+    if code == 2 {
+        std.sys.Stdio.eprintln("usage: fixture | prepare RUN MAIL | send|receive RUN MAIL 1|2 PIN (1 I/O, 2 usage, 3 refused)")
+    }
+    if code == 3 { std.sys.Stdio.eprintln("Binary drill refused or incomplete.") }
+    code
+}

@@ -7,9 +7,7 @@ priv fn trial_input(variable: str, count: u64) -> Vec<u8>
         let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, size)?
         return std.bytes.Bytes.into_vec(move bytes)
     }
-    let data: Vec<u8> = Vec.filled(size, 0)
-    for i in 0..count { data[i * CHUNK_BYTES] = (255 - i).to_u8() }
-    data
+    trial_bytes(count)
 }
 
 @timeout(ms: 60000)
