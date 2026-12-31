@@ -8,6 +8,12 @@ a path on the other, a replica, a shared queue or a particular transport.
 
 ## What can be reused today?
 
+- The [endpoint experiment](../link_lab/binary_endpoint_tests.blood)
+  keeps the sender and receiver in different directories on one simulated
+  filesystem. Each has its own plan and attempt counter. A
+  [typed adapter](../link_lab/binary_endpoint_adapter_tests.blood)
+  carries status requests, pieces and replies in one process. It assumes
+  a trusted peer and fixed permission for the life of the adapter.
 - The [binary trial](../link_lab/binary_resume.blood) uses raw bytes.
   Its `cross` function reserves an attempt, reads missing indices, writes
   pieces and calls `binary_status` again to publish. All of that happens
@@ -126,9 +132,21 @@ bytes. Run `BLOOD_NO_VERDICT_CACHE=1 blood test --engine native -k 'binary resum
 from the workspace. The large retry sends no pieces and the small retry
 sends index 1. This exercises local recovery only.
 
-**Proposed tests, not yet implemented.** Give each endpoint a disjoint
-private store and pass only encoded messages through two approved test
-adapters. Repeat with separate machines for each supported adapter.
+For the disjoint stores, run
+`BLOOD_NO_VERDICT_CACHE=1 blood test --engine native -k 'binary endpoint'`.
+After reopening, the receiver refuses a write and status query under the
+old attempt. The sender refuses a reused number and can still use the
+next number after a denied start. The tests also deny receiver access.
+The [bounded proof](../CLAIMS.md#disjoint-binary-endpoints) checks status
+isolation for two transfers with identical bytes. In the larger example,
+one transfer resumes without sending a piece and the other sends indices
+2 through 79. A separate test sends just the three-byte final piece.
+
+**Next experiment.** Repeat the following checks with encoded messages
+through two approved test adapters, then on separate machines for each
+supported adapter. In particular, change permission during an attempt.
+The in-process checks above cannot establish that a real adapter stops
+using a revoked route.
 Generate 80 blocks of 65,536 zero bytes, setting the first byte of block
 `i` to `255 - i` for indices 0 through 79. Compare reopened bytes directly
 with this fixture and record the payload indices crossing each route.
