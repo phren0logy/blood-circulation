@@ -325,8 +325,18 @@ piece of the smaller file. The receiver checks both copies before
 publishing them together with the run ID. Require both successful exits
 before consuming the files. Publication can precede delivery of the last
 reply. See the [rehearsal](docs/binary-endpoints.md) for the trust assumptions.
-The proof above does not cover this directory rename, power loss or
-recovery from a crash during publication.
+
+**Proved for one fixed pair in MemFs.** The [visibility proof](link_lab/binary_visibility_tests.blood)
+runs [`drill_publish`](link_lab/binary_drill.blood) with one trusted owner,
+intact two-byte and three-byte sources, a fixed run ID, an empty public
+directory and no pending directory. Assuming atomic directory replacement,
+the public directory stays empty before rename. After rename it contains
+exactly both verified files and the run ID, even if the rename result is
+lost. The proof exhausts 23 states and 22 edges, covering 22 interruptions
+and one uninterrupted run. Exposing the first file early failed at cut 7.
+Metadata checks and descriptor closes have no separate visibility effect
+in this model. It excludes competing writers, other inputs, crash recovery
+and power-loss durability.
 
 **Observed in MemFs.** Run `BLOOD_NO_VERDICT_CACHE=1 blood test --engine native -k 'binary endpoint'`.
 The sender and receiver have separate directories, plans and durable
