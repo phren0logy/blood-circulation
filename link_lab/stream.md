@@ -54,14 +54,23 @@ banners or output filters. The two endpoint commands are
 
 For example, in a supervised Bash session on the sender, a fresh private
 local FIFO can carry the return direction. It stays on the sender. Run
-only with the agreed remote command and validated pin. Check both statuses
-immediately, in sender then SSH order.
+only with the agreed remote command and validated pin. Refuse a failed
+`mkfifo` before starting either peer, capture both `PIPESTATUS` entries
+immediately in sender then SSH order, print them and return nonzero if
+either peer fails.
 
-```sh
-mkfifo -m 600 /tmp/fern/replies-1
-/tmp/fern/binary_cli resume stream send /tmp/fern/tx /tmp/fern/item.bin parcel1 pad1 desk1 1 "$pin" < /tmp/fern/replies-1 |
-  ssh -T desk1 "/tmp/fern/binary_cli resume stream receive /tmp/fern/rx /tmp/fern/out.bin parcel1 pad1 desk1 1 $pin" > /tmp/fern/replies-1
-printf 'sender %s, ssh %s\n' "${PIPESTATUS[@]}"
+```bash
+(
+  mkfifo -m 600 /tmp/fern/replies-1 || exit
+  if /tmp/fern/binary_cli resume stream send /tmp/fern/tx /tmp/fern/item.bin parcel1 pad1 desk1 1 "$pin" < /tmp/fern/replies-1 |
+    ssh -T desk1 "/tmp/fern/binary_cli resume stream receive /tmp/fern/rx /tmp/fern/out.bin parcel1 pad1 desk1 1 $pin" > /tmp/fern/replies-1; then
+    ps=("${PIPESTATUS[@]}")
+  else
+    ps=("${PIPESTATUS[@]}")
+  fi
+  printf 'sender %s, ssh %s\n' "${ps[0]}" "${ps[1]}"
+  [ "${ps[0]}" = 0 ] && [ "${ps[1]}" = 0 ]
+)
 ```
 
 A stream carries the existing pin-bound request and reply packets, each
