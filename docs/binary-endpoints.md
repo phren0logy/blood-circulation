@@ -56,6 +56,23 @@ test -z "$(ls -A "$d/receiver/public")"
 Round 1 stages T1 privately and drops its closing status. T2 stops after
 piece 0 when its acknowledgement is dropped. An empty bound reply models
 each lost answer. Exit 0 here means the planned interruption occurred.
+
+Before restarting, take the mailbox offline and try a denied route.
+Check both the exit code and the diagnostic. A mismatched pin also
+returns 3, but it cannot demonstrate that the route was refused.
+
+```sh
+mv "$d/mail" "$d/offline"
+if result=$(cd "$d/sender" && ../drill deny Trial1 "$d/mail" 2 "$pin" 2>&1); then
+  exit 1
+else
+  test "$?" -eq 3 || exit 1
+fi
+test "$result" = "Route denied for T1 and T2. No lookup or payload sent. Attempt 2 remains available." || exit 1
+test ! -e "$d/mail" || exit 1
+mv "$d/offline" "$d/mail"
+```
+
 Restart both processes with the original directories and confirmed pin.
 
 ```sh
