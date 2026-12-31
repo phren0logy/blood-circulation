@@ -220,11 +220,26 @@ isolation for two transfers with identical bytes. In the larger example,
 one transfer resumes without sending a piece and the other sends indices
 2 through 79. A separate test sends just the three-byte final piece.
 
-**Next experiment.** Repeat the following checks with encoded messages
-through two approved test adapters, then on separate machines for each
-supported adapter. In particular, change permission during an attempt.
-The in-process checks above cannot establish that a real adapter stops
-using a revoked route.
+Four offline checks narrow what remains to be tested.
+
+- The [wire tests](../link_lab/binary_wire_tests.blood) reject oversized
+  requests and replies for another delivery or attempt.
+- The [disk restart test](../link_lab/binary_restart_tests.blood) withdraws
+  permission in the sender's test adapter after opening a transfer. The
+  sender withholds both the last piece and the closing query. A fresh
+  approved attempt sends just the three missing bytes.
+- The [native restart test](../link_lab/binary_process_tests.blood) exits
+  and reopens the stores on Linux. It covers an orderly exit with a lost
+  reply. Power loss remains untested.
+- The [peer test](../link_lab/binary_peer_tests.blood) runs the two roles
+  in separate processes on one host. The drill above uses the same
+  mailbox approach for a pair of files.
+
+**Next experiment.** Run the checks below through two approved adapters,
+then repeat on separate machines for each supported adapter. Withdraw
+permission during an attempt and observe what crosses the route. The
+offline tests cannot establish when a live adapter stops sending.
+
 Generate 80 blocks of 65,536 zero bytes, setting the first byte of block
 `i` to `255 - i` for indices 0 through 79. Compare reopened bytes directly
 with this fixture and record the payload indices crossing each route.
