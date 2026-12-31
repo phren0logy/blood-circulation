@@ -19,24 +19,27 @@ priv const WIRE_PUT: u8 = 3
 priv const WIRE_PARTS: u8 = 4
 priv const WIRE_FINAL: u8 = 5
 
-priv const SAM_PARCEL_USAGE: str = "usage: --help\n       CLI_ABSOLUTE send|query|drop-final TX SOURCE RX DEST ID FROM TO ATTEMPT PIN APPROVED OBSERVED\nExit codes: 0 staged (no release/import/responsibility), 1 unknown/I/O/timeout, 2 usage, 3 refused, 4 partial."
+priv const SAM_PARCEL_USAGE: str = "usage: --help\n       CLI_ABSOLUTE send|query|drop-final|cut-piece TX SOURCE RX DEST ID FROM TO ATTEMPT PIN APPROVED OBSERVED\nExit codes: 0 staged (no release/import/responsibility), 1 unknown/I/O/timeout, 2 usage, 3 refused, 4 partial."
 
 priv const SAM_PARCEL_HELP: str = """
 Offline simulated SAM parcel caller over two local binary_cli stream processes.
 
 Syntax:
   sam_parcel --help | -h
-  sam_parcel CLI_ABSOLUTE send|query|drop-final TX SOURCE RX DEST ID FROM TO ATTEMPT PIN APPROVED OBSERVED
+  sam_parcel CLI_ABSOLUTE send|query|drop-final|cut-piece TX SOURCE RX DEST ID FROM TO ATTEMPT PIN APPROVED OBSERVED
 
 Arguments (in order):
   CLI_ABSOLUTE  Absolute path to the existing trusted binary_cli executable.
-  MODE          send | query | drop-final
+  MODE          send | query | drop-final | cut-piece
                   send:       pair 'resume stream send' with 'resume stream receive',
                               forwarding only missing piece indices and closing stage reply.
                   query:      pair 'resume stream query' with 'resume stream answer',
                               spending an attempt with 0 payload bytes and no staging writes.
                   drop-final: pair 'resume stream send' with 'resume stream receive',
                               discard closing reply after verified receiver stage, exit 1.
+                  cut-piece:  pair 'resume stream send' with 'resume stream receive',
+                              finish first missing piece, forward header and partial body of
+                              second validated PUT frame, close pipe early, exit 1.
   TX            Existing prepared sender store directory ('resume prepare').
   SOURCE        Existing regular frozen source file (1..=5242880 bytes) outside stores.
   RX            Existing initialized receiver store directory ('resume init').
@@ -65,8 +68,8 @@ Boundaries and exit codes:
   - Offline pipe simulation only: no network, router, adapter, LeaseSet publication,
     credentials, fallback, release, collection, import or work responsibility.
   - 0 staged:  verified receiver staging only; grants no release, import or work responsibility.
-  - 1 unknown: I/O failure, framing violation, stall deadline or drop-final lost reply;
-               attempt may be spent and sender confirmation remains unknown.
+  - 1 unknown: I/O failure, framing violation, stall deadline, cut-piece truncated body or
+               drop-final lost reply; attempt may be spent and sender confirmation remains unknown.
   - 2 usage:   invalid CLI arguments; nothing started, reserved or modified.
   - 3 refused: binding or local preflight refusal; no child started, counter spent or disclosure.
   - 4 partial: query confirmed missing pieces with 0 payload bytes sent; not staged.
@@ -77,6 +80,7 @@ priv enum Mode {
     Send
     Query
     DropFinal
+    CutPiece
 }
 
 @derive(Eq)
@@ -191,6 +195,7 @@ priv fn parse_mode(text: str) -> Option<Mode> {
         "send" => .Some(.Send),
         "query" => .Some(.Query),
         "drop-final" => .Some(.DropFinal),
+        "cut-piece" => .Some(.CutPiece),
         _ => .None,
     }
 }
@@ -589,6 +594,13 @@ priv fn relay_children(
     }
 
     if missing.is_empty() {
+        if req.mode == .CutPiece {
+            rx.close_stdin()
+            tx.close_stdin()
+            let _ = finish_endpoint(mut rx, mut rx_reader, timer, deadline_ns)
+            let _ = finish_endpoint(mut tx, mut tx_reader, timer, deadline_ns)
+            return .Unknown { reason: "opening status reply listed no missing pieces for cut-piece" }
+        }
         if req.mode == .DropFinal {
             let rx_code = match finish_endpoint(mut rx, mut rx_reader, timer, deadline_ns) {
                 .Ok(code) => code,
@@ -620,11 +632,17 @@ priv fn relay_children(
         return .Unknown { reason: "transfer endpoints exited nonzero on already-staged check" }
     }
 
+    if req.mode == .CutPiece &&
+        (missing.len() < 2 || expected_piece_bytes(counts.length, missing[1]) < 2) {
+        return .Unknown { reason: "opening status reply lacked two cuttable missing pieces" }
+    }
+
     if write_bounded_packet(mut tx, open_reply.view_of(), timer, deadline_ns) is .Err(fault) {
         return fault_to_unknown(fault)
     }
 
     let sent_bytes: u64 = 0
+    let piece_step: u64 = 0
     for expected_idx in missing {
         let piece_len = expected_piece_bytes(counts.length, expected_idx)
         let put_body_len = PUT_HEADER_BYTES + piece_len
@@ -641,6 +659,34 @@ priv fn relay_children(
         }
         if !verify_put_packet(put_req.view_of(), req.scope.pin, req.scope.attempt, expected_idx, piece_len) {
             return .Unknown { reason: "piece frame disagreed with requested missing index" }
+        }
+        if req.mode == .CutPiece && piece_step == 1 {
+            let cut_payload_len = piece_len / 2
+            let cut_frame_len = 4 + PUT_HEADER_BYTES + cut_payload_len
+            if write_bounded_packet(
+                mut rx,
+                put_req.view_of()[0..cut_frame_len],
+                timer,
+                deadline_ns,
+            ) is .Err(fault) {
+                return fault_to_unknown(fault)
+            }
+            rx.close_stdin()
+            tx.close_stdin()
+            let rx_code = match finish_endpoint(mut rx, mut rx_reader, timer, deadline_ns) {
+                .Ok(code) => code,
+                .Err(fault) => { return fault_to_unknown(fault) },
+            }
+            let tx_code = match finish_endpoint(mut tx, mut tx_reader, timer, deadline_ns) {
+                .Ok(code) => code,
+                .Err(fault) => { return fault_to_unknown(fault) },
+            }
+            if rx_code != 0 && tx_code != 0 {
+                return .Unknown {
+                    reason: "second piece body truncated and pipe closed before acknowledgement",
+                }
+            }
+            return .Unknown { reason: "cut-piece endpoints exited unexpectedly" }
         }
         if write_bounded_packet(mut rx, put_req.view_of(), timer, deadline_ns) is .Err(fault) {
             return fault_to_unknown(fault)
@@ -665,6 +711,7 @@ priv fn relay_children(
             return fault_to_unknown(fault)
         }
         sent_bytes += piece_len
+        piece_step += 1
     }
 
     let close_req = match read_bounded_packet(
@@ -791,6 +838,13 @@ priv fn evaluate_parcel(args: [str], budget_ns: u64) -> Outcome
     }
     if req.mode == .Query && rx_progress.missing.is_empty() && rx_progress.destination != .Staged {
         return .Refused { reason: "receiver holds all pieces without a verified staged destination marker" }
+    }
+    if req.mode == .CutPiece &&
+        (rx_progress.missing.len() < 2 ||
+            expected_piece_bytes(counts.length, rx_progress.missing[1]) < 2) {
+        return .Refused {
+            reason: "cut-piece requires at least two missing pieces and at least two bytes in the second piece",
+        }
     }
     relay_children(req, counts, budget_ns)
 }
