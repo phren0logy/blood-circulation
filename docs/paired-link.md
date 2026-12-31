@@ -200,9 +200,26 @@ Use a stable private directory supporting hard links. The helper flushes a
 mode 0600 sibling, links it without replacement and syncs the directory.
 Exit 3 covers a changed payload or a taken name, even for identical bytes.
 An invalid output path such as a relative name returns 2. After exit 1,
-timeout or lost output, inspect the directory before making another
-decision. A file may already be visible. Only receiver `accept` can
-confirm an identical existing file.
+timeout or a lost result, stop writers. A draft may already be visible.
+Repeating `stage-file` cannot tell you whether it matches.
+
+For a read-only sender check, build the local helper with
+`blood --frozen build link_lab.draft_inspect.main -o draft_inspect`.
+Invoke `draft_inspect RUN FROM TO DIGEST ABSOLUTE_PENDING` with the
+original review and the exact absolute output path chosen for staging.
+Pipe the selected original bytes on stdin after rechecking the source
+without following a final link. Never take the decision from the draft.
+
+The helper reconstructs the expected envelope in memory and reads one
+regular draft without following a final symlink. Keep parent directories
+trusted and stable. It writes no files and prints no payload. Exit 0
+reports only a byte match, including the header and line endings. It
+establishes no ownership, successful flush, approval or transfer.
+Exit 3 means the original or review failed verification, the draft is
+absent or its bytes differ. Exit 2 means incorrect usage. Exit 1 means
+unavailable evidence or an I/O failure, including a symlink or oversized
+draft. Discard partial output, preserve both files and review any failure
+before deciding what to do next.
 
 In the [README illustration](../README.md), the sender stages `tags.txt`
 as `ready.pending`. A person moves that file privately. The receiver
