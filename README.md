@@ -175,7 +175,7 @@ and adds nothing from it.
 | A delivery receipt may be out of date | [Ask what the receiver has now](docs/testing.md#receiver-rollback-over-pipes), within the permitted records. Past delivery does not prove the record is still there. |
 | A backup was restored, or a copy was cloned | [Stop before adding records](docs/writer-recovery.md). Reserve a new writer number unless you can confirm exclusive use and the latest counter value. |
 | Release of a single staged envelope was interrupted | [Compare the destination with the staged payload](docs/paired-link.md#inspect-an-interrupted-release). Retry only with the original envelope and fresh receiver approval. |
-| You have a parts checkpoint after an interruption | [Compare the destination with the checked pieces](docs/chunks.md#compare-the-destination-without-accepting). Even with all pieces present, get fresh receiver approval before retrying release. |
+| You have a parts checkpoint after an interruption | [Compare the destination with the checked pieces](docs/chunks.md#compare-the-destination-without-accepting). If the [checkpoint is closed](docs/chunks.md#close-a-stopped-checkpoint), inspect locally only. Do not retry transfer or release, even with prior approval. If it is open, get fresh receiver approval before retrying release, even with all pieces present. |
 | The binary pair drill ended without a clear result | After both processes stop, [check the run marker and both files](docs/binary-endpoints.md#inspect-an-uncertain-finish). Use a fresh directory to repeat the drill. |
 
 A match shows only what is there now. It neither proves prior acceptance nor

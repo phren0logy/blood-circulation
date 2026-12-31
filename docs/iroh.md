@@ -41,13 +41,18 @@ socket, address, output name or approval from the file.
    port. For a private relay, configure relay-only endpoints, use `relay`
    throughout and omit the address. Changing routes requires a new review.
 5. Exit 1 means delivery is uncertain. Inspect `parts missing PIN DIR`
-   locally. After fresh authorization, repeat the same send to query the
-   receiver and send only missing pieces. Exit 2 means bad arguments and
+   locally. If it reports [`Checkpoint closed`](chunks.md#close-a-stopped-checkpoint),
+   inspect locally only. Do not retry transfer or release, even with prior
+   approval. If the checkpoint is open, get fresh authorization before
+   repeating the same send to query the receiver and send only missing
+   pieces. Exit 2 means bad arguments and
    3 means refusal. Exit 0 means the receiver reported no gaps. It cannot
    establish that anyone saved or imported the file.
-6. Stop the handler. Review the destination separately. Only with local
-   approval run `circulation-link parts accept PIN DIR NEW_OUTPUT` in a
-   private, owner-only folder. Use a fresh name. Inspect any visible file
+6. Stop the handler. Review the destination separately. If the checkpoint
+   is closed, stop after local inspection, even with prior approval.
+   If it is open, get local approval before running
+   `circulation-link parts accept PIN DIR NEW_OUTPUT` in a private,
+   owner-only folder. Use a fresh name. Inspect any visible file
    after interruption. Identical bytes can confirm an earlier release,
    differing bytes are never overwritten. Check length and digest before
    application preview. Import, conflict decisions and grants stay with the
