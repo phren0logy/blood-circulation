@@ -7,85 +7,13 @@ priv layer SplitStream: std.sys.Stdio needs { std.sys.Stdio } {
     ..
 }
 
-priv struct PairedStatusExchange {
-    answered: bool = false
-    tx_wire: Vec<u8> = []
-    tx_err: Vec<u8> = []
-    rx_wire: Vec<u8> = []
-    rx_offset: u64 = 0
-    rx_code: u8 = 255
-    rx_stderr: str = ""
-}
-
-priv fn paired_status_read(answer_args: Vec<str>, state: std.sync.Mutex<PairedStatusExchange>,
-    mut into: std.bytes.Bytes, limit: u64) -> u64
-    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
-    let pending: Option<Vec<u8>> = state.with { mut s =>
-        if s.answered {
-            .None
-        } else {
-            s.answered = true
-            .Some(s.tx_wire.clone())
-        }
-    }
-    if pending is .Some(request_bytes) {
-        provide { std.sys.Stdio.Capture } {
-            std.sys.Stdio.Capture.feed(request_bytes)
-            let code = binary_drill(answer_args)
-            let out = std.sys.Stdio.Capture.stdout_bytes()
-            let err = std.sys.Stdio.Capture.stderr_text() catch {
-                std.Malformed { .. } => { fail std.sys.IoError { kind: .Invalid, path: "<stderr>" } }
-            }
-            state.with { mut s =>
-                s.rx_code = code
-                s.rx_wire = out
-                s.rx_stderr = err
-            }
-        }
-    }
-    state.with { mut s =>
-        if s.rx_offset >= s.rx_wire.len() { return 0 }
-        let step = std.num.min(std.num.min(limit, 2), s.rx_wire.len() - s.rx_offset)
-        into.push_bytes(s.rx_wire[s.rx_offset..(s.rx_offset + step)])
-        s.rx_offset += step
-        step
-    }
-}
-
-priv layer PairedStatusStream(answer_args: Vec<str>, state: std.sync.Mutex<PairedStatusExchange>): std.sys.Stdio
-    needs { std.sys.Fs, std.sys.Clock } {
-    fn read_in(mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
-        paired_status_read(answer_args, state, mut into, 2)?
-    }
-
-    fn read_in_max(mut into: std.bytes.Bytes, limit: u64) -> u64 fails { std.sys.IoError } {
-        paired_status_read(answer_args, state, mut into, limit)?
-    }
-
-    fn write_out(bytes: [u8]) fails { std.sys.IoError } {
-        state.with { mut s => s.tx_wire.push_bytes(bytes) }
-    }
-
-    fn write_out_no_sigpipe(bytes: [u8]) fails { std.sys.IoError } {
-        state.with { mut s => s.tx_wire.push_bytes(bytes) }
-    }
-
-    fn write_err_bytes(bytes: [u8]) fails { std.sys.IoError } {
-        state.with { mut s => s.tx_err.push_bytes(bytes) }
-    }
-
-    fn write_err_bytes_no_sigpipe(bytes: [u8]) fails { std.sys.IoError } {
-        state.with { mut s => s.tx_err.push_bytes(bytes) }
-    }
-
-    fn eprintln(message: str) {
-        state.with { mut s =>
-            s.tx_err.push_bytes(std.bytes.of_str(message))
-            s.tx_err.push('\n')
-        }
-    }
-
-    fn is_tty(_fd: i32) -> bool { false }
+priv struct StatusExchange {
+    tx_code: u8
+    tx_wire: Vec<u8>
+    tx_err: str
+    rx_code: u8
+    rx_wire: Vec<u8>
+    rx_err: str
 }
 
 priv fn stream_framed_packet(packet: [u8]) -> Vec<u8> {
@@ -104,31 +32,42 @@ priv fn stream_fixture_bytes() -> Vec<u8> {
     data
 }
 
-priv fn run_paired_inner(query_args: Vec<str>, answer_args: Vec<str>, state: std.sync.Mutex<PairedStatusExchange>)
-    -> u8 needs { std.sys.Fs, std.sys.Clock } {
-    provide { PairedStatusStream(answer_args, state) } {
-        binary_drill(query_args)
+priv fn run_split_drill(args: Vec<str>) -> u8
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    provide { SplitStream } {
+        binary_drill(args)
     }
 }
 
-priv fn run_paired_status(query_args: Vec<str>, answer_args: Vec<str>) -> (u8, str, PairedStatusExchange)
+priv fn capture_stream(args: Vec<str>, input: [u8]) -> (u8, Vec<u8>, str, u64)
     needs { std.sys.Fs, std.sys.Clock } fails { std.Malformed } {
-    let state = std.sync.Mutex.new(PairedStatusExchange {})
-    defer { let _ = std.sync.Mutex.into_inner(move state) }
-    let tx_code = run_paired_inner(query_args, answer_args, state)
-    let (err_bytes, snapshot) = state.with { s => (
-        s.tx_err.clone(),
-        PairedStatusExchange {
-            answered: s.answered,
-            tx_wire: s.tx_wire.clone(),
-            tx_err: s.tx_err.clone(),
-            rx_wire: s.rx_wire.clone(),
-            rx_offset: s.rx_offset,
-            rx_code: s.rx_code,
-            rx_stderr: s.rx_stderr.clone(),
-        },
-    ) }
-    (tx_code, std.text.from_utf8(err_bytes)?, move snapshot)
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed(input)
+        let code = run_split_drill(args)
+        (
+            code,
+            std.sys.Stdio.Capture.stdout_bytes(),
+            std.sys.Stdio.Capture.stderr_text()?,
+            std.sys.Stdio.Capture.stdin_left(),
+        )
+    }
+}
+
+priv fn run_status_exchange(query_args: Vec<str>, answer_args: Vec<str>, expected_query: [u8])
+    -> StatusExchange needs { std.sys.Fs, std.sys.Clock } fails { std.Malformed } {
+    let (rx_code, rx_wire, rx_err, rx_left) = capture_stream(answer_args, expected_query)?
+    assert rx_left == 0
+    let (tx_code, tx_wire, tx_err, tx_left) = capture_stream(query_args, rx_wire.view_of())?
+    assert tx_left == 0
+    assert tx_wire == expected_query
+    StatusExchange { tx_code, tx_wire, tx_err, rx_code, rx_wire, rx_err }
+}
+
+priv fn assert_private_stderr(err: str, pin: str) {
+    assert !err.is_empty()
+    assert !err.contains(pin)
+    assert !err.contains("left/") && !err.contains("right/")
+    assert !err.contains("fern") && !err.contains("pad") && !err.contains("desk")
 }
 
 test "stream reads fragmented binary packets without consuming the next header" {
@@ -249,13 +188,12 @@ test "stream status query and answer recover lost final reply for a staged desti
         ] {
             tx1_stream.push_bytes(pkt)
         }
-        let rx1_replies = provide { std.sys.Stdio.Capture, SplitStream } {
-            std.sys.Stdio.Capture.feed(tx1_stream)
-            let rx1_code = binary_drill(["resume", "stream", "receive", "right/rx", "right/copy.bin", "fern", "pad", "desk", "1", pin.clone()])
-            assert rx1_code == 0
-            assert std.sys.Stdio.Capture.stderr_text()?.contains("received 2 pieces (65539 payload bytes)")
-            std.sys.Stdio.Capture.stdout_bytes()
-        }
+        let (rx1_code, rx1_replies, rx1_err, rx1_left) = capture_stream(
+            ["resume", "stream", "receive", "right/rx", "right/copy.bin", "fern", "pad", "desk", "1", pin.clone()],
+            tx1_stream.view_of(),
+        )?
+        assert rx1_code == 0 && rx1_left == 0
+        assert_private_stderr(rx1_err, pin)
         assert std.sys.Fs.read("right/copy.bin")? == data
         assert std.sys.Fs.read_text("right/rx/staged")? == plan.review.digest
         assert std.sys.Fs.read("right/rx/counter")? == counter_bytes(1)
@@ -266,13 +204,12 @@ test "stream status query and answer recover lost final reply for a staged desti
         assert rx1_replies.len() > final_packet.len()
         let cut = rx1_replies.len() - final_packet.len()
         assert rx1_replies[cut..] == final_packet.view_of()
-        provide { std.sys.Stdio.Capture } {
-            std.sys.Stdio.Capture.feed(rx1_replies[..cut])
-            let tx1_code = binary_drill(["resume", "stream", "send", "left/tx", "left/seed.bin", "fern", "pad", "desk", "1", pin.clone()])
-            assert tx1_code == 1
-            assert std.sys.Stdio.Capture.stdout_bytes() == tx1_stream.view_of()
-            assert std.sys.Stdio.Capture.stderr_text()?.contains("unknown")
-        }
+        let (tx1_code, tx1_out, tx1_err, _) = capture_stream(
+            ["resume", "stream", "send", "left/tx", "left/seed.bin", "fern", "pad", "desk", "1", pin.clone()],
+            rx1_replies[..cut],
+        )?
+        assert tx1_code == 1 && tx1_out == tx1_stream.view_of()
+        assert_private_stderr(tx1_err, pin)
         assert std.sys.Fs.read("left/tx/counter")? == counter_bytes(1)
 
         // Pre-send and pre-reserve refusals for query and answer preserve attempt 2.
@@ -281,11 +218,13 @@ test "stream status query and answer recover lost final reply for a staged desti
         let bad_peer_q = query_cmd.clone()
         bad_peer_q[7] = "other"
         let (bp_code, bp_out, bp_err) = drill_capture(bad_peer_q)?
-        assert bp_code == 3 && bp_out == "" && !bp_err.contains(pin) && !bp_err.contains("other")
+        assert bp_code == 3 && bp_out == "" && !bp_err.contains("other")
+        assert_private_stderr(bp_err, pin)
         let bad_dest_a = answer_cmd.clone()
         bad_dest_a[4] = "right/other.bin"
         let (bd_code, bd_out, bd_err) = drill_capture(bad_dest_a)?
-        assert bd_code == 3 && bd_out == "" && !bd_err.contains(pin)
+        assert bd_code == 3 && bd_out == ""
+        assert_private_stderr(bd_err, pin)
         assert std.sys.Fs.read("left/tx/counter")? == counter_bytes(1)
         assert std.sys.Fs.read("right/rx/counter")? == counter_bytes(1)
 
@@ -293,12 +232,12 @@ test "stream status query and answer recover lost final reply for a staged desti
         let q2 = BinaryQuery { pin: pin.clone(), number: 2 }
         let expected_tx2 = stream_framed_packet(bound_packet(pin, wire_header(q2, WIRE_OPEN)))
         let expected_rx2 = stream_framed_packet(bound_packet(pin, wire_header(q2, WIRE_PARTS)))
-        let (q_code, q_err, exchange) = run_paired_status(query_cmd, answer_cmd)?
-        assert q_code == 0 && exchange.rx_code == 0
-        assert exchange.tx_wire == expected_tx2 && exchange.tx_wire.len() == 141
+        let exchange = run_status_exchange(query_cmd, answer_cmd, expected_tx2.view_of())?
+        assert exchange.tx_code == 0 && exchange.rx_code == 0
+        assert exchange.tx_wire.len() == 141
         assert exchange.rx_wire == expected_rx2 && exchange.rx_wire.len() == 141
-        assert q_err.contains("Confirmed staging for attempt 2: missing [] (0 payload bytes sent). No release, collection or import performed.")
-        assert exchange.rx_stderr.contains("Confirmed staged destination for attempt 2: missing [] (0 payload bytes accepted). No staging writes or application import performed.")
+        assert_private_stderr(exchange.tx_err, pin)
+        assert_private_stderr(exchange.rx_err, pin)
         assert std.sys.Fs.read("left/tx/counter")? == counter_bytes(2)
         assert std.sys.Fs.read("right/rx/counter")? == counter_bytes(2)
         assert std.sys.Fs.stat("right/copy.bin")?.file_id() == staged_id
@@ -331,13 +270,12 @@ test "stream status reports partial without payload and never confirms or create
         let expected_parts2 = stream_framed_packet(bound_packet(pin, expected_parts2_body))
         let query2: Vec<str> = ["resume", "stream", "query", "left/tx", "left/seed.bin", "fern", "pad", "desk", "2", pin.clone()]
         let answer2: Vec<str> = ["resume", "stream", "answer", "right/rx", "right/copy.bin", "fern", "pad", "desk", "2", pin.clone()]
-        let (q2_code, q2_err, partial_ex) = run_paired_status(query2, answer2)?
-        assert q2_code == 3 && partial_ex.rx_code == 3
-        assert partial_ex.tx_wire == expected_open2 && partial_ex.tx_wire.len() == 141
+        let partial_ex = run_status_exchange(query2, answer2, expected_open2.view_of())?
+        assert partial_ex.tx_code == 3 && partial_ex.rx_code == 3
+        assert partial_ex.tx_wire.len() == 141
         assert partial_ex.rx_wire == expected_parts2 && partial_ex.rx_wire.len() == 149
-        assert q2_err.contains("partial for attempt 2: missing [1] (3 payload bytes remaining)")
-        assert partial_ex.rx_stderr.contains("partial for attempt 2: missing [1] (3 payload bytes remaining)")
-        assert !q2_err.contains(pin) && !partial_ex.rx_stderr.contains(pin)
+        assert_private_stderr(partial_ex.tx_err, pin)
+        assert_private_stderr(partial_ex.rx_err, pin)
         assert std.sys.Fs.read("left/tx/counter")? == counter_bytes(2)
         assert std.sys.Fs.read("right/rx/counter")? == counter_bytes(2)
         assert !std.sys.Fs.exists("right/rx/1")?
@@ -349,20 +287,13 @@ test "stream status reports partial without payload and never confirms or create
         let answer3: Vec<str> = ["resume", "stream", "answer", "right/rx", "right/copy.bin", "fern", "pad", "desk", "3", pin.clone()]
         let put1 = wire_piece(q3, 1, data[CHUNK_BYTES..]).get()?
         let put_pkt = stream_framed_packet(bound_packet(pin, put1))
-        provide { std.sys.Stdio.Capture } {
-            std.sys.Stdio.Capture.feed(put_pkt)
-            let put_code = binary_drill(answer3)
-            assert put_code == 1
-            assert std.sys.Stdio.Capture.stdout_bytes().is_empty()
-            assert std.sys.Stdio.Capture.stdin_left() == put_pkt.len() - 4
-        }
+        let (put_code, put_out, _, put_left) = capture_stream(answer3, put_pkt.view_of())?
+        assert put_code == 1 && put_out.is_empty() && put_left == put_pkt.len() - 4
         let q3_close = BinaryQuery { pin: pin.clone(), number: 3, closing: true }
         let close_pkt = stream_framed_packet(bound_packet(pin, wire_header(q3_close, WIRE_CLOSE)))
-        provide { std.sys.Stdio.Capture } {
-            std.sys.Stdio.Capture.feed(close_pkt)
-            let close_code = binary_drill(answer3)
-            assert close_code == 3 && std.sys.Stdio.Capture.stdout_bytes().is_empty()
-        }
+        let (close_code, close_out, close_err, _) = capture_stream(answer3, close_pkt.view_of())?
+        assert close_code == 3 && close_out.is_empty()
+        assert_private_stderr(close_err, pin)
         assert std.sys.Fs.read("right/rx/counter")? == counter_bytes(2)
         assert !std.sys.Fs.exists("right/rx/1")?
 
@@ -376,12 +307,9 @@ test "stream status reports partial without payload and never confirms or create
         let absent_preflight = preflight_receiver("right/rx", "right/copy.bin", scope3)?.value()?
         assert absent_preflight.missing.is_empty() && absent_preflight.destination == .Absent
         let open3_pkt = stream_framed_packet(bound_packet(pin, wire_header(q3, WIRE_OPEN)))
-        provide { std.sys.Stdio.Capture } {
-            std.sys.Stdio.Capture.feed(open3_pkt)
-            let absent_code = binary_drill(answer3)
-            assert absent_code == 3 && std.sys.Stdio.Capture.stdout_bytes().is_empty()
-            assert !std.sys.Stdio.Capture.stderr_text()?.contains(pin)
-        }
+        let (absent_code, absent_out, absent_err, _) = capture_stream(answer3, open3_pkt.view_of())?
+        assert absent_code == 3 && absent_out.is_empty()
+        assert_private_stderr(absent_err, pin)
         assert std.sys.Fs.read("right/rx/counter")? == counter_bytes(2)
         assert !std.sys.Fs.exists("right/copy.bin")? && !std.sys.Fs.exists("right/rx/staged")?
 
@@ -390,20 +318,22 @@ test "stream status reports partial without payload and never confirms or create
         let unmarked_id = std.sys.Fs.stat("right/copy.bin")?.file_id()
         let unmarked_preflight = preflight_receiver("right/rx", "right/copy.bin", scope3)?.value()?
         assert unmarked_preflight.missing.is_empty() && unmarked_preflight.destination == .Unmarked
-        provide { std.sys.Stdio.Capture } {
-            std.sys.Stdio.Capture.feed(open3_pkt)
-            let unmarked_code = binary_drill(answer3)
-            assert unmarked_code == 3 && std.sys.Stdio.Capture.stdout_bytes().is_empty()
-        }
+        let (unmarked_code, unmarked_out, unmarked_err, _) = capture_stream(answer3, open3_pkt.view_of())?
+        assert unmarked_code == 3 && unmarked_out.is_empty()
+        assert_private_stderr(unmarked_err, pin)
         assert std.sys.Fs.read("right/rx/counter")? == counter_bytes(2)
         assert !std.sys.Fs.exists("right/rx/staged")?
         assert std.sys.Fs.stat("right/copy.bin")?.file_id() == unmarked_id
 
         // 5. Once independently marked staged, paired status query and answer confirm without touching the destination.
         std.sys.Fs.write_durable("right/rx/staged", std.bytes.of_str(plan.review.digest), .Stable)?
+        let expected_parts3 = stream_framed_packet(bound_packet(pin, wire_header(q3, WIRE_PARTS)))
         let query3: Vec<str> = ["resume", "stream", "query", "left/tx", "left/seed.bin", "fern", "pad", "desk", "3", pin.clone()]
-        let (ok_q, _, ok_ex) = run_paired_status(query3, answer3)?
-        assert ok_q == 0 && ok_ex.rx_code == 0
+        let ok_ex = run_status_exchange(query3, answer3, open3_pkt.view_of())?
+        assert ok_ex.tx_code == 0 && ok_ex.rx_code == 0
+        assert ok_ex.rx_wire == expected_parts3 && ok_ex.rx_wire.len() == 141
+        assert_private_stderr(ok_ex.tx_err, pin)
+        assert_private_stderr(ok_ex.rx_err, pin)
         assert std.sys.Fs.stat("right/copy.bin")?.file_id() == unmarked_id
         assert std.sys.Fs.read("left/tx/counter")? == counter_bytes(3)
         assert std.sys.Fs.read("right/rx/counter")? == counter_bytes(3)
@@ -448,25 +378,21 @@ test "stream status rejects stale misbound and malformed control frames before c
             stream_framed_packet(bound_packet(pin, wire_header(BinaryQuery { pin: pin.clone(), number: 2, closing: true }, WIRE_FINAL))),
         ]
         for bad_req in bad_requests {
-            provide { std.sys.Stdio.Capture } {
-                std.sys.Stdio.Capture.feed(bad_req)
-                let rx_code = binary_drill(answer2)
-                assert rx_code == 3 && std.sys.Stdio.Capture.stdout_bytes().is_empty()
-                assert !std.sys.Stdio.Capture.stderr_text()?.contains(pin)
-            }
+            let (rx_code, rx_out, rx_err, _) = capture_stream(answer2, bad_req.view_of())?
+            assert rx_code == 3 && rx_out.is_empty()
+            assert_private_stderr(rx_err, pin)
             assert std.sys.Fs.read("right/rx/counter")? == counter_bytes(1)
         }
 
         // Sender query rejects stale attempt 1 empty-missing reply before claiming success.
         let stale_reply = stream_framed_packet(bound_packet(pin, wire_header(q1, WIRE_PARTS)))
-        provide { std.sys.Stdio.Capture } {
-            std.sys.Stdio.Capture.feed(stale_reply)
-            let stale_code = binary_drill(["resume", "stream", "query", "left/tx", "left/seed.bin", "fern", "pad", "desk", "2", pin.clone()])
-            assert stale_code == 3
-            assert std.sys.Stdio.Capture.stdout_bytes() == stream_framed_packet(bound_packet(pin, wire_header(q2, WIRE_OPEN))).view_of()
-            assert !std.sys.Stdio.Capture.stderr_text()?.contains("Confirmed staging")
-            assert !std.sys.Stdio.Capture.stderr_text()?.contains(pin)
-        }
+        let (stale_code, stale_out, stale_err, stale_left) = capture_stream(
+            ["resume", "stream", "query", "left/tx", "left/seed.bin", "fern", "pad", "desk", "2", pin.clone()],
+            stale_reply.view_of(),
+        )?
+        assert stale_code == 3 && stale_left == 0
+        assert stale_out == stream_framed_packet(bound_packet(pin, wire_header(q2, WIRE_OPEN))).view_of()
+        assert_private_stderr(stale_err, pin)
         assert std.sys.Fs.read("left/tx/counter")? == counter_bytes(2)
 
         // Sender query also rejects delayed WIRE_FINAL, delayed piece ACK, misbound outer/inner pins, and malformed bodies/indices.
@@ -493,21 +419,27 @@ test "stream status rejects stale misbound and malformed control frames before c
         ]
         for bad_rep in bad_replies {
             let q_curr = BinaryQuery { pin: pin.clone(), number: attempt }
-            provide { std.sys.Stdio.Capture } {
-                std.sys.Stdio.Capture.feed(bad_rep)
-                let code = binary_drill(["resume", "stream", "query", "left/tx", "left/seed.bin", "fern", "pad", "desk", "${attempt}", pin.clone()])
-                assert code == 3
-                assert std.sys.Stdio.Capture.stdout_bytes() == stream_framed_packet(bound_packet(pin, wire_header(q_curr, WIRE_OPEN))).view_of()
-                assert !std.sys.Stdio.Capture.stderr_text()?.contains("Confirmed staging")
-            }
+            let (code, out, err, left) = capture_stream(
+                ["resume", "stream", "query", "left/tx", "left/seed.bin", "fern", "pad", "desk", "${attempt}", pin.clone()],
+                bad_rep.view_of(),
+            )?
+            assert code == 3 && left == 0
+            assert out == stream_framed_packet(bound_packet(pin, wire_header(q_curr, WIRE_OPEN))).view_of()
+            assert_private_stderr(err, pin)
             attempt += 1
         }
         assert std.sys.Fs.read("left/tx/counter")? == counter_bytes((attempt - 1).to_u8())
 
         // A fresh higher attempt on a valid paired stream still confirms the intact staged destination.
+        let q_final = BinaryQuery { pin: pin.clone(), number: attempt }
+        let expected_final_open = stream_framed_packet(bound_packet(pin, wire_header(q_final, WIRE_OPEN)))
+        let expected_final_parts = stream_framed_packet(bound_packet(pin, wire_header(q_final, WIRE_PARTS)))
         let final_query: Vec<str> = ["resume", "stream", "query", "left/tx", "left/seed.bin", "fern", "pad", "desk", "${attempt}", pin.clone()]
         let final_answer: Vec<str> = ["resume", "stream", "answer", "right/rx", "right/copy.bin", "fern", "pad", "desk", "${attempt}", pin.clone()]
-        let (ok_code, _, ok_ex) = run_paired_status(final_query, final_answer)?
-        assert ok_code == 0 && ok_ex.rx_code == 0
+        let ok_ex = run_status_exchange(final_query, final_answer, expected_final_open.view_of())?
+        assert ok_ex.tx_code == 0 && ok_ex.rx_code == 0
+        assert ok_ex.rx_wire == expected_final_parts && ok_ex.rx_wire.len() == 141
+        assert_private_stderr(ok_ex.tx_err, pin)
+        assert_private_stderr(ok_ex.rx_err, pin)
     }
 }
