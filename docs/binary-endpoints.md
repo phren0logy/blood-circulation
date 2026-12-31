@@ -109,6 +109,16 @@ contacts the mailbox, reserves an attempt, writes, repairs, stages or
 retries. It cannot establish retry eligibility, public visibility (use
 `inspect` below), peer receipt or application acceptance.
 
+If `pieces` reports a conflict or cannot finish, stop and preserve both
+directories. An empty `public` directory does not mean round 2 is available.
+The receiver checks both plans and counters before reading requests, but
+checks retained bytes only after reserving each transfer’s attempt. If it
+answers T1 and then [finds damage in T2/0](../link_lab/binary_partial_tests.blood),
+both receiver counters have advanced to 2. It sends no T2 answer and
+publishes nothing. With both processes stopped, use `pieces` to check
+retained data and `inspect` to check publication. Leave the counters and
+files intact. Use a fresh disposable trial to repeat the exercise.
+
 Before restarting, take the mailbox offline and try a denied route.
 Check both the exit code and the diagnostic. A mismatched pin also
 returns 3, but it cannot demonstrate that the route was refused.
