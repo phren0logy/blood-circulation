@@ -1,0 +1,16 @@
+namespace link_lab
+
+// Only the complete ordered synthetic fixture is eligible for this calculation.
+pub fn fig_sum(body: [u8]) -> Option<u64> {
+    if body.len() != 65536 { return .None }
+    let label = std.bytes.of_str("invented fig")
+    let sum: u64 = 0
+    for i in 0..4096 {
+        let offset = i * 16
+        if body[offset..offset + 12] != label.view_of() { return .None }
+        let id = std.bytes.load_u32_be(body, offset + 12).to_u64()
+        if id != i { return .None }
+        if id % 7 == 0 { sum += id }
+    }
+    .Some(sum)
+}
