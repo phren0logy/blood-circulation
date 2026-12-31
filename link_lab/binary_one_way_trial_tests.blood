@@ -208,3 +208,105 @@ priv fn one_way_answers(sender: std.r#test.TempDir, receiver: std.r#test.TempDir
     assert one_way_state(sender.join("B")?, b)? == .Some(.Unknown)
     assert std.sys.Fs.stat(receiver.join("A.bin")?)?.file_id() == staged
 }
+
+// Inspect the actual reply returned by WireBinary before the caller uses it.
+priv layer ObservePartialAnswer(pin: str, missing: Vec<u64>): BinaryLink
+    needs { BinaryLink, std.r#test.Asserts } {
+    fn status(q: BinaryQuery) -> Option<BinaryReply> fails { std.sys.IoError } {
+        assert q == BinaryQuery { pin: pin.clone(), number: 2 }
+        let reply = BinaryLink.status(q)?
+        assert reply.is_some()
+        if reply is .Some(answer) {
+            assert answer.query == q
+            assert answer.missing == missing
+        }
+        reply
+    }
+
+    fn put(q: BinaryQuery, index: u64, data: [u8]) -> Option<str> fails { std.sys.IoError } {
+        BinaryLink.put(q, index, data)?
+    }
+}
+
+@target(os: "linux")
+@timeout(ms: 30000)
+test "one way partial status stays unknown and approved repair stages only the tail" {
+    provide { std.sys.Host } {
+        let sender = std.r#test.TempDir.with_prefix("sender")?
+        defer std.r#test.TempDir.close_quiet(move sender)
+        let outgoing = std.r#test.TempDir.with_prefix("outgoing")?
+        defer std.r#test.TempDir.close_quiet(move outgoing)
+        let receiver = std.r#test.TempDir.with_prefix("receiver")?
+        defer std.r#test.TempDir.close_quiet(move receiver)
+        one_way_partial_repair(sender, outgoing, receiver, std.cell.Cell.new(0u64),
+            std.cell.Cell.new(0u64), std.cell.Cell.new(0u64))?
+    }
+}
+
+priv fn one_way_partial_repair(sender: std.r#test.TempDir, outgoing: std.r#test.TempDir, receiver: std.r#test.TempDir,
+    opens: std.cell.Cell<u64>, closes: std.cell.Cell<u64>, payload: std.cell.Cell<u64>)
+    needs { std.sys.Fs, std.r#test.Asserts } fails { std.sys.IoError, NotFound } {
+    let store = sender.join("A")?
+    let slot = receiver.join("A")?
+    let expected = trial_bytes(80)
+    let missing = [i for i in 1..80]
+    let plan = binary_plan("A", expected)
+    let review = one_way_review(ONE_WAY_A_PIN)
+    std.sys.Fs.write(sender.join("source.bin")?, expected)?
+    prepare_binary(sender.path(), plan)?
+    provide { OutgoingFiles(outgoing), ObserveCarriage(store, plan, true, std.cell.Cell.new(0u64), std.cell.Cell.new(0u64)) } {
+        let interrupted = try {
+            let _ = one_way_send(sender, plan, review, 1)?
+            false
+        } catch { std.sys.IoError { kind: .TimedOut, path: "cut" } => true, _ => ? }
+        assert interrupted
+    }
+    assert std.sys.Fs.list(outgoing.path())?.len() == 2
+    assert one_way_receive(receiver, outgoing, plan, review)?.get()? == missing
+    let first = std.sys.Fs.stat("$slot/0")?.file_id()
+    assert first.is_some()
+    assert one_way_state(store, plan)? == .Some(.Unknown)
+    assert std.sys.Fs.read("$store/counter")? == [0u8,0,0,0,0,0,0,1]
+    assert std.sys.Fs.read("$slot/counter")? == Vec.filled(8, 0u8)
+    provide { LocalBinary(slot, plan, true), RestartMeter(payload), RestartStatusMeter(opens, closes),
+        WireBinary, ObservePartialAnswer(ONE_WAY_A_PIN, missing) } {
+        assert !one_way_confirm(sender, plan, 2, true)?
+    }
+    assert opens.get() == 1 && closes.get() == 0 && payload.get() == 0
+    assert one_way_state(store, plan)? == .Some(.Unknown)
+    for root in [store.clone(), slot.clone()] {
+        assert std.sys.Fs.read("$root/counter")? == [0u8,0,0,0,0,0,0,2]
+    }
+    assert std.sys.Fs.list(slot)?.len() == 3
+    assert !std.sys.Fs.exists("$slot/staged")? && !std.sys.Fs.exists("$slot.bin")?
+    assert std.sys.Fs.stat("$slot/0")?.file_id() == first
+    assert std.sys.Fs.read("$slot/0")?.view_of() == expected[0..65536]
+
+    opens.set(0)
+    let sent: Vec<u64> = []
+    let source = std.sys.Fs.read(sender.join("source.bin")?)?
+    provide { LocalBinary(slot, plan, true), RestartMeter(payload), RestartStatusMeter(opens, closes), WireBinary } {
+        assert !endpoint_send(store, "A", source, 3, false, mut sent)?
+        assert opens.get() == 0 && closes.get() == 0 && payload.get() == 0
+        assert sent.is_empty() && one_way_state(store, plan)? == .Some(.Unknown)
+        for root in [store.clone(), slot.clone()] {
+            assert std.sys.Fs.read("$root/counter")? == [0u8,0,0,0,0,0,0,2]
+        }
+        assert std.sys.Fs.list(slot)?.len() == 3
+        assert !std.sys.Fs.exists("$slot/staged")? && !std.sys.Fs.exists("$slot.bin")?
+        assert std.sys.Fs.stat("$slot/0")?.file_id() == first
+        assert std.sys.Fs.read("$slot/0")?.view_of() == expected[0..65536]
+
+        assert endpoint_send(store, "A", source, 3, true, mut sent)?
+    }
+    assert sent == missing
+    assert opens.get() == 1 && closes.get() == 1 && payload.get() == 5177344
+    for root in [store.clone(), slot.clone()] {
+        assert std.sys.Fs.read("$root/counter")? == [0u8,0,0,0,0,0,0,3]
+    }
+    assert one_way_state(store, plan)? == .Some(.Unknown)
+    assert std.sys.Fs.stat("$slot/0")?.file_id() == first
+    assert std.sys.Fs.read("$slot/0")?.view_of() == expected[0..65536]
+    assert std.sys.Fs.read("$slot.bin")? == expected
+    assert std.sys.Fs.read("$slot/staged")? == std.bytes.of_str(plan.review.digest)
+}

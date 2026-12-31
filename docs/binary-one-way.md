@@ -56,7 +56,29 @@ A meter counts decoded requests and payload before receiver checks.
 
 As a negative control, recording staged immediately after the last
 outgoing write failed the fresh process's unknown-outcome assertion.
-The planted write was removed and both tests passed again.
+The planted write was removed.
+
+### Partial status and separate repair
+
+An independent test starts from fresh stores with the same invented
+selection. Attempt 1 leaves only piece 0 on the outgoing medium. The
+receiver approves and retains that piece. At this point the sender
+counter is 1 and the receiver counter is 0.
+
+| Step for A | What crossed | Result |
+| --- | --- | --- |
+| Approved status attempt 2 | One opening and its actual reply listing 1 through 79, with zero payload | Both counters advance to 2. The sender stays unknown. Piece 0 keeps its identity and bytes. No other piece or staged file appears. |
+| Repair approval withheld for attempt 3 | No opening, closing or payload | Both counters stay at 2. The receiver still holds only the original piece 0. |
+| Separately approved repair attempt 3 | One opening, pieces 1 through 79 in order (5,177,344 bytes) and one closing | Both counters advance to 3. The receiver retains piece 0 and stages a private copy that matches the invented fixture byte for byte. |
+
+The [repair endpoint](../link_lab/binary_endpoint_adapter.blood) returns
+success after the receiver's closing status. The original one-way
+sender's saved outcome still reads **unknown**.
+
+A test-only mutation replaced the verified partial reply's missing list
+with an empty list before it reached the confirmation caller. The
+assertion that confirmation must return false failed. After restoring the
+real reply, all three native tests passed.
 
 ## Limits
 
