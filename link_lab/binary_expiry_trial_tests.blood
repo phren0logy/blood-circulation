@@ -1,0 +1,258 @@
+namespace link_lab
+
+priv fn expiry_source() -> Vec<u8> {
+    let data = Vec.filled(65539, 61u8)
+    data[65536] = 0
+    data[65537] = 255
+    data[65538] = 201
+    move data
+}
+
+// Recreate the receiver's review without reading the sender or the slot.
+priv fn expiry_review(id: str, deadline: u64) -> ExpiryTrial {
+    let plan = binary_plan(id, expiry_source())
+    ExpiryTrial { pin: binary_pin(plan), plan, deadline }
+}
+
+priv fn expiry_prepare(root: std.r#test.TempDir, trial: ExpiryTrial)
+    needs { std.sys.Fs, std.r#test.Asserts } fails { std.sys.IoError } {
+    let id = trial.plan.review.run
+    assert id == "A" || id == "B" || id == "C"
+    prepare_binary(root.path(), trial.plan)?
+    std.sys.Fs.write_durable(root.join("$id/deadline")?, "${trial.pin} ${trial.deadline}", .Stable)?
+}
+
+priv fn expiry_start(root: std.r#test.TempDir, mut trial: ExpiryTrial) -> BinaryQuery
+    needs { std.sys.Fs, BinaryLink, std.r#test.Asserts } fails { std.sys.IoError } {
+    let data = std.sys.Fs.read(root.join("source.bin")?)?
+    let q = BinaryQuery { pin: binary_pin(binary_plan(trial.plan.review.run, data)), number: 1 }
+    let opened = expiry_call(root, mut trial, q, true, .Some(9), .Status)
+    assert opened is .Status { reply } && reply.query == q && reply.missing == [0u64, 1]
+    let piece = expiry_call(root, mut trial, q, true, .Some(9), .Put { index: 0, data: data.slice(0, 65536) })
+    assert piece is .Ack { token } && token == piece_ack(q, 0, chunk_hash(data[0..65536]))
+    assert trial.active == 1
+    q
+}
+
+priv fn expiry_tail() -> ExpiryOperation { .Put { index: 1, data: [0, 255, 201] } }
+
+priv fn expiry_finish(root: std.r#test.TempDir, mut trial: ExpiryTrial, q: BinaryQuery) -> BinaryReply
+    needs { std.sys.Fs, BinaryLink, std.r#test.Asserts } fails { NotFound } {
+    let ack = expiry_call(root, mut trial, q, true, .Some(9), expiry_tail())
+    assert ack is .Ack { token } && token == piece_ack(q, 1, chunk_hash([0u8, 255, 201]))
+    let close = BinaryQuery { closing: true, ..q.clone() }
+    let .Status { reply } = expiry_call(root, mut trial, close, true, .Some(9), .Status) else { fail NotFound {} }
+    assert accepts_status(close, reply, 2) && reply.missing.is_empty()
+    reply
+}
+
+@derive(Eq)
+priv struct ExpiryFile { name: str, stat: std.sys.Stat, bytes: Vec<u8> }
+
+// Include every regular file, including counters, history and bystanders.
+priv fn expiry_files(root: std.r#test.TempDir) -> Vec<ExpiryFile>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let files: Vec<ExpiryFile> = []
+    for dir in ["", "A/", "B/", "C/"] {
+        let path = "${root.path()}/$dir"
+        if !std.sys.Fs.exists(path)? { continue }
+        for entry in std.sys.Fs.list(path)? {
+            let name = "$dir${entry.name}"
+            if name == "A" || name == "B" || name == "C" { continue }
+            let file = root.join(name)?
+            files.push(ExpiryFile { name, stat: std.sys.Fs.stat(file)?, bytes: std.sys.Fs.read(file)? })
+        }
+    }
+    files.sort_by_key { f => f.name.clone() }
+    move files
+}
+
+// Fail the directory flush only after the seal is visible. A late piece
+// that bypasses expiry can still reach the raw endpoint and get an ACK.
+priv layer CutExpirySync(seal: str): std.sys.Fs needs { std.sys.Fs } {
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } {
+        if std.sys.Fs.exists(seal)? {
+            fail std.sys.IoError { kind: .TimedOut, path: "closure" }
+        }
+        std.sys.Fs.sync_dir_os(dir)?
+    }
+    ..
+}
+
+test "binary expiry allows the pending tail one tick before the deadline" {
+    provide { std.sys.Host } {
+        let root = std.r#test.TempDir.new_in("/tmp", "circulation-expiry")?
+        defer std.r#test.TempDir.close_quiet(move root)
+        std.sys.Fs.write(root.join("source.bin")?, expiry_source())?
+        let a = expiry_review("A", 10)
+        expiry_prepare(root, a)?
+        let plan = a.plan.clone()
+        provide { LocalBinary(root.join("A")?, plan, true) } {
+            let q = expiry_start(root, mut a)?
+            let _ = expiry_finish(root, mut a, q)?
+        }
+        assert !std.sys.Fs.exists(root.join("A/expired")?)?
+        assert std.sys.Fs.read(root.join("A.bin")?)? == expiry_source()
+    }
+}
+
+test "binary expiry holds the queued tail at the deadline through interrupted closure and caller restart" {
+    provide { std.sys.Host } {
+        let root = std.r#test.TempDir.new_in("/tmp", "circulation-expiry")?
+        defer std.r#test.TempDir.close_quiet(move root)
+        std.sys.Fs.write(root.join("source.bin")?, expiry_source())?
+        let b = expiry_review("B", 20)
+        expiry_prepare(root, b)?
+        let sibling = b.plan.clone()
+        // Capture the generated closing answer on the receiver side only.
+        let lost = provide { LocalBinary(root.join("B")?, sibling, true) } {
+            let q = expiry_start(root, mut b)?
+            expiry_finish(root, mut b, q)?
+        }
+        assert std.sys.Fs.read(root.join("B.bin")?)? == expiry_source()
+        assert std.sys.Fs.read(root.join("B/staged")?)? == std.bytes.of_str(sibling.review.digest)
+
+        let a = expiry_review("A", 10)
+        expiry_prepare(root, a)?
+        let plan = a.plan.clone()
+        assert plan.review.digest == sibling.review.digest && a.pin != b.pin
+        let old = provide { LocalBinary(root.join("A")?, plan, true) } {
+            let q = expiry_start(root, mut a)?
+            let queued = expiry_tail()
+            let before = expiry_files(root)?
+            let late = provide { CutExpirySync(root.join("A/expired")?) } {
+                expiry_call(root, mut a, q, true, .Some(10), queued)
+            }
+            assert late is .Hold
+            assert a.active == 0
+            assert std.sys.Fs.read_text(root.join("A/expired")?)? == "expired ${q.pin} 10"
+            let retained = [f.clone() for f in expiry_files(root)? if f.name != "A/expired"]
+            assert retained == before
+            q
+        }
+        assert std.sys.Fs.read(root.join("A/0")?)?.view_of() == expiry_source()[0..65536]
+        assert !std.sys.Fs.exists(root.join("A/1")?)? && !std.sys.Fs.exists(root.join("A.bin")?)?
+        for name in ["A/counter", "B/counter"] {
+            assert std.sys.Fs.read(root.join(name)?)? == [0u8,0,0,0,0,0,0,1]
+        }
+        let frozen = expiry_files(root)?
+        let next = BinaryQuery { number: 2, ..old.clone() }
+        let restarted = expiry_review("A", 10)
+        provide { LocalBinary(root.join("A")?, plan, true) } {
+            provide { CutExpirySync(root.join("A/expired")?) } {
+                assert expiry_call(root, mut restarted, next, true, .Some(11), .Status) is .Hold
+                assert expiry_call(root, mut restarted, old, true, .Some(11), expiry_tail()) is .Hold
+            }
+            assert expiry_files(root)? == frozen
+            assert expiry_call(root, mut restarted, next, false, .Some(11), .Status) is .Refused
+            assert expiry_call(root, mut restarted, next, true, .None, .Status) is .Hold
+            let status = expiry_call(root, mut restarted, next, true, .Some(11), .Status)
+            assert status is .Expired { query } && query == next
+            assert expiry_call(root, mut restarted, old, true, .Some(11), expiry_tail()) is .Refused
+            assert expiry_call(root, mut restarted, next, true, .Some(11), expiry_tail()) is .Refused
+            // A visible seal still wins with a lower tick and cannot be extended.
+            assert expiry_call(root, mut restarted, next, true, .Some(9), .Status) is .Expired { .. }
+            let extended = expiry_review("A", 30)
+            assert expiry_call(root, mut extended, next, true, .Some(11), .Status) is .Hold
+            assert !accepts_status(next, lost, 2)
+        }
+        assert expiry_files(root)? == frozen
+
+        // B has its own deadline. Its lost answer establishes nothing
+        // about a fresh status after that deadline, even for the same ID.
+        let later = BinaryQuery { pin: b.pin.clone(), number: 2 }
+        let reopened = expiry_review("B", 20)
+        provide { LocalBinary(root.join("B")?, sibling, true) } {
+            assert !accepts_status(later, lost, 2)
+            assert expiry_call(root, mut reopened, later, false, .Some(21), .Status) is .Refused
+            assert expiry_files(root)? == frozen
+            let status = expiry_call(root, mut reopened, later, true, .Some(21), .Status)
+            assert status is .Expired { query } && query == later
+            assert expiry_call(root, mut reopened, later, true, .Some(21), expiry_tail()) is .Refused
+        }
+        assert std.sys.Fs.read_text(root.join("B/expired")?)? == "expired ${b.pin} 20"
+        let retained = [f.clone() for f in expiry_files(root)? if f.name != "B/expired"]
+        assert retained == frozen
+
+        // A separately approved delivery starts empty under a fresh ID.
+        let closed = expiry_files(root)?
+        let c = expiry_review("C", 40)
+        assert c.pin != a.pin && c.pin != b.pin
+        expiry_prepare(root, c)?
+        let fresh = c.plan.clone()
+        provide { LocalBinary(root.join("C")?, fresh, true) } {
+            let q = BinaryQuery { pin: c.pin.clone(), number: 1 }
+            let opening = expiry_call(root, mut c, q, true, .Some(22), .Status)
+            assert opening is .Status { reply } && reply.query == q && reply.missing == [0u64, 1]
+        }
+        let prior = [f.clone() for f in expiry_files(root)? if !f.name.starts_with("C/")]
+        assert prior == closed
+    }
+}
+
+test "binary expiry reopens approval and terminal evidence before the next piece" {
+    provide { std.sys.Host } {
+        for fault in ["clock", "deadline", "seal", "plan"] {
+            let root = std.r#test.TempDir.new_in("/tmp", "circulation-expiry")?
+            defer std.r#test.TempDir.close_quiet(move root)
+            std.sys.Fs.write(root.join("source.bin")?, expiry_source())?
+            let a = expiry_review("A", 10)
+            expiry_prepare(root, a)?
+            let plan = a.plan.clone()
+            provide { LocalBinary(root.join("A")?, plan, true) } {
+                let q = expiry_start(root, mut a)?
+                let other = expiry_review("B", 10)
+                let wrong = BinaryQuery { pin: other.pin.clone(), number: 1 }
+                let before = expiry_files(root)?
+                assert expiry_call(root, mut a, wrong, true, .Some(10), .Status) is .Refused
+                assert expiry_call(root, mut a, q, false, .Some(9), expiry_tail()) is .Refused
+                let damaged = ExpiryOperation.Put { index: 1, data: [0, 255, 200] }
+                assert expiry_call(root, mut a, q, true, .Some(9), damaged) is .Refused
+                assert a.active == 1 && expiry_files(root)? == before
+                if fault == "deadline" {
+                    std.sys.write_text(root.join("A/deadline")?, "${q.pin} 11")?
+                } else if fault == "seal" {
+                    std.sys.write_text(root.join("A/expired")?, "expired ${other.pin} 10")?
+                } else if fault == "plan" {
+                    std.sys.write_text(root.join("A/plan")?, std.json.encode(other.plan))?
+                }
+                let now: Option<u64> = if fault == "clock" { .None } else { .Some(9) }
+                let saved = expiry_files(root)?
+                assert expiry_call(root, mut a, q, true, now, expiry_tail()) is .Hold
+                assert a.active == 0
+                let next = BinaryQuery { number: 2, ..q.clone() }
+                assert expiry_call(root, mut a, next, true, now, .Status) is .Hold
+                if fault == "clock" {
+                    assert expiry_call(root, mut a, q, true, .Some(9), expiry_tail()) is .Refused
+                } else {
+                    assert expiry_call(root, mut a, next, true, .Some(10), .Status) is .Hold
+                }
+                assert expiry_files(root)? == saved
+            }
+        }
+    }
+}
+
+test "binary expiry at the closing query preserves both pieces without publishing" {
+    provide { std.sys.Host } {
+        let root = std.r#test.TempDir.new_in("/tmp", "circulation-expiry")?
+        defer std.r#test.TempDir.close_quiet(move root)
+        std.sys.Fs.write(root.join("source.bin")?, expiry_source())?
+        let a = expiry_review("A", 10)
+        expiry_prepare(root, a)?
+        let plan = a.plan.clone()
+        provide { LocalBinary(root.join("A")?, plan, true) } {
+            let q = expiry_start(root, mut a)?
+            assert expiry_call(root, mut a, q, true, .Some(9), expiry_tail()) is .Ack { .. }
+            let before = expiry_files(root)?
+            let close = BinaryQuery { closing: true, ..q.clone() }
+            let status = expiry_call(root, mut a, close, true, .Some(10), .Status)
+            assert status is .Expired { query } && query == close
+            assert a.active == 0
+            assert !std.sys.Fs.exists(root.join("A.bin")?)? && !std.sys.Fs.exists(root.join("A/staged")?)?
+            assert std.sys.Fs.read_text(root.join("A/expired")?)? == "expired ${q.pin} 10"
+            let retained = [f.clone() for f in expiry_files(root)? if f.name != "A/expired"]
+            assert retained == before
+        }
+    }
+}
