@@ -37,9 +37,8 @@ permission to open anything else.**
 
 This runs a demo in memory, with no devices or network to set up. You need Blood
 to build anything that uses Circulation, and Clang 16 or later. Follow Blood's
-[setup steps](https://github.com/anomalyco/blood#get-started) and check
-`blood --version`. Use the newest [release](https://github.com/anomalyco/blood/releases),
-including prereleases.
+[setup steps](https://github.com/anomalyco/blood#get-started).
+The [workspace](workspace.blood) and three optional labs pin Blood 0.0.28.
 
 ```sh
 git clone https://github.com/phren0logy/blood-circulation.git
@@ -47,6 +46,13 @@ cd blood-circulation
 ```
 
 ### Package setup
+
+On a new POSIX host, run `blood toolchain install 0.0.28` with network
+access, then `blood --version` from the checkout. In a trusted checkout
+you can instead run `BLOOD_TOOLCHAIN_AUTO=1 blood --version` once to
+install the pin. Do this before offline or frozen checks. Leave
+`BLOOD_TOOLCHAIN` unset and keep your machine default. Change pins only
+as part of an [explicit upgrade](docs/upgrading.md).
 
 Blood keeps downloaded packages outside this folder. Run this once with
 network access, from a checkout without local changes. Stop if

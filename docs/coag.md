@@ -5,7 +5,7 @@ uses `std.tape.decode_token` to reject malformed, overflowing or wrong-suite
 tokens with exit status 2 before starting a worker. A valid token still
 needs a successful replay to rule out drift.
 
-Run from the workspace root with the current Blood release. The first command
+Run from the workspace root with the pinned Blood release. The first command
 runs 512 trials. The second replays one known passing tape with all zero draws.
 
 ```sh

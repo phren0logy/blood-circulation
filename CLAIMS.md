@@ -1,10 +1,37 @@
 # Correctness claims
 
-Run `blood run workflow.main -- verify` from the workspace root with the latest
-official Blood release, including prereleases. To run just the in-workspace proofs, use
+Run `blood run workflow.main -- verify` from the workspace root with the pinned
+Blood release. To run just the in-workspace proofs, use
 `blood test link_lab/binary_resume_tests.blood clock_boundary_tests.blood link_lab/stage_file_tests.blood link_lab/iroh_send_tests.blood link_lab/iroh_parts_tests.blood workflow/exchange_progress_proof_tests.blood reconcile/frontier_tests.blood workflow/audit_group_tests.blood workflow/exchange_tests.blood workflow/exchange_proof_tests.blood link_lab/discovery_write_tests.blood link_lab/i2p_tests.blood reconcile/slow_link_delivery_proof_tests.blood reconcile/slow_link_proof_tests.blood link_lab/discovery_restart_tests.blood link_lab/chunk_proof_tests.blood link_lab/mesh_proof_tests.blood discovery/lookup_tests.blood pair_protocol/offer_tests.blood link_lab/pair_session_tests.blood link_lab/iroh_job_tests.blood link_lab/publication_race_proof_tests.blood link_lab/publication_crash_tests.blood link_lab/offline_proof_tests.blood link_lab/protocol_tests.blood link_lab/inbox_proof_tests.blood workflow/reservation_tests.blood workflow/session_tests.blood sender_retry_tests.blood selected_exchange_tests.blood recovery_install_tests.blood writer_recovery_tests.blood durable_review_tests.blood revision_tests.blood selection_replay_tests.blood merge_laws_tests.blood conformance_tests.blood reconcile/split_proof_tests.blood storage/ownership_proof_tests.blood storage/recovery_proof_tests.blood workflow/interleaved_proof_tests.blood workflow/ack_proof_tests.blood workflow/recovery_model_tests.blood lease_lab/lease_proof_tests.blood --engine native`.
 A change to the model, its bounds or its observation function requires
 reviewing the associated claim. A partial exploration fails the proof tests.
+
+## Blood 0.0.28 upgrade observations
+
+On 2026-12-30, clean copies of `62ed976` with the [four pins and two
+updated locks](docs/upgrading.md#blood-0028-review) used compiler
+`de7e0ab5` and store vintage `b6a0044a`. A fresh package cache fetched
+six dependencies without changing the lock. Both frozen checks passed,
+including offline. Workspace check and all 337 non-desktop tests passed.
+
+The full offline workflow passed on retry with the usual limits.
+It ran 334 uncached native tests and three VM tests at seeds 0–63.
+All nine mutations triggered their intended assertions. The restart
+drills recovered all 12 exchange kills and both publication cuts.
+The lease drill reclaimed work, refused the stale reply and confirmed
+one edit. Lint reported zero findings and the demo built without warnings.
+
+**Proved within the existing bounds.** The sources retain 68
+`assert_proved()` call sites in 44 files. These are static counts.
+For example, the [progress proof](workflow/exchange_progress_proof_tests.blood)
+still exhausted 22,342 states and 71,673 edges. The three separate
+[Oath certificates](docs/oath.md) cover only the older embedded image.
+
+**Sampled and observed.** Recovery passed 512 trials at seed 42. The
+three uncached native [binary resume tests](#binary-transfer-example)
+passed with disposable 5,242,880-byte and 131,072-byte inputs. Both
+copies still matched the originals after the run. The disk example
+simulates loss of volatile state. It does not establish power-loss safety.
 
 ## Blood 0.0.27 upgrade observations
 

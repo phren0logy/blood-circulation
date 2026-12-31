@@ -12,13 +12,12 @@ If the build changes during a task, reload its skill and repeat affected
 checks before handing off. Never copy release files into a project skill.
 For this workspace read [the project guidance](.agents/skills/circulation-blood/SKILL.md).
 
-For a release or compiler upgrade, check the official
-[releases](https://github.com/anomalyco/blood/releases), including prereleases,
-and run `blood update --check` and `blood --version`. Use the newest
-published release as the machine default during that dedicated change.
-Follow the [upgrade checklist](docs/upgrading.md) for that work.
-Leave root and lab workspaces unpinned. Do not override the default
-in scripts or CI. Document any exceptional hold, reason and removal condition.
+Keep the same explicit `toolchain` pin in the root and all three lab
+`workspace.blood` files. Change them together only during an explicit
+[compiler upgrade](docs/upgrading.md). Leave the machine default alone
+and `BLOOD_TOOLCHAIN` unset, including in CI. On a new host follow
+[package setup](README.md#package-setup) before offline checks. Verify
+the installed skill matches the pin before using it.
 
 Before implementing a feature or helper, check the current standard library
 with `blood guide std`, `blood map --sig` and `blood show --docs`. Check

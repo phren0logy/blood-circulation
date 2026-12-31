@@ -4,7 +4,7 @@ Reviewed 2026-12-28. Start with the [claims ledger](../CLAIMS.md),
 [upgrade checklist](upgrading.md) and [Awesome Blood](https://github.com/hashgraph-online/awesome-blood).
 Catalog entries are leads. Check the source, compiler compatibility, dependency grants
 and standard library again before adopting a package. Circulation now uses
-Blood 0.0.27. External results below are attributed to their projects.
+Blood 0.0.28. External results below are attributed to their projects.
 
 ## Circulation roadmap
 
@@ -128,7 +128,7 @@ subtracts that width from the end, so each split makes progress.
 
 Oath checked Blood's intermediate representation (BIR 32) with its own
 Blood 0.0.26 image `ab760444`, model `oath-bir-v4` and no added axioms.
-The workspace now uses Blood 0.0.27, so no Oath certificate covers code
+The workspace now uses Blood 0.0.28, so no Oath certificate covers code
 it builds. See [current Oath scope](oath.md). This certificate covers the helper on Oath's
 image. It does not establish native code generation, exact midpoint
 rounding or the whole protocol. The required [planner proof](../reconcile/split_proof_tests.blood)

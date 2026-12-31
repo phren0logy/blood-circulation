@@ -25,7 +25,7 @@ filesystem flushes, owner death or lease expiry. Keep the disk drill below.
 
 ## Reproduce
 
-From the workspace root on the current Blood release, use disposable data only.
+From the workspace root on the pinned Blood release, use disposable data only.
 Complete [package setup](../README.md#package-setup) first on a cold cache.
 
 ```sh

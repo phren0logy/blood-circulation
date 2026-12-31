@@ -4,17 +4,17 @@ Lock {
       name: "cbor"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      ref: "refs/tags/v0.0.27"
-      commit: "635fdfc3b31d20361847ba01d5da6d3fd8193937"
-      hash: "blake3:ba5ce0757b2641269720ac475dda682e9370c05bf6f3f3fff15fb984e60f3c63"
+      ref: "refs/tags/v0.0.28"
+      commit: "c3b7430d145ebedb7248e0b92a86780d14c8c211"
+      hash: "blake3:4640fc47c71d33036960c1d8ec9ea4c835dd0707a1cdc0f6c92d924e8c0b98aa"
       path: "pkg/cbor"
     }
     LockedDep {
       name: "msgpack"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      ref: "refs/tags/v0.0.27"
-      commit: "635fdfc3b31d20361847ba01d5da6d3fd8193937"
+      ref: "refs/tags/v0.0.28"
+      commit: "c3b7430d145ebedb7248e0b92a86780d14c8c211"
       hash: "blake3:e7cf5505c7f278c86195a36194fa0b154b1feae6491037d9a102816df3200095"
       path: "pkg/msgpack"
     }

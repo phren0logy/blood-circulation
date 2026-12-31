@@ -2,16 +2,16 @@
 
 Blood Oath 0.7.4 proved and replayed three private production functions
 on Linux x86-64, using BIR 32, model `oath-bir-v4` and no added axioms.
-The latest run, on 2026-12-29, used fresh certificates from a disposable
-copy of Circulation `5fc434f3`. Both negative controls were refuted again.
+The 2026-12-30 upgrade run used fresh certificates from a disposable
+copy of Circulation `62ed976` with the updated root lock. Both negative
+controls were refuted again on proof and replay.
 
 The certificates cover only Oath's embedded Blood 0.0.26 image
 `ab760444` and its bundled standard library. The workspace compiler is
-Blood 0.0.27 `b574eb11`, whose release notes move BIR from 32 to 33.
-At the time of the run, 0.7.4 was the newest Oath release and none
-embedded 0.0.27. No Oath certificate covers code built by the workspace
-compiler. Native tests exercise that build separately. Repeat this page
-when an Oath release embeds Blood 0.0.27 or later.
+Blood 0.0.28 `de7e0ab5`, still on BIR 33. No Oath certificate covers
+code built by the workspace compiler. All eight native caller tests
+below passed separately. Repeat the checks when Oath embeds the
+workspace compiler and compare the image and BIR again.
 
 * [top_index](../reconcile/split.blood) returns the last zero-based index
   for all 18,446,744,073,709,551,615 nonzero unsigned 64-bit counts.

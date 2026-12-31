@@ -1,5 +1,35 @@
 # Circulation handoff
 
+## Blood 0.0.28 · 2026-12-30 Pacific
+
+The [upgrade review](docs/upgrading.md#blood-0028-review) covers the
+four pins and two lock changes on top of `62ed976`. All four workspaces used Blood
+0.0.28 `de7e0ab5` (store `b6a0044a`) with matching pins. No API, format,
+capability, film or caller change was needed. See [claims](CLAIMS.md#blood-0028-upgrade-observations)
+for the root checks and [Oath](docs/oath.md) for the separate BIR 32 limit.
+
+Two preliminary runs before pinning and the first pinned workflow
+ended with signal 15 at different stages. The pinned interruption came
+during the link build after the restart drills. No assertion explained
+the signal. A full offline retry passed all 334 native and three VM
+tests, nine mutations, restart and lease drills, lint and demo build.
+Keep cold setup and verification in separate invocations,
+with the same external package cache. Repeat an interrupted workflow
+from the beginning with its usual limits.
+
+At the documented revisions, diagnostics passed one replay test including
+the step 1 mismatch. Cicatrix passed three tests, built the adapter and
+completed the 4,096-entry flat audit and retention runs. Sera fetched
+into an empty cache without lock drift, passed both frozen checks,
+workspace check, probe lint and three tests.
+
+Source-only Bandage scans flagged four discovery definitions reached
+only by tests and a discarded close result in the optional Cicatrix
+adapter. Keep the discovery proof subjects and review close errors
+before relying on that experiment. Removing the flagged `bsqlite`
+dependency in a disposable copy again exceeded the library's empty
+capability ceiling. All four complexity scans were clear.
+
 ## Shutdown checkpoint · 2026-12-29 Pacific
 
 Circulation `227bd95` passed the uncached workflow on Blood 0.0.27
@@ -21,8 +51,8 @@ run `blood pkg fetch --frozen` and `blood run workflow.main -- verify`
 before new development. Use fresh disposable data. The shutdown checkpoint
 records the preceding verification without repeating the full suite.
 
-The repository is `phren0logy/blood-circulation`, branch `main`. Use the latest
-official Blood release, including prereleases, from the workspace root. Read [AGENTS.md](AGENTS.md) first. All project
+The repository is `phren0logy/blood-circulation`, branch `main`. Use the pinned
+Blood release from the workspace root. Read [AGENTS.md](AGENTS.md) first. All project
 code and automation use Blood. [package.lock](package.lock) pins Blood’s
 `verify` and Fibrine as test dependencies. No security exceptions were needed.
 See [the roadmap](docs/ecosystem.md#circulation-roadmap), [Recovery campaigns](docs/coag.md)
@@ -30,8 +60,7 @@ and [upgrade checklist](docs/upgrading.md). [Blood Oath 0.7.4](docs/ecosystem.md
 proved and replayed split progress on embedded Blood 0.0.26, BIR 32.
 The earlier left-half formulation remains inconclusive.
 
-All four workspaces follow the latest published Blood release, including
-prereleases. On 2026-12-29 the default was 0.0.27 (`b574eb11`). The
+On 2026-12-29 the default was 0.0.27 (`b574eb11`). The
 release skill and license matched. The diagnostics, Cicatrix and Sera
 labs passed separately. Dependency revisions remain locked.
 

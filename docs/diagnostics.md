@@ -26,7 +26,7 @@ durability or freedom from races. This experiment changes no protocol guarantee.
 
 ## Optional lab
 
-From the repository root with the latest Blood release installed, run
+From the repository root with the pinned Blood release installed, run
 
 ```sh
 cd lab/diagnostics

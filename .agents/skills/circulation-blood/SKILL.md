@@ -8,6 +8,13 @@ description: Local Blood workflow for Circulation. Choose checks, diagnose compi
 Use this guide for Circulation's handoffs and checks. Follow the compiler
 lookup in [AGENTS.md](../../../AGENTS.md) for Blood itself.
 
+Check the root and three lab workspace pins against `blood --version`
+in each directory. Use the matching installed release skill after checking
+its `.version`. On remote POSIX hosts install the pinned version with
+`blood toolchain install X.Y.Z` or, only in a trusted checkout, run
+`BLOOD_TOOLCHAIN_AUTO=1 blood --version` before offline checks. Leave
+`BLOOD_TOOLCHAIN` unset and never change the machine default.
+
 ## Before changing anything
 
 Read the assignment, check the branch and changes, and identify the
@@ -29,8 +36,8 @@ editing another agent's files.
   One integrator runs the full uncached workflow on the combined revision.
   A result for one branch cannot certify a different combined tree.
 * For a compiler change or release, follow [upgrading](../../../docs/upgrading.md).
-  Keep upgrades separate from routine edits. Leave the machine default
-  and locked dependencies alone during unrelated work.
+  Update all four pins and affected locks together in a dedicated change.
+  Keep pins and locked dependencies intact during unrelated work.
 
 ## Explain a refusal or timeout
 

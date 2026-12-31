@@ -18,7 +18,7 @@ the copy or resolves a conflict.
 ## Try the interruption
 
 After [package setup](../README.md#package-setup), run these focused tests
-from the workspace with the current Blood release.
+from the workspace with the pinned Blood release.
 
 ```sh
 blood test --engine native link_lab/chunks_tests.blood link_lab/chunk_proof_tests.blood link_lab/parts_tests.blood

@@ -2,11 +2,10 @@
 
 Before a compiler upgrade and again before releasing, check the official
 [release list](https://github.com/anomalyco/blood/releases), including
-prereleases. Use the newest published release immediately. Exclude drafts
-and branch snapshots. Keep the root and all lab workspaces free of
-`toolchain:` entries and leave `BLOOD_TOOLCHAIN` unset in shells and CI.
-Only an exceptional hold may override this policy. Record its reason,
-affected workspaces and precise removal condition in the handoff.
+prereleases. Exclude drafts and branch snapshots. Keep the four workspace
+pins until an explicit upgrade. Leave the machine default unchanged and
+`BLOOD_TOOLCHAIN` unset in shells and CI. For an existing pin on a new
+host use [package setup](../README.md#package-setup) before offline checks.
 
 ## Check the effective compiler
 
@@ -19,19 +18,23 @@ blood --version --json
 
 The rollout check can report success while a new release is still rolling
 out or available only as a prerelease. Compare with the published list.
-If behind, install the exact new release and change the machine default.
-Set `NEW` to the published version without the leading v.
+For an approved upgrade, set `OLD` to the existing pin and `NEW` to the
+chosen release without the leading v. From the repository root run
 
 ```sh
 blood toolchain install "${NEW:?set NEW to the published version}"
-blood toolchain default "$NEW"
+blood toolchain use "$NEW"
+(cd lab/cicatrix && blood toolchain use "$NEW")
+(cd lab/diagnostics && blood toolchain use "$NEW")
+(cd lab/sera && blood toolchain use "$NEW")
 blood --version --json
 ```
 
 If the manager cannot install a prerelease, use the official release
 distribution and verify its version. Report any unavailable build.
 Check the effective version from the root and from each workspace in
-`lab/cicatrix`, `lab/diagnostics` and `lab/sera`.
+`lab/cicatrix`, `lab/diagnostics` and `lab/sera`. Check the installed
+skill version and read it before continuing. Update the README setup example.
 
 ## Review changes
 
@@ -43,8 +46,8 @@ Check `blood guide std`, `blood guide packages`, `blood pkg search`,
 Preview `blood pkg update --dry-run` and update affected first-party
 packages before testing rewrites. Preserve unrelated Git revisions.
 Preview `blood rewrite --from "$OLD" --to "$NEW"` using the previous
-and current release numbers. Review before adding `--apply`. Remove
-any compiler pins the rewrite generates. Keep dependency locks, inspect
+and current release numbers. Review before adding `--apply`. Confirm
+all four pins still match. Keep dependency locks, inspect
 their diffs and start with new disposable stores. Preserve unrelated work.
 
 ## Check the installed skill
@@ -63,9 +66,11 @@ and [Cicatrix](cicatrix.md).
 
 ```sh
 blood pkg fetch --frozen
+blood pkg fetch --offline --frozen
 blood check
 blood test --skip-tag desktop
-blood run workflow.main -- verify
+BLOOD_OFFLINE=1 blood run workflow.main -- verify
+blood run workflow.main -- recovery
 ```
 
 Record the compiler identity, warnings, proof counts, mutations and
@@ -75,6 +80,43 @@ restart results in [claims](../CLAIMS.md) and the handoff. Recheck
 and repeat negative controls. Report any mismatch or unsupported claim.
 Keep historical results scoped to their actual image. Never downgrade
 the workspace compiler to match an external verifier.
+
+## Blood 0.0.28 review
+
+The [release](https://github.com/anomalyco/blood/releases/tag/v0.0.28)
+kept BIR 33 and the store format. All four workspaces pinned 0.0.28
+(`de7e0ab5`) with matching installed skill. The root lock moved `verify`, `bsqlite`,
+`sql` and `sql.sqlite` to `c3b7430d`. Sera moved `cbor` and `msgpack`
+to the same revision. The Git dependencies and grants stayed unchanged.
+
+The migration rules concern removed OpenSSL providers and UI wheel
+events. No owned source uses those APIs. The new packages and standard
+library APIs supplied no replacement for range reconciliation or resume.
+Workflow help already handles output errors directly. The change to
+per-trial VM scheduling makes it important to run both the seeded VM
+lane and the [recovery campaign](coag.md), even with no source changes.
+
+### Repeating the lab previews
+
+Keep each lab's documented checkout for its tests. Preserve the relative
+path to [the recovery fixture](fixtures/recovery.ndjson) when copying
+diagnostics. Copying only the lab caused an I/O error before comparison.
+
+On 0.0.28, `blood rewrite` reported unbound adapter names with the
+dependencies in nested Git checkouts. For a second preview, use a fresh
+temporary copy of the assembled workspace with the same locked sources
+and paths, excluding Git metadata and compiler stores. For example, from
+the assembled lab directory on Linux:
+
+```sh
+preview=$(mktemp -d) || exit 1
+tar --exclude=.git --exclude=.blood -cf - . | tar -C "$preview" -xf -
+(cd "$preview" && blood rewrite --from 0.0.27 --to 0.0.28)
+```
+
+The root and all three lab previews then reported zero files to change.
+Never apply edits to downloaded members or include them in a commit.
+Run the actual checks against the original pinned checkouts.
 
 ## Blood 0.0.27 review
 

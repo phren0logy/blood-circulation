@@ -22,7 +22,7 @@ Report application import, conflict review and access decisions separately.
 
 ## Build and check locally
 
-After [package setup](../README.md#package-setup), use the current Blood release in
+After [package setup](../README.md#package-setup), use the pinned Blood release in
 a private disposable checkout. These commands open no sockets.
 
 ```sh
