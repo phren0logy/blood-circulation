@@ -307,7 +307,8 @@ contention, authentication or protection from writers bypassing the lock.
 **Proved for one retry.** With intact saved pieces and a single owner, a
 refused route or reused attempt makes no query or write. A fresh approved
 attempt sends exactly the missing indices and returns a staging answer
-bound to that attempt and delivery. The [example](link_lab/binary_resume_tests.blood)
+bound to that attempt and delivery. Publication requires every piece and
+a matching whole length and digest. The [proof](link_lab/binary_resume_tests.blood)
 runs the actual retry on MemFs for every subset of two distinct 64 KiB
 pieces, both permission decisions and both counter cases. The 16 states
 and 64 bit flips enumerate inputs independently, not crash histories.
@@ -327,6 +328,28 @@ approved route recover the first answer without resending data and send
 only piece 1 of the small file. The test compares all reopened bytes.
 Separate MemFs checks reject conflicting descriptions and damaged pieces.
 
-This test-only example simulates restart and route approval. It establishes
-no process crash or power-loss guarantee, live authentication, retention,
-release or application action. It leaves the text checkpoint format alone.
+The proof checks publication for each initial subset and again after
+retry. Removing the completeness guard violated the invariant at the
+initial state. A separate SimFs test interrupts the temporary file flush,
+checks that the final name is absent and retries from the saved pieces.
+
+**Observed across processes with Blood 0.0.28 (#de7e0ab5).** Run the
+[example](link_lab/binary.blood) twice with the same two immutable inputs
+in the order above. Choose a new directory under a trusted private parent.
+
+```sh
+blood run --offline link_lab.binary.main -- start DIRECTORY LARGE SMALL
+blood run --offline link_lab.binary.main -- resume DIRECTORY LARGE SMALL
+```
+
+The [receiver](link_lab/binary_resume.blood) creates DIRECTORY and keeps
+piece stores T1 and T2 there. After start, only T1.bin is published.
+After resume, both T1.bin and T2.bin matched their respective inputs.
+The second process reassembles T1 locally without resending pieces.
+Each complete file uses a stable sibling temporary write, atomic rename
+and parent flush. A failed parent flush may leave a visible complete
+file without a successful reply. Use a fresh directory for another run.
+
+The interruption is a planned stop. The routes and lost reply are
+simulated. This establishes no process-kill or power-loss guarantee,
+live authentication, retention, release or application action.

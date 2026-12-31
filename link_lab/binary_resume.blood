@@ -1,0 +1,113 @@
+namespace link_lab
+
+// Two trusted local endpoints, one serialized owner and a private directory.
+// The caller retains its immutable selection and the ID for each delivery.
+// Use the chunk reader directly. The text envelope has a smaller size limit.
+priv fn binary_plan(id: str, source: [u8]) -> ChunkManifest {
+    let hashes: Vec<str> = []
+    for i in 0..(source.len() / CHUNK_BYTES) {
+        hashes.push(chunk_hash(source[i * CHUNK_BYTES..(i + 1) * CHUNK_BYTES]))
+    }
+    ChunkManifest {
+        review: Decision { run: id.clone(), sender: "source", receiver: "target", digest: chunk_hash(source) },
+        length: source.len(), hashes
+    }
+}
+
+priv fn prepare_binary(root: str, plan: ChunkManifest) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let store = "$root/${plan.review.run}"
+    std.sys.Fs.create_dir_mode(store, 448)?
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(root))?
+    std.sys.Fs.write_durable("$store/plan", std.bytes.of_str(std.json.encode(plan)), .Stable)?
+    std.sys.Fs.write_durable("$store/counter", Vec.filled(8, 0u8).view_of(), .Stable)?
+}
+
+// Staging is the verified set of durable pieces. Reopen every piece before
+// publishing the assembled bytes. Only the final check may publish.
+priv fn binary_status(store: str, plan: ChunkManifest, publish: bool = false) -> Option<Vec<u64>>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.read("$store/plan")?.view_of() != std.bytes.of_str(std.json.encode(plan)).view_of() { return .None }
+    let missing: Vec<u64> = []
+    let body = std.bytes.Bytes.new()
+    for i in 0..plan.hashes.len() {
+        match read_chunk(store, plan, i)? {
+            .Conflict => { return .None },
+            .Missing => missing.push(i),
+            .Intact { data } => body.push_bytes(data.view_of()),
+        }
+    }
+    if missing.is_empty() && (body.len() != plan.length || chunk_hash(body.view_of()) != plan.review.digest) {
+        return .None
+    }
+    if publish && missing.is_empty() {
+        std.sys.Fs.write_durable("$store.bin", body.view_of(), .Stable)?
+    }
+    .Some(move missing)
+}
+
+@derive(Copy, Eq)
+priv enum TrialRoute { First, Second, Other }
+
+@derive(Eq)
+priv struct StageAnswer { id: str, attempt: u64, missing: Vec<u64> }
+
+priv struct Crossing {
+    queries: u64 = 0
+    pieces: Vec<u64> = []
+    reply: Option<StageAnswer> = .None
+}
+
+priv fn cross(root: str, plan: ChunkManifest, source: [u8], route: TrialRoute,
+    number: u64, budget: u64, mut trace: Crossing, approved: TrialRoute = .First) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let store = "$root/${plan.review.run}"
+    let active = approve_stream("$store/counter", number, route == approved && route != .Other)?
+    if active.is_none() { return }
+    trace.queries += 1
+    let pending = binary_status(store, plan)? ?? { return }
+    for i in pending {
+        if trace.pieces.len() >= budget { break }
+        if !begin_piece(mut active, number) { return }
+        let bytes = source[i * CHUNK_BYTES..(i + 1) * CHUNK_BYTES]
+        trace.pieces.push(i)
+        if !valid_chunk(plan, i, bytes) { return }
+        std.sys.Fs.write_durable("$store/$i", bytes, .Stable)?
+        if !finish_piece(mut active, number) { return }
+    }
+    let missing = binary_status(store, plan, true)? ?? { return }
+    trace.reply = .Some(StageAnswer { id: plan.review.run.clone(), attempt: number, missing })
+}
+
+priv fn confirms(reply: Option<StageAnswer>, id: str, attempt: u64) -> bool {
+    let .Some(answer) = reply else { return false }
+    answer.id == id && answer.attempt == attempt && answer.missing.is_empty()
+}
+
+// The caller supplies the same immutable selection in both processes.
+// Create a fresh private directory under an existing trusted parent.
+pub fn binary_trial(start: bool, root: str, large: [u8], small: [u8]) -> bool
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    if large.len() != 5242880 || small.len() != 131072 { return false }
+    let first = binary_plan("T1", large)
+    let second = binary_plan("T2", small)
+    let full = Crossing {}
+    let part = Crossing {}
+    if start {
+        std.sys.Fs.create_dir_mode(root, 448)?
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(std.path.parent(root) ?? "."))?
+        prepare_binary(root, first)?
+        prepare_binary(root, second)?
+        cross(root, first, large, .First, 1, 80, mut full)?
+        cross(root, second, small, .First, 2, 1, mut part)?
+        // Drop the first reply along with all volatile transport state.
+        return full.pieces == [i for i in 0..80] && confirms(full.reply, "T1", 1) &&
+            part.pieces == [0u64] && part.reply == .Some(StageAnswer { id: "T2", attempt: 2, missing: [1] })
+    }
+    let denied = Crossing {}
+    cross(root, first, large, .Other, 3, 80, mut denied)?
+    cross(root, second, small, .Other, 4, 2, mut denied)?
+    if denied.queries != 0 || !denied.pieces.is_empty() || denied.reply.is_some() { return false }
+    cross(root, first, large, .Second, 3, 80, mut full, .Second)?
+    cross(root, second, small, .Second, 4, 2, mut part, .Second)?
+    full.queries == 1 && full.pieces.is_empty() && confirms(full.reply, "T1", 3) &&
+        part.queries == 1 && part.pieces == [1u64] && confirms(part.reply, "T2", 4)
+}
