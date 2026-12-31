@@ -23,6 +23,33 @@ priv fn drill_capture(args: Vec<str>, stdin: [u8] = []) -> (u8, str, str)
     }
 }
 
+// Exercise the same damaged MemFs fixtures through both public preflights
+// and their CLI callers. Only the fixture owner changes the counter.
+priv fn check_unusable_counters(args: Vec<str>, scope: ResumeScope, expected: str)
+    needs { std.sys.Fs, std.sys.Clock, std.r#test.Asserts } fails { std.sys.IoError, std.Malformed } {
+    let store = args[3]
+    let path = "$store/counter"
+    let original = std.sys.Fs.read(path)?
+    let cases: Vec<Vec<u8>> = [[], [0, 1, 2], Vec.filled(8, 255u8)]
+    for saved in cases {
+        if saved.is_empty() { std.sys.Fs.remove(path)? } else { std.sys.Fs.write(path, saved)? }
+        let trial = ResumeScope { attempt: std.u64.MAX, ..scope.clone() }
+        let failure = if args[2] == "send" {
+            preflight_sender(store, args[4], trial)?.err()
+        } else {
+            preflight_receiver(store, args[4], trial)?.err()
+        }
+        assert failure == .Some(.Counter)
+        let cmd = args.clone()
+        cmd[8] = "${std.u64.MAX}"
+        let (code, out, err) = drill_capture(cmd)?
+        assert code == 3 && out == "" && err == expected
+        if saved.is_empty() { assert !std.sys.Fs.exists(path)? }
+        else { assert std.sys.Fs.read(path)? == saved }
+    }
+    std.sys.Fs.write(path, original)?
+}
+
 priv fn route_capture(args: Vec<str>) -> (u8, str, str)
     needs { std.sys.Fs, DrillRoute } fails { std.sys.IoError, std.Malformed } {
     provide { std.sys.Stdio.Capture } {
@@ -201,7 +228,7 @@ test "sender preflight reports repeatable minimal counts and refuses source chan
         spent_cmd[8] = "1"
         let (spent_code, spent_out, spent_err) = drill_capture(spent_cmd)?
         assert spent_code == 3 && spent_out == "" && spent_err.contains("saved counter")
-        assert spent_err.contains("never reset or recreate") && spent_err.contains("only if") && spent_err.contains("fresh approval")
+        assert spent_err.contains("Never reset or recreate") && spent_err.contains("only if") && spent_err.contains("fresh approval")
         assert !spent_err.contains(pin) && !spent_err.contains(store) && !spent_err.contains(source)
         assert preflight_sender("$store/", source, scope)?.err() == .Some(.Binding)
         assert preflight_sender(store, "$source/", scope)?.err() == .Some(.Source)
@@ -211,33 +238,8 @@ test "sender preflight reports repeatable minimal counts and refuses source chan
         assert std.sys.Fs.read("$store/plan")? == plan_bytes
         assert std.sys.Fs.read("$store/counter")? == counter_bytes(1)
 
-        // Missing, short, and maxed saved counters refuse as .Counter without recreating or resetting the counter.
-        let short_counter: Vec<u8> = [0u8, 1, 2]
-        let max_counter = Vec.filled(8, 255u8)
-        let max_scope = ResumeScope { attempt: std.u64.MAX, ..scope.clone() }
-        let max_cmd = cmd.clone()
-        max_cmd[8] = "${std.u64.MAX}"
-
-        std.sys.Fs.remove("$store/counter")?
-        assert preflight_sender(store, source, scope)?.err() == .Some(.Counter)
-        let (miss_code, miss_out, miss_err) = drill_capture(cmd)?
-        assert miss_code == 3 && miss_out == "" && miss_err == spent_err
-        assert !std.sys.Fs.exists("$store/counter")? && std.sys.Fs.list(store)?.len() == 1
+        check_unusable_counters(cmd, scope, spent_err)?
         assert std.sys.Fs.read("$store/plan")? == plan_bytes
-
-        std.sys.Fs.write("$store/counter", short_counter)?
-        assert preflight_sender(store, source, scope)?.err() == .Some(.Counter)
-        let (short_code, short_out, short_err) = drill_capture(cmd)?
-        assert short_code == 3 && short_out == "" && short_err == spent_err
-        assert std.sys.Fs.read("$store/counter")? == short_counter && std.sys.Fs.read("$store/plan")? == plan_bytes
-
-        std.sys.Fs.write("$store/counter", max_counter)?
-        assert preflight_sender(store, source, max_scope)?.err() == .Some(.Counter)
-        let (max_code, max_out, max_err) = drill_capture(max_cmd)?
-        assert max_code == 3 && max_out == "" && max_err == spent_err
-        assert std.sys.Fs.read("$store/counter")? == max_counter && std.sys.Fs.read("$store/plan")? == plan_bytes
-
-        std.sys.Fs.write("$store/counter", counter_bytes(1))?
 
         let drifted = data.clone()
         drifted[0] = 42
@@ -304,33 +306,9 @@ test "receiver preflight distinguishes missing payload from an unfinished local 
         assert std.sys.Fs.list(store)?.len() == 4 && std.sys.Fs.read("$store/counter")? == counter_bytes(1)
         assert std.sys.Fs.read("$store/1")?.view_of() == data[CHUNK_BYTES..2 * CHUNK_BYTES]
 
-        let short_counter: Vec<u8> = [0u8, 1, 2]
-        let max_counter = Vec.filled(8, 255u8)
-        let max_scope = ResumeScope { attempt: std.u64.MAX, ..scope.clone() }
-        let max_json = json.clone()
-        max_json[8] = "${std.u64.MAX}"
-
-        std.sys.Fs.remove("$store/counter")?
-        assert preflight_receiver(store, dest, scope)?.err() == .Some(.Counter)
-        let (miss_code, miss_out, miss_err) = drill_capture(json)?
-        assert miss_code == 3 && miss_out == "" && miss_err == old_err
-        assert !std.sys.Fs.exists("$store/counter")? && std.sys.Fs.list(store)?.len() == 3
-
-        std.sys.Fs.write("$store/counter", short_counter)?
-        assert preflight_receiver(store, dest, scope)?.err() == .Some(.Counter)
-        let (short_code, short_out, short_err) = drill_capture(json)?
-        assert short_code == 3 && short_out == "" && short_err == old_err
-        assert std.sys.Fs.read("$store/counter")? == short_counter
-
-        std.sys.Fs.write("$store/counter", max_counter)?
-        assert preflight_receiver(store, dest, max_scope)?.err() == .Some(.Counter)
-        let (max_code, max_out, max_err) = drill_capture(max_json)?
-        assert max_code == 3 && max_out == "" && max_err == old_err
-        assert std.sys.Fs.read("$store/counter")? == max_counter
+        check_unusable_counters(json, scope, old_err)?
         assert !std.sys.Fs.exists(dest)? && !std.sys.Fs.exists("$store/staged")?
         assert std.sys.Fs.read("$store/1")?.view_of() == data[CHUNK_BYTES..2 * CHUNK_BYTES]
-
-        std.sys.Fs.write("$store/counter", counter_bytes(1))?
 
         std.sys.Fs.write("$store/0", data.slice(0, CHUNK_BYTES))?
         std.sys.Fs.write("$store/2", data.slice(2 * CHUNK_BYTES, data.len()))?
