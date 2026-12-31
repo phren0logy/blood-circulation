@@ -333,6 +333,13 @@ request or reply. The public directory stays empty. Restoring the original
 input lets both peers finish attempt two. This checks a stopped pair with
 stable files during each invocation. It excludes concurrent edits.
 
+**Observed in MemFs.** The same [resume regression](link_lab/binary_resume_identity_tests.blood)
+checks a changed second sender plan and four second-counter cases
+(short, oversized, already spent and later than requested). With one
+serialized owner, each refusal leaves both counters unchanged and sends
+no requests. The intact control sends four requests on attempt two.
+This preflight cannot prevent a later failure from spending an attempt.
+
 **Observed in MemFs.** After a [lost rename result](link_lab/binary_rename_retry_tests.blood),
 local inspection recognizes the published pair and run marker without
 spending another attempt. A match establishes visibility only. It cannot
