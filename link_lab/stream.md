@@ -148,17 +148,23 @@ BLOOD_NO_VERDICT_CACHE=1 blood --frozen test --engine native link_lab/binary*tes
 blood --frozen run link_lab.stream_trial.main -- /tmp/fern/binary_cli
 ```
 
-Observed on Linux with Blood 0.0.28 (#de7e0ab5, store #b6a0044a) on
-the change based on 2a65419.
-The [relay](stream_trial.blood) ran separate CLI processes in distinct
-temporary directories, checking wire-reported missing piece indices,
-payload counts, closing replies, no extra frames, exit codes with
-drained stderr, retained piece and destination files, unchanged file
-identity, and exact bytes without gating on terminal status text. It
-exercised a 65,539-byte transfer, a cut inside piece 1 after
-acknowledging piece 0, local receive preflight, a three-byte retry, a
-lost final answer after staging, zero-payload confirmation with
-unchanged file identity.
+On Linux with Blood 0.0.28 (#de7e0ab5, store #b6a0044a), the
+[relay](stream_trial.blood) ran separate CLI processes in distinct
+temporary directories. It checked the frames, exit codes, counters and
+saved bytes independently of human-readable messages.
+
+- After a cut inside piece 1 of a 65,539-byte file, both local checks
+  passed. On attempt 2 the status reply listed only index 1. Both
+  processes exited 3. Piece 0 stayed intact and no destination or
+  staging marker appeared. Attempt 3 transferred the remaining three
+  bytes. A separate transfer replay on attempt 4 sent no file bytes.
+- After the relay withheld the final reply to a completed transfer,
+  the receiver exited 0 and the sender exited 1. A fresh status exchange
+  on attempt 2 returned an empty list and both processes exited 0.
+  The destination and staging marker kept their contents and identities.
+
+Each status exchange carried one request and one reply, with no file
+payload or extra frames.
 
 In a separate trial, both processes exited successfully after staging
 through a private mailbox on attempt 1. On attempt 2, the paired stream
