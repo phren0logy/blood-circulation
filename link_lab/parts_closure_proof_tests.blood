@@ -1,0 +1,101 @@
+namespace link_lab
+
+// Only the exact owner request may seal an open store. A seal or conflict
+// blocks resume, writes and release without changing any retained evidence.
+// Assume a stopped serialized owner, intact private directory, independent
+// pin, distinct hashes and fault-free MemFs. Enumerate one piece, three
+// destinations, four prior records and two close requests.
+@derive(Copy, Eq, Hash, Show)
+priv struct ClosureCase {
+    saved: bool = false
+    target: ChunkCaseValue = .Absent
+    prior: u64 = 0
+    wrong: bool = false
+}
+
+priv fn check_closure(s: ClosureCase) -> bool
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Stdio.CaptureControl } fails { std.sys.IoError, std.Malformed } {
+    let plan = freeze_chunks(exact_decision(payload_digest("elm")), "elm") ?? { return false }
+    let other = plan.clone()
+    other.review.run = "another-run"
+    let manifest = std.json.encode(plan)
+    let pin = payload_digest(manifest)
+    let wrong = payload_digest(std.json.encode(other))
+    let seal = "closed $pin\n"
+    let prior = match s.prior { 0 => "", 1 => seal.clone(), 2 => "closed $wrong\n", _ => "closed" }
+    if !start_chunks("store", plan)? { return false }
+    if s.saved { std.sys.write_text("store/0", "elm")? }
+    if s.prior != 0 { std.sys.write_text("store/closed", prior)? }
+    seed_chunk_file("out", s.target, "elm")?
+    let request = if s.wrong { wrong } else { pin.clone() }
+    let close: Vec<str> = ["parts","close",request,"store"]
+    let allowed = !s.wrong && s.prior <= 1
+    for _ in 0..2 {
+        if parts_command(close)? != (if allowed { 0 } else { REFUSED }) { return false }
+    }
+    let open = s.wrong && s.prior == 0
+    let expected = if allowed { seal } else { prior }
+    if open {
+        if std.sys.Fs.exists("store/closed")? { return false }
+    } else if std.sys.Fs.read_text("store/closed")? != expected { return false }
+    let peer = std.text.repeat("a",64)
+    let args: Vec<str> = ["iroh-receive","store",pin.clone(),peer.clone(),"direct",peer,"direct"]
+    std.sys.Stdio.Capture.feed_text(pin)
+    let code = if open { 0 } else { REFUSED }
+    if iroh_parts(args)? != code { return false }
+    let holes = if s.saved { "[]" } else { "[0]" }
+    if std.sys.Stdio.Capture.stdout_text()? != (if open { holes } else { "" }) { return false }
+    std.sys.Stdio.Capture.clear_stdout()
+    let frame = std.bytes.Bytes.new()
+    frame.push_str(pin)
+    frame.push_byte(0)
+    frame.push_str("elm")
+    std.sys.Stdio.Capture.feed(frame.view_of())
+    if iroh_parts(args)? != code { return false }
+    if !open && std.sys.Stdio.Capture.stdout_text()? != "" { return false }
+    if save_chunk("store", plan, 0, std.bytes.of_str("elm"))? != open { return false }
+    let asked = false
+    let released = release_chunks("store", plan, "out", { => asked = true; .Some(plan.review.clone()) })?
+    if asked != open || released != (open && s.target != .Other) { return false }
+    let target = if released { ChunkCaseValue.Exact } else { s.target }
+    let slot = if open || s.saved { ChunkCaseValue.Exact } else { ChunkCaseValue.Absent }
+    if !chunk_file_matches("out", target, "elm")? || !chunk_file_matches("store/0", slot, "elm")? ||
+        std.sys.Fs.read_text("store/manifest")? != manifest { return false }
+    if open { return !std.sys.Fs.exists("store/closed")? }
+    std.sys.Fs.read_text("store/closed")? == expected
+}
+
+@derive(Copy)
+priv struct ClosureCases {}
+
+impl verify.Model<ClosureCase,u64> for ClosureCases {
+    fn init(_m: ClosureCases, mut out: Vec<ClosureCase>) { out.push(ClosureCase {}) }
+    fn actions(_m: ClosureCases, _s: ClosureCase, mut out: Vec<u64>) {
+        for axis in 0..4 { out.push(axis) }
+    }
+    fn step(_m: ClosureCases, s: ClosureCase, axis: u64) -> Option<ClosureCase> {
+        let next = s
+        match axis {
+            0 => next.saved = !s.saved,
+            1 => next.target = next_chunk_value(s.target),
+            2 => next.prior = (s.prior + 1) % 4,
+            _ => next.wrong = !s.wrong,
+        }
+        .Some(next)
+    }
+    fn check(_m: ClosureCases, s: ClosureCase, mut broken: Vec<verify.FailureId>) {
+        provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+            if !(check_closure(s) ?? false) {
+                broken.push(verify.FailureId.invariant("closure", .Custom("closed checkpoints retain evidence and refuse reuse")))
+            }
+        }
+    }
+}
+
+test "exhaust owner closure, late Iroh traffic and exact release" {
+    let proof = verify.spec<ClosureCases,ClosureCase,u64>(ClosureCases {}).try_explore(verify.ExploreOptions {})
+    proof.verdict.assert_proved()
+    assert proof.space.is_exhausted()
+    assert proof.space.states_len() == 48
+    assert proof.space.generated_edges() == 192
+}

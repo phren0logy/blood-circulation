@@ -2,7 +2,7 @@ namespace link_lab
 
 // The manifest digest is supplied independently on each invocation.
 // Only accept may publish. Inspection never requests a decision.
-priv const PARTS_HELP: str = "usage: circulation-link parts plan RUN FROM TO DIGEST < EXPORT\n       circulation-link parts send RUN FROM TO DIGEST PLAN_DIGEST INDEX < EXPORT\n       circulation-link parts review RUN FROM TO DIGEST PLAN_DIGEST < PLAN\n       circulation-link parts start PLAN_DIGEST NEW_DIR < PLAN\n       circulation-link parts missing PLAN_DIGEST DIR\n       circulation-link parts put PLAN_DIGEST DIR INDEX < PART\n       circulation-link parts inspect PLAN_DIGEST DIR OUTPUT\n       circulation-link parts accept PLAN_DIGEST DIR OUTPUT\nReview exits 0 for matching metadata only, 1 for I/O failure, 2 for usage, 3 for refusal.\nInspect exits 0 for an exact match, 1 for I/O failure, 2 for usage, 3 for refusal (unverified checkpoint, absent or different destination).\n"
+priv const PARTS_HELP: str = "usage: circulation-link parts plan RUN FROM TO DIGEST < EXPORT\n       circulation-link parts send RUN FROM TO DIGEST PLAN_DIGEST INDEX < EXPORT\n       circulation-link parts review RUN FROM TO DIGEST PLAN_DIGEST < PLAN\n       circulation-link parts start PLAN_DIGEST NEW_DIR < PLAN\n       circulation-link parts missing PLAN_DIGEST DIR\n       circulation-link parts close PLAN_DIGEST DIR\n       circulation-link parts put PLAN_DIGEST DIR INDEX < PART\n       circulation-link parts inspect PLAN_DIGEST DIR OUTPUT\n       circulation-link parts accept PLAN_DIGEST DIR OUTPUT\nClose only a stopped private checkpoint. Exit 0 seals it permanently and retains all files, 1 for I/O failure, 2 for usage, 3 for refusal.\nReview exits 0 for matching metadata only, 1 for I/O failure, 2 for usage, 3 for refusal.\nInspect exits 0 for an exact match, 1 for I/O failure, 2 for usage, 3 for refusal (unverified checkpoint, absent or different destination).\n"
 
 priv fn parts_command(args: Vec<str>, cut: str = "") -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
     if args == ["parts","--help"] { std.sys.Stdio.write_out(PARTS_HELP)?; return 0 }
@@ -11,7 +11,7 @@ priv fn parts_command(args: Vec<str>, cut: str = "") -> u8 needs { std.sys.Stdio
         ("plan", 6) | ("send", 8) => export_parts(args)?,
         ("review", 7) => review_parts(args)?,
         ("inspect", 5) => { return inspect_parts(args[2], args[3], args[4])? },
-        ("start", 4) | ("missing", 4) | ("put", 5) | ("accept", 5) => receive_parts(args, cut)?,
+        ("close", 4) | ("start", 4) | ("missing", 4) | ("put", 5) | ("accept", 5) => receive_parts(args, cut)?,
         _ => 2
     }
     if code == REFUSED {
@@ -21,7 +21,7 @@ priv fn parts_command(args: Vec<str>, cut: str = "") -> u8 needs { std.sys.Stdio
             "start" => "Check the reviewed plan and use a new directory.",
             "accept" => "Check the plan, run parts missing and inspect the destination before retrying.",
             "put" => "Check the plan, piece index and exact bytes. Run parts missing before retrying.",
-            _ => "Preserve the checkpoint. Verify the reviewed plan and source before starting in a new directory.",
+            _ => "Preserve the checkpoint. Check the reviewed plan and closure record. Keep stopped transfers offline.",
         }
         std.sys.Stdio.eprintln("parts ${args[1]} refused. $hint")
     }
@@ -109,9 +109,13 @@ priv fn inspect_parts(pin: str, store: str, path: str) -> u8 needs { std.sys.Std
 priv enum PartsInspection { Unverified, InvalidExport, Verified { text: str } }
 
 // Keep the boundary between piece checks and UTF-8 validation without rereading slots.
-priv fn verified_parts(store: str, pin: str) -> PartsInspection needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn verified_parts(store: str, pin: str) -> PartsInspection needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     let plan = checkpoint_plan(store, pin)? ?? { return .Unverified }
-    if !same_transfer(store, plan)? { return .Unverified }
+    match checkpoint_state(store, plan)? {
+        .Conflict => { return .Unverified },
+        .Closed => std.sys.Stdio.eprintln("Checkpoint closed. Inspection only."),
+        .Open => (),
+    }
     let body = std.bytes.Bytes.with_capacity(plan.length)
     for index in 0..plan.hashes.len() {
         let .Intact { data } = read_chunk(store, plan, index)? else { return .Unverified }
@@ -131,8 +135,18 @@ priv fn receive_parts(args: Vec<str>, cut: str) -> u8 needs { std.sys.Stdio, std
         return if start_chunks(store,plan)? { 0 } else { REFUSED }
     }
     let plan = checkpoint_plan(store,args[2])? ?? { return REFUSED }
+    if op == "close" {
+        if !close_chunks(store, plan)? { return REFUSED }
+        std.sys.Stdio.eprintln("Checkpoint closed. All files retained.")
+        return 0
+    }
     if op == "missing" {
-        let missing = missing_chunks(store,plan)? ?? { return REFUSED }
+        let missing = missing_chunks(store,plan)? ?? {
+            if checkpoint_state(store, plan)? == .Closed {
+                std.sys.Stdio.eprintln("Checkpoint closed. No further transfer or release.")
+            }
+            return REFUSED
+        }
         std.sys.Stdio.write_out(std.json.encode(missing))?
         if missing.is_empty() {
             std.sys.Stdio.eprintln("All pieces verified. Prior acceptance unknown. Inspect the destination. Run parts accept only with fresh approval.")

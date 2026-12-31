@@ -22,6 +22,7 @@ from the workspace with the pinned Blood release.
 
 ```sh
 blood test --engine native link_lab/chunks_tests.blood link_lab/chunk_proof_tests.blood link_lab/parts_tests.blood
+blood test --engine native link_lab/parts_closure_tests.blood link_lab/parts_closure_proof_tests.blood link_lab/iroh_parts_tests.blood
 ```
 
 The [host example](../link_lab/chunks_tests.blood) splits more than 3 MiB
@@ -52,6 +53,9 @@ retrying. A piece forwarded to a pipe can still be missing on disk.
 
 - A list such as `[1]` means piece 1 is absent. Retry only the listed
   pieces from the reviewed export if delivery is still authorized.
+- Exit 3 with `Checkpoint closed` and empty stdout means the owner
+  [sealed this checkpoint](#close-a-stopped-checkpoint). Stop all retries
+  of delivery and release, even with prior approval.
 - Exit 3 with empty stdout can mean a stored piece changed. Keep the
   checkpoint intact. Verify the original plan and source before starting
   in a new directory. Never overwrite a conflicting piece.
@@ -169,6 +173,40 @@ Only a new matching invocation publishes the file. The
 [lower-level test](../link_lab/chunks_tests.blood) separately checks that
 the release function refuses a missing decision after restart.
 
+### Close a stopped checkpoint
+
+Only the local owner may close a disposable checkpoint. Stop all attempts
+and wait for every writer and release to finish first. Keep the private
+directory intact and use the independently retained plan digest.
+
+```sh
+"$LINK" parts close "$PLAN_DIGEST" "$DIR"
+```
+
+This reads no stdin. Exit 0 confirms closure of this partial or complete
+checkpoint and reports it on stderr. The owner retains the manifest,
+pieces, original source and any released file. The new `closed` file holds
+`closed ` followed by the digest of the exact canonical plan and a newline.
+The plan includes the run and both parties. A conflicting record, wrong
+plan or damaged piece causes refusal without replacement. Exit 3 means
+refusal, 2 means incorrect usage and 1 means I/O failure.
+
+After interruption keep the transfer stopped. Retry only the same close
+with the same pin and directory. A failed file flush can leave no seal.
+An atomic rename can make the seal visible before the directory flush
+succeeds. An exact retry flushes that directory again without rewriting
+the seal. Keep any conflicting evidence intact for review.
+
+After closure, `parts missing` refuses instead of listing indices, and
+the Iroh fixture refuses both queries and puts without a receipt. Local
+puts, including duplicates, and `parts accept` also refuse after restart.
+`parts inspect` remains read-only and reports closure before checking the
+export and destination. Closure neither confirms nor reverses publication.
+There is no reopen, cleanup or expiry command. Never remove the seal,
+restore an earlier directory or reuse the transfer ID. A new delivery
+requires a new run, fresh authorization and a new directory. This local
+record cannot enforce that rule across directories.
+
 ### Sender death during delivery
 
 The [process drill](../workflow/parts_restart.blood) saves the first
@@ -219,7 +257,7 @@ original byte for byte.
 
 The [checkpoint](../link_lab/chunks.blood) stores a manifest and one
 file per verified index. Every operation compares the retained review with
-the saved manifest. Missing files remain eligible for transfer. A wrong
+the saved manifest. Missing pieces in open checkpoints remain eligible for transfer. A wrong
 index, changed bytes or conflicting saved piece cannot overwrite an intact
 piece. Preserve conflicting files and stop for review. An I/O error can
 leave a completed write visible. Inspect the checkpoint and destination

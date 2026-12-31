@@ -1,0 +1,108 @@
+namespace link_lab
+
+priv fn interrupted_close(args: Vec<str>, directory: bool, after: bool) -> bool
+    needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    try {
+        provide { ReleaseFault(directory, after) } {
+            let _ = parts_command(args)?
+        }
+        false
+    } catch {
+        std.sys.IoError { kind: .TimedOut, path } => path == "store/closed" || (directory && path == "directory"),
+        _ => ?
+    }
+}
+
+test "owner retries interrupted seal and lost success without reviving a released checkpoint" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Stdio.Capture } {
+        let plan = freeze_chunks(exact_decision(payload_digest("elm")), "elm") ?? { assert false; return }
+        let manifest = std.json.encode(plan)
+        let pin = payload_digest(manifest)
+        let close: Vec<str> = ["parts","close",pin.clone(),"store"]
+        let accept: Vec<str> = ["parts","accept",pin.clone(),"store","out"]
+        assert start_chunks("store", plan)?
+        assert save_chunk("store", plan, 0, std.bytes.of_str("elm"))?
+        assert parts_command(accept)? == 0
+        assert interrupted_close(close, false, true)?
+        std.sim.Disk.crash(17)
+        assert !std.sys.Fs.exists("store/closed")?
+        assert interrupted_close(close, true, false)?
+        assert std.sys.Fs.read_text("store/closed")? == "closed $pin\n"
+        assert parts_command(accept)? == REFUSED
+        // Retry must flush the visible entry, even if that success is lost.
+        assert interrupted_close(close, true, true)?
+        std.sim.Disk.crash(42)
+        assert std.sys.Fs.read_text("store/closed")? == "closed $pin\n"
+        assert parts_command(accept)? == REFUSED
+        assert parts_command(["parts","accept",pin.clone(),"store","new"])? == REFUSED
+        assert !std.sys.Fs.exists("new")?
+        assert parts_command(close)? == 0
+        std.sys.Stdio.Capture.clear_stderr()
+        assert parts_command(["parts","missing",pin.clone(),"store"])? == REFUSED
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("Checkpoint closed.")
+        std.sys.Stdio.Capture.feed_text("elm")
+        assert parts_command(["parts","put",pin.clone(),"store","0"])? == REFUSED
+        std.sys.Stdio.Capture.feed_text(manifest)
+        assert parts_command(["parts","start",pin.clone(),"store"])? == REFUSED
+        std.sys.Stdio.Capture.clear_stderr()
+        assert parts_command(["parts","inspect",pin.clone(),"store","out"])? == 0
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("Checkpoint closed. Inspection only.")
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        assert std.sys.Fs.read_text("store/manifest")? == manifest
+        assert std.sys.Fs.read_text("store/0")? == "elm"
+        assert std.sys.Fs.read_text("out")? == "elm"
+    }
+}
+
+test "closure rejects conflicting pieces, noncanonical manifests and oversized seals" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let plan = freeze_chunks(exact_decision(payload_digest("elm")), "elm") ?? { assert false; return }
+        let manifest = std.json.encode(plan)
+        let pin = payload_digest(manifest)
+        assert parts_command(["parts","close","bad","store"])? == 2
+        assert parts_command(["parts","close",pin.clone(),"store","out"])? == 2
+        assert std.sys.Fs.list(".")?.is_empty()
+        assert start_chunks("piece", plan)?
+        std.sys.write_text("piece/0", "oak")?
+        assert parts_command(["parts","close",pin.clone(),"piece"])? == REFUSED
+        assert std.sys.Fs.read_text("piece/0")? == "oak"
+        assert !std.sys.Fs.exists("piece/closed")?
+        assert start_chunks("padded", plan)?
+        let padded = "$manifest\n"
+        std.sys.write_text("padded/manifest", padded)?
+        assert parts_command(["parts","close",payload_digest(padded),"padded"])? == REFUSED
+        assert !std.sys.Fs.exists("padded/closed")?
+        assert start_chunks("sealed", plan)?
+        let oversized = "closed $pin\n!"
+        std.sys.write_text("sealed/closed", oversized)?
+        assert parts_command(["parts","close",pin.clone(),"sealed"])? == REFUSED
+        assert !save_chunk("sealed", plan, 0, std.bytes.of_str("elm"))?
+        assert !std.sys.Fs.exists("sealed/0")?
+        assert std.sys.Fs.read_text("sealed/closed")? == oversized
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+    }
+}
+
+test "partial closure survives restart and leaves a separate transfer open" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Stdio.Capture } {
+        let first = std.text.repeat("a", 65536)
+        let body = "${first}z"
+        let plan = freeze_chunks(exact_decision(payload_digest(body)), body) ?? { assert false; return }
+        let other = plan.clone()
+        other.review.run = "other-run"
+        let pin = payload_digest(std.json.encode(plan))
+        assert start_chunks("stopped", plan)?
+        assert start_chunks("active", other)?
+        assert save_chunk("stopped", plan, 0, std.bytes.of_str(first))?
+        assert parts_command(["parts","close",pin.clone(),"active"])? == REFUSED
+        assert parts_command(["parts","close",pin.clone(),"stopped"])? == 0
+        std.sim.Disk.crash(29)
+        assert missing_chunks("stopped", plan)?.is_none()
+        assert !save_chunk("stopped", plan, 1, std.bytes.of_str("z"))?
+        assert !save_chunk("stopped", plan, 0, std.bytes.of_str(first))?
+        assert std.sys.Fs.read_text("stopped/0")? == first
+        assert !std.sys.Fs.exists("stopped/1")?
+        assert save_chunk("active", other, 1, std.bytes.of_str("z"))?
+        assert missing_chunks("active", other)? == .Some([0])
+    }
+}
