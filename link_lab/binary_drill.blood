@@ -198,34 +198,36 @@ priv enum LocalCheck {
     ReceiverConflict,
 }
 
-priv fn drill_local_checks(offer: DrillOffer, text: str, round: u64, receiving: bool, classify_invalid: bool = false) -> LocalCheck
+priv fn drill_local_checks(offer: DrillOffer, text: str, round: u64, receiving: bool, preflight: bool = false) -> LocalCheck
     needs { std.sys.Fs } fails { std.sys.IoError, RetainedConflict } {
     if !receiving {
         let selected = (drill_selection(offer.run) catch {
-            std.sys.IoError { kind: .Invalid, .. } | std.sys.IoError { kind: .IsDir, .. } if classify_invalid => .None,
+            std.sys.IoError { kind: .Invalid, .. } | std.sys.IoError { kind: .IsDir, .. } if preflight => .None,
             _ => ?
         }) ?? { return .Source }
         if std.json.encode(selected) != text { return .Source }
     }
     for plan in [offer.first.clone(), offer.second.clone()] {
         let id = plan.review.run
-        // Read-only status includes the saved plan. Holes are resumable.
+        // Read-only status includes the saved plan. Holes stay resumable in
+        // exchange; fixed-drill preflight requires round 2's schedule only.
         // LocalBinary still reopens the evidence when handling each query.
         if receiving && round == 2 {
             let status = binary_status(id, plan) catch {
-                std.sys.IoError { kind: .Invalid, .. } | std.sys.IoError { kind: .IsDir, .. } if classify_invalid => .None,
+                std.sys.IoError { kind: .Invalid, .. } | std.sys.IoError { kind: .IsDir, .. } if preflight => .None,
                 _ => ?
             }
-            if status.is_none() { fail RetainedConflict { id: id.clone() } }
+            let .Some(missing) = status else { fail RetainedConflict { id: id.clone() } }
+            if preflight && missing != drill_indices(id, round) { return .ReceiverConflict }
         } else {
             let matched = binary_matches(id, plan) catch {
-                std.sys.IoError { kind: .Invalid, .. } | std.sys.IoError { kind: .IsDir, .. } if classify_invalid => false,
+                std.sys.IoError { kind: .Invalid, .. } | std.sys.IoError { kind: .IsDir, .. } if preflight => false,
                 _ => ?
             }
             if !matched { return .Identity }
         }
         let available = can_reserve_lookup("$id/counter", round) catch {
-            std.sys.IoError { kind: .Invalid, .. } | std.sys.IoError { kind: .IsDir, .. } if classify_invalid => false,
+            std.sys.IoError { kind: .Invalid, .. } | std.sys.IoError { kind: .IsDir, .. } if preflight => false,
             _ => ?
         }
         if !available { return .Counter }

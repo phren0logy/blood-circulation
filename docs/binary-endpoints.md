@@ -168,9 +168,12 @@ mv "$d/mail" "$d/offline" || exit 1
 Each preflight checks the saved pin, reconstructs the ordered pair from
 both canonical plans and checks that both local counters are below 2.
 The sender also checks both originals against the frozen selection.
-The receiver checks retained pieces and private copies for conflicts
-and requires an empty `public` directory. Missing pieces can pass this
-check. Compare the `pieces` output above with the expected interruption.
+The receiver checks retained pieces and private copies for conflicts,
+requires an empty `public` directory and, for this fixed drill's round 2
+schedule only, requires `T1` missing `[]` and `T2` missing `[1]`. Other
+missing-piece patterns (such as an absent `T2/0`) refuse with exit 3 so
+the operator can inspect evidence before retrying. Use `pieces` above to
+see the exact missing indices and private copy states.
 
 Publication needs to create a fresh `pending` directory. Receiver preflight
 lists the receiver directory and refuses any entry named `pending` (exit 3),
