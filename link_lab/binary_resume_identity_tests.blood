@@ -60,7 +60,16 @@ test "binary resume distinguishes a replaced offer from a changed second source"
                 assert !std.sys.Fs.exists("../mail")?
                 provide { std.sys.Stdio.Capture } {
                     assert binary_drill(["preflight", role.clone(), "Trial2", RESUME_PIN]) == 3
-                    assert binary_drill(["preflight", role.clone(), "Trial1", "0${RESUME_PIN[1..64]}"]) == 3
+                    let err = std.sys.Stdio.Capture.stderr_text()?
+                    assert err.contains("reviewed identity mismatch") && err.contains("Keep both processes stopped")
+                    assert !err.contains("Trial2") && !err.contains("originals") && !err.contains("counter")
+                    assert std.sys.Stdio.Capture.stdout_text()? == ""
+                }
+                provide { std.sys.Stdio.Capture } {
+                    let wrong = "0${RESUME_PIN[1..64]}"
+                    assert binary_drill(["preflight", role.clone(), "Trial1", wrong.clone()]) == 3
+                    let err = std.sys.Stdio.Capture.stderr_text()?
+                    assert err.contains("reviewed identity mismatch") && !err.contains(wrong)
                     assert std.sys.Stdio.Capture.stdout_text()? == ""
                 }
                 provide { std.sys.Stdio.Capture } {
@@ -71,6 +80,10 @@ test "binary resume distinguishes a replaced offer from a changed second source"
                     } else {
                         assert code == 3
                         assert std.sys.Stdio.Capture.stdout_text()? == ""
+                        let err = std.sys.Stdio.Capture.stderr_text()?
+                        assert err.contains("originals disagree with the frozen selection")
+                        assert err.contains("Keep both processes stopped")
+                        assert !err.contains("counter") && !err.contains("never reset")
                     }
                 }
                 if phase == "offline" && role == "receive" {
@@ -83,6 +96,17 @@ test "binary resume distinguishes a replaced offer from a changed second source"
                     }
                     assert std.sys.Fs.read("pending")? == marker
                     std.sys.Fs.remove("pending")?
+                    std.sys.Fs.write("public/extra", marker)?
+                    provide { std.sys.Stdio.Capture } {
+                        assert binary_drill(["preflight", "receive", "Trial1", RESUME_PIN]) == 3
+                        assert std.sys.Stdio.Capture.stdout_text()? == ""
+                        let err = std.sys.Stdio.Capture.stderr_text()?
+                        assert err.contains("retained data or public directory conflicts")
+                        assert err.contains("pieces") && err.contains("inspect")
+                        assert err.contains("Keep both processes stopped")
+                    }
+                    assert std.sys.Fs.read("public/extra")? == marker
+                    std.sys.Fs.remove("public/extra")?
                 }
             } else {
                 refused_resume(role, std.sync.Atomic.new(0u64))
@@ -131,6 +155,7 @@ test "binary resume distinguishes a replaced offer from a changed second source"
                     std.sys.Fs.rename(mail, offline)?
                     let _ = std.sys.Process.run(peer_command(sender, "send", "source"))?
                     interrupted_pair(sender, receiver, changed)?
+                    assert !std.sys.Fs.exists(mail)?
                     std.sys.Fs.rename(offline, mail)?
                     let _ = std.sys.Process.run(peer_command(sender, "send", "changed"))?
                     interrupted_pair(sender, receiver, changed)?
@@ -205,6 +230,24 @@ priv fn check_saved_pair(log: std.sync.Mutex<Transcript>)
                 let first = std.sys.Fs.read("T1/plan")?
                 let plan = std.sys.Fs.read("T2/plan")?
                 let counter = std.sys.Fs.read("T2/counter")?
+                if fault != "valid" {
+                    provide { std.sys.Stdio.Capture } {
+                        assert drill_command(["preflight", "send", "Trial1", RESUME_PIN])? == 3
+                        assert std.sys.Stdio.Capture.stdout_text()? == ""
+                        let err = std.sys.Stdio.Capture.stderr_text()?
+                        assert err.contains("Keep both processes stopped")
+                        if fault == "plan" {
+                            assert err.contains("reviewed identity mismatch")
+                        } else {
+                            assert err.contains("attempt 2 counter is unavailable or invalid")
+                            assert err.contains("never reset counters")
+                            assert !err.contains("spent") && !err.contains("originals")
+                        }
+                    }
+                    assert log.with { t => t.posts == 1 && t.requests.is_empty() && t.reply == 0 }
+                    assert std.sys.Fs.read("T1/counter")? == [0u8,0,0,0,0,0,0,1]
+                    assert std.sys.Fs.read("T2/counter")? == counter
+                }
                 let ok = drill_round("Trial1", RESUME_PIN, 2, false) catch {
                     std.sys.IoError { kind: .Invalid, .. } if fault == "oversized" => false,
                     _ => ?
@@ -286,14 +329,14 @@ test "paired receiver accepts eligible local slots" {
 }
 
 priv fn check_receiver_resume(fault: str)
-    needs { std.r#test.Asserts } fails { std.sys.IoError, std.NotFound } {
+    needs { std.r#test.Asserts } fails { std.sys.IoError, std.NotFound, std.Malformed } {
     let log = std.sync.Mutex.new(Transcript {})
     defer { let _ = std.sync.Mutex.into_inner(move log) }
     receiver_resume(log, fault)?
 }
 
 priv fn receiver_resume(log: std.sync.Mutex<Transcript>, fault: str)
-    needs { std.r#test.Asserts } fails { std.sys.IoError, std.NotFound } {
+    needs { std.r#test.Asserts } fails { std.sys.IoError, std.NotFound, std.Malformed } {
     provide { MemoryRoute(log), std.sys.Stdio.Capture } {
         provide { std.sys.MemFs } {
             assert drill_command(["fixture"])? == 0
@@ -314,9 +357,21 @@ priv fn receiver_resume(log: std.sync.Mutex<Transcript>, fault: str)
             let plan = std.sys.Fs.read("T2/plan")?
             let counter = std.sys.Fs.read("T2/counter")?
             if fault == "spent" {
-                assert drill_command(["preflight", "receive", "Trial1", RESUME_PIN])? == 3
+                provide { std.sys.Stdio.Capture } {
+                    assert drill_command(["preflight", "receive", "Trial1", RESUME_PIN])? == 3
+                    assert std.sys.Stdio.Capture.stdout_text()? == ""
+                    let err = std.sys.Stdio.Capture.stderr_text()?
+                    assert err.contains("attempt 2 counter is unavailable or invalid")
+                    assert err.contains("Keep both processes stopped")
+                    assert err.contains("never reset counters")
+                    assert !err.contains("originals") && !err.contains("pieces")
+                }
+                assert log.with { t => t.request == 0 && t.requests == retry && t.posts == 0 && t.replies.is_empty() }
                 assert std.sys.Fs.read("T1/counter")? == [0u8,0,0,0,0,0,0,1]
                 assert std.sys.Fs.read("T2/counter")? == counter
+                assert std.sys.Fs.read("T2/plan")? == plan
+                assert std.sys.Fs.list("public")?.is_empty()
+                assert !std.sys.Fs.exists("T2/1")? && !std.sys.Fs.exists("pending")?
             }
             let ok = drill_round("Trial1", RESUME_PIN, 2, true)?
             if fault == "valid" {

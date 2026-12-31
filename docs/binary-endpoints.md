@@ -183,10 +183,25 @@ opens the mailbox, writes files or reserves an attempt. It cannot establish
 peer readiness, guarantee a retry, authorize transfer or confirm acceptance.
 The live exchange rechecks the plans and counters. If `pending` appears
 after preflight, publication can still fail after both peers spend their
-attempts. On any failure (1 for I/O, 2 for usage, 3 for conflict), keep
-both roles stopped. Preserve both directories
-and the mailbox, check the reviewed values and originals, and run `pieces`
-and `inspect` on the receiver. Never reset counters to force a retry.
+attempts.
+
+Exit 3 refusals withhold stdout and give a distinct stderr action without
+echoing untrusted input:
+
+- Reviewed identity mismatch: keep both processes stopped, preserve both
+  directories and recheck the reviewed run, pin and saved plans.
+- Sender originals disagree with the frozen selection: keep both processes
+  stopped, preserve both directories and compare `T1.bin` and `T2.bin`
+  against the reviewed selection.
+- Receiver `pending` entry or retained data/`public` directory conflict:
+  keep both processes stopped, preserve both directories and run `pieces`
+  and `inspect` in the receiver directory.
+- Attempt 2 counter unavailable or invalid: keep both processes stopped,
+  preserve both directories and never reset counters. Do not assume the
+  attempt was spent if a counter file is malformed.
+
+On exit 1 (I/O failure) or exit 2 (usage), keep both roles stopped and
+preserve both directories and the mailbox.
 
 With the mailbox still offline, try a denied route. Check both the exit
 code and the diagnostic. A mismatched pin also returns 3, but it cannot
