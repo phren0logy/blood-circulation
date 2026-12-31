@@ -1,9 +1,13 @@
 namespace link_lab
 
+priv fn can_reserve_lookup(counter: str, request: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let saved = std.sys.Fs.read_regular_bounded_nofollow(counter, 8)?
+    saved.len() == 8 && request > std.bytes.load_u64_be(saved.view_of(), 0)
+}
+
 // One serialized owner. A reservation survives sender restart, consent does not.
 priv fn reserve_lookup(counter: str, request: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
-    let saved = std.sys.Fs.read_regular_bounded_nofollow(counter, 8)?
-    if saved.len() != 8 || request <= std.bytes.load_u64_be(saved.view_of(), 0) { return false }
+    if !can_reserve_lookup(counter, request)? { return false }
     let next = std.bytes.Bytes.new()
     next.push_u64_be(request)
     std.sys.Fs.write_durable(counter, next.view_of(), .Stable)?

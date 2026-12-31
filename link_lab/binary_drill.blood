@@ -188,10 +188,16 @@ priv fn drill_round(run: str, pin: str, round: u64, receiving: bool) -> bool
         }
     }
     if std.sys.Fs.read_regular_bounded_nofollow("pin", 64)?.view_of() != std.bytes.of_str(pin).view_of() { return false }
-    if !receiving && round == 2 {
-        // Check the whole selection before T1 can spend its last attempt.
-        let selected = drill_selection(run)? ?? { return false }
-        if std.json.encode(selected) != text { return false }
+    if !receiving {
+        if round == 2 {
+            let selected = drill_selection(run)? ?? { return false }
+            if std.json.encode(selected) != text { return false }
+        }
+        // Check both slots before T1 spends an attempt. Each send rechecks its own.
+        for plan in [offer.first.clone(), offer.second.clone()] {
+            let id = plan.review.run
+            if !binary_matches(id, plan)? || !can_reserve_lookup("$id/counter", round)? { return false }
+        }
     }
     for plan in [offer.first.clone(), offer.second.clone()] {
         if receiving {
