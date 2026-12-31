@@ -87,13 +87,13 @@ pub fn main() -> u8 {
             }
             if !args.is_empty() && args[0] == "drill" { drill()?; return 0 }
             run(["check"])?
+            run(["lint"])?
             run(["test","--engine","native","--skip-tag","schedule"])?
             run(["test","--engine","vm","--tag","schedule","--seeds","0:64"])?
             mutations()?
             drill()?
             publication()?
             run(["run", "lease_lab.main"])?
-            run(["lint"])?
             run(["build","demo.main","-o","circulation-demo"])?
             0
         } catch {
