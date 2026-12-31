@@ -348,6 +348,29 @@ serialized owner, each refusal leaves both counters unchanged and sends
 no requests. The intact control sends four requests on attempt two.
 This preflight cannot prevent a later failure from spending an attempt.
 
+**Proved on Blood 0.0.28 in MemFs.** The [paired retry proof](link_lab/binary_retained_preflight_tests.blood)
+replays the Trial1 receiver through round 1 and queues the four retry
+packets. It crosses four T1 conditions (staged, recorded but missing,
+changed copy, complete pieces without a copy or marker) with intact or
+corrupt T2 piece 0. T2 piece 1 is absent. Flipping each of three case
+bits exhausts 8 states and 24 edges. On a recorded loss, changed copy or
+corrupt piece, the receiver refuses before moving either counter,
+consuming a request or posting a reply. It preserves the evidence
+and leaves publication empty. Both intact cases accept only the T2 tail
+as payload and publish the exact pair and run.
+
+This assumes a fixed approved offer, one serialized owner, stable files
+per invocation and successful local I/O. The model varies initial evidence
+under a fixed schedule. It cannot establish sender inactivity, detect erased
+history, rule out later failures or establish power-loss durability.
+
+**Observed on Linux.** After a two-process first round, a [changed T1 copy](link_lab/binary_drill_tests.blood),
+[missing recorded T1 copy or damaged T2 piece 0](link_lab/binary_partial_tests.blood)
+stops the restarted receiver. Both receiver counters stay at one and the
+queued T1 open stays unchanged byte for byte. There is no reply or
+publication. Delaying the T2 check until after T1 broke the T1 counter
+assertion and the proof with staged T1 and damaged T2.
+
 **Observed in MemFs.** After a [lost rename result](link_lab/binary_rename_retry_tests.blood),
 local inspection recognizes the published pair and run marker without
 spending another attempt. A match establishes visibility only. It cannot

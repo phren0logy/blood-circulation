@@ -180,8 +180,10 @@ priv fn drill_inspect(run: str, pin: str, pieces: bool) -> DrillInspection
     .Visible
 }
 
-priv fn drill_round(run: str, pin: str, round: u64, receiving: bool, drop_ack: bool = true) -> bool
-    needs { std.sys.Fs, DrillRoute } fails { std.sys.IoError } {
+priv struct RetainedConflict { id: str }
+
+priv fn drill_exchange(run: str, pin: str, round: u64, receiving: bool, drop_ack: bool = true) -> bool
+    needs { std.sys.Fs, DrillRoute } fails { std.sys.IoError, RetainedConflict } {
     let capacity = DrillRoute.capacity()
     let bytes = DrillRoute.read(.Offer, DRILL_OFFER)?
     if !drill_fits(capacity, bytes.len()) || chunk_hash(bytes) != pin { return false }
@@ -205,7 +207,12 @@ priv fn drill_round(run: str, pin: str, round: u64, receiving: bool, drop_ack: b
     // Check both local slots before sending or consuming the first request.
     for plan in [offer.first.clone(), offer.second.clone()] {
         let id = plan.review.run
-        if !binary_matches(id, plan)? || !can_reserve_lookup("$id/counter", round)? { return false }
+        // Read-only status includes the saved plan. Holes are resumable.
+        // LocalBinary still reopens the evidence when handling each query.
+        if receiving && round == 2 {
+            if binary_status(id, plan)?.is_none() { fail RetainedConflict { id: id.clone() } }
+        } else if !binary_matches(id, plan)? { return false }
+        if !can_reserve_lookup("$id/counter", round)? { return false }
     }
     for plan in [offer.first.clone(), offer.second.clone()] {
         if receiving {
@@ -266,7 +273,14 @@ priv fn drill_command(args: Vec<str>) -> u8
     if args.len() != 5 || (args[0] != "send" && args[0] != "receive") ||
         (args[3] != "1" && args[3] != "2") { return 2 }
     let round: u64 = if args[3] == "1" { 1 } else { 2 }
-    if !drill_round(args[1], args[4], round, args[0] == "receive")? { return drill_refused() }
+    let complete = drill_exchange(args[1], args[4], round, args[0] == "receive") catch {
+        RetainedConflict { id } => {
+            std.sys.Stdio.eprintln("Receiver $id retained data conflict. Stop both processes and run pieces RUN PIN and inspect RUN PIN in the receiver directory.")
+            return 3
+        },
+        _ => ?
+    }
+    if !complete { return drill_refused() }
     if round == 1 {
         std.sys.Stdio.write_out("Round 1 interrupted as planned. Both outcomes unknown to sender.\n")?
     } else {

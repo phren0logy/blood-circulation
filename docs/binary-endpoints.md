@@ -140,13 +140,19 @@ pair can still verify after a private staged copy goes missing.
 
 If `pieces` reports a conflict or cannot finish, stop and preserve both
 directories. An empty `public` directory does not mean round 2 is available.
-The receiver checks both plans and counters before reading requests, but
-checks retained bytes only after reserving each transfer’s attempt. If it
-answers T1 and then [finds damage in T2/0](../link_lab/binary_partial_tests.blood),
-both receiver counters have advanced to 2. It sends no T2 answer and
-publishes nothing. With both processes stopped, use `pieces` to check
-retained data and `inspect` to check publication. Leave the counters and
-files intact. Use a fresh disposable trial to repeat the exercise.
+
+On round 2 the receiver checks both private stores before taking the
+first request. A [damaged T2 piece 0](../link_lab/binary_partial_tests.blood)
+or a missing recorded T1 copy stops the retry with exit 3. The diagnostic
+names the first conflicting slot. Both receiver counters stay at 1, the
+queued T1 request stays in the mailbox and the receiver sends no reply
+and publishes nothing. The sender may already have spent its own attempt
+and posted that request. Do not assume either side can simply retry.
+
+After both processes stop, run `pieces RUN PIN` and `inspect RUN PIN`
+in the receiver directory with the independently reviewed values. Check
+each result separately. Preserve the files, mailbox and counters. Use a
+fresh disposable trial to repeat the exercise.
 
 Before restarting, take the mailbox offline and try a denied route.
 Check both the exit code and the diagnostic. A mismatched pin also
@@ -413,9 +419,15 @@ does this before reading the first request. A [plan or counter refusal](../link_
 on resume leaves the request queued, sends no reply and spends no receiver
 attempt. It cannot undo the remote sender’s reservation or traffic already in flight.
 
-These checks assume one owner per endpoint. They neither lock the pair nor
-repair local state. Each operation still runs its own checks. A later failure,
-including damage found while checking retained pieces, can leave T1 spent.
+The [receiver retry check](../link_lab/binary_retained_preflight_tests.blood)
+uses read-only status for each slot. It checks the plan, staging record,
+whole copy and retained pieces, up to 80 pieces for T1 and two for T2.
+It never writes or assembles a file on disk. Ordinary gaps such as T2
+piece 1 stay resumable. The fixed drill still expects the round 1 schedule
+shown above. Each operation rechecks its own evidence. With one owner per
+endpoint and stable files, damage present at preflight stops the pair
+before either reservation. There is no pair lock or rollback. Later I/O
+failures or changes can still leave an attempt spent.
 
 Each offline route supplies local byte limits for both endpoints. Preparation
 and each round check the smaller limit for each packet type before posting,

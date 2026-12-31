@@ -62,14 +62,17 @@ test "binary drill refuses another run and publishes the exact pair only after r
                     data[0] = 0
                     std.sys.Fs.write_atomic(path, data)?
 
-                    // Queue the sender's exact open. A refused open gets no reply.
+                    // The damaged copy must stop the retry before taking this open.
                     let q = BinaryQuery { pin: binary_pin(plan), number: 2 }
                     let request = root.join("mail/request")?
                     peer_post(request, "${pin}T1", wire_header(q, WIRE_OPEN))?
+                    let queued = std.sys.Fs.read(request)?
                     let _ = std.sys.Process.run(peer_command(receiver, "damaged", "2"))?
-                    assert !std.sys.Fs.exists(request)?
+                    assert std.sys.Fs.read(request)? == queued
                     assert !std.sys.Fs.exists(root.join("mail/reply")?)?
-                    assert std.sys.Fs.read("$receiver/T1/counter")? == [0u8,0,0,0,0,0,0,2]
+                    for id in ["T1", "T2"] {
+                        assert std.sys.Fs.read("$receiver/$id/counter")? == [0u8,0,0,0,0,0,0,1]
+                    }
                     assert std.sys.Fs.read(path)? == data
                     assert std.sys.Fs.list(public)?.is_empty()
                     continue

@@ -1,0 +1,112 @@
+namespace link_lab
+
+// Route replays check completion without a CLI diagnostic.
+priv fn drill_round(run: str, pin: str, round: u64, receiving: bool, drop_ack: bool = true) -> bool
+    needs { std.sys.Fs, DrillRoute } fails { std.sys.IoError } {
+    drill_exchange(run, pin, round, receiving, drop_ack) catch {
+        RetainedConflict { .. } => false,
+        _ => ?
+    }
+}
+
+// One owner, fixed approved offer, stable stores and an empty public directory.
+// A conflict in either slot must leave both reservations and all queued
+// requests untouched. With intact bytes only the T2 tail crosses on retry.
+// Vary the T1 copy and T2 head independently after a real first round.
+@derive(Copy)
+priv struct RetainedPair {}
+
+priv fn retained_retry(log: std.sync.Mutex<Transcript>, copy: str, damaged: bool) -> bool
+    needs { std.sys.Fs, DrillRoute } fails { std.sys.IoError, NotFound, std.Malformed } {
+    std.sys.Fs.create_dir("public")?
+    let first = trial_requests(RESUME_PIN, 1)?
+    log.with { mut t => t.requests = first.clone() }
+    if !drill_round("Trial1", RESUME_PIN, 1, true)? { return false }
+    let one: Vec<u8> = [0,0,0,0,0,0,0,1]
+    let large = trial_bytes(80)
+    let small = trial_bytes(2)
+    let marker = std.bytes.of_str(chunk_hash(large))
+    let head = std.sys.Fs.read("T2/0")?
+    if std.sys.Fs.read("T1.bin")? != large || std.sys.Fs.read("T1/staged")? != marker ||
+        head.view_of() != small[0..65536] || std.sys.Fs.exists("T2/1")? ||
+        std.sys.Fs.read("T1/counter")? != one || std.sys.Fs.read("T2/counter")? != one ||
+        !std.sys.Fs.list("public")?.is_empty() { return false }
+    if copy == "changed" {
+        large[0] = 0
+        std.sys.Fs.write("T1.bin", large)?
+    } else if copy == "lost" || copy == "unstaged" {
+        std.sys.Fs.remove("T1.bin")?
+        if copy == "unstaged" { std.sys.Fs.remove("T1/staged")? }
+    }
+    if damaged {
+        head[65535] = 1
+        std.sys.Fs.write("T2/0", head)?
+    }
+    let retry = trial_requests(RESUME_PIN, 2)?
+    log.with { mut t => t.requests = retry.clone(); t.request = 0; t.replies.clear(); t.posts = 0 }
+    provide { std.sys.Stdio.Capture } {
+        let code = drill_command(["receive", "Trial1", "unused", "2", RESUME_PIN])?
+        let bad_first = copy == "lost" || copy == "changed"
+        if bad_first || damaged {
+            let id = if bad_first { "T1" } else { "T2" }
+            if code != 3 || !std.sys.Stdio.Capture.stdout_bytes().is_empty() ||
+                !std.sys.Stdio.Capture.stderr_text()?.starts_with("Receiver $id retained data conflict.") ||
+                std.sys.Fs.read("T1/counter")? != one || std.sys.Fs.read("T2/counter")? != one ||
+                !(log.with { t => t.request == 0 && t.requests == retry && t.posts == 0 && t.replies.is_empty() }) {
+                return false
+            }
+            if copy == "lost" || copy == "unstaged" {
+                if std.sys.Fs.exists("T1.bin")? { return false }
+            } else if std.sys.Fs.read("T1.bin")? != large { return false }
+            if copy == "unstaged" {
+                if std.sys.Fs.exists("T1/staged")? { return false }
+            } else if std.sys.Fs.read("T1/staged")? != marker { return false }
+            return std.sys.Fs.read("T2/0")? == head && !std.sys.Fs.exists("T2/1")? &&
+                !std.sys.Fs.exists("T2.bin")? && !std.sys.Fs.exists("T2/staged")? &&
+                !std.sys.Fs.exists("pending")? && std.sys.Fs.list("public")?.is_empty()
+        }
+        if code != 0 { return false }
+    }
+    let two: Vec<u8> = [0,0,0,0,0,0,0,2]
+    (log.with { t => t.request == 4 && t.posts == 4 && t.replies.len() == 4 }) &&
+        std.sys.Fs.read("T1/counter")? == two && std.sys.Fs.read("T2/counter")? == two &&
+        std.sys.Fs.read("T2/0")? == head && std.sys.Fs.read("T2/1")?.view_of() == small[65536..] &&
+        std.sys.Fs.list("public")?.len() == 3 && std.sys.Fs.read_text("public/run")? == "Trial1" &&
+        std.sys.Fs.read("public/T1.bin")? == large && std.sys.Fs.read("public/T2.bin")? == small
+}
+
+priv fn retained_case(log: std.sync.Mutex<Transcript>, copy: str, damaged: bool) -> bool
+    fails { std.sys.IoError, NotFound, std.Malformed } {
+    provide { MemoryRoute(log), std.sys.Stdio.Capture } {
+        provide { std.sys.MemFs } {
+            if drill_command(["fixture"])? != 0 || !drill_prepare("Trial1")? { return false }
+        }
+        provide { std.sys.MemFs } { retained_retry(log, copy, damaged)? }
+    }
+}
+
+impl verify.Model<u64, u64> for RetainedPair {
+    fn init(_m: RetainedPair, mut out: Vec<u64>) { out.push(0) }
+    fn actions(_m: RetainedPair, _s: u64, mut out: Vec<u64>) {
+        for bit in 0..3 { out.push(bit) }
+    }
+    fn step(_m: RetainedPair, s: u64, bit: u64) -> Option<u64> { .Some(s ^ (1 << bit)) }
+    fn check(_m: RetainedPair, s: u64, mut broken: Vec<verify.FailureId>) {
+        let copies = ["staged", "lost", "changed", "unstaged"]
+        let copy = copies[s >> 1]
+        let damaged = s & 1 != 0
+        let log = std.sync.Mutex.new(Transcript {})
+        defer { let _ = std.sync.Mutex.into_inner(move log) }
+        if !(retained_case(log, copy, damaged) ?? false) {
+            broken.push(verify.FailureId.invariant("paired retry", .Custom("T1 $copy, T2 head damaged $damaged")))
+        }
+    }
+}
+
+@timeout(ms: 30000)
+test "paired receiver preflights both retained stores before touching the retry" {
+    let proof = verify.spec<RetainedPair, u64, u64>(RetainedPair {}).try_explore(verify.ExploreOptions {})
+    proof.verdict.assert_proved()
+    assert proof.space.is_exhausted()
+    assert proof.space.states_len() == 8 && proof.space.generated_edges() == 24
+}
