@@ -51,8 +51,10 @@ the manifest, review summary, raw piece or missing indices. Check the trusted pl
 retrying. A piece forwarded to a pipe can still be missing on disk.
 `parts missing` reports what the receiver verified on reopening.
 
-- A list such as `[1]` means piece 1 is absent. Retry only the listed
-  pieces from the reviewed export if delivery is still authorized.
+- A list such as `[1]` means piece 1 is absent. Stderr reports the exact
+  remaining payload bytes, including any short final piece. Reuse the
+  checkpoint and retry only the listed pieces from the reviewed export
+  if delivery is still authorized.
 - Exit 3 with `Checkpoint closed` and empty stdout means the owner
   [sealed this checkpoint](#close-a-stopped-checkpoint). Stop all retries
   of delivery and release, even with prior approval.
@@ -99,6 +101,27 @@ to import it.
    them in index order and verifies the whole export before using the
    [offline publisher](../link_lab/offline.blood). Confirm the result
    against the frozen original. The application decides what to do next.
+
+### Resume an interrupted local transfer
+
+Suppose your reviewed export contains 65,536 ASCII `a` bytes followed
+by `oak`. The receiver saved piece 0 before the transfer stopped.
+With the original pin, directory and destination, run
+`parts inspect PLAN_DIGEST DIR OUTPUT`. It exits 3 with an unverified
+checkpoint and leaves the destination unread. Run
+`parts missing PLAN_DIGEST DIR`. Stdout is exactly `[1]` and stderr
+reports 3 payload bytes remaining.
+
+Confirm that delivery of piece 1 is still authorized. The sender runs
+`parts send RUN FROM TO DIGEST PLAN_DIGEST 1 < EXPORT` and saves the exact
+three bytes to a fresh `PART` file. Carry that file unchanged over the
+agreed route. The receiver runs `parts put PLAN_DIGEST DIR 1 < PART` in
+the same checkpoint, then reruns `parts missing PLAN_DIGEST DIR` and
+expects `[]`. Inspect again. In this example the destination is absent.
+After fresh receiver approval for this plan and destination, run
+`parts accept PLAN_DIGEST DIR OUTPUT`. Check exit 0 and
+`Release confirmed` on stderr, then compare `OUTPUT` with the frozen
+export. Application import remains a separate decision.
 
 ### Check a missing piece for UDP
 

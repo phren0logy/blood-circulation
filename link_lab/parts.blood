@@ -49,9 +49,13 @@ priv fn export_parts(args: Vec<str>) -> u8 needs { std.sys.Stdio } fails { std.s
     let index = std.num.parse_u64(args[7]) ?? { return 2 }
     if index >= plan.hashes.len() { return REFUSED }
     let start = index * CHUNK_BYTES
-    let end = std.num.min(start + CHUNK_BYTES, plan.length)
+    let end = chunk_end(start, plan.length)
     let bytes = std.bytes.of_str(data)
     if std.sys.Stdio.write_out_or_broken_pipe(bytes[start..end])? { 0 } else { 1 }
+}
+
+priv fn chunk_end(start: u64, length: u64) -> u64 {
+    std.num.min(start + CHUNK_BYTES, length)
 }
 
 priv fn pinned_plan(raw: [u8], pin: str) -> Option<ChunkManifest> {
@@ -174,6 +178,13 @@ priv fn receive_parts(args: Vec<str>, cut: str, cli: bool = false) -> u8 needs {
         std.sys.Stdio.write_out(std.json.encode(missing))?
         if missing.is_empty() {
             std.sys.Stdio.eprintln("All pieces verified. Prior acceptance unknown. Inspect the destination. Run parts accept only with fresh approval.")
+        } else if cli {
+            let remaining: u64 = 0
+            for index in missing {
+                let start = index * CHUNK_BYTES
+                remaining += chunk_end(start, plan.length) - start
+            }
+            std.sys.Stdio.eprintln("$remaining payload bytes remaining. Reuse this checkpoint. For listed indices still authorized for delivery, run parts send and parts put, then recheck with parts missing.")
         }
         return 0
     }
