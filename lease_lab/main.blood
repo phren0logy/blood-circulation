@@ -1,6 +1,7 @@
 namespace lease_lab
 
-priv fn child(dir: str, role: str, input: str) -> str needs { std.sys.Process } fails { std.sys.IoError, Invalid } {
+priv fn child(dir: str, role: str, input: str) -> str needs { std.sys.Process } fails { std.sys.IoError, DrillFailure } {
+    let stage = "parent->$role"
     let cmd = std.sys.command(std.sys.Process.self_path()?)
     cmd.cwd = dir.clone()
     cmd.args = ["--phase", role.clone()]
@@ -12,29 +13,102 @@ priv fn child(dir: str, role: str, input: str) -> str needs { std.sys.Process } 
     let buf = std.bytes.Bytes.new()
     if role == "first" {
         while buf.len() < 4096 {
-            if worker.read_stdout_within(mut buf, 5000000000)? == 0 { fail Invalid {} }
+            if worker.read_stdout_within(mut buf, 5000000000)? == 0 {
+                fail DrillFailure {
+                    stage: stage.clone()
+                    detail: "attempt 1 child exited or timed out after 5s before writing its acknowledgement line"
+                    uncertain: "the disposable queue and receiver snapshot may be partially written"
+                    next_action: "check any child diagnostic printed above and rerun `blood run lease_lab.main`"
+                }
+            }
             if buf.view_of()[buf.len() - 1] == 10 { break }
         }
-        let reply = buf.to_str() ?? { fail Invalid {} }
-        let _ = std.json.decode<Reply>(reply) ?? { fail Invalid {} }
-        std.sys.Process.kill(worker.pid().to_u64(), std.sys.SIGKILL) ?? { fail Invalid {} }
-        if worker.wait_within(5000000000)? != .Some(.Signal { number: 9 }) { fail Invalid {} }
+        let reply = buf.to_str() ?? {
+            fail DrillFailure {
+                stage: stage.clone()
+                detail: "attempt 1 child stdout acknowledgement was not valid UTF-8"
+                uncertain: "the child is being aborted and its lease state is uncertain"
+                next_action: "rerun `blood run lease_lab.main` and inspect first phase stdout"
+            }
+        }
+        let _ = std.json.decode<Reply>(reply) ?? {
+            fail DrillFailure {
+                stage: stage.clone()
+                detail: "attempt 1 child stdout acknowledgement was not valid JSON Reply"
+                uncertain: "the child is being aborted and its lease state is uncertain"
+                next_action: "rerun `blood run lease_lab.main` and inspect Reply encoding"
+            }
+        }
+        std.sys.Process.kill(worker.pid().to_u64(), std.sys.SIGKILL) ?? {
+            fail DrillFailure {
+                stage: stage.clone()
+                detail: "failed to send SIGKILL to the attempt 1 child process"
+                uncertain: "the child may have already exited and its lease state is uncertain"
+                next_action: "rerun `blood run lease_lab.main` on a fresh temporary directory"
+            }
+        }
+        let status = worker.wait_within(5000000000)?
+        if status != .Some(.Signal { number: 9 }) {
+            let detail = match status {
+                .Some(exit) => match exit {
+                    .Code { code } => "attempt 1 child exited with status $code instead of SIGKILL",
+                    .Signal { number } => "attempt 1 child terminated by signal $number instead of SIGKILL (9)",
+                    .Unknown => "attempt 1 child exited with an unknown status instead of SIGKILL",
+                },
+                .None => "attempt 1 child did not terminate with SIGKILL within 5s",
+            }
+            fail DrillFailure {
+                stage: stage.clone()
+                detail
+                uncertain: "the child may have exited early or failed to stop cleanly"
+                next_action: "check any child diagnostic printed above and rerun `blood run lease_lab.main`"
+            }
+        }
         return reply.clone()
     }
     if !input.is_empty() { worker.write_all(input)? }
     worker.close_stdin()
-    if worker.read_stdout_within(mut buf, 5000000000)? != 0 ||
-        worker.wait_within(5000000000)? != .Some(.Code { code: 0 }) { fail Invalid {} }
+    let n_out = worker.read_stdout_within(mut buf, 5000000000)?
+    if n_out != 0 {
+        fail DrillFailure {
+            stage: stage.clone()
+            detail: "child phase wrote $n_out unexpected bytes to stdout"
+            uncertain: "the child is being aborted and phase completion is uncertain"
+            next_action: "check child output protocol in lease_lab/jobs.blood and rerun `blood run lease_lab.main`"
+        }
+    }
+    let status = worker.wait_within(5000000000)?
+    if status != .Some(.Code { code: 0 }) {
+        let detail = match status {
+            .Some(exit) => match exit {
+                .Code { code } => "child phase exited with status $code instead of 0",
+                .Signal { number } => "child phase terminated by signal $number instead of exiting 0",
+                .Unknown => "child phase exited with an unknown status instead of 0",
+            },
+            .None => "child phase did not exit within 5s",
+        }
+        fail DrillFailure {
+            stage: stage.clone()
+            detail
+            uncertain: "the disposable queue database and receiver snapshot may be in an intermediate state"
+            next_action: "inspect any child diagnostic printed above and rerun `blood run lease_lab.main`"
+        }
+    }
     ""
 }
 
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         let args = std.os.args()
+        let stage = "parent"
         try {
             if args.len() == 2 && args[0] == "--phase" {
                 let role = args[1]
-                if !std.sys.Fs.exists(".lease-fixture")? { return 2 }
+                stage = phase_stage(role)
+                if !std.sys.Fs.exists(".lease-fixture")? {
+                    std.sys.Stdio.eprintln("lease_lab [$stage]: refused to run without a disposable .lease-fixture marker in the working directory. Uncertain: no database or receiver files were opened or modified. Next: run `blood run lease_lab.main` with no arguments so it creates an isolated temporary fixture.")
+                    return 2
+                }
                 provide { Counters, Meter, std.sys.Clock.Test, std.Log.Null } {
                     if role == "early" { std.sys.Clock.Test.advance(std.time.Duration { ns: 999000000 }) }
                     if role == "retry" { std.sys.Clock.Test.advance(std.time.Duration { ns: 1000000000 }) }
@@ -42,25 +116,37 @@ pub fn main() -> u8 {
                     std.sys.Stdio.eprintln("$role ${MeterReport.report()}")
                 }
             } else {
-                if args.len() != 0 { return 2 }
+                if args.len() != 0 {
+                    std.sys.Stdio.eprintln("lease_lab [cli]: unexpected command-line arguments. Uncertain: no fixture was created and no drill phases ran. Next: run `blood run lease_lab.main` with no arguments.")
+                    return 2
+                }
+                stage = "parent setup"
                 let tmp = std.r#test.TempDir.with_prefix("circulation-lease")?
                 defer std.r#test.TempDir.close_quiet(move tmp)
                 let dir = tmp.path()
                 std.sys.write_text(tmp.join(".lease-fixture")?, "disposable")?
+                stage = "parent->setup"
                 let _ = child(dir, "setup", "")?
+                stage = "parent->publish"
                 let _ = child(dir, "publish", "")?
+                stage = "parent->first"
                 let delayed = child(dir, "first", "")?
+                stage = "parent->early"
                 let _ = child(dir, "early", "")?
+                stage = "parent->retry"
                 let _ = child(dir, "retry", delayed)?
+                stage = "parent->final"
                 let _ = child(dir, "final", "")?
                 std.sys.Stdio.eprintln("reclaimed, stale reply refused, one edit confirmed")
             }
             0
         } catch {
-            sql.Error.Usage => { std.sys.Stdio.eprintln("SQL usage"); 1 },
-            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("$path ${kind.message()}"); 1 },
-            Invalid { .. } => { std.sys.Stdio.eprintln("lease invariant failed"); 1 },
-            e => { std.sys.Stdio.eprintln("SQL $e"); 1 }
+            DrillFailure { stage, detail, uncertain, next_action } => {
+                std.sys.Stdio.eprintln(format_failure(DrillFailure { stage, detail, uncertain, next_action }))
+                1
+            },
+            std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln(format_io_error(stage, kind)); 1 },
+            e => { std.sys.Stdio.eprintln(format_sql_error(stage, e)); 1 }
         }
     }
 }
