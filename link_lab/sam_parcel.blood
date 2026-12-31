@@ -34,7 +34,7 @@ Arguments (in order):
                   send:       pair 'resume stream send' with 'resume stream receive',
                               forwarding only missing piece indices and closing stage reply.
                   query:      pair 'resume stream query' with 'resume stream answer',
-                              confirming status with 0 payload bytes and no writes.
+                              spending an attempt with 0 payload bytes and no staging writes.
                   drop-final: pair 'resume stream send' with 'resume stream receive',
                               discard closing reply after verified receiver stage, exit 1.
   TX            Existing prepared sender store directory ('resume prepare').

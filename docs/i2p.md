@@ -47,6 +47,27 @@ A transfer may save missing pieces. A [status exchange](../link_lab/stream_statu
 spends a fresh attempt and sends no file bytes. Neither action authorizes
 release, import or acceptance of work.
 
+Supply the sender, receiver, positive revision, sender destination and
+receiver destination in that order. In this simulation the two records
+are entered separately. Changing just the observed destination to
+`elm` must refuse the attempt before either process starts (exit 3).
+
+```sh
+approved=pad:desk:1:pine:oak
+observed=pad:desk:1:pine:oak
+./carrier "$PWD/cli" send pad/tx pad/item desk/rx desk/out cedar724 pad desk 1 "$pin" "$approved" "$observed"
+cmp pad/item desk/out
+```
+
+For a lost-reply drill, **replace** the `send` command above with the
+following command on fresh stores. Expect exit 1 and unknown sender
+confirmation. The supervisor deliberately withholds the final reply.
+Its normal pipe exchange has a ten-second budget.
+
+```sh
+./carrier "$PWD/cli" drop-final pad/tx pad/item desk/rx desk/out cedar724 pad desk 1 "$pin" "$approved" "$observed"
+```
+
 After a timeout or lost reply, stop both endpoints and preserve their
 stores. Check both sides locally before a newly approved attempt higher
 than both counters. A short read tells you the stream ended early.
@@ -54,6 +75,20 @@ The receiver may already have saved data. Ask for status before deciding
 whether to resend. If pieces are missing, authorize a separate transfer
 of the same selection. Stop on conflicting evidence or a changed binding.
 There is no automatic fallback.
+
+For the drill, inspect attempt 2 locally. Continue to the query only
+after both checks pass and the binding and attempt are approved again.
+
+```sh
+./cli resume preflight send pad/tx pad/item cedar724 pad desk 2 "$pin"
+./cli resume preflight receive desk/rx desk/out cedar724 pad desk 2 "$pin"
+./carrier "$PWD/cli" query pad/tx pad/item desk/rx desk/out cedar724 pad desk 2 "$pin" "$approved" "$observed"
+cmp pad/item desk/out
+```
+
+Expect exit 0 for confirmed staging. A partial query exits 4 and reports
+how much remains. Exit 2 means incorrect usage. Keep both stores intact
+on any unexpected result.
 
 ## Fixed-frame SAM probe
 
