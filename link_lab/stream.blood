@@ -68,7 +68,8 @@ priv layer StreamReports(role: str): std.sys.Stdio needs { std.sys.Stdio } {
 
 priv fn stream_exchange(args: Vec<str>) -> u8
     needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
-    if args.len() != 10 || (args[2] != "send" && args[2] != "receive") ||
+    if args.len() != 10 ||
+        (args[2] != "send" && args[2] != "receive" && args[2] != "query" && args[2] != "answer") ||
         !valid_operand_path(args[3]) || !valid_operand_path(args[4]) {
         return 2
     }
@@ -76,6 +77,12 @@ priv fn stream_exchange(args: Vec<str>) -> u8
     let store = args[3]
     let file = args[4]
     provide { StreamRoute } {
+        if args[2] == "query" {
+            return stream_status_query(store, file, scope)?
+        }
+        if args[2] == "answer" {
+            return stream_status_answer(store, file, scope)?
+        }
         if args[2] == "send" {
             let ready = match check_sender_ready(store, file, scope)? {
                 .Ok(checked) => move checked,
