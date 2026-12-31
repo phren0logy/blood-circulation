@@ -748,6 +748,41 @@ mkdir reviewed-run-01 &&
 * Approval covers one invocation. Cancel the run to stop it. The digest
   cannot authenticate the sender or grant access.
 
+### Recover a missing tail across two hosts
+
+On 2026-12-31 a macOS sender and Linux hub ran Circulation `e1546df`
+over Tailscale. Both used Blood 0.0.28 (macOS `43475fb3`, Linux
+`de7e0ab5`). The Mac's offline package cache lacked a receipt and a
+Git object. Following [package setup](../README.md#package-setup) with
+a fresh cache fetched all six locked dependencies and left the lockfile
+unchanged. Both hosts passed all eight offline tests in
+[`offline_tests.blood`](../link_lab/offline_tests.blood).
+
+First, both hosts independently checked the 12 bytes `Lake iris 17`
+without a newline. A local check with `Lake iris 18` under the original
+review exited 3 with empty stdout. The Mac sent the reviewed text and
+the Linux hub recovered those exact 12 bytes.
+
+Next, both hosts used an invented export of 65,536 lowercase ASCII
+`a` bytes followed by `abc`. We seeded the Linux [checkpoint](chunks.md)
+locally with piece 0 to model an interrupted transfer. A local attempt
+to put `abd` exited 3 and left the missing list at `[1]`. On the Mac,
+`parts send` emitted only piece 1. Those three bytes fit the reviewed
+UDP export because they were valid UTF-8 on their own. A piece split
+inside a character may fail that check.
+
+In both runs the hub saved the offer and disconnected before replying.
+A new worker reopened it. The sender rejected the stale reply and
+reported no change on duplicate replay. Both processes exited 0 each
+time. The three bytes describe the second payload, excluding protocol
+traffic and retransmissions.
+
+On Linux, repeating the exact tail write preserved the file's inode.
+The missing list became `[]` and the joined bytes matched the original.
+`parts inspect` reported an absent destination (exit 3). No release or
+import followed. These runs exercised one approved route. They leave
+withdrawal during a live transfer untested.
+
 ### Delivery across distinct networks
 
 Run `wan-1229-7f31` on 2026-12-29 used a Mac sender at `58c7e60`
