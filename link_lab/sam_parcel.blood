@@ -1,0 +1,851 @@
+namespace link_lab.sam_parcel
+
+priv const EXIT_STAGED: u8 = 0
+priv const EXIT_UNKNOWN: u8 = 1
+priv const EXIT_USAGE: u8 = 2
+priv const EXIT_REFUSED: u8 = 3
+priv const EXIT_PARTIAL: u8 = 4
+
+priv const PIN_BYTES: u64 = 64
+priv const CONTROL_PACKET_BYTES: u64 = 137
+priv const PUT_HEADER_BYTES: u64 = 145
+priv const PIECE_MAX_BYTES: u64 = 65536
+priv const MAX_PIECES: u64 = 80
+priv const DEFAULT_BUDGET_NS: u64 = 10000000000
+
+priv const WIRE_OPEN: u8 = 1
+priv const WIRE_CLOSE: u8 = 2
+priv const WIRE_PUT: u8 = 3
+priv const WIRE_PARTS: u8 = 4
+priv const WIRE_FINAL: u8 = 5
+
+priv const SAM_PARCEL_USAGE: str = "usage: --help\n       CLI_ABSOLUTE send|query|drop-final TX SOURCE RX DEST ID FROM TO ATTEMPT PIN APPROVED OBSERVED\nExit codes: 0 staged (no release/import/responsibility), 1 unknown/I/O/timeout, 2 usage, 3 refused, 4 partial."
+
+priv const SAM_PARCEL_HELP: str = """
+Offline simulated SAM parcel caller over two local binary_cli stream processes.
+
+Syntax:
+  sam_parcel --help | -h
+  sam_parcel CLI_ABSOLUTE send|query|drop-final TX SOURCE RX DEST ID FROM TO ATTEMPT PIN APPROVED OBSERVED
+
+Arguments (in order):
+  CLI_ABSOLUTE  Absolute path to the existing trusted binary_cli executable.
+  MODE          send | query | drop-final
+                  send:       pair 'resume stream send' with 'resume stream receive',
+                              forwarding only missing piece indices and closing stage reply.
+                  query:      pair 'resume stream query' with 'resume stream answer',
+                              confirming status with 0 payload bytes and no writes.
+                  drop-final: pair 'resume stream send' with 'resume stream receive',
+                              discard closing reply after verified receiver stage, exit 1.
+  TX            Existing prepared sender store directory ('resume prepare').
+  SOURCE        Existing regular frozen source file (1..=5242880 bytes) outside stores.
+  RX            Existing initialized receiver store directory ('resume init').
+  DEST          Receiver destination file path bound at 'resume init', outside stores.
+  ID            Transfer ID label (1..=48 ASCII letters, digits, '-' or '_').
+  FROM          Expected sender identity label (1..=48 ASCII letters, digits, '-' or '_').
+  TO            Expected receiver identity label (distinct from FROM).
+  ATTEMPT       Positive decimal integer (> saved TX/counter and RX/counter).
+  PIN           64 lowercase hex BLAKE3 digest of canonical STORE/plan JSON.
+  APPROVED      Independent expected simulated binding record:
+                  FROM:TO:REVISION:SENDER_DEST:RECEIVER_DEST
+  OBSERVED      Separately supplied simulated SAM connect/accept observation:
+                  FROM:TO:REVISION:SENDER_DEST:RECEIVER_DEST
+
+Simulated binding record rules:
+  - Exactly five ':'-separated fields, synthetic labels only (1..=48 ASCII letters,
+    digits, '-' or '_'), FROM != TO, SENDER_DEST != RECEIVER_DEST, and canonical
+    positive decimal REVISION (>= 1, no leading zero).
+  - APPROVED must match CLI FROM and TO, and OBSERVED must match APPROVED across
+    both peer identities, binding revision, SAM accept sender destination and SAM
+    connect receiver destination.
+  - Any changed, malformed or mismatched binding, PIN or local store/file readiness
+    check is refused before starting any child, spending a counter or sending bytes.
+
+Boundaries and exit codes:
+  - Offline pipe simulation only: no network, router, adapter, LeaseSet publication,
+    credentials, fallback, release, collection, import or work responsibility.
+  - 0 staged:  verified receiver staging only; grants no release, import or work responsibility.
+  - 1 unknown: I/O failure, framing violation, stall deadline or drop-final lost reply;
+               attempt may be spent and sender confirmation remains unknown.
+  - 2 usage:   invalid CLI arguments; nothing started, reserved or modified.
+  - 3 refused: binding or local preflight refusal; no child started, counter spent or disclosure.
+  - 4 partial: query confirmed missing pieces with 0 payload bytes sent; not staged.
+"""
+
+@derive(Copy, Eq)
+priv enum Mode {
+    Send
+    Query
+    DropFinal
+}
+
+@derive(Eq)
+priv struct SimBinding {
+    from: str
+    to: str
+    revision: u64
+    sender_dest: str
+    receiver_dest: str
+}
+
+priv struct Request {
+    cli: str
+    mode: Mode
+    tx_store: str
+    source_path: str
+    rx_store: str
+    dest_path: str
+    scope: link_lab.ResumeScope
+    approved_raw: str
+    observed_raw: str
+}
+
+@derive(Copy, Eq)
+priv enum WireFault {
+    TimedOut
+    UnexpectedEof
+    Framing
+    Io
+}
+
+priv enum Outcome {
+    Staged { mode: Mode, pieces_sent: u64, payload_bytes: u64 }
+    Partial { missing_count: u64, total_pieces: u64, remaining_bytes: u64 }
+    Refused { reason: str }
+    Unknown { reason: str }
+    Usage
+}
+
+priv struct PipeReader {
+    buf: std.bytes.Bytes
+    offset: u64
+}
+
+priv service EndpointSpawn {
+    fn spawn(cli: str, move args: Vec<str>, timeout_ns: u64) -> std.sys.IoChild
+        fails { std.sys.IoError }
+}
+
+priv layer LiveEndpoints: EndpointSpawn needs { std.sys.Process } {
+    fn spawn(cli: str, move args: Vec<str>, timeout_ns: u64) -> std.sys.IoChild
+        fails { std.sys.IoError } {
+        let cmd = std.sys.command(cli)
+        cmd.args = move args
+        cmd.timeout_ns = timeout_ns
+        let opts = std.sys.SpawnOptions.piped()
+        opts.own_group = true
+        std.sys.spawn_io(cmd, opts)?
+    }
+}
+
+priv fn has_nul(text: str) -> bool {
+    for i in 0..text.len() {
+        if text.byte(i) == 0 { return true }
+    }
+    false
+}
+
+priv fn valid_cli_path(path: str) -> bool {
+    path.len() > 1 && path.starts_with("/") && !path.ends_with("/") && !has_nul(path)
+}
+
+priv fn valid_operand_path(path: str) -> bool {
+    !path.is_empty() && !path.ends_with("/") && !has_nul(path)
+}
+
+priv fn valid_synthetic_label(label: str) -> bool {
+    if label.is_empty() || label.len() > 48 { return false }
+    for i in 0..label.len() {
+        let b = label.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '-' && b != '_' { return false }
+    }
+    true
+}
+
+priv fn parse_positive_u64(text: str) -> Option<u64> {
+    if text.is_empty() || text.byte(0) < '1' || text.byte(0) > '9' { return .None }
+    for i in 1..text.len() {
+        if text.byte(i) < '0' || text.byte(i) > '9' { return .None }
+    }
+    let value = std.num.parse_u64(text) catch {
+        std.Malformed { .. } | std.Overflow { .. } => { return .None }
+    }
+    if value == 0 { .None } else { .Some(value) }
+}
+
+priv fn valid_pin(pin: str) -> bool {
+    pin.len() == PIN_BYTES && std.enc.is_lower_hex(pin)
+}
+
+priv fn is_lower_hex_bytes(bytes: [u8]) -> bool {
+    for b in bytes {
+        let digit = b >= '0' && b <= '9'
+        let alpha = b >= 'a' && b <= 'f'
+        if !digit && !alpha { return false }
+    }
+    true
+}
+
+priv fn parse_mode(text: str) -> Option<Mode> {
+    match text {
+        "send" => .Some(.Send),
+        "query" => .Some(.Query),
+        "drop-final" => .Some(.DropFinal),
+        _ => .None,
+    }
+}
+
+priv fn parse_sim_binding(raw: str) -> Option<SimBinding> {
+    let parts = raw.split(":")
+    if parts.len() != 5 { return .None }
+    let from = parts[0]
+    let to = parts[1]
+    if !valid_synthetic_label(from) || !valid_synthetic_label(to) || from == to {
+        return .None
+    }
+    let .Some(revision) = parse_positive_u64(parts[2]) else { return .None }
+    let sender_dest = parts[3]
+    let receiver_dest = parts[4]
+    if !valid_synthetic_label(sender_dest) || !valid_synthetic_label(receiver_dest) ||
+        sender_dest == receiver_dest {
+        return .None
+    }
+    .Some(SimBinding {
+        from: from.clone(),
+        to: to.clone(),
+        revision,
+        sender_dest: sender_dest.clone(),
+        receiver_dest: receiver_dest.clone(),
+    })
+}
+
+priv fn parse_request(args: [str]) -> Option<Request> {
+    if args.len() != 13 { return .None }
+    if !valid_cli_path(args[0]) { return .None }
+    let .Some(mode) = parse_mode(args[1]) else { return .None }
+    if !valid_operand_path(args[2]) || !valid_operand_path(args[3]) ||
+        !valid_operand_path(args[4]) || !valid_operand_path(args[5]) {
+        return .None
+    }
+    if !valid_synthetic_label(args[6]) || !valid_synthetic_label(args[7]) ||
+        !valid_synthetic_label(args[8]) {
+        return .None
+    }
+    let .Some(attempt) = parse_positive_u64(args[9]) else { return .None }
+    .Some(Request {
+        cli: args[0].clone(),
+        mode,
+        tx_store: args[2].clone(),
+        source_path: args[3].clone(),
+        rx_store: args[4].clone(),
+        dest_path: args[5].clone(),
+        scope: link_lab.ResumeScope {
+            binding: link_lab.PeerBinding {
+                id: args[6].clone(),
+                sender: args[7].clone(),
+                receiver: args[8].clone(),
+            },
+            attempt,
+            pin: args[10].clone(),
+        },
+        approved_raw: args[11].clone(),
+        observed_raw: args[12].clone(),
+    })
+}
+
+priv fn parent_or_dot(path: str) -> str {
+    let raw = std.path.parent(path) ?? "."
+    if raw.is_empty() { "." } else { raw }
+}
+
+priv fn canonical_file_target(path: str) -> Option<str>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let name = std.path.file_name(path) catch { NotFound { .. } => { return .None } }
+    let parent = parent_or_dot(path)
+    let resolved_parent = std.path.resolve(parent) catch {
+        std.sys.IoError { kind: .NotFound, .. } | std.sys.IoError { kind: .Invalid, .. } => { return .None },
+        _ => ?
+    }
+    .Some(std.path.join(resolved_parent, name))
+}
+
+priv fn paths_isolated(req: Request) -> bool
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let real_tx = std.path.resolve(req.tx_store)?
+    let real_rx = std.path.resolve(req.rx_store)?
+    let tx_prefix = if real_tx == "/" { "/" } else { "$real_tx/" }
+    let rx_prefix = if real_rx == "/" { "/" } else { "$real_rx/" }
+    if real_tx == real_rx || real_tx.starts_with(rx_prefix) || real_rx.starts_with(tx_prefix) {
+        return false
+    }
+    let .Some(real_source) = canonical_file_target(req.source_path)? else { return false }
+    let .Some(real_dest) = canonical_file_target(req.dest_path)? else { return false }
+    if real_source == real_dest { return false }
+    if real_source == real_rx || real_source.starts_with(rx_prefix) { return false }
+    if real_dest == real_tx || real_dest.starts_with(tx_prefix) { return false }
+    true
+}
+
+priv fn expected_piece_bytes(total_length: u64, index: u64) -> u64 {
+    let start = index * PIECE_MAX_BYTES
+    std.num.min(start + PIECE_MAX_BYTES, total_length) - start
+}
+
+priv fn remaining_bytes_for(total_length: u64, missing: [u64]) -> u64 {
+    let sum: u64 = 0
+    for idx in missing {
+        sum += expected_piece_bytes(total_length, idx)
+    }
+    sum
+}
+
+priv fn remaining_budget_ns(timer: std.time.Timer, deadline_ns: u64) -> Option<u64>
+    needs { std.sys.Clock } {
+    let now = timer.elapsed_ns()
+    if now >= deadline_ns { .None } else { .Some(deadline_ns - now) }
+}
+
+priv fn read_bounded_packet(
+    mut child: std.sys.IoChild,
+    mut reader: PipeReader,
+    min_body: u64,
+    max_body: u64,
+    timer: std.time.Timer,
+    deadline_ns: u64,
+) -> Result<Vec<u8>, WireFault> needs { std.sys.Clock } {
+    while reader.buf.len() - reader.offset < 4 {
+        let .Some(wait_ns) = remaining_budget_ns(timer, deadline_ns) else {
+            return .Err(.TimedOut)
+        }
+        let n = child.read_stdout_within(mut reader.buf, wait_ns) catch {
+            std.sys.IoError { kind: .TimedOut, .. } => { return .Err(.TimedOut) },
+            _ => { return .Err(.Io) },
+        }
+        if n == 0 {
+            return .Err(.UnexpectedEof)
+        }
+    }
+    let size = std.bytes.load_u32_be(reader.buf.view_of(), reader.offset).to_u64()
+    if size < min_body || size > max_body {
+        return .Err(.Framing)
+    }
+    let total = 4 + size
+    while reader.buf.len() - reader.offset < total {
+        let .Some(wait_ns) = remaining_budget_ns(timer, deadline_ns) else {
+            return .Err(.TimedOut)
+        }
+        let n = child.read_stdout_within(mut reader.buf, wait_ns) catch {
+            std.sys.IoError { kind: .TimedOut, .. } => { return .Err(.TimedOut) },
+            _ => { return .Err(.Io) },
+        }
+        if n == 0 {
+            return .Err(.UnexpectedEof)
+        }
+    }
+    let frame = reader.buf.view_of()[reader.offset .. reader.offset + total].to_vec()
+    reader.offset += total
+    if reader.offset == reader.buf.len() {
+        reader.buf.clear()
+        reader.offset = 0
+    }
+    .Ok(move frame)
+}
+
+priv fn write_bounded_packet(
+    mut child: std.sys.IoChild,
+    frame: [u8],
+    timer: std.time.Timer,
+    deadline_ns: u64,
+) -> Result<(), WireFault> needs { std.sys.Clock } {
+    if remaining_budget_ns(timer, deadline_ns).is_none() {
+        return .Err(.TimedOut)
+    }
+    child.write_all(frame) catch {
+        std.sys.IoError { kind: .TimedOut, .. } => { return .Err(.TimedOut) },
+        _ => { return .Err(.Io) },
+    }
+    .Ok(())
+}
+
+priv fn verify_wire_header(frame: [u8], pin: str, attempt: u64, expected_tag: u8) -> bool {
+    if frame.len() < 4 + CONTROL_PACKET_BYTES { return false }
+    let pin_bytes = std.bytes.of_str(pin)
+    frame[4..68] == pin_bytes.view_of() &&
+        frame[68] == expected_tag &&
+        frame[69..133] == pin_bytes.view_of() &&
+        std.bytes.load_u64_be(frame, 133) == attempt
+}
+
+priv fn decode_missing_indices(
+    frame: [u8],
+    pin: str,
+    attempt: u64,
+    expected_tag: u8,
+    total_pieces: u64,
+) -> Option<Vec<u64>> {
+    if !verify_wire_header(frame, pin, attempt, expected_tag) { return .None }
+    let body_tail = frame.len() - (4 + CONTROL_PACKET_BYTES)
+    if body_tail % 8 != 0 { return .None }
+    let count = body_tail / 8
+    if count > total_pieces || count > MAX_PIECES { return .None }
+    let missing: Vec<u64> = Vec.with_capacity(count)
+    let at: u64 = 4 + CONTROL_PACKET_BYTES
+    while at < frame.len() {
+        let idx = std.bytes.load_u64_be(frame, at)
+        if idx >= total_pieces { return .None }
+        if !missing.is_empty() && missing[missing.len() - 1] >= idx { return .None }
+        missing.push(idx)
+        at += 8
+    }
+    .Some(move missing)
+}
+
+priv fn verify_put_packet(
+    frame: [u8],
+    pin: str,
+    attempt: u64,
+    expected_index: u64,
+    piece_len: u64,
+) -> bool {
+    frame.len() == 4 + PUT_HEADER_BYTES + piece_len &&
+        verify_wire_header(frame, pin, attempt, WIRE_PUT) &&
+        std.bytes.load_u64_be(frame, 4 + CONTROL_PACKET_BYTES) == expected_index
+}
+
+priv fn verify_piece_ack(frame: [u8], prefix: [u8]) -> bool {
+    if frame.len() != 4 + prefix.len() + PIN_BYTES { return false }
+    frame[4 .. 4 + prefix.len()] == prefix && is_lower_hex_bytes(frame[4 + prefix.len() ..])
+}
+
+priv fn finish_endpoint(
+    mut child: std.sys.IoChild,
+    mut reader: PipeReader,
+    timer: std.time.Timer,
+    deadline_ns: u64,
+) -> Result<u8, WireFault> needs { std.sys.Process, std.sys.Clock } {
+    child.close_stdin()
+    if reader.offset != reader.buf.len() {
+        return .Err(.Framing)
+    }
+    let extra = std.bytes.Bytes.new()
+    let .Some(out_wait_ns) = remaining_budget_ns(timer, deadline_ns) else {
+        return .Err(.TimedOut)
+    }
+    let out_more = child.read_stdout_within(mut extra, out_wait_ns) catch {
+        std.sys.IoError { kind: .TimedOut, .. } => { return .Err(.TimedOut) },
+        _ => { return .Err(.Io) },
+    }
+    if out_more != 0 {
+        return .Err(.Framing)
+    }
+    let discard = std.bytes.Bytes.with_capacity(512)
+    loop {
+        let .Some(err_wait_ns) = remaining_budget_ns(timer, deadline_ns) else {
+            return .Err(.TimedOut)
+        }
+        discard.clear()
+        let n = child.read_stderr_within(mut discard, err_wait_ns) catch {
+            std.sys.IoError { kind: .TimedOut, .. } => { return .Err(.TimedOut) },
+            _ => { return .Err(.Io) },
+        }
+        if n == 0 { break }
+    }
+    let .Some(exit_wait_ns) = remaining_budget_ns(timer, deadline_ns) else {
+        return .Err(.TimedOut)
+    }
+    let exited = child.wait_within(exit_wait_ns) catch {
+        std.sys.IoError { kind: .TimedOut, .. } => { return .Err(.TimedOut) },
+        _ => { return .Err(.Io) },
+    }
+    match exited {
+        .Some(.Code { code }) => .Ok(code),
+        .None => .Err(.TimedOut),
+        _ => .Err(.Io),
+    }
+}
+
+priv fn fault_to_unknown(fault: WireFault) -> Outcome {
+    match fault {
+        .TimedOut => .Unknown { reason: "child stream timed out before confirmation" },
+        .UnexpectedEof => .Unknown { reason: "child stream closed before confirmation" },
+        .Framing => .Unknown { reason: "child stream violated bounded wire framing" },
+        .Io => .Unknown { reason: "child stream I/O failed before confirmation" },
+    }
+}
+
+priv fn endpoint_args(op: str, store: str, file_path: str, scope: link_lab.ResumeScope) -> Vec<str> {
+    [
+        "resume",
+        "stream",
+        op.clone(),
+        store.clone(),
+        file_path.clone(),
+        scope.binding.id.clone(),
+        scope.binding.sender.clone(),
+        scope.binding.receiver.clone(),
+        "${scope.attempt}",
+        scope.pin.clone(),
+    ]
+}
+
+priv fn relay_children(
+    req: Request,
+    counts: link_lab.SenderCounts,
+    budget_ns: u64,
+) -> Outcome needs { EndpointSpawn, std.sys.Process, std.sys.Clock } {
+    let tx_op = if req.mode == .Query { "query" } else { "send" }
+    let rx_op = if req.mode == .Query { "answer" } else { "receive" }
+    let rx = EndpointSpawn.spawn(
+        req.cli,
+        endpoint_args(rx_op, req.rx_store, req.dest_path, req.scope),
+        budget_ns,
+    ) catch {
+        std.sys.IoError { .. } => { return .Unknown { reason: "receiver endpoint failed to start" } }
+    }
+    defer std.sys.IoChild.abort(move rx)
+    let tx = EndpointSpawn.spawn(
+        req.cli,
+        endpoint_args(tx_op, req.tx_store, req.source_path, req.scope),
+        budget_ns,
+    ) catch {
+        std.sys.IoError { .. } => { return .Unknown { reason: "sender endpoint failed to start" } }
+    }
+    defer std.sys.IoChild.abort(move tx)
+
+    let timer = std.time.Timer.start()
+    let deadline_ns = timer.elapsed_ns() + budget_ns
+    let tx_reader = PipeReader { buf: std.bytes.Bytes.with_capacity(256), offset: 0 }
+    let rx_reader = PipeReader { buf: std.bytes.Bytes.with_capacity(256), offset: 0 }
+
+    let open_req = match read_bounded_packet(
+        mut tx,
+        mut tx_reader,
+        CONTROL_PACKET_BYTES,
+        CONTROL_PACKET_BYTES,
+        timer,
+        deadline_ns,
+    ) {
+        .Ok(pkt) => move pkt,
+        .Err(fault) => { return fault_to_unknown(fault) },
+    }
+    if !verify_wire_header(open_req.view_of(), req.scope.pin, req.scope.attempt, WIRE_OPEN) {
+        return .Unknown { reason: "opening wire frame failed header validation" }
+    }
+    if write_bounded_packet(mut rx, open_req.view_of(), timer, deadline_ns) is .Err(fault) {
+        return fault_to_unknown(fault)
+    }
+    if req.mode == .Query {
+        rx.close_stdin()
+    }
+
+    let max_parts_body = CONTROL_PACKET_BYTES + 8 * counts.pieces
+    let open_reply = match read_bounded_packet(
+        mut rx,
+        mut rx_reader,
+        CONTROL_PACKET_BYTES,
+        max_parts_body,
+        timer,
+        deadline_ns,
+    ) {
+        .Ok(pkt) => move pkt,
+        .Err(fault) => { return fault_to_unknown(fault) },
+    }
+    let .Some(missing) = decode_missing_indices(
+        open_reply.view_of(),
+        req.scope.pin,
+        req.scope.attempt,
+        WIRE_PARTS,
+        counts.pieces,
+    ) else {
+        return .Unknown { reason: "opening status reply failed wire validation" }
+    }
+
+    if req.mode == .Query {
+        if write_bounded_packet(mut tx, open_reply.view_of(), timer, deadline_ns) is .Err(fault) {
+            return fault_to_unknown(fault)
+        }
+        let rx_code = match finish_endpoint(mut rx, mut rx_reader, timer, deadline_ns) {
+            .Ok(code) => code,
+            .Err(fault) => { return fault_to_unknown(fault) },
+        }
+        let tx_code = match finish_endpoint(mut tx, mut tx_reader, timer, deadline_ns) {
+            .Ok(code) => code,
+            .Err(fault) => { return fault_to_unknown(fault) },
+        }
+        if missing.is_empty() {
+            if rx_code == 0 && tx_code == 0 {
+                return .Staged { mode: .Query, pieces_sent: 0, payload_bytes: 0 }
+            }
+            return .Unknown { reason: "query endpoints exited nonzero after empty missing list" }
+        }
+        if rx_code == EXIT_REFUSED && tx_code == EXIT_REFUSED {
+            return .Partial {
+                missing_count: missing.len(),
+                total_pieces: counts.pieces,
+                remaining_bytes: remaining_bytes_for(counts.length, missing.view_of()),
+            }
+        }
+        return .Unknown { reason: "query endpoints disagreed on partial status exit" }
+    }
+
+    if missing.is_empty() {
+        if req.mode == .DropFinal {
+            let rx_code = match finish_endpoint(mut rx, mut rx_reader, timer, deadline_ns) {
+                .Ok(code) => code,
+                .Err(fault) => { return fault_to_unknown(fault) },
+            }
+            let tx_code = match finish_endpoint(mut tx, mut tx_reader, timer, deadline_ns) {
+                .Ok(code) => code,
+                .Err(fault) => { return fault_to_unknown(fault) },
+            }
+            if rx_code == 0 && tx_code != 0 {
+                return .Unknown { reason: "closing confirmation discarded after verified receiver stage" }
+            }
+            return .Unknown { reason: "drop-final endpoints exited unexpectedly on staged store" }
+        }
+        if write_bounded_packet(mut tx, open_reply.view_of(), timer, deadline_ns) is .Err(fault) {
+            return fault_to_unknown(fault)
+        }
+        let rx_code = match finish_endpoint(mut rx, mut rx_reader, timer, deadline_ns) {
+            .Ok(code) => code,
+            .Err(fault) => { return fault_to_unknown(fault) },
+        }
+        let tx_code = match finish_endpoint(mut tx, mut tx_reader, timer, deadline_ns) {
+            .Ok(code) => code,
+            .Err(fault) => { return fault_to_unknown(fault) },
+        }
+        if rx_code == 0 && tx_code == 0 {
+            return .Staged { mode: .Send, pieces_sent: 0, payload_bytes: 0 }
+        }
+        return .Unknown { reason: "transfer endpoints exited nonzero on already-staged check" }
+    }
+
+    if write_bounded_packet(mut tx, open_reply.view_of(), timer, deadline_ns) is .Err(fault) {
+        return fault_to_unknown(fault)
+    }
+
+    let sent_bytes: u64 = 0
+    for expected_idx in missing {
+        let piece_len = expected_piece_bytes(counts.length, expected_idx)
+        let put_body_len = PUT_HEADER_BYTES + piece_len
+        let put_req = match read_bounded_packet(
+            mut tx,
+            mut tx_reader,
+            put_body_len,
+            put_body_len,
+            timer,
+            deadline_ns,
+        ) {
+            .Ok(pkt) => move pkt,
+            .Err(fault) => { return fault_to_unknown(fault) },
+        }
+        if !verify_put_packet(put_req.view_of(), req.scope.pin, req.scope.attempt, expected_idx, piece_len) {
+            return .Unknown { reason: "piece frame disagreed with requested missing index" }
+        }
+        if write_bounded_packet(mut rx, put_req.view_of(), timer, deadline_ns) is .Err(fault) {
+            return fault_to_unknown(fault)
+        }
+        let ack_prefix = std.bytes.of_str("${req.scope.pin}${req.scope.pin}:${req.scope.attempt}:$expected_idx:")
+        let ack_body_len = ack_prefix.len() + PIN_BYTES
+        let ack_reply = match read_bounded_packet(
+            mut rx,
+            mut rx_reader,
+            ack_body_len,
+            ack_body_len,
+            timer,
+            deadline_ns,
+        ) {
+            .Ok(pkt) => move pkt,
+            .Err(fault) => { return fault_to_unknown(fault) },
+        }
+        if !verify_piece_ack(ack_reply.view_of(), ack_prefix.view_of()) {
+            return .Unknown { reason: "piece acknowledgement failed wire validation" }
+        }
+        if write_bounded_packet(mut tx, ack_reply.view_of(), timer, deadline_ns) is .Err(fault) {
+            return fault_to_unknown(fault)
+        }
+        sent_bytes += piece_len
+    }
+
+    let close_req = match read_bounded_packet(
+        mut tx,
+        mut tx_reader,
+        CONTROL_PACKET_BYTES,
+        CONTROL_PACKET_BYTES,
+        timer,
+        deadline_ns,
+    ) {
+        .Ok(pkt) => move pkt,
+        .Err(fault) => { return fault_to_unknown(fault) },
+    }
+    if !verify_wire_header(close_req.view_of(), req.scope.pin, req.scope.attempt, WIRE_CLOSE) {
+        return .Unknown { reason: "closing request failed wire validation" }
+    }
+    if write_bounded_packet(mut rx, close_req.view_of(), timer, deadline_ns) is .Err(fault) {
+        return fault_to_unknown(fault)
+    }
+    rx.close_stdin()
+
+    let close_reply = match read_bounded_packet(
+        mut rx,
+        mut rx_reader,
+        CONTROL_PACKET_BYTES,
+        CONTROL_PACKET_BYTES,
+        timer,
+        deadline_ns,
+    ) {
+        .Ok(pkt) => move pkt,
+        .Err(fault) => { return fault_to_unknown(fault) },
+    }
+    let .Some(final_missing) = decode_missing_indices(
+        close_reply.view_of(),
+        req.scope.pin,
+        req.scope.attempt,
+        WIRE_FINAL,
+        counts.pieces,
+    ) else {
+        return .Unknown { reason: "closing stage reply failed wire validation" }
+    }
+    if !final_missing.is_empty() {
+        return .Unknown { reason: "closing stage reply still listed missing pieces" }
+    }
+
+    if req.mode == .DropFinal {
+        let rx_code = match finish_endpoint(mut rx, mut rx_reader, timer, deadline_ns) {
+            .Ok(code) => code,
+            .Err(fault) => { return fault_to_unknown(fault) },
+        }
+        let tx_code = match finish_endpoint(mut tx, mut tx_reader, timer, deadline_ns) {
+            .Ok(code) => code,
+            .Err(fault) => { return fault_to_unknown(fault) },
+        }
+        if rx_code == 0 && tx_code != 0 {
+            return .Unknown { reason: "closing reply discarded after verified receiver stage" }
+        }
+        return .Unknown { reason: "drop-final endpoints exited unexpectedly" }
+    }
+
+    if write_bounded_packet(mut tx, close_reply.view_of(), timer, deadline_ns) is .Err(fault) {
+        return fault_to_unknown(fault)
+    }
+    let rx_code = match finish_endpoint(mut rx, mut rx_reader, timer, deadline_ns) {
+        .Ok(code) => code,
+        .Err(fault) => { return fault_to_unknown(fault) },
+    }
+    let tx_code = match finish_endpoint(mut tx, mut tx_reader, timer, deadline_ns) {
+        .Ok(code) => code,
+        .Err(fault) => { return fault_to_unknown(fault) },
+    }
+    if rx_code == 0 && tx_code == 0 {
+        return .Staged {
+            mode: .Send,
+            pieces_sent: missing.len(),
+            payload_bytes: sent_bytes,
+        }
+    }
+    .Unknown { reason: "transfer endpoints exited nonzero after closing reply" }
+}
+
+priv fn evaluate_parcel(args: [str], budget_ns: u64) -> Outcome
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, EndpointSpawn }
+    fails { std.sys.IoError } {
+    let .Some(req) = parse_request(args) else { return .Usage }
+    if req.scope.binding.sender == req.scope.binding.receiver || !valid_pin(req.scope.pin) {
+        return .Refused { reason: "peer labels or plan pin invalid" }
+    }
+    let .Some(approved) = parse_sim_binding(req.approved_raw) else {
+        return .Refused { reason: "expected simulated binding record is malformed" }
+    }
+    let .Some(observed) = parse_sim_binding(req.observed_raw) else {
+        return .Refused { reason: "simulated SAM connect/accept observation is malformed" }
+    }
+    if approved.from != req.scope.binding.sender || approved.to != req.scope.binding.receiver ||
+        observed != approved {
+        return .Refused { reason: "simulated SAM binding observation mismatched expected identities, revision or destinations" }
+    }
+    let cli_info = std.sys.Fs.stat(req.cli) catch {
+        std.sys.IoError { kind: .NotFound, .. } |
+        std.sys.IoError { kind: .Invalid, .. } |
+        std.sys.IoError { kind: .IsDir, .. } => {
+            return .Refused { reason: "trusted binary_cli path is missing or not a regular file" }
+        },
+        _ => ?
+    }
+    if cli_info.kind != .File || (cli_info.mode != 0 && (cli_info.mode & 73) == 0) {
+        return .Refused { reason: "trusted binary_cli path is not an executable regular file" }
+    }
+    let counts = match link_lab.preflight_sender(req.tx_store, req.source_path, req.scope)? {
+        .Ok(ready) => ready,
+        .Err(_) => {
+            return .Refused { reason: "sender checkpoint, frozen source, pin or attempt check refused" }
+        },
+    }
+    let rx_progress = match link_lab.preflight_receiver(req.rx_store, req.dest_path, req.scope)? {
+        .Ok(ready) => ready,
+        .Err(_) => {
+            return .Refused { reason: "receiver checkpoint, bound destination, pin or attempt check refused" }
+        },
+    }
+    if !paths_isolated(req)? {
+        return .Refused { reason: "sender and receiver stores or file operands overlap" }
+    }
+    if req.mode == .Query && rx_progress.missing.is_empty() && rx_progress.destination != .Staged {
+        return .Refused { reason: "receiver holds all pieces without a verified staged destination marker" }
+    }
+    relay_children(req, counts, budget_ns)
+}
+
+priv fn run_sam_parcel(args: [str], budget_ns: u64 = DEFAULT_BUDGET_NS) -> u8
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, EndpointSpawn } {
+    if args.len() == 1 && (args[0] == "--help" || args[0] == "-h") {
+        if (try std.sys.Stdio.write_out(SAM_PARCEL_HELP)).is_err() {
+            return EXIT_UNKNOWN
+        }
+        return EXIT_STAGED
+    }
+    let outcome = evaluate_parcel(args, budget_ns) catch {
+        std.sys.IoError { .. } => .Unknown { reason: "local filesystem check failed with an I/O error" }
+    }
+    match outcome {
+        .Usage => {
+            std.sys.Stdio.eprintln(SAM_PARCEL_USAGE)
+            EXIT_USAGE
+        },
+        .Refused { reason } => {
+            std.sys.Stdio.eprintln(
+                "SAM simulated parcel refused: $reason. No child started, no attempt reserved, and no bytes disclosed; no release, collection, import, or work responsibility."
+            )
+            EXIT_REFUSED
+        },
+        .Partial { missing_count, total_pieces, remaining_bytes } => {
+            std.sys.Stdio.eprintln(
+                "SAM simulated query partial: $missing_count of $total_pieces pieces missing ($remaining_bytes payload bytes remaining, 0 payload bytes sent). Destination is not staged; no release, collection, import, or work responsibility."
+            )
+            EXIT_PARTIAL
+        },
+        .Unknown { reason } => {
+            std.sys.Stdio.eprintln(
+                "SAM simulated parcel outcome unknown: $reason. Attempt may be spent and sender confirmation remains unknown; preserve both stores and destination, inspect with preflight before a higher approved attempt, and assume no release, collection, import, or work responsibility."
+            )
+            EXIT_UNKNOWN
+        },
+        .Staged { mode, pieces_sent, payload_bytes } => {
+            let line = if mode == .Query {
+                "SAM simulated query staged: confirmed 0 missing pieces (0 payload bytes sent). Staged only; no release, collection, import, or work responsibility.\n"
+            } else {
+                "SAM simulated send staged: transferred $pieces_sent pieces ($payload_bytes payload bytes sent). Staged only; no release, collection, import, or work responsibility.\n"
+            }
+            if (try std.sys.Stdio.write_out(line)).is_err() {
+                return EXIT_UNKNOWN
+            }
+            EXIT_STAGED
+        },
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, LiveEndpoints } {
+        let args = std.os.args()
+        run_sam_parcel(args.view_of())
+    }
+}
