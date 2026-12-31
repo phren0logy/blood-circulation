@@ -1,6 +1,6 @@
 namespace link_lab
 
-priv const BINARY_CLI_USAGE: str = "usage: --help\n       resume prepare NEW_STORE SOURCE ID FROM TO [DIGEST]\n       resume init NEW_STORE DESTINATION ID FROM TO PIN [DIGEST] < PLAN\n       resume receive-file STORE DESTINATION ID FROM TO ATTEMPT PIN DIGEST < ENVELOPE\n       resume preflight send STORE SOURCE ID FROM TO ATTEMPT PIN\n       resume preflight receive STORE DESTINATION ID FROM TO ATTEMPT PIN\n       resume preflight receive-json STORE DESTINATION ID FROM TO ATTEMPT PIN\n       resume stream send STORE SOURCE ID FROM TO ATTEMPT PIN\n       resume stream receive STORE DESTINATION ID FROM TO ATTEMPT PIN\n       resume stream query STORE SOURCE ID FROM TO ATTEMPT PIN\n       resume stream answer STORE DESTINATION ID FROM TO ATTEMPT PIN\n       resume send STORE SOURCE MAIL ID FROM TO ATTEMPT PIN\n       resume receive STORE DESTINATION MAIL ID FROM TO ATTEMPT PIN\n       fixture | prepare RUN MAIL | send|receive RUN MAIL 1|2 PIN | deny RUN MAIL 2 PIN | inspect RUN PIN | pieces RUN PIN | preflight send|receive RUN PIN\nExit codes: 0 success, 1 I/O failure or timeout, 2 usage error, 3 refused or unconfirmed."
+priv const BINARY_CLI_USAGE: str = "usage: --help\n       resume prepare NEW_STORE SOURCE ID FROM TO [DIGEST]\n       resume init NEW_STORE DESTINATION ID FROM TO PIN [DIGEST] < PLAN\n       resume receive-file STORE DESTINATION ID FROM TO ATTEMPT PIN DIGEST < ENVELOPE\n       resume preflight send STORE SOURCE ID FROM TO ATTEMPT PIN\n       resume preflight receive STORE DESTINATION ID FROM TO ATTEMPT PIN\n       resume preflight receive-json STORE DESTINATION ID FROM TO ATTEMPT PIN\n       resume stream send STORE SOURCE ID FROM TO ATTEMPT PIN\n       resume stream receive STORE DESTINATION ID FROM TO ATTEMPT PIN\n       resume stream query STORE SOURCE ID FROM TO ATTEMPT PIN\n       resume stream answer STORE DESTINATION ID FROM TO ATTEMPT PIN\n       resume send STORE SOURCE MAIL ID FROM TO ATTEMPT PIN\n       resume receive STORE DESTINATION MAIL ID FROM TO ATTEMPT PIN\n       resume query STORE SOURCE MAIL ID FROM TO ATTEMPT PIN\n       resume answer STORE DESTINATION MAIL ID FROM TO ATTEMPT PIN\n       fixture | prepare RUN MAIL | send|receive RUN MAIL 1|2 PIN | deny RUN MAIL 2 PIN | inspect RUN PIN | pieces RUN PIN | preflight send|receive RUN PIN\nExit codes: 0 success, 1 I/O failure or timeout, 2 usage error, 3 refused or unconfirmed."
 
 priv const BINARY_CLI_HELP: str = """
 Binary transfer CLI for mailbox or stream staging (up to 5,242,880 bytes in 65,536-byte pieces).
@@ -76,6 +76,19 @@ Independent single-transfer commands (no fixed directory layout):
       through plaintext MAIL (no peer authentication), saves verified pieces in
       receiver STORE, and links DESTINATION + STORE/staged without replacing
       existing files. Confirming staging grants no release or import.
+
+  resume answer STORE DESTINATION MAIL ID FROM TO ATTEMPT PIN
+  resume query STORE SOURCE MAIL ID FROM TO ATTEMPT PIN
+      Explicit status-only recovery across a fresh empty private local directory
+      MAIL (for example after a lost stream closing reply). Requires fresh approval
+      and a higher ATTEMPT; there is no automatic fallback from stream or mailbox
+      transfers. Start answer before query. Uses status-request and status-reply in
+      MAIL so status checks cannot mix with ordinary send or receive frames, and
+      discloses PIN and missing indices in plaintext MAIL with no peer authentication.
+      Spends ATTEMPT without sending payload bytes or writing DESTINATION or
+      STORE/staged. Check both exits: exit 0 confirms staging only (no release,
+      collection or import), and exit 3 refuses or reports missing pieces (obtain
+      fresh approval before resending anything on a higher attempt).
 
 Mailbox timeouts, stale packets and retry recovery:
   Use a fresh empty MAIL directory for every attempt and retry. Each mailbox frame
@@ -710,11 +723,17 @@ priv fn resume_dispatch(args: Vec<str>) -> u8
             .Err(failure) => report_resume_failure("receive", true, failure),
         }
     }
-    if (op != "send" && op != "receive") || args.len() != 10 ||
+    if (op != "send" && op != "receive" && op != "query" && op != "answer") || args.len() != 10 ||
         !valid_operand_path(args[2]) || !valid_operand_path(args[3]) || !valid_operand_path(args[4]) {
         return 2
     }
     let .Some(scope) = parse_resume_scope(args.view_of(), 5) else { return 2 }
+    if op == "query" {
+        return stream_status_query(args[2], args[3], scope, .Some(args[4].clone()))?
+    }
+    if op == "answer" {
+        return stream_status_answer(args[2], args[3], scope, .Some(args[4].clone()))?
+    }
     if op == "send" {
         let ready = match check_sender_ready(args[2], args[3], scope)? {
             .Ok(checked) => move checked,
@@ -759,6 +778,10 @@ priv fn resume_command(args: Vec<str>) -> u8 needs { std.sys.Fs, DrillRoute, std
                 "Resume stream I/O failed or framing was invalid. The attempt may be spent and staging is unknown. Stop both peers, preserve both stores and the destination, and run resume preflight before a higher attempt on a fresh stream."
             } else if op == "send" {
                 "Resume send failed due to I/O error or mailbox timeout. The attempt may have been spent and peer staging is unknown. Stop both peers, preserve both stores and the mailbox, run resume preflight, and use a fresh empty mailbox for a higher attempt."
+            } else if op == "query" {
+                "Resume query failed due to I/O error or mailbox timeout. Zero payload bytes were sent, the attempt may have been spent and peer staging remains unknown. Stop both peers, preserve both stores, the destination and the mailbox, run resume preflight, and use a fresh empty mailbox for a higher attempt."
+            } else if op == "answer" {
+                "Resume answer failed due to I/O error or mailbox timeout. No staging writes were performed, the attempt may have been spent and sender status remains unknown. Stop both peers, preserve the checkpoint, destination and mailbox, run resume preflight, and use a fresh empty mailbox for a higher attempt."
             } else {
                 "Resume receive failed due to I/O error or mailbox timeout. Verified pieces remain in the checkpoint; destination staging may be incomplete. Stop both peers, preserve the checkpoint, destination and mailbox, run resume preflight, and use a fresh empty mailbox for a higher attempt."
             }

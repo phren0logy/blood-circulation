@@ -49,11 +49,31 @@ priv fn drill_fits(capacity: DrillCapacity, offer: u64) -> bool {
         DRILL_BINDING + DRILL_REPLY_FRAME <= std.num.min(capacity.sender.reply, capacity.receiver.reply)
 }
 
+priv const MAIL_STATUS_REQUEST: str = "status-request"
+priv const MAIL_STATUS_REPLY: str = "status-reply"
+
+priv fn mail_entry(mail: str, kind: DrillMessage, status: bool) -> str fails { std.sys.IoError } {
+    match kind {
+        .Offer => {
+            if status { fail std.sys.IoError { kind: .Invalid, path: mail.clone() } }
+            "$mail/offer"
+        },
+        .Request => if status { "$mail/$MAIL_STATUS_REQUEST" } else { "$mail/request" },
+        .Reply => if status { "$mail/$MAIL_STATUS_REPLY" } else { "$mail/reply" },
+    }
+}
+
 priv service DrillRoute {
     fn capacity() -> DrillCapacity
     fn empty() -> bool fails { std.sys.IoError }
     fn post(kind: DrillMessage, packet: [u8]) fails { std.sys.IoError }
     fn read(kind: DrillMessage, limit: u64) -> std.bytes.Bytes fails { std.sys.IoError }
+    fn post_status(kind: DrillMessage, packet: [u8]) fails { std.sys.IoError } {
+        DrillRoute.post(kind, packet)?
+    }
+    fn read_status(kind: DrillMessage, limit: u64) -> std.bytes.Bytes fails { std.sys.IoError } {
+        DrillRoute.read(kind, limit)?
+    }
 }
 
 priv layer DrillMailbox(mail: str): DrillRoute needs { std.sys.Fs, std.sys.Clock } {
@@ -62,16 +82,23 @@ priv layer DrillMailbox(mail: str): DrillRoute needs { std.sys.Fs, std.sys.Clock
     fn empty() -> bool fails { std.sys.IoError } { std.sys.Fs.list(mail)?.is_empty() }
 
     fn post(kind: DrillMessage, packet: [u8]) fails { std.sys.IoError } {
-        let name = match kind { .Offer => "offer", .Request => "request", .Reply => "reply" }
-        std.sys.Fs.write_atomic("$mail/$name", packet)?
+        std.sys.Fs.write_atomic(mail_entry(mail, kind, false)?, packet)?
     }
 
     fn read(kind: DrillMessage, limit: u64) -> std.bytes.Bytes fails { std.sys.IoError } {
-        match kind {
-            .Offer => std.sys.Fs.read_regular_bounded_nofollow("$mail/offer", limit)?,
-            .Request => peer_take("$mail/request", limit)?,
-            .Reply => peer_take("$mail/reply", limit)?,
+        let path = mail_entry(mail, kind, false)?
+        if kind is .Offer {
+            return std.sys.Fs.read_regular_bounded_nofollow(path, limit)?
         }
+        peer_take(path, limit)?
+    }
+
+    fn post_status(kind: DrillMessage, packet: [u8]) fails { std.sys.IoError } {
+        std.sys.Fs.write_atomic(mail_entry(mail, kind, true)?, packet)?
+    }
+
+    fn read_status(kind: DrillMessage, limit: u64) -> std.bytes.Bytes fails { std.sys.IoError } {
+        peer_take(mail_entry(mail, kind, true)?, limit)?
     }
 }
 
