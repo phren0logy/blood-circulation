@@ -1,28 +1,131 @@
 namespace demo
 
-pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError, circulation.ClockExhausted, circulation.Collision, circulation.InvalidLimit } {
-    let desktop = circulation.Replica.new(1)
-    let laptop = circulation.Replica.new(2)
-    let phone = circulation.Replica.new(3)
-    desktop.append("shopping", "Milk")?
-    laptop.append("shopping", "Bread")?
-    phone.append("shopping", "Eggs")?
+priv const PROGRAM_NAME: str = "circulation-demo"
 
-    // Only the laptop meets both other replicas.
-    let _ = laptop.receive(desktop)?
-    let _ = laptop.receive(phone)?
-    // The second batch arrives twice and the first is lost.
-    let outbound = laptop.batches_for(phone, 1)?
-    let _ = phone.apply(outbound[1])?
-    let _ = phone.apply(outbound[1])?
-    show("Phone before retry", phone)?
-    for missing in laptop.batches_for(phone, 1)? {
-        let _ = phone.apply(missing)?
+@derive(cli.Command)
+@cli.Command(
+    name: "circulation-demo"
+    about: "Run the offline shopping-list demo or compare two saved snapshots read-only."
+    after_help: """
+Default (no subcommand):
+  Runs the in-memory three-device shopping-list demo with invented entries.
+  Writes no files and opens no network connections.
+
+Example:
+  circulation-demo
+  circulation-demo compare sender.snap restored-receiver.snap
+"""
+)
+priv enum DemoCommand {
+    /// Run the default in-memory three-device shopping-list demo.
+    @cli.Command(root: true)
+    Demo
+    @cli.Command(
+        help: """
+Compare two saved local replica snapshots without writing anything.
+
+Reads explicit LEFT and RIGHT paths (regular UTF-8 JSON snapshots from
+circulation.Replica.snapshot, max 4 MiB each, symlinks refused) for wholly
+shareable invented replicas. Reports differences by direction (only in left
+vs only in right) without printing record text or document names. Read-only:
+never appends, applies, releases, writes files, or alters receipts. Membership
+is current local evidence only and neither proves prior acceptance nor
+authorizes sharing.
+
+Exit codes: 0 summary printed, 1 unreadable/invalid snapshot (nothing written,
+no recovery recommendation), 2 usage error, 3 identity collision (counts and
+recovery recommendation withheld).
+Example: circulation-demo compare sender.snap restored-receiver.snap
+"""
+    )
+    Compare {
+        /// Path to the first (left) saved replica snapshot file.
+        @cli.Command(positional: true, value_name: "LEFT")
+        left: str
+        /// Path to the second (right) saved replica snapshot file.
+        @cli.Command(positional: true, value_name: "RIGHT")
+        right: str
     }
-    let _ = desktop.receive(laptop)?
-    show("Desktop", desktop)?
-    show("Laptop", laptop)?
-    show("Phone", phone)?
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    run_args(std.os.args())
+}
+
+priv fn run_args(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let cmd = cli.parse_versioned<DemoCommand>(PROGRAM_NAME, "", args) catch {
+        u => { return cli.report(move u) }
+    }
+    execute(cmd)
+}
+
+priv fn execute(cmd: DemoCommand) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    match cmd {
+        .Demo => run_in_memory_demo(),
+        .Compare { left, right } => run_compare(left, right),
+    }
+}
+
+priv fn run_compare(left: str, right: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let summary = compare_snapshot_files(left, right) catch {
+        err => {
+            std.sys.Stdio.eprintln(format_error(err))
+            return error_exit_code(err)
+        }
+    }
+    let output = format_summary(summary)
+    std.sys.Stdio.write_out(std.bytes.of_str(output).view_of()) catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("error: failed to write comparison summary: ${kind.message()}.")
+            return 1
+        }
+    }
+    0
+}
+
+priv fn run_in_memory_demo() -> u8 needs { std.sys.Stdio } {
+    try {
+        let desktop = circulation.Replica.new(1)
+        let laptop = circulation.Replica.new(2)
+        let phone = circulation.Replica.new(3)
+        desktop.append("shopping", "Milk")?
+        laptop.append("shopping", "Bread")?
+        phone.append("shopping", "Eggs")?
+
+        // Only the laptop meets both other replicas.
+        let _ = laptop.receive(desktop)?
+        let _ = laptop.receive(phone)?
+        // The second batch arrives twice and the first is lost.
+        let outbound = laptop.batches_for(phone, 1)?
+        let _ = phone.apply(outbound[1])?
+        let _ = phone.apply(outbound[1])?
+        show("Phone before retry", phone)?
+        for missing in laptop.batches_for(phone, 1)? {
+            let _ = phone.apply(missing)?
+        }
+        let _ = desktop.receive(laptop)?
+        show("Desktop", desktop)?
+        show("Laptop", laptop)?
+        show("Phone", phone)?
+        0
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("error: demo output failed: ${kind.message()}.")
+            1
+        }
+        circulation.ClockExhausted {} => {
+            std.sys.Stdio.eprintln("error: demo clock exhausted.")
+            1
+        }
+        circulation.Collision { writer, tick } => {
+            std.sys.Stdio.eprintln("error: unexpected demo collision at writer $writer tick $tick.")
+            1
+        }
+        circulation.InvalidLimit {} => {
+            std.sys.Stdio.eprintln("error: invalid demo batch limit.")
+            1
+        }
+    }
 }
 
 priv fn show(name: str, device: circulation.Replica) needs { std.sys.Stdio } fails { std.sys.IoError } {

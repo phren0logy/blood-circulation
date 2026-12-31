@@ -1,0 +1,124 @@
+namespace demo
+
+// Matches Circulation's 4 MiB offline handoff bound so oversized files fail
+// cleanly without unbounded reads.
+priv const SNAPSHOT_LIMIT: u64 = 4194304
+
+@derive(Copy, Eq, Show)
+priv enum SnapshotSide {
+    Left
+    Right
+}
+
+priv fn SnapshotSide.label(side: SnapshotSide) -> str {
+    match side {
+        .Left => "left",
+        .Right => "right",
+    }
+}
+
+@derive(Eq, Show)
+priv enum CompareError {
+    ReadFailed { side: SnapshotSide, path: str, reason: str }
+    InvalidUtf8 { side: SnapshotSide, path: str }
+    InvalidSnapshot { side: SnapshotSide, path: str }
+    Collision { writer: u64, tick: u64 }
+}
+
+@derive(Copy, Eq, Show)
+priv struct SnapshotSummary {
+    left_writer: u64
+    right_writer: u64
+    left_entries: u64
+    right_entries: u64
+    shared: u64
+    only_in_left: u64
+    only_in_right: u64
+}
+
+priv fn compare_snapshot_files(left_path: str, right_path: str) -> SnapshotSummary needs { std.sys.Fs } fails { CompareError } {
+    let left = load_snapshot(.Left, left_path)?
+    let right = load_snapshot(.Right, right_path)?
+    compare_replicas(left, right)?
+}
+
+priv fn compare_replicas(left: circulation.Replica, right: circulation.Replica) -> SnapshotSummary fails { CompareError } {
+    let shared = left.shared_entries(right) catch {
+        circulation.Collision { writer, tick } => { fail CompareError.Collision { writer, tick } }
+    }
+    let only_in_left = count_missing(left, right)?
+    let only_in_right = count_missing(right, left)?
+    SnapshotSummary {
+        left_writer: left.writer_id()
+        right_writer: right.writer_id()
+        left_entries: left.entry_count()
+        right_entries: right.entry_count()
+        shared: shared.len()
+        only_in_left
+        only_in_right
+    }
+}
+
+priv fn load_snapshot(side: SnapshotSide, path: str) -> circulation.Replica needs { std.sys.Fs } fails { CompareError } {
+    let raw = std.sys.Fs.read_regular_bounded_nofollow(path, SNAPSHOT_LIMIT) catch {
+        std.sys.IoError { kind, .. } => {
+            fail CompareError.ReadFailed { side, path: path.clone(), reason: kind.message() }
+        }
+    }
+    let text = raw.to_str() catch {
+        std.Malformed { .. } => {
+            fail CompareError.InvalidUtf8 { side, path: path.clone() }
+        }
+    }
+    circulation.Replica.restore(text) catch {
+        circulation.InvalidSnapshot {} => {
+            fail CompareError.InvalidSnapshot { side, path: path.clone() }
+        }
+    }
+}
+
+priv fn count_missing(source: circulation.Replica, target: circulation.Replica) -> u64 fails { CompareError } {
+    let limit = if source.entry_count() == 0 { 1 } else { source.entry_count() }
+    let batches = source.batches_for(target, limit) catch {
+        circulation.Collision { writer, tick } => { fail CompareError.Collision { writer, tick } }
+        circulation.InvalidLimit {} => []
+    }
+    let total: u64 = 0
+    for batch in batches {
+        total += batch.len()
+    }
+    total
+}
+
+priv fn format_summary(summary: SnapshotSummary) -> str {
+    let out = "left: writer ${summary.left_writer}, ${summary.left_entries} records\n"
+    out.push("right: writer ${summary.right_writer}, ${summary.right_entries} records\n")
+    out.push("shared: ${summary.shared}\n")
+    out.push("only in left (missing from right): ${summary.only_in_left}\n")
+    out.push("only in right (missing from left): ${summary.only_in_right}\n")
+    if summary.left_writer == summary.right_writer {
+        out.push("note: both snapshots declare writer ${summary.left_writer}; reserve a fresh writer ID before appending if a copy was restored or cloned.\n")
+    }
+    out.push("evidence: current local snapshot membership only; read-only (nothing written).\n")
+    out
+}
+
+priv fn error_exit_code(err: CompareError) -> u8 {
+    match err {
+        .Collision { .. } => 3,
+        .ReadFailed { .. } | .InvalidUtf8 { .. } | .InvalidSnapshot { .. } => 1,
+    }
+}
+
+priv fn format_error(err: CompareError) -> str {
+    match err {
+        .Collision { writer, tick } =>
+            "refused: identity collision at writer $writer tick $tick (different content for the same record identity).\nNo files were changed and no recovery recommendation is made.\nNext safe action: keep both snapshots intact for manual review; do not append, merge, or share until the conflict is resolved.",
+        .ReadFailed { side, path, reason } =>
+            "error: could not read ${side.label()} snapshot '$path': $reason.\nNo files were changed and no recovery recommendation is made.\nNext safe action: verify that both paths point to readable regular snapshot files (not symlinks, at most 4 MiB) and re-run.",
+        .InvalidUtf8 { side, path } =>
+            "error: ${side.label()} snapshot '$path' is not valid UTF-8.\nNo files were changed and no recovery recommendation is made.\nNext safe action: keep the file intact, verify it is an unmodified JSON snapshot from Replica.snapshot, and re-run.",
+        .InvalidSnapshot { side, path } =>
+            "error: ${side.label()} snapshot '$path' failed snapshot validation.\nNo files were changed and no recovery recommendation is made.\nNext safe action: keep the file intact, check for truncation or corruption, and re-run only with valid snapshots.",
+    }
+}
