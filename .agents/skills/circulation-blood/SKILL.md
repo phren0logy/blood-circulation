@@ -32,9 +32,14 @@ editing another agent's files.
   are proposals. A documentation check establishes no runtime behavior.
 * Treat executable examples, dependency changes, generated inputs and
   edits that affect what a check runs as implementation work. Start with
-  a focused test. Run the checks in [AGENTS.md](../../../AGENTS.md).
-  One integrator runs the full uncached workflow on the combined revision.
-  A result for one branch cannot certify a different combined tree.
+  the smallest existing check that can expose the failure. For a contained
+  change, add an assertion only if a distinct risk lacks coverage. Retain
+  typechecking, lint, proofs, critical failure checks and the other required
+  checks in [AGENTS.md](../../../AGENTS.md).
+* For high-risk behavior, shared interfaces, broad or uncertain impact,
+  changes to verification behavior and releases, assign one integrator to
+  run the full uncached workflow once on the combined revision. Recheck
+  affected behavior when the inputs change.
 * For a compiler change or release, follow [upgrading](../../../docs/upgrading.md).
   Update all four pins and affected locks together in a dedicated change.
   Keep pins and locked dependencies intact during unrelated work.

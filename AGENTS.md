@@ -35,9 +35,18 @@ Use Circulation for the project and lowercase commands such as
 
 This Circulation workspace contains the `circulation` library, demo and verification workflow.
 Run `blood guide` for syntax/laws, `blood guide std` for typed stdlib signatures, and `blood guide list` for all topics.
-Run `blood check` and `blood test --skip-tag desktop` after implementation edits.
+After implementation edits, run `blood check`, `blood lint` and the smallest
+existing check that exercises the affected behavior. Use
+`blood test TARGET --skip-tag desktop` for a contained change. Add a focused
+assertion only for a distinct uncovered risk. Preserve required proofs,
+critical failure checks and all other applicable gates.
 
-Run `blood run workflow.main -- verify` on integrated implementation changes and before release. It includes lint, uncached tests and the CLI build. For prose or skill instructions alone use the local skill's documentation checks. Use disposable data. Start fresh after model changes. Do not add schema migration or compatibility code.
+One integrator runs `blood run workflow.main -- verify` once on the combined
+revision for high-risk behavior, shared interfaces, broad or uncertain impact,
+changes to verification behavior and before release. It includes lint,
+uncached tests and the CLI build. For prose or skill instructions alone use
+the local skill's documentation checks. Use disposable data. Start fresh
+after model changes. Do not add schema migration or compatibility code.
 
 ## Testing and verification
 
@@ -48,8 +57,9 @@ Run `blood run workflow.main -- verify` on integrated implementation changes and
   Cover boundaries, invalid inputs and unchanged state after rejected writes.
   Avoid copying production logic into the test oracle.
 - Run focused native tests while editing. Give parallel contributors
-  separate files and agree on shared interfaces first. Run the full uncached
-  workflow after integration on a stable checkout. Repeat runs invalidated by a relevant change.
+  separate files and agree on shared interfaces first. Reuse results only
+  when the tested inputs, compiler, dependencies and assumptions match.
+  Repeat checks invalidated by a relevant change.
 - Label evidence as proved, sampled, observed or inconclusive. Record the
   revision, toolchain, seed or replay token and failing invariant. Reproduce
   and minimize failures, then keep each as a named regression.
