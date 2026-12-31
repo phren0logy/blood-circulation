@@ -119,15 +119,52 @@ priv fn drill_publish(offer: DrillOffer) -> bool needs { std.sys.Fs } fails { st
     true
 }
 
+priv fn drill_pair(offer: DrillOffer) -> bool {
+    offer.first.review.run == "T1" && offer.second.review.run == "T2" &&
+        offer.first.length == BINARY_LIMIT && offer.second.length == 131072 &&
+        offer.first.hashes.len() == 80 && offer.second.hashes.len() == 2
+}
+
+priv fn drill_local_plan(id: str) -> Option<ChunkManifest> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow("$id/plan", 8192)?
+    let text = bytes.to_str() catch { std.Malformed { .. } => { return .None } }
+    let plan: ChunkManifest = std.json.decode(text) catch { std.json.Bad { .. } => { return .None } }
+    if std.json.encode(plan) != text { return .None }
+    .Some(move plan)
+}
+
+priv enum DrillVisibility { Visible, Absent, Conflict }
+
+// Rebuild the sender's canonical offer from the receiver's plans and the
+// independently supplied run. Neither the marker nor the saved pin grants approval.
+priv fn drill_inspect(run: str, pin: str) -> DrillVisibility needs { std.sys.Fs } fails { std.sys.IoError } {
+    if pin.len() != 64 || std.sys.Fs.read_regular_bounded_nofollow("pin", 64)?.view_of() != std.bytes.of_str(pin).view_of() {
+        return .Conflict
+    }
+    let first = drill_local_plan("T1")? ?? { return .Conflict }
+    let second = drill_local_plan("T2")? ?? { return .Conflict }
+    let offer = DrillOffer { run: run.clone(), first, second }
+    if !drill_pair(offer) || chunk_hash(std.bytes.of_str(std.json.encode(offer))) != pin { return .Conflict }
+    let files = std.sys.Fs.list_lossless("public")?
+    if !files.invalid.is_empty() { return .Conflict }
+    if files.entries.is_empty() { return .Absent }
+    for entry in files.entries {
+        if entry.name != "run" && entry.name != "T1.bin" && entry.name != "T2.bin" { return .Conflict }
+    }
+    if files.entries.len() != 3 ||
+        std.sys.Fs.read_regular_bounded_nofollow("public/run", 64)?.view_of() != std.bytes.of_str(run).view_of() ||
+        binary_copy("public/T1.bin", offer.first)? != .Some(true) ||
+        binary_copy("public/T2.bin", offer.second)? != .Some(true) { return .Conflict }
+    .Visible
+}
+
 priv fn drill_round(run: str, mail: str, pin: str, round: u64, receiving: bool) -> bool
     needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     let bytes = std.sys.Fs.read_regular_bounded_nofollow("$mail/offer", 8192)?
     if chunk_hash(bytes) != pin { return false }
     let text = bytes.to_str() catch { std.Malformed { .. } => { return false } }
     let offer: DrillOffer = std.json.decode(text) catch { std.json.Bad { .. } => { return false } }
-    if offer.run != run || offer.first.review.run != "T1" || offer.second.review.run != "T2" ||
-        offer.first.length != BINARY_LIMIT || offer.second.length != 131072 ||
-        offer.first.hashes.len() != 80 || offer.second.hashes.len() != 2 { return false }
+    if offer.run != run || !drill_pair(offer) { return false }
     if receiving {
         if !std.sys.Fs.list("public")?.is_empty() { return false }
         if round == 1 {
@@ -162,6 +199,21 @@ priv fn drill_command(args: Vec<str>) -> u8
         return 0
     }
     if args.len() < 3 || !drill_run(args[1]) { return 2 }
+    if args[0] == "inspect" && args.len() == 3 {
+        let state: DrillVisibility = drill_inspect(args[1], args[2]) catch {
+            std.sys.IoError { kind: .Invalid, .. } | std.sys.IoError { kind: .IsDir, .. } => .Conflict,
+            _ => {
+                std.sys.Stdio.eprintln("Receiver publication unknown after I/O failure.")
+                return 1
+            }
+        }
+        match state {
+            .Visible => { std.sys.Stdio.write_out("Matching pair and run visible locally.\n")?; return 0 },
+            .Absent => std.sys.Stdio.eprintln("Receiver publication absent. Public directory is empty."),
+            .Conflict => std.sys.Stdio.eprintln("Receiver state conflicts with the approved run or pair."),
+        }
+        return 3
+    }
     if args[0] == "prepare" && args.len() == 3 {
         return if drill_prepare(args[1], args[2])? { 0 } else { drill_refused() }
     }
@@ -185,7 +237,7 @@ priv fn drill_command(args: Vec<str>) -> u8
 pub fn binary_drill(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     let code = drill_command(args) catch { std.sys.IoError { .. } => { std.sys.Stdio.eprintln("Binary drill I/O failure or timeout."); return 1 } }
     if code == 2 {
-        std.sys.Stdio.eprintln("usage: fixture | prepare RUN MAIL | send|receive RUN MAIL 1|2 PIN | deny RUN MAIL 2 PIN (1 I/O, 2 usage, 3 refused)")
+        std.sys.Stdio.eprintln("usage: fixture | prepare RUN MAIL | send|receive RUN MAIL 1|2 PIN | deny RUN MAIL 2 PIN | inspect RUN PIN (1 I/O, 2 usage, 3 refused)")
     }
     code
 }
