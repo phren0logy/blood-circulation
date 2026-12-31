@@ -133,6 +133,7 @@ priv fn drill_local_plan(id: str) -> Option<ChunkManifest> needs { std.sys.Fs } 
     .Some(move plan)
 }
 
+@derive(Copy)
 priv enum DrillVisibility { Visible, Absent, Conflict }
 
 // Rebuild the sender's canonical offer from the receiver's plans and the
@@ -175,6 +176,11 @@ priv fn drill_round(run: str, mail: str, pin: str, round: u64, receiving: bool) 
         }
     }
     if std.sys.Fs.read_regular_bounded_nofollow("pin", 64)?.view_of() != std.bytes.of_str(pin).view_of() { return false }
+    if !receiving && round == 2 {
+        // Check the whole selection before T1 can spend its last attempt.
+        let selected = drill_selection(run)? ?? { return false }
+        if std.json.encode(selected) != text { return false }
+    }
     for plan in [offer.first.clone(), offer.second.clone()] {
         if receiving {
             if !drill_receive(mail, pin, plan, round)? { return false }
