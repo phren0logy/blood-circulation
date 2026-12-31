@@ -1,106 +1,155 @@
 namespace link_lab
 
-// Explicit single-exchange status recovery on a fresh paired binary stream.
-// Neither role transfers file payload, retries implicitly, or creates
-// destination or staging-marker files. Human-readable output stays on stderr
-// because stdout carries the length-framed wire packet to the peer.
-priv fn refuse_query_reply(attempt: u64, reason: str) -> u8 needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("Stream status query refused $reason after reserving attempt $attempt. Zero payload bytes sent; peer staging remains unknown. Stop both peers, preserve both stores and the destination, and run resume preflight before a higher attempt on a fresh stream.")
+// Explicit single-exchange status recovery on a fresh paired binary stream
+// or fresh private local mailbox. Neither role transfers file payload,
+// retries implicitly, or creates destination or staging-marker files. On a
+// stream, human-readable output stays on stderr because stdout carries the
+// length-framed wire packet; on a mailbox, exit-0 confirmation goes to stdout.
+priv fn refuse_query_reply(attempt: u64, reason: str, mailbox: bool) -> u8 needs { std.sys.Stdio } {
+    let msg = if mailbox {
+        "Resume query refused $reason after reserving attempt $attempt. Zero payload bytes sent; peer staging remains unknown. Stop both peers, preserve both stores, the destination and the mailbox, and run resume preflight before an approved higher attempt in a fresh empty mailbox."
+    } else {
+        "Stream status query refused $reason after reserving attempt $attempt. Zero payload bytes sent; peer staging remains unknown. Stop both peers, preserve both stores and the destination, and run resume preflight before a higher attempt on a fresh stream."
+    }
+    std.sys.Stdio.eprintln(msg)
     REFUSED
 }
 
-priv fn refuse_answer_open(reason: str) -> u8 needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("Stream status answer refused $reason before reserving the attempt. Local checkpoint and destination are unchanged. Stop both peers, preserve both stores and the destination, and run resume preflight before a higher attempt on a fresh stream.")
+priv fn refuse_answer_open(reason: str, mailbox: bool) -> u8 needs { std.sys.Stdio } {
+    let msg = if mailbox {
+        "Resume answer refused $reason before reserving the attempt. Local checkpoint and destination are unchanged. Stop both peers, preserve both stores, the destination and the mailbox, and run resume preflight before an approved higher attempt in a fresh empty mailbox."
+    } else {
+        "Stream status answer refused $reason before reserving the attempt. Local checkpoint and destination are unchanged. Stop both peers, preserve both stores and the destination, and run resume preflight before a higher attempt on a fresh stream."
+    }
+    std.sys.Stdio.eprintln(msg)
     REFUSED
 }
 
-priv fn refuse_answer_state(attempt: u64, reason: str) -> u8 needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("Stream status answer refused after reserving attempt $attempt: $reason. No staging writes performed. Preserve the checkpoint and destination for review.")
+priv fn refuse_answer_state(attempt: u64, reason: str, mailbox: bool) -> u8 needs { std.sys.Stdio } {
+    let msg = if mailbox {
+        "Resume answer refused after reserving attempt $attempt: $reason. No staging writes performed. Preserve the checkpoint, destination and mailbox for review."
+    } else {
+        "Stream status answer refused after reserving attempt $attempt: $reason. No staging writes performed. Preserve the checkpoint and destination for review."
+    }
+    std.sys.Stdio.eprintln(msg)
     REFUSED
 }
 
-priv fn stream_status_query(store: str, source_path: str, scope: ResumeScope) -> u8
+priv fn stream_status_query(store: str, source_path: str, scope: ResumeScope, mail: Option<str> = .None) -> u8
     needs { std.sys.Fs, DrillRoute, std.sys.Stdio } fails { std.sys.IoError } {
+    let mailbox = mail.is_some()
+    let role = if mailbox { "query" } else { "stream query" }
     let ready = match check_sender_ready(store, source_path, scope)? {
         .Ok(checked) => move checked,
-        .Err(failure) => { return report_resume_failure("stream query", false, failure) },
+        .Err(failure) => { return report_resume_failure(role, false, failure) },
+    }
+    if mail is .Some(mail_dir) {
+        if !store_directory(mail_dir)? || !disjoint_subpath(store, mail_dir)? {
+            return report_resume_failure(role, false, .Route)
+        }
+        if !file_outside_dir(source_path, mail_dir)? {
+            return report_resume_failure(role, false, .Source)
+        }
     }
     if !resume_fits(DrillRoute.capacity(), scope.pin.len()) {
-        return report_resume_failure("stream query", false, .Route)
+        return report_resume_failure(role, false, .Route)
     }
     if !reserve_lookup("$store/counter", scope.attempt)? {
-        return report_resume_failure("stream query", false, .Counter)
+        return report_resume_failure(role, false, .Counter)
     }
     let query = BinaryQuery { pin: scope.pin.clone(), number: scope.attempt }
     let request = wire_header(query, WIRE_OPEN)
-    DrillRoute.post(.Request, bound_packet(scope.pin, request))?
-    let packet = DrillRoute.read(.Reply, scope.pin.len() + DRILL_REPLY_FRAME)?
+    DrillRoute.post_status(.Request, bound_packet(scope.pin, request))?
+    let packet = DrillRoute.read_status(.Reply, scope.pin.len() + DRILL_REPLY_FRAME)?
     let .Some(frame) = bound_frame(packet, scope.pin, DRILL_REPLY_FRAME) else {
-        return refuse_query_reply(scope.attempt, "a misbound reply")
+        return refuse_query_reply(scope.attempt, "a misbound reply", mailbox)
     }
     if frame.is_empty() || frame[0] != WIRE_PARTS {
-        return refuse_query_reply(scope.attempt, "an unexpected reply tag")
+        return refuse_query_reply(scope.attempt, "an unexpected reply tag", mailbox)
     }
     let .Some(reply) = wire_status(query, frame) else {
-        return refuse_query_reply(scope.attempt, "a stale, misbound or malformed status reply")
+        return refuse_query_reply(scope.attempt, "a stale, misbound or malformed status reply", mailbox)
     }
     if !accepts_status(query, reply, ready.plan.hashes.len()) {
-        return refuse_query_reply(scope.attempt, "out-of-range missing piece indices")
+        return refuse_query_reply(scope.attempt, "out-of-range missing piece indices", mailbox)
     }
     if !reply.missing.is_empty() {
         let remaining = remaining_piece_bytes(ready.plan.length, reply.missing.view_of())
-        std.sys.Stdio.eprintln("Stream status query partial for attempt ${scope.attempt}: missing ${std.json.encode(reply.missing)} ($remaining payload bytes remaining). Destination is not staged and 0 payload bytes were sent. Run resume preflight before approved send and receive on a higher attempt.")
+        let partial = if mailbox {
+            "Resume query partial for attempt ${scope.attempt}: missing ${std.json.encode(reply.missing)} ($remaining payload bytes remaining). Destination is not staged and 0 payload bytes were sent. Preserve the mailbox and run resume preflight before approved send and receive in a fresh empty mailbox on a higher attempt."
+        } else {
+            "Stream status query partial for attempt ${scope.attempt}: missing ${std.json.encode(reply.missing)} ($remaining payload bytes remaining). Destination is not staged and 0 payload bytes were sent. Run resume preflight before approved send and receive on a higher attempt."
+        }
+        std.sys.Stdio.eprintln(partial)
         return REFUSED
     }
-    std.sys.Stdio.write_err_bytes_no_sigpipe(std.bytes.of_str(
-        "Confirmed staging for attempt ${scope.attempt}: missing [] (0 payload bytes sent). No release, collection or import performed.\n"
-    ))?
+    let confirmed = "Confirmed staging for attempt ${scope.attempt}: missing [] (0 payload bytes sent). No release, collection or import performed.\n"
+    if mailbox {
+        std.sys.Stdio.write_out(confirmed)?
+    } else {
+        std.sys.Stdio.write_err_bytes_no_sigpipe(std.bytes.of_str(confirmed))?
+    }
     0
 }
 
-priv fn stream_status_answer(store: str, destination: str, scope: ResumeScope) -> u8
+priv fn stream_status_answer(store: str, destination: str, scope: ResumeScope, mail: Option<str> = .None) -> u8
     needs { std.sys.Fs, DrillRoute, std.sys.Stdio } fails { std.sys.IoError } {
+    let mailbox = mail.is_some()
+    let role = if mailbox { "answer" } else { "stream answer" }
     let ready = match check_receiver_ready(store, destination, scope)? {
         .Ok(checked) => move checked,
-        .Err(failure) => { return report_resume_failure("stream answer", false, failure) },
+        .Err(failure) => { return report_resume_failure(role, false, failure) },
+    }
+    if mail is .Some(mail_dir) {
+        if !store_directory(mail_dir)? || !disjoint_subpath(store, mail_dir)? {
+            return report_resume_failure(role, false, .Route)
+        }
+        if !file_outside_dir(destination, mail_dir)? {
+            return report_resume_failure(role, false, .Destination)
+        }
     }
     if !resume_fits(DrillRoute.capacity(), scope.pin.len()) {
-        return report_resume_failure("stream answer", false, .Route)
+        return report_resume_failure(role, false, .Route)
     }
     if ready.progress.missing.is_empty() && ready.progress.destination != .Staged {
-        std.sys.Stdio.eprintln("Stream status answer refused: all pieces are present locally, but destination staging is absent or unmarked. No files changed and no attempt reserved. Preserve the checkpoint and destination and run resume preflight before completing staging on an approved receive attempt.")
+        let unmarked = if mailbox {
+            "Resume answer refused: all pieces are present locally, but destination staging is absent or unmarked. No files changed and no attempt reserved. Preserve the checkpoint, destination and mailbox, and run resume preflight before completing staging on an approved receive attempt."
+        } else {
+            "Stream status answer refused: all pieces are present locally, but destination staging is absent or unmarked. No files changed and no attempt reserved. Preserve the checkpoint and destination and run resume preflight before completing staging on an approved receive attempt."
+        }
+        std.sys.Stdio.eprintln(unmarked)
         return REFUSED
     }
-    let open_packet = DrillRoute.read(.Request, scope.pin.len() + WIRE_HEADER)?
+    let open_packet = DrillRoute.read_status(.Request, scope.pin.len() + WIRE_HEADER)?
     let .Some(open_frame) = bound_frame(open_packet, scope.pin, WIRE_HEADER) else {
-        return refuse_answer_open("a misbound opening packet")
+        return refuse_answer_open("a misbound opening packet", mailbox)
     }
     if open_frame.len() != WIRE_HEADER || open_frame[0] != WIRE_OPEN {
-        return refuse_answer_open("a non-opening or malformed status frame")
+        return refuse_answer_open("a non-opening or malformed status frame", mailbox)
     }
     let .Some(open_query) = wire_query(open_frame) else {
-        return refuse_answer_open("a malformed opening query")
+        return refuse_answer_open("a malformed opening query", mailbox)
     }
     if open_query.closing || open_query.pin != scope.pin || open_query.number != scope.attempt {
-        return refuse_answer_open("a mismatched opening attempt or pin")
+        return refuse_answer_open("a mismatched opening attempt or pin", mailbox)
     }
     if !reserve_lookup("$store/counter", scope.attempt)? {
-        return report_resume_failure("stream answer", false, .Counter)
+        return report_resume_failure(role, false, .Counter)
     }
     let checked = binary_evidence(store, ready.plan, destination) catch {
         MissingStagedCopy { .. } => {
-            return refuse_answer_state(scope.attempt, "staged destination copy is missing")
+            return refuse_answer_state(scope.attempt, "staged destination copy is missing", mailbox)
         },
         std.sys.IoError { kind: .Invalid, .. } | std.sys.IoError { kind: .IsDir, .. } => {
-            return refuse_answer_state(scope.attempt, "local checkpoint evidence conflicted")
+            return refuse_answer_state(scope.attempt, "local checkpoint evidence conflicted", mailbox)
         },
         _ => ?
     }
     let .Some(state) = checked else {
-        return refuse_answer_state(scope.attempt, "local checkpoint evidence conflicted")
+        return refuse_answer_state(scope.attempt, "local checkpoint evidence conflicted", mailbox)
     }
     if state.missing.len() > ready.plan.hashes.len() || state.missing.len() > WIRE_PIECES {
-        return refuse_answer_state(scope.attempt, "missing piece count exceeded the saved plan")
+        return refuse_answer_state(scope.attempt, "missing piece count exceeded the saved plan", mailbox)
     }
     if state.missing.is_empty() {
         let staged_stat: Option<std.sys.Stat> = try { .Some(std.sys.Fs.lstat("$store/staged")?) } catch {
@@ -113,24 +162,32 @@ priv fn stream_status_answer(store: str, destination: str, scope: ResumeScope) -
         }
         if !state.recorded || !state.present || !marker_regular ||
             destination_copy(destination, ready.plan)? != .Some(true) {
-            return refuse_answer_state(scope.attempt, "destination is not durably staged with a verified marker")
+            return refuse_answer_state(scope.attempt, "destination is not durably staged with a verified marker", mailbox)
         }
         let reply = wire_header(open_query, WIRE_PARTS)
-        DrillRoute.post(.Reply, bound_packet(scope.pin, reply))?
-        std.sys.Stdio.write_err_bytes_no_sigpipe(std.bytes.of_str(
-            "Confirmed staged destination for attempt ${scope.attempt}: missing [] (0 payload bytes accepted). No staging writes or application import performed.\n"
-        ))?
+        DrillRoute.post_status(.Reply, bound_packet(scope.pin, reply))?
+        let confirmed = "Confirmed staged destination for attempt ${scope.attempt}: missing [] (0 payload bytes accepted). No staging writes or application import performed.\n"
+        if mailbox {
+            std.sys.Stdio.write_out(confirmed)?
+        } else {
+            std.sys.Stdio.write_err_bytes_no_sigpipe(std.bytes.of_str(confirmed))?
+        }
         return 0
     }
     if state.recorded || state.present {
-        return refuse_answer_state(scope.attempt, "partial pieces conflict with destination evidence")
+        return refuse_answer_state(scope.attempt, "partial pieces conflict with destination evidence", mailbox)
     }
     let reply = wire_header(open_query, WIRE_PARTS)
     for index in state.missing {
         reply.push_u64_be(index)
     }
-    DrillRoute.post(.Reply, bound_packet(scope.pin, reply))?
+    DrillRoute.post_status(.Reply, bound_packet(scope.pin, reply))?
     let remaining = remaining_piece_bytes(ready.plan.length, state.missing.view_of())
-    std.sys.Stdio.eprintln("Stream status answer partial for attempt ${scope.attempt}: missing ${std.json.encode(state.missing)} ($remaining payload bytes remaining). Destination is not staged, 0 payload bytes were accepted and no staging writes were performed. Run resume preflight before approved send and receive on a higher attempt.")
+    let partial = if mailbox {
+        "Resume answer partial for attempt ${scope.attempt}: missing ${std.json.encode(state.missing)} ($remaining payload bytes remaining). Destination is not staged, 0 payload bytes were accepted and no staging writes were performed. Preserve the mailbox and run resume preflight before approved send and receive in a fresh empty mailbox on a higher attempt."
+    } else {
+        "Stream status answer partial for attempt ${scope.attempt}: missing ${std.json.encode(state.missing)} ($remaining payload bytes remaining). Destination is not staged, 0 payload bytes were accepted and no staging writes were performed. Run resume preflight before approved send and receive on a higher attempt."
+    }
+    std.sys.Stdio.eprintln(partial)
     REFUSED
 }
