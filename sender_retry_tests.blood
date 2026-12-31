@@ -188,3 +188,94 @@ test "an approved replay heals rollback between membership check and delivery" {
     assert rolled_back.lines("local") == ["keep"]
     assert rolled_back.lines("private").is_empty()
 }
+
+// The sender's frozen scope stays valid. One serialized receiver can
+// withdraw or narrow its decision at any time. Lose the first success
+// reply and carry only the actual saved bytes across the restart.
+@derive(Copy, Eq, Hash)
+priv enum ReceiverIntent { Both, First, Absent }
+
+@derive(Copy, Eq, Hash)
+priv enum ReviewPhase { Prepared, ReplyLost, Confirmed, WrongDecision, WrongLedger }
+
+@derive(Eq, Hash)
+priv struct ReviewAttempt { intent: ReceiverIntent, phase: ReviewPhase, saved: str }
+
+@derive(Copy)
+priv enum ReviewAction { Decide(ReceiverIntent), Publish }
+
+@derive(Copy)
+priv struct PublicationReview { trust_cached_at: Option<ReviewPhase> = .None }
+
+priv fn publish_reviewed(m: PublicationReview, mut s: ReviewAttempt)
+    needs { std.sys.Fs } fails { std.sys.IoError, InvalidSnapshot, Collision, NotFound, std.Malformed } {
+    let source = exchange_source(1)
+    let approval = reviewed_scope(source, 2, freeze_exchange(source, 3)?)
+    publish_disk_replica("peer", Replica.restore(s.saved)?)?
+    let decision: Option<str> = match s.intent {
+        .Both => .Some(reviewed_scope(source, 2, freeze_exchange(source, 3)?)),
+        .First => .Some(reviewed_scope(source, 2, freeze_exchange(source, 1)?)),
+        .Absent => .None,
+    }
+    if m.trust_cached_at == .Some(s.phase) { decision = .Some(approval.clone()) }
+    let added: Option<u64> = if accepted_replay(source, 2, approval, decision) is .Some(batch) {
+        .Some(deliver_selected("peer", batch)?)
+    } else { .None }
+    let saved = std.sys.Fs.read_text("peer")?
+    if added.is_some() != (s.intent == .Both) { s.phase = .WrongDecision; return }
+    if s.intent != .Both || s.phase == .ReplyLost {
+        if saved != s.saved { s.phase = .WrongLedger; return }
+    }
+    if s.intent != .Both { return }
+    let expected: u64 = if s.phase == .Prepared { 2 } else { 0 }
+    if added != .Some(expected) || !exact_exchange(Replica.restore(saved)?, 2, 3, false)? { s.phase = .WrongLedger; return }
+    s.saved = move saved
+    s.phase = if s.phase == .Prepared { .ReplyLost } else { .Confirmed }
+}
+
+impl verify.Model<ReviewAttempt, ReviewAction> for PublicationReview {
+    fn init(_m: Self, mut out: Vec<ReviewAttempt>) {
+        out.push(ReviewAttempt { intent: .Both, phase: .Prepared, saved: exchange_source(2).snapshot() })
+    }
+    fn actions(_m: Self, s: ReviewAttempt, mut out: Vec<ReviewAction>) {
+        if s.phase == .Confirmed { return }
+        for intent in [ReceiverIntent.Both, ReceiverIntent.First, ReceiverIntent.Absent] {
+            if s.intent != intent { out.push(.Decide(intent)) }
+        }
+        out.push(.Publish)
+    }
+    fn step(m: Self, s: ReviewAttempt, action: ReviewAction) -> Option<ReviewAttempt> {
+        let next = s.clone()
+        if s.phase == .Confirmed { return .None }
+        if action is .Decide(intent) { next.intent = intent } else {
+            provide { std.sys.MemFs } {
+                publish_reviewed(m, mut next) ?? { next.phase = .WrongLedger }
+            }
+        }
+        .Some(next)
+    }
+    fn check(_m: Self, s: ReviewAttempt, mut broken: Vec<verify.FailureId>) {
+        if s.phase == .WrongDecision { broken.push(verify.FailureId.invariant("review", .Custom("stale decision"))) }
+        if s.phase == .WrongLedger { broken.push(verify.FailureId.invariant("review", .Custom("unexpected publication"))) }
+    }
+}
+
+test "publication and lost reply retry each require current receiver intent" {
+    let model = PublicationReview {}
+    let options = verify.ExploreOptions { deadlock: false }
+    let run = verify.spec<PublicationReview, ReviewAttempt, ReviewAction>(model).try_explore(options)
+    run.verdict.assert_proved()
+    assert run.space.is_exhausted()
+    assert run.space.states_len() == 7
+    assert run.space.generated_edges() == 18
+    let confirmed = false
+    for i in 0..run.space.states_len() {
+        if run.space.get_cloned(i) is .Some(s) && s.phase == .Confirmed { confirmed = true }
+    }
+    assert confirmed
+    for phase in [ReviewPhase.Prepared, ReviewPhase.ReplyLost] {
+        let stale = PublicationReview { trust_cached_at: .Some(phase) }
+        let mutant = verify.spec<PublicationReview, ReviewAttempt, ReviewAction>(stale).try_explore(options)
+        verify.breaks("cached approval", mutant.verdict, verify.BreakOptions { kind: .Some(.Custom("stale decision")) }).assert_caught()
+    }
+}
