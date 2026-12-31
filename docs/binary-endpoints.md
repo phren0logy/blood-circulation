@@ -10,9 +10,11 @@ Working directories provide separation by convention, without OS isolation.
 The mailbox carries plaintext and has no peer authentication.
 
 From the workspace root on Linux, use a fresh directory for each trial.
-Run the blocks below in one dedicated disposable shell (`sh`) so `exit 1`
-stops the trial without closing your interactive shell. If a block exits
-early, preserve `$d` for inspection.
+Start a separate shell with `sh` and run the blocks below in it. An
+`exit 1` stops the trial and returns you to your original shell.
+After the setup block succeeds, record the value of `$d` privately
+before starting either peer. The directory survives a shell exit.
+The shell variables do not.
 The fixture creates T1 (80 pieces) and T2 (two pieces), each with 65,536
 bytes per piece. Piece i contains zeros with first byte 255 − i.
 Only the sender reads the sources. For another invented pair, place files
@@ -259,7 +261,9 @@ preserve `$d` and run `inspect` below.
 ### Inspect an uncertain finish
 
 After both processes stop, use the original receiver directory and the
-separately approved run and pin. The mailbox can be offline.
+separately approved run and pin. The mailbox can be offline. If the trial
+shell exited, set `d` to the recorded directory and `pin` to the independently
+reviewed pin in a new shell. Skip setup and preparation.
 
 ```sh
 (cd "$d/receiver" && ../drill inspect Trial1 "$pin")
