@@ -104,13 +104,17 @@ blood --frozen run link_lab.stream_trial.main -- /tmp/fern/binary_cli
 ```
 
 Observed on Linux with Blood 0.0.28 (#de7e0ab5, store #b6a0044a) on
-the change based on d94db9a. All 80 selected native tests passed.
+the change based on 2c22ca3.
 The [relay](stream_trial.blood) ran separate CLI processes in distinct
-temporary directories. It checked a 65,539-byte transfer, a cut inside
-piece 1 after acknowledging piece 0, a three-byte retry, a lost final
-answer after staging, and zero-payload confirmation with unchanged file
-identity. The [focused tests](stream_tests.blood) cover short reads,
-invalid sizes, truncation and unchanged state on refusals.
+temporary directories, checking wire-reported missing piece indices,
+payload counts, closing replies, no extra frames, exit codes with
+drained stderr, retained piece and destination files, unchanged file
+identity, and exact bytes without gating on terminal status text. It
+exercised a 65,539-byte transfer, a cut inside piece 1 after
+acknowledging piece 0, local receive preflight, a three-byte retry, a
+lost final answer after staging, and zero-payload confirmation with
+unchanged file identity. The [focused tests](stream_tests.blood) cover
+short reads, invalid sizes, truncation and unchanged state on refusals.
 
 These observations cover local pipes only. They provide no OS isolation,
 two-host SSH, power-loss or new delivery proof. The existing
