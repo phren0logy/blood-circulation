@@ -289,7 +289,7 @@ isolation for two transfers with identical bytes. In the larger example,
 one transfer resumes without sending a piece and the other sends indices
 2 through 79. A separate test sends just the three-byte final piece.
 
-Four offline checks narrow what remains to be tested.
+Five offline checks narrow what remains to be tested.
 
 - The [wire tests](../link_lab/binary_wire_tests.blood) reject oversized
   requests and replies for another delivery or attempt.
@@ -303,6 +303,17 @@ Four offline checks narrow what remains to be tested.
 - The [peer test](../link_lab/binary_peer_tests.blood) runs the two roles
   in separate processes on one host. The drill above uses the same
   mailbox approach for a pair of files.
+- The [paired replay](../link_lab/binary_endpoint_adapter_tests.blood)
+  selects an in-memory route inside the drill. The CLI still uses the
+  mailbox. Both routes carry the offer and complete request and reply
+  packets. The drill checks sizes, the approved pin and the transfer
+  binding independently of the route. In separate in-memory filesystems,
+  the receiver processes a fixed sequence and the sender reproduces every
+  request using the actual replies. Denial makes no route calls. A fresh
+  approved attempt sends no T1 payload and only T2 piece 1. Replaying
+  those replies under a different run with identical plans stops at the
+  T1 open, leaving T2's attempt unused. This checks a recorded sequence
+  without testing concurrent delivery.
 
 **Next experiment.** Run the checks below through two approved adapters,
 then repeat on separate machines for each supported adapter. Withdraw

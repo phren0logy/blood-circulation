@@ -26,16 +26,16 @@ priv fn drill_selection(run: str) -> Option<DrillOffer> needs { std.sys.Fs } fai
     .Some(DrillOffer { run: run.clone(), first: binary_plan("T1", first), second: binary_plan("T2", second) })
 }
 
-priv fn drill_prepare(run: str, mail: str) -> bool
-    needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
-    if !std.sys.Fs.list(mail)?.is_empty() { return false }
+priv fn drill_prepare(run: str) -> bool
+    needs { std.sys.Fs, std.sys.Stdio, DrillRoute } fails { std.sys.IoError } {
+    if !DrillRoute.empty()? { return false }
     let offer = drill_selection(run)? ?? { return false }
     let bytes = std.bytes.of_str(std.json.encode(offer))
     let pin = chunk_hash(bytes)
     prepare_binary(".", offer.first)?
     prepare_binary(".", offer.second)?
     std.sys.write_text("pin", pin)?
-    std.sys.Fs.write_atomic("$mail/offer", bytes)?
+    DrillRoute.post(.Offer, bytes)?
     std.sys.Stdio.write_out("${pin}\n")?
     true
 }
@@ -48,12 +48,12 @@ priv fn drill_indices(id: str, round: u64) -> Vec<u64> {
     [round - 1]
 }
 
-priv fn drill_send(dropped: std.cell.Cell<bool>, mail: str, pin: str, plan: ChunkManifest, round: u64, allowed: bool) -> bool
-    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+priv fn drill_send_bound(dropped: std.cell.Cell<bool>, pin: str, plan: ChunkManifest, round: u64, allowed: bool) -> bool
+    needs { std.sys.Fs, DrillRoute } fails { std.sys.IoError } {
     let id = plan.review.run
     let data = std.sys.Fs.read_regular_bounded_nofollow("$id.bin", plan.length)?
     let sent: Vec<u64> = []
-    let ok = provide { PeerBinary(mail, "$pin$id", dropped) } {
+    let ok = provide { BoundBinary("$pin$id", dropped) } {
         endpoint_send(id, id, data, round, allowed, mut sent)?
     }
     if !allowed { return !ok && sent.is_empty() && !dropped.get() }
@@ -61,8 +61,8 @@ priv fn drill_send(dropped: std.cell.Cell<bool>, mail: str, pin: str, plan: Chun
 }
 
 // Recreate the pinned offer locally. Even the offer in MAIL is off limits.
-priv fn drill_deny(run: str, mail: str, pin: str) -> bool
-    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+priv fn drill_deny(run: str, pin: str) -> bool
+    needs { std.sys.Fs, DrillRoute } fails { std.sys.IoError } {
     let offer = drill_selection(run)? ?? { return false }
     if chunk_hash(std.bytes.of_str(std.json.encode(offer))) != pin ||
         std.sys.Fs.read_regular_bounded_nofollow("pin", 64)?.view_of() != std.bytes.of_str(pin).view_of() { return false }
@@ -70,7 +70,7 @@ priv fn drill_deny(run: str, mail: str, pin: str) -> bool
         let id = plan.review.run
         let counter = std.sys.Fs.read_regular_bounded_nofollow("$id/counter", 8)?
         if counter.len() != 8 || std.bytes.load_u64_be(counter.view_of(), 0) != 1 ||
-            !binary_matches(id, plan)? || !drill_send(std.cell.Cell.new(false), mail, pin, plan, 2, false)? ||
+            !binary_matches(id, plan)? || !drill_send_bound(std.cell.Cell.new(false), pin, plan, 2, false)? ||
             std.sys.Fs.read_regular_bounded_nofollow("$id/counter", 8)?.view_of() != counter.view_of() { return false }
     }
     true
@@ -78,15 +78,18 @@ priv fn drill_deny(run: str, mail: str, pin: str) -> bool
 
 // Reject a different schedule before dispatch. LocalBinary checks the plan,
 // counter and payload. Only a successfully handled request can lose its reply.
-priv fn drill_receive(mail: str, pin: str, plan: ChunkManifest, round: u64) -> bool
-    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+priv fn drill_receive(pin: str, plan: ChunkManifest, round: u64) -> bool
+    needs { std.sys.Fs, DrillRoute } fails { std.sys.IoError } {
     let id = plan.review.run
+    let binding = "$pin$id"
+    let limit = WIRE_HEADER + 8 + CHUNK_BYTES
     let indices = drill_indices(id, round)
     let close = (id == "T1") == (round == 1)
     let last = indices.len() + (if close { 1 } else { 0 })
     provide { LocalBinary(id, plan, true) } {
         for step in 0..=last {
-            let frame = peer_read("$mail/request", "$pin$id", WIRE_HEADER + 8 + CHUNK_BYTES)? ?? { return false }
+            let packet = DrillRoute.read(.Request, binding.len() + limit)?
+            let frame = bound_frame(packet, binding, limit) ?? { return false }
             let q = wire_query(frame) ?? { return false }
             if q.number != round { return false }
             if step == 0 {
@@ -100,7 +103,7 @@ priv fn drill_receive(mail: str, pin: str, plan: ChunkManifest, round: u64) -> b
                 if !status.missing.is_empty() { return false }
             }
             if round == 1 && step == last { reply.clear() }
-            peer_post("$mail/reply", "$pin$id", reply)?
+            DrillRoute.post(.Reply, bound_packet(binding, reply))?
         }
     }
     true
@@ -159,10 +162,10 @@ priv fn drill_inspect(run: str, pin: str) -> DrillVisibility needs { std.sys.Fs 
     .Visible
 }
 
-priv fn drill_round(run: str, mail: str, pin: str, round: u64, receiving: bool) -> bool
-    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
-    let bytes = std.sys.Fs.read_regular_bounded_nofollow("$mail/offer", 8192)?
-    if chunk_hash(bytes) != pin { return false }
+priv fn drill_round(run: str, pin: str, round: u64, receiving: bool) -> bool
+    needs { std.sys.Fs, DrillRoute } fails { std.sys.IoError } {
+    let bytes = DrillRoute.read(.Offer, 8192)?
+    if bytes.len() > 8192 || chunk_hash(bytes) != pin { return false }
     let text = bytes.to_str() catch { std.Malformed { .. } => { return false } }
     let offer: DrillOffer = std.json.decode(text) catch { std.json.Bad { .. } => { return false } }
     if offer.run != run || !drill_pair(offer) { return false }
@@ -183,8 +186,8 @@ priv fn drill_round(run: str, mail: str, pin: str, round: u64, receiving: bool) 
     }
     for plan in [offer.first.clone(), offer.second.clone()] {
         if receiving {
-            if !drill_receive(mail, pin, plan, round)? { return false }
-        } else if !drill_send(std.cell.Cell.new(false), mail, pin, plan, round, true)? { return false }
+            if !drill_receive(pin, plan, round)? { return false }
+        } else if !drill_send_bound(std.cell.Cell.new(false), pin, plan, round, true)? { return false }
     }
     !receiving || round == 1 || drill_publish(offer)?
 }
@@ -195,7 +198,7 @@ priv fn drill_refused() -> u8 needs { std.sys.Stdio } {
 }
 
 priv fn drill_command(args: Vec<str>) -> u8
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    needs { std.sys.Fs, DrillRoute, std.sys.Stdio } fails { std.sys.IoError } {
     if args == ["fixture"] {
         if !std.sys.Fs.list(".")?.is_empty() { return drill_refused() }
         for count in [80u64,2] {
@@ -221,17 +224,17 @@ priv fn drill_command(args: Vec<str>) -> u8
         return 3
     }
     if args[0] == "prepare" && args.len() == 3 {
-        return if drill_prepare(args[1], args[2])? { 0 } else { drill_refused() }
+        return if drill_prepare(args[1])? { 0 } else { drill_refused() }
     }
     if args[0] == "deny" && args.len() == 5 && args[3] == "2" {
-        if !drill_deny(args[1], args[2], args[4])? { return drill_refused() }
+        if !drill_deny(args[1], args[4])? { return drill_refused() }
         std.sys.Stdio.eprintln("Route denied for T1 and T2. No lookup or payload sent. Attempt 2 remains available.")
         return 3
     }
     if args.len() != 5 || (args[0] != "send" && args[0] != "receive") ||
         (args[3] != "1" && args[3] != "2") { return 2 }
     let round: u64 = if args[3] == "1" { 1 } else { 2 }
-    if !drill_round(args[1], args[2], args[4], round, args[0] == "receive")? { return drill_refused() }
+    if !drill_round(args[1], args[4], round, args[0] == "receive")? { return drill_refused() }
     if round == 1 {
         std.sys.Stdio.write_out("Round 1 interrupted as planned. Both outcomes unknown to sender.\n")?
     } else {
@@ -241,7 +244,9 @@ priv fn drill_command(args: Vec<str>) -> u8
 }
 
 pub fn binary_drill(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
-    let code = drill_command(args) catch { std.sys.IoError { .. } => { std.sys.Stdio.eprintln("Binary drill I/O failure or timeout."); return 1 } }
+    let code = provide { DrillMailbox(args.get_cloned(2) ?? "") } {
+        drill_command(args) catch { std.sys.IoError { .. } => { std.sys.Stdio.eprintln("Binary drill I/O failure or timeout."); return 1 } }
+    }
     if code == 2 {
         std.sys.Stdio.eprintln("usage: fixture | prepare RUN MAIL | send|receive RUN MAIL 1|2 PIN | deny RUN MAIL 2 PIN | inspect RUN PIN (1 I/O, 2 usage, 3 refused)")
     }
