@@ -141,9 +141,16 @@ leaves stdout empty and reports on stderr. It never publishes or repairs
 files, records acceptance or imports data.
 
 - Exit 0 means the bytes match now. Prior acceptance remains unknown.
-- Exit 3 distinguishes an unverified checkpoint, an absent destination
-  and a different destination. If the checkpoint fails verification,
-  inspection stops before reading the destination.
+- Exit 3 with an unverified checkpoint means inspection stopped before
+  reading the destination. Check the plan and run `parts missing` if
+  pieces may be missing.
+- If `parts missing` reports `[]` but inspection says all pieces match
+  and the whole export failed verification, stop. The assembled bytes
+  must be valid UTF-8 and match the reviewed export. Preserve the
+  checkpoint and review the trusted plan and original export before
+  retrying. This refusal also exits 3 without reading the destination.
+- Exit 3 after a verified export means the destination is absent or
+  differs. The message tells you which.
 - Exit 1 means an I/O failure, including a refused destination symlink
   or a file beyond the read limit. Stop and investigate privately.
 - Exit 2 means incorrect usage. Supply all three operands.

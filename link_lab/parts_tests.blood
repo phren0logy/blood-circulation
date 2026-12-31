@@ -184,11 +184,37 @@ test "parts inspect compares only a verified checkpoint and preserves a differen
         let padded = "$manifest\n"
         std.sys.write_text("store/manifest", padded)?
         assert parts_command(["parts","inspect",payload_digest(padded),"store","out"])? == REFUSED
-        plan.review.digest = payload_digest("moss")
-        let inconsistent = std.json.encode(plan)
-        std.sys.write_text("store/manifest", inconsistent)?
-        assert parts_command(["parts","inspect",payload_digest(inconsistent),"store","out"])? == REFUSED
         assert std.sys.Fs.read_text("out")? == "fern"
         assert std.sys.Stdio.Capture.stdout_text()? == ""
+    }
+}
+
+test "parts inspect stops before reading the destination when exact pieces fail whole export verification" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let review = Decision { run: "check-01", sender: "east", receiver: "west", digest: payload_digest("moss") }
+        let plan = freeze_chunks(review, "moss") ?? { assert false; return }
+        std.sys.write_text("out", "fern")?
+        let malformed: Vec<u8> = [255, 101, 114, 110]
+        for piece in [std.bytes.of_str("fern"), malformed] {
+            plan.hashes[0] = chunk_hash(piece.view_of())
+            if piece[0] == 255 { plan.review.digest = plan.hashes[0].clone() }
+            let manifest = std.json.encode(plan)
+            let pin = payload_digest(manifest)
+            assert start_chunks(pin, plan)?
+            assert save_chunk(pin, plan, 0, piece.view_of())?
+            assert parts_command(["parts","missing",pin.clone(),pin.clone()])? == 0
+            assert std.sys.Stdio.Capture.stdout_text()? == "[]"
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Stdio.Capture.clear_stderr()
+            // Reading the checkpoint directory as a destination would raise IsDir.
+            assert parts_command(["parts","inspect",pin.clone(),pin.clone(),pin.clone()])? == 3
+            assert std.sys.Stdio.Capture.stderr_text()? == "All pieces match, but the whole export failed verification. Stop. Preserve the checkpoint and review the trusted plan and original export.\n"
+            assert parts_command(["parts","inspect",pin.clone(),pin.clone(),"out"])? == 3
+            assert std.sys.Fs.read_text("out")? == "fern"
+            assert std.sys.Stdio.Capture.stdout_text()? == ""
+            assert std.sys.Fs.list(pin)?.len() == 2
+            assert std.sys.Fs.read_text("$pin/manifest")? == manifest
+            assert std.sys.Fs.read("$pin/0")?.view_of() == piece.view_of()
+        }
     }
 }
