@@ -326,6 +326,18 @@ publishing them together with the run ID. Require both successful exits
 before consuming the files. Publication can precede delivery of the last
 reply. See the [rehearsal](docs/binary-endpoints.md) for the trust assumptions.
 
+**Observed on Linux.** In the [resume regression](link_lab/binary_resume_identity_tests.blood),
+substituting another offer or changing one byte of the second sender file
+before restart leaves all four counters at one. Neither case posts a
+request or reply. The public directory stays empty. Restoring the original
+input lets both peers finish attempt two. This checks a stopped pair with
+stable files during each invocation. It excludes concurrent edits.
+
+**Observed in MemFs.** After a [lost rename result](link_lab/binary_rename_retry_tests.blood),
+local inspection recognizes the published pair and run marker without
+spending another attempt. A match establishes visibility only. It cannot
+establish peer completion or application acceptance.
+
 **Proved for one fixed pair in MemFs.** The [visibility proof](link_lab/binary_visibility_tests.blood)
 runs [`drill_publish`](link_lab/binary_drill.blood) with one trusted owner,
 intact two-byte and three-byte sources, a fixed run ID, an empty public
