@@ -86,6 +86,9 @@ impl verify.Model<u64, u64> for ResumeCases {
             if !(resume_case(bits) ?? false) {
                 broken.push(verify.FailureId.invariant("resume", .Custom("fresh permission and missing pieces only")))
             }
+            if !(partial_resume_case(bits) ?? false) {
+                broken.push(verify.FailureId.invariant("partial", .Custom("fresh permission and exact tail")))
+            }
         }
     }
 }
@@ -141,5 +144,92 @@ test "binary resume hides an interrupted publication until verified retry" {
         assert !std.sys.Fs.exists("trial/T1.bin")?
         assert binary_status("trial/T1", plan, true)? == .Some([])
         assert std.sys.Fs.read("trial/T1.bin")?.view_of() == data.view_of()
+    }
+}
+
+test "binary staging preserves exact lengths around a piece boundary" {
+    provide { std.sys.MemFs } {
+        for size in [1u64, 65535, 65536, 65537, 5242880] {
+            let data = Vec.filled(size, 0u8)
+            data[size - 1] = 255
+            let root = "sample-$size"
+            let start = BinaryAttempt { start: true, approved: true, number: 1, budget: 1 }
+            let pending: Vec<u64> = match size {
+                65537 => [1],
+                5242880 => [i for i in 1..80],
+                _ => [],
+            }
+            assert stage_binary(root, data, start)? == .Some(BinaryProgress { sent: [0], missing: pending.clone() })
+            assert std.sys.Fs.exists("$root/T1.bin")? == pending.is_empty()
+            let retry = BinaryAttempt { start: false, approved: true, number: 2, budget: 80 }
+            assert stage_binary(root, data, retry)? == .Some(BinaryProgress { sent: pending, missing: [] })
+            assert std.sys.Fs.read("$root/T1.bin")?.view_of() == data.view_of()
+        }
+    }
+}
+
+test "binary staging refuses empty and oversized selections and denied starts before creation" {
+    provide { std.sys.MemFs } {
+        let start = BinaryAttempt { start: true, approved: true, number: 1, budget: 1 }
+        assert stage_binary("sample", [], start)?.is_none()
+        assert stage_binary("sample", Vec.filled(5242881, 0u8), start)?.is_none()
+        let denied = BinaryAttempt { start: true, approved: false, number: 1, budget: 1 }
+        assert stage_binary("sample", [1u8], denied)?.is_none()
+        assert !std.sys.Fs.exists("sample")?
+    }
+}
+
+// Same permission, freshness and subset bounds as ResumeCases. With a
+// one-byte tail and budget for both slots, only missing slots may cross.
+// Rejected attempts must preserve the counter and every saved slot.
+priv fn partial_resume_case(bits: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let data = Vec.filled(65537, 0u8)
+    data[65536] = 255
+    let start = BinaryAttempt { start: true, approved: true, number: 1, budget: 0 }
+    if stage_binary("sample", data, start)? != .Some(BinaryProgress { sent: [], missing: [0, 1] }) {
+        return false
+    }
+    let store = "sample/T1"
+    if bits & 1 != 0 { std.sys.Fs.write_durable("$store/0", data[0..65536], .Stable)? }
+    if bits & 2 != 0 { std.sys.Fs.write_durable("$store/1", [255u8], .Stable)? }
+    let retry = BinaryAttempt {
+        start: false, approved: bits & 4 != 0, number: if bits & 8 != 0 { 2 } else { 1 }, budget: 2
+    }
+    let result = stage_binary("sample", data, retry)?
+    if bits < 12 {
+        if result.is_some() || std.sys.Fs.exists("$store.bin")? ||
+            std.bytes.load_u64_be(std.sys.Fs.read("$store/counter")?.view_of(), 0) != 1 { return false }
+        if std.sys.Fs.exists("$store/0")? != (bits & 1 != 0) ||
+            std.sys.Fs.exists("$store/1")? != (bits & 2 != 0) { return false }
+        if bits & 1 != 0 && std.sys.Fs.read("$store/0")?.view_of() != data[0..65536] { return false }
+        return bits & 2 == 0 || std.sys.Fs.read("$store/1")? == [255u8]
+    }
+    let expected: Vec<Vec<u64>> = [[0, 1], [1], [0], []]
+    result == .Some(BinaryProgress { sent: expected[bits - 12].clone(), missing: [] }) &&
+        std.sys.Fs.read("$store.bin")?.view_of() == data.view_of() &&
+        std.sys.Fs.read("$store/1")? == [255u8]
+}
+
+test "binary staging refuses changed tail and corrupt state without completing" {
+    provide { std.sys.MemFs } {
+        let data = Vec.filled(65537, 0u8)
+        let start = BinaryAttempt { start: true, approved: true, number: 1, budget: 1 }
+        assert stage_binary("sample", data, start)? == .Some(BinaryProgress { sent: [0], missing: [1] })
+        let retry = BinaryAttempt { start: false, approved: true, number: 2, budget: 1 }
+        data[65536] = 1
+        assert stage_binary("sample", data, retry)?.is_none()
+        data[65536] = 0
+        let store = "sample/T1"
+        assert std.sys.Fs.read("$store/0")?.view_of() == data[0..65536]
+        std.sys.Fs.write("$store/0", [42u8])?
+        retry.number = 3
+        assert stage_binary("sample", data, retry)?.is_none()
+        assert std.sys.Fs.read("$store/0")? == [42u8]
+        std.sys.Fs.write("$store/0", data.slice(0, 65536))?
+        std.sys.Fs.write("$store/plan", Vec.filled(8192, 1u8))?
+        retry.number = 4
+        assert stage_binary("sample", data, retry)?.is_none()
+        assert !std.sys.Fs.exists("$store/1")?
+        assert !std.sys.Fs.exists("$store.bin")?
     }
 }
