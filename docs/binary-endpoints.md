@@ -347,12 +347,17 @@ Only the offer and bound packets travel through the route. Both endpoints
 keep their approved pin, plans and attempt counters locally. The sender
 keeps the originals. The receiver keeps its pieces and controls publication.
 
-Before reserving T1 or posting a request, the paired sender checks both
-saved plans against the pinned offer and both counters against the requested
-round. Each send repeats its own checks. The [resume tests](../link_lab/binary_resume_identity_tests.blood)
-cover a changed T2 plan and malformed or spent T2 counters with a single
-owner. A later failure can still leave T1 spent. The checks neither lock
-the pair nor repair local state.
+On both the first send and retry, the sender rebuilds the offer from both
+originals and compares it with the pinned offer before posting any request.
+Each endpoint checks both local plans against the offer and requires the
+round number to exceed both saved counters before reserving T1. The receiver
+does this before reading the first request. A [plan or counter refusal](../link_lab/binary_resume_identity_tests.blood)
+on resume leaves the request queued, sends no reply and spends no receiver
+attempt. It cannot undo the remote sender’s reservation or traffic already in flight.
+
+These checks assume one owner per endpoint. They neither lock the pair nor
+repair local state. Each operation still runs its own checks. A later failure,
+including damage found while checking retained pieces, can leave T1 spent.
 
 Each offline route supplies local byte limits for both endpoints. Preparation
 and each round check the smaller limit for each packet type before posting,

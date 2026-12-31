@@ -193,3 +193,102 @@ priv fn check_saved_pair(log: std.sync.Mutex<Transcript>)
         }
     }
 }
+
+test "paired first send refuses changed T2 bytes before posting T1" {
+    let log = std.sync.Mutex.new(Transcript {})
+    defer { let _ = std.sync.Mutex.into_inner(move log) }
+    check_first_selection(log)?
+}
+
+priv fn check_first_selection(log: std.sync.Mutex<Transcript>)
+    needs { std.r#test.Asserts } fails { std.sys.IoError, std.NotFound, std.Malformed } {
+    provide { MemoryRoute(log), std.sys.MemFs, std.sys.Stdio.Capture } {
+        assert drill_command(["fixture"])? == 0
+        assert drill_prepare("Trial1")?
+        let requests = trial_requests(RESUME_PIN, 1)?
+        provide { std.sys.MemFs } {
+            std.sys.Fs.create_dir("public")?
+            log.with { mut t => t.requests = requests.clone() }
+            assert drill_round("Trial1", RESUME_PIN, 1, true)?
+        }
+        log.with { mut t => t.requests.clear(); t.request = 0; t.posts = 0 }
+        let changed = trial_bytes(2)
+        changed[CHUNK_BYTES] = 0
+        std.sys.Fs.write("T2.bin", changed)?
+        assert !drill_round("Trial1", RESUME_PIN, 1, false)?
+        assert log.with { t => t.requests.len() } == 0
+        assert log.with { t => t.posts == 0 && t.reply == 0 && chunk_hash(t.offer) == RESUME_PIN }
+        assert std.sys.Fs.read_text("pin")? == RESUME_PIN
+        assert std.sys.Fs.list(".")?.len() == 5
+        for id in ["T1", "T2"] {
+            let original = trial_bytes(if id == "T1" { 80 } else { 2 })
+            assert std.sys.Fs.read_text("$id/plan")? == std.json.encode(binary_plan(id, original))
+            assert std.sys.Fs.read("$id/counter")? == Vec.filled(8, 0u8)
+            assert std.sys.Fs.list(id)?.len() == 2
+        }
+        assert std.sys.Fs.read("T1.bin")? == trial_bytes(80)
+        assert std.sys.Fs.read("T2.bin")? == changed
+        std.sys.Fs.write("T2.bin", trial_bytes(2))?
+        assert drill_round("Trial1", RESUME_PIN, 1, false)?
+        assert log.with { t => t.requests == requests && t.reply == 84 }
+    }
+}
+
+test "paired receiver keeps T1 queued when the T2 plan changed" {
+    check_receiver_resume("plan")?
+}
+
+test "paired receiver keeps T1 queued when the T2 attempt is spent" {
+    check_receiver_resume("spent")?
+}
+
+test "paired receiver accepts eligible local slots" {
+    check_receiver_resume("valid")?
+}
+
+priv fn check_receiver_resume(fault: str)
+    needs { std.r#test.Asserts } fails { std.sys.IoError, std.NotFound } {
+    let log = std.sync.Mutex.new(Transcript {})
+    defer { let _ = std.sync.Mutex.into_inner(move log) }
+    receiver_resume(log, fault)?
+}
+
+priv fn receiver_resume(log: std.sync.Mutex<Transcript>, fault: str)
+    needs { std.r#test.Asserts } fails { std.sys.IoError, std.NotFound } {
+    provide { MemoryRoute(log), std.sys.Stdio.Capture } {
+        provide { std.sys.MemFs } {
+            assert drill_command(["fixture"])? == 0
+            assert drill_prepare("Trial1")?
+        }
+        provide { std.sys.MemFs } {
+            std.sys.Fs.create_dir("public")?
+            let first = trial_requests(RESUME_PIN, 1)?
+            log.with { mut t => t.requests = first.clone() }
+            assert drill_round("Trial1", RESUME_PIN, 1, true)?
+            let retry = trial_requests(RESUME_PIN, 2)?
+            log.with { mut t => t.requests = retry.clone(); t.request = 0; t.replies.clear(); t.posts = 0 }
+            if fault == "plan" {
+                std.sys.write_text("T2/plan", std.json.encode(binary_plan("T2", Vec.filled(131072, 0u8))))?
+            } else if fault == "spent" {
+                assert reserve_lookup("T2/counter", 2)?
+            }
+            let plan = std.sys.Fs.read("T2/plan")?
+            let counter = std.sys.Fs.read("T2/counter")?
+            let ok = drill_round("Trial1", RESUME_PIN, 2, true)?
+            if fault == "valid" {
+                assert ok && log.with { t => t.request == 4 && t.replies.len() == 4 }
+                assert std.sys.Fs.read("public/T1.bin")? == trial_bytes(80)
+                assert std.sys.Fs.read("public/T2.bin")? == trial_bytes(2)
+            } else {
+                assert !ok
+                assert log.with { t => t.request } == 0
+                assert log.with { t => t.requests == retry && t.posts == 0 && t.replies.is_empty() }
+                assert std.sys.Fs.read("T1/counter")? == [0u8,0,0,0,0,0,0,1]
+                assert std.sys.Fs.read("T2/counter")? == counter
+                assert std.sys.Fs.read("T2/plan")? == plan
+                assert std.sys.Fs.list("public")?.is_empty()
+                assert !std.sys.Fs.exists("T2/1")? && !std.sys.Fs.exists("pending")?
+            }
+        }
+    }
+}
