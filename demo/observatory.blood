@@ -1,0 +1,111 @@
+namespace demo.observatory
+
+@derive(Copy, cli.Command)
+@cli.Command(
+    name: "observatory"
+    about: "Print invented observatory IDs, one per line. Each run starts fresh in memory."
+    after_help: "Exit 2 for usage, 3 for incomplete exchange, 1 for output failure. Discard output on failure."
+)
+priv enum Scenario {
+    /// Laptop while disconnected.
+    Laptop
+    /// Office while disconnected.
+    Office
+    /// Laptop after only the office edit arrives.
+    Interrupted
+    /// After two retries, without a recorder result.
+    Absent
+    /// Permission withdrawn before a late recorder result arrives.
+    Withdrawn
+    /// Include a permitted late recorder result.
+    Authorized
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    run_observatory(std.os.args())
+}
+
+priv fn run_observatory(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
+    let scenario = cli.parse_versioned<Scenario>("observatory", "", args) catch {
+        usage => { return cli.report(move usage) }
+    }
+    let ids = exchange(scenario) catch {
+        _ => {
+            std.sys.Stdio.eprintln("Exchange incomplete. Discard the result and check the invented inputs.")
+            return 3
+        }
+    }
+    std.sys.Stdio.write_out(ids) catch {
+        _ => {
+            std.sys.Stdio.eprintln("Output incomplete. Discard it and retry with a writable destination.")
+            return 1
+        }
+    }
+    0
+}
+
+// Group by source for display. Keep repetitions visible so replay errors cannot hide.
+priv fn reader_ids(device: circulation.Replica) -> str {
+    let ids: Vec<str> = []
+    for group in ["question", "laptop", "office", "recorder"] {
+        for id in device.lines(group) {
+            ids.push(id.clone())
+        }
+    }
+    let lines = std.text.join(ids, "\n")
+    "$lines\n"
+}
+
+@derive(Copy)
+priv struct Incomplete {}
+
+priv fn exchange(scenario: Scenario) -> str fails {
+    circulation.ClockExhausted, circulation.Collision, circulation.InvalidLimit, NotFound, Incomplete
+} {
+    let laptop = circulation.Replica.new(1)
+    let office = circulation.Replica.new(2)
+    laptop.append("question", "question-base")?
+    let _ = office.receive(laptop)?
+
+    // Both edits refer to the same base. No contact during these appends.
+    laptop.append("question", "question-laptop")?
+    office.append("question", "question-office")?
+    for id in ["report", "command", "lamp"] {
+        laptop.append("laptop", id)?
+    }
+    for id in ["manual", "camera", "maintenance", "consensus"] {
+        office.append("office", id)?
+    }
+    if scenario is .Laptop { return reader_ids(laptop) }
+    if scenario is .Office { return reader_ids(office) }
+
+    // Freeze the two permitted exports. Interrupt after one batch, losing its reply.
+    let from_office = office.batches_for(laptop, 1)?
+    let from_laptop = laptop.batches_for(office, 1)?
+    let first = from_office.get(0)?
+    let _ = laptop.apply(first)?
+    if scenario is .Interrupted { return reader_ids(laptop) }
+
+    // Inspect the destination before each retry. Replay even acknowledged IDs.
+    let before_retries: Vec<u64> = [2, 10]
+    for expected_shared in before_retries {
+        let before = laptop.shared_entries(office)?
+        if before.len() != expected_shared { fail Incomplete {} }
+        for batch in from_office { let _ = laptop.apply(batch)? }
+        for batch in from_laptop { let _ = office.apply(batch)? }
+    }
+    if laptop.shared_entries(office)?.len() != 10 || laptop.entry_count() != 10 || office.entry_count() != 10 {
+        fail Incomplete {}
+    }
+
+    // The recorder has a separate staging area. Only the fixture's current
+    // permission can release its one result to the reader.
+    if !(scenario is .Absent) {
+        let recorder = circulation.Replica.new(3)
+        recorder.append("recorder", "trace")?
+        if scenario is .Authorized {
+            let _ = laptop.apply(recorder.entry_batch(0)?)?
+        }
+    }
+    reader_ids(laptop)
+}

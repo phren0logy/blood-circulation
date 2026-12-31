@@ -1,0 +1,27 @@
+namespace demo.observatory
+
+priv const REUNITED: str = "question-base\nquestion-laptop\nquestion-office\nreport\ncommand\nlamp\nmanual\ncamera\nmaintenance\nconsensus\n"
+
+test "offline edits begin on different devices and only the office edit crosses before interruption" {
+    assert exchange(.Laptop)? == "question-base\nquestion-laptop\nreport\ncommand\nlamp\n"
+    assert exchange(.Office)? == "question-base\nquestion-office\nmanual\ncamera\nmaintenance\nconsensus\n"
+    assert exchange(.Interrupted)? == "question-base\nquestion-laptop\nquestion-office\nreport\ncommand\nlamp\n"
+}
+
+test "retries keep both edits and each finding once with identical absent and withdrawn output" {
+    for mode in ["absent", "withdrawn", "authorized"] {
+        provide { std.sys.Stdio.Capture() } {
+            assert run_observatory([mode.clone()]) == 0
+            assert std.sys.Stdio.Capture.stderr_text()? == ""
+            let expected = if mode == "authorized" { "${REUNITED}trace\n" } else { REUNITED }
+            assert std.sys.Stdio.Capture.stdout_text()? == expected
+        }
+    }
+}
+
+test "extra request for a late result refuses the whole command" {
+    provide { std.sys.Stdio.Capture() } {
+        assert run_observatory(["withdrawn", "authorized"]) == 2
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+    }
+}
