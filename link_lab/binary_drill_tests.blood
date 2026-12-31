@@ -1,0 +1,59 @@
+namespace link_lab
+
+@target(os: "linux")
+@timeout(ms: 30000)
+test "binary drill refuses another run and publishes the exact pair only after restart" {
+    provide { std.sys.Host } {
+        // Reviewed Trial1 fixture pin from docs/binary-endpoints.md, independent of the offer.
+        let pin = "261ec08c1bbf70d452bd5e84c9c14cde443f74ce8729d23bb98128ad5e08b383"
+        let role = std.sys.Env.var("CIRCULATION_PEER") ?? "driver"
+        let phase = std.sys.Env.var("CIRCULATION_ROUND") ?? ""
+        if role != "driver" {
+            assert std.sys.Fs.read_text("../mail/phase")? == phase
+            if role == "prepare" {
+                std.sys.Fs.remove("../mail/phase")?
+                assert binary_drill(["fixture"]) == 0
+                provide { std.sys.Stdio.Capture } {
+                    assert binary_drill(["prepare", "Trial1", "../mail"]) == 0
+                    assert std.sys.Stdio.Capture.stdout_text()? == "${pin}\n"
+                }
+            } else if role == "refuse" {
+                assert binary_drill(["receive", "Other", "../mail", "1", pin.clone()]) == 3
+            } else {
+                assert role == "receive" || role == "send"
+                assert phase == "1" || phase == "2"
+                assert binary_drill([role.clone(), "Trial1", "../mail", phase.clone(), pin.clone()]) == 0
+            }
+        } else {
+            let root = std.r#test.TempDir.with_prefix("binary-drill")?
+            defer std.r#test.TempDir.close_quiet(move root)
+            let sender = root.join("sender")?
+            let receiver = root.join("receiver")?
+            let public = root.join("receiver/public")?
+            let marker = root.join("mail/phase")?
+            std.sys.Fs.create_dir(sender)?
+            std.sys.Fs.make_dir_all(public)?
+            std.sys.Fs.create_dir(root.join("mail")?)?
+            std.sys.write_text(marker, "setup")?
+            let _ = std.sys.Process.run(peer_command(sender, "prepare", "setup"))?
+            assert std.sys.Fs.read_text("$sender/pin")? == pin
+            std.sys.write_text(marker, "wrong")?
+            let _ = std.sys.Process.run(peer_command(receiver, "refuse", "wrong"))?
+            assert !std.sys.Fs.exists("$receiver/T1")?
+            assert !std.sys.Fs.exists("$receiver/T2")?
+            assert std.sys.Fs.list(receiver)?.len() == 1
+
+            std.sys.write_text(marker, "1")?
+            peer_round(sender, receiver, "1")?
+            assert std.sys.Fs.list(public)?.is_empty()
+
+            std.sys.write_text(marker, "2")?
+            peer_round(sender, receiver, "2")?
+            assert std.sys.Fs.list(public)?.len() == 3
+            assert std.sys.Fs.read_text("$public/run")? == "Trial1"
+            for name in ["T1.bin", "T2.bin"] {
+                assert std.sys.Fs.read("$public/$name")? == std.sys.Fs.read("$sender/$name")?
+            }
+        }
+    }
+}
