@@ -1,0 +1,367 @@
+namespace link_lab
+
+priv const QUERY_RUN: str = "query-run-01"
+priv const QUERY_NODE: str = "/invented/iroh-node"
+priv const QUERY_SOCKET: str = "/invented/iroh.sock"
+priv const QUERY_DIRECT_ADDR: str = "127.0.0.1:41234"
+priv const QUERY_RELAY_URL: str = "https://invented.relay.invalid/"
+priv const QUERY_PAYLOAD_MARK: str = "INVENTED-PAYLOAD-MARKER"
+
+priv fn query_sender_id() -> str { std.text.repeat("a", 64) }
+priv fn query_receiver_id() -> str { std.text.repeat("b", 64) }
+
+priv fn query_export_three_pieces() -> str {
+    let first = "$QUERY_PAYLOAD_MARK-${std.text.repeat("p", 65536 - QUERY_PAYLOAD_MARK.len() - 1)}"
+    let second = std.text.repeat("q", 65536)
+    "$first$second!\r\n"
+}
+
+priv fn query_pin(route: str, data: str) -> str {
+    let args: Vec<str> = [
+        "iroh-plan",
+        QUERY_RUN,
+        query_sender_id(),
+        query_receiver_id(),
+        route.clone(),
+        payload_digest(data),
+    ]
+    let .Some(plan) = paired_plan(args, data) else { return "" }
+    let .Some(raw) = manifest_bytes(plan) else { return "" }
+    chunk_hash(raw.view_of())
+}
+
+priv fn query_args(route: str, data: str, pin: str) -> Vec<str> {
+    let args: Vec<str> = [
+        "iroh-query",
+        QUERY_RUN,
+        query_sender_id(),
+        query_receiver_id(),
+        route.clone(),
+        payload_digest(data),
+        pin.clone(),
+        QUERY_NODE,
+        QUERY_SOCKET,
+    ]
+    if route == "direct" { args.push(QUERY_DIRECT_ADDR.clone()) }
+    args
+}
+
+priv fn ready_card(route: str, id: str) -> str {
+    if route == "direct" {
+        return "{\"id\":\"$id\",\"addrs\":[\"$QUERY_DIRECT_ADDR\"],\"relay\":null,\"relay_connected\":false}"
+    }
+    "{\"id\":\"$id\",\"addrs\":[],\"relay\":\"$QUERY_RELAY_URL\",\"relay_connected\":true}"
+}
+
+priv fn assert_no_private_fields(text: str, data: str, pin: str) needs { std.test.Asserts } {
+    let digest = payload_digest(data)
+    for secret in [
+        QUERY_RUN,
+        query_sender_id(),
+        query_receiver_id(),
+        digest,
+        pin.clone(),
+        QUERY_NODE,
+        QUERY_SOCKET,
+        QUERY_DIRECT_ADDR,
+        QUERY_RELAY_URL,
+        QUERY_PAYLOAD_MARK,
+    ] {
+        assert !text.contains(secret)
+    }
+}
+
+priv layer ScriptedNodeStatus(reply: Option<str>): NodeStatus needs { std.sys.Fs } {
+    fn status(_args: Vec<str>) -> Option<str> fails { std.sys.IoError } {
+        let trace = std.sys.Fs.read_text("trace") ?? ""
+        std.sys.write_text("trace", "${trace}S")?
+        reply.clone()
+    }
+}
+
+priv enum QueryReply {
+    Missing
+    IoFailure
+    Answer { text: str }
+}
+
+// Record every exchange and verify pin-only frames without file payload.
+priv layer RecordingQueryLink(expected_pin: str, reply: QueryReply): PieceLink needs { std.sys.Fs } {
+    fn exchange(_args: Vec<str>, frame: [u8]) -> Option<str> fails { std.sys.IoError } {
+        let trace = std.sys.Fs.read_text("trace") ?? ""
+        let action = if frame == std.bytes.of_str(expected_pin).view_of() { "Q" }
+            else if frame.len() > 64 { "P" }
+            else { "!" }
+        std.sys.write_text("trace", "$trace$action")?
+        match reply {
+            .Missing => .None,
+            .IoFailure => fail std.sys.IoError { path: "simulated-link", kind: .Other { code: 5 } },
+            .Answer { text } => .Some(text.clone()),
+        }
+    }
+}
+
+priv fn run_query_in_fs(
+    args: Vec<str>,
+    stdin_bytes: [u8],
+    card: Option<str>,
+    expected_pin: str,
+    reply: QueryReply,
+) -> (u8, str, str, str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    provide { std.sys.Stdio.Capture, ScriptedNodeStatus(card), RecordingQueryLink(expected_pin, reply) } {
+        std.sys.write_text("trace", "")?
+        std.sys.Stdio.Capture.feed(stdin_bytes)
+        let code = iroh_query(args)?
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        let trace = std.sys.Fs.read_text("trace")?
+        (code, out, err, trace)
+    }
+}
+
+priv fn run_simulated_query(
+    args: Vec<str>,
+    stdin_bytes: [u8],
+    card: Option<str>,
+    expected_pin: str,
+    reply: QueryReply,
+) -> (u8, str, str, str) fails { std.sys.IoError, std.Malformed } {
+    provide { std.sys.MemFs } {
+        run_query_in_fs(args, stdin_bytes, card, expected_pin, reply)?
+    }
+}
+
+test "Iroh query reports empty missing set on both routes with one pin-only query and no private fields" {
+    let data = query_export_three_pieces()
+    let raw = std.bytes.of_str(data)
+    for route in ["direct", "relay"] {
+        let pin = query_pin(route, data)
+        let args = query_args(route, data, pin)
+        let (code, out, err, trace) = run_simulated_query(
+            args,
+            raw.view_of(),
+            .Some(ready_card(route, query_sender_id())),
+            pin,
+            .Answer { text: "[]" },
+        )?
+        assert code == 0
+        assert out == "[]\n"
+        assert err.contains("no missing pieces")
+        assert err.contains("Durable staging and release unknown")
+        assert err.contains("No application import performed")
+        assert trace == "SQ"
+        assert_no_private_fields(out, data, pin)
+        assert_no_private_fields(err, data, pin)
+    }
+}
+
+test "Iroh query reports checked partial missing indices without uploading or retrying" {
+    let data = query_export_three_pieces()
+    let raw = std.bytes.of_str(data)
+    let pin = query_pin("direct", data)
+    let args = query_args("direct", data, pin)
+    let (code, out, err, trace) = run_simulated_query(
+        args,
+        raw.view_of(),
+        .Some(ready_card("direct", query_sender_id())),
+        pin,
+        .Answer { text: "[0,2]" },
+    )?
+    assert code == 0
+    assert out == "[0,2]\n"
+    assert err.contains("2 of 3 pieces missing")
+    assert err.contains("No pieces sent")
+    assert err.contains("Durable staging and release unknown")
+    assert trace == "SQ"
+    assert_no_private_fields(out, data, pin)
+    assert_no_private_fields(err, data, pin)
+}
+
+test "Iroh query treats missing, I/O error, and malformed replies as unknown without retry" {
+    let data = query_export_three_pieces()
+    let raw = std.bytes.of_str(data)
+    let pin = query_pin("relay", data)
+    let args = query_args("relay", data, pin)
+    let card: Option<str> = .Some(ready_card("relay", query_sender_id()))
+
+    for reply in [
+        QueryReply.Missing,
+        QueryReply.IoFailure,
+        QueryReply.Answer { text: "" },
+        QueryReply.Answer { text: "[]\n" },
+        QueryReply.Answer { text: "[ 0]" },
+        QueryReply.Answer { text: "[0,0]" },
+        QueryReply.Answer { text: "[2,0]" },
+        QueryReply.Answer { text: "[3]" },
+        QueryReply.Answer { text: "[-1]" },
+        QueryReply.Answer { text: "{\"missing\":[]}" },
+        QueryReply.Answer { text: "untrusted-adapter-secret" },
+    ] {
+        let (code, out, err, trace) = run_simulated_query(args, raw.view_of(), card, pin, reply)?
+        assert code == 1
+        assert out == ""
+        assert err.contains("Receiver status unknown")
+        assert err.contains("No pieces sent")
+        assert !err.contains("untrusted-adapter-secret")
+        assert trace == "SQ"
+        assert_no_private_fields(err, data, pin)
+    }
+}
+
+test "Iroh query refuses invalid frozen inputs before preflight or transport" {
+    let data = query_export_three_pieces()
+    let raw = std.bytes.of_str(data)
+    let pin = query_pin("direct", data)
+    let args = query_args("direct", data, pin)
+    let card: Option<str> = .Some(ready_card("direct", query_sender_id()))
+
+    // Modified export bytes fail digest check before preflight.
+    let changed = std.bytes.of_str("${data}x")
+    let (code_changed, out_changed, err_changed, trace_changed) = run_simulated_query(
+        args, changed.view_of(), card, pin, .Answer { text: "[]" }
+    )?
+    assert code_changed == REFUSED && out_changed == "" && trace_changed == ""
+    assert_no_private_fields(err_changed, data, pin)
+
+    // Empty and invalid UTF-8 inputs are refused before preflight.
+    let empty_bytes: Vec<u8> = []
+    let (code_empty, out_empty, _, trace_empty) = run_simulated_query(
+        args, empty_bytes.view_of(), card, pin, .Answer { text: "[]" }
+    )?
+    assert code_empty == REFUSED && out_empty == "" && trace_empty == ""
+
+    let bad_utf8: Vec<u8> = [255]
+    let (code_utf8, out_utf8, _, trace_utf8) = run_simulated_query(
+        args, bad_utf8.view_of(), card, pin, .Answer { text: "[]" }
+    )?
+    assert code_utf8 == REFUSED && out_utf8 == "" && trace_utf8 == ""
+
+    // Pin mismatch, route/peer mismatch, and same-endpoint args are refused before preflight.
+    let bad_pin = args.clone()
+    bad_pin[6] = std.text.repeat("c", 64)
+    let bad_peer = args.clone()
+    bad_peer[3] = query_sender_id()
+    let bad_route = query_args("relay", data, pin)
+    bad_route[4] = "offline"
+
+    for invalid in [bad_pin, bad_peer, bad_route] {
+        let (code, out, err, trace) = run_simulated_query(
+            invalid, raw.view_of(), card, pin, .Answer { text: "[]" }
+        )?
+        assert code == REFUSED
+        assert out == ""
+        assert err.contains("iroh-query refused")
+        assert trace == ""
+        assert_no_private_fields(err, data, pin)
+    }
+}
+
+test "Iroh query refuses unready or mismatched adapter preflight before PieceLink" {
+    let data = query_export_three_pieces()
+    let raw = std.bytes.of_str(data)
+    let pin = query_pin("direct", data)
+    let args = query_args("direct", data, pin)
+
+    let bad_cards: Vec<Option<str>> = [
+        .None,
+        .Some("{"),
+        .Some(ready_card("direct", query_receiver_id())),
+        .Some(ready_card("relay", query_sender_id())),
+        .Some("{\"id\":\"${query_sender_id()}\",\"addrs\":[],\"relay\":null,\"relay_connected\":false}"),
+        .Some("{\"id\":\"${query_sender_id()}\",\"addrs\":[\"$QUERY_DIRECT_ADDR\"],\"relay\":\"$QUERY_RELAY_URL\",\"relay_connected\":true}"),
+    ]
+    for card in bad_cards {
+        let (code, out, err, trace) = run_simulated_query(
+            args, raw.view_of(), card, pin, .Answer { text: "[]" }
+        )?
+        assert code == REFUSED
+        assert out == ""
+        assert err.contains("iroh-query refused")
+        assert trace == "S"
+        assert_no_private_fields(err, data, pin)
+    }
+
+    // Relay route also refuses disconnected relay or leaked direct addrs.
+    let relay_pin = query_pin("relay", data)
+    let relay_args = query_args("relay", data, relay_pin)
+    let bad_relay_cards: Vec<Option<str>> = [
+        .Some("{\"id\":\"${query_sender_id()}\",\"addrs\":[],\"relay\":\"$QUERY_RELAY_URL\",\"relay_connected\":false}"),
+        .Some("{\"id\":\"${query_sender_id()}\",\"addrs\":[\"$QUERY_DIRECT_ADDR\"],\"relay\":\"$QUERY_RELAY_URL\",\"relay_connected\":true}"),
+    ]
+    for card in bad_relay_cards {
+        let (code, out, _, trace) = run_simulated_query(
+            relay_args, raw.view_of(), card, relay_pin, .Answer { text: "[]" }
+        )?
+        assert code == REFUSED && out == "" && trace == "S"
+    }
+}
+
+test "Iroh query distinguishes usage errors without touching preflight or PieceLink" {
+    let data = query_export_three_pieces()
+    let raw = std.bytes.of_str(data)
+    let direct_pin = query_pin("direct", data)
+    let direct_args = query_args("direct", data, direct_pin)
+    let relay_pin = query_pin("relay", data)
+    let relay_args = query_args("relay", data, relay_pin)
+
+    let missing_addr = direct_args.slice(0, 9)
+    let bad_addr = direct_args.clone()
+    bad_addr[9] = "not-an-addr"
+    let rel_node = direct_args.clone()
+    rel_node[7] = "relative/node"
+    let rel_sock = direct_args.clone()
+    rel_sock[8] = "relative/sock"
+    let extra_relay_addr = relay_args.clone()
+    extra_relay_addr.push(QUERY_DIRECT_ADDR.clone())
+    let wrong_op = direct_args.clone()
+    wrong_op[0] = "iroh-send"
+
+    for bad in [missing_addr, bad_addr, rel_node, rel_sock, extra_relay_addr, wrong_op] {
+        let (code, out, _, trace) = run_simulated_query(
+            bad, raw.view_of(), .Some(ready_card("direct", query_sender_id())), direct_pin, .Answer { text: "[]" }
+        )?
+        assert code == 2 && out == "" && trace == ""
+    }
+}
+
+// Negative control: on the same partial state [0,2], iroh_query sends only one
+// 64-byte pin frame with no file payload, while send_missing sends payload frames.
+test "Iroh query negative control proves no file payload is sent where iroh-send uploads" {
+    let data = query_export_three_pieces()
+    let raw = std.bytes.of_str(data)
+    let pin = query_pin("direct", data)
+    let args = query_args("direct", data, pin)
+
+    let (code, out, _, query_trace) = run_simulated_query(
+        args,
+        raw.view_of(),
+        .Some(ready_card("direct", query_sender_id())),
+        pin,
+        .Answer { text: "[0,2]" },
+    )?
+    assert code == 0 && out == "[0,2]\n" && query_trace == "SQ"
+
+    // Contrast: send_missing on the same [0,2] reply attempts a payload put ("P").
+    provide {
+        std.sys.MemFs,
+        RecordingQueryLink(pin, .Answer { text: "[0,2]" }),
+    } {
+        std.sys.write_text("trace", "")?
+        let _ = send_missing(args, data, 3)?
+        let send_trace = std.sys.Fs.read_text("trace")?
+        assert send_trace == "QP"
+    }
+
+    // Direct query_missing rejects invalid pin or zero count without touching PieceLink.
+    provide {
+        std.sys.MemFs,
+        RecordingQueryLink(pin, .Answer { text: "[]" }),
+    } {
+        std.sys.write_text("trace", "")?
+        assert query_missing(args, 0)? == .Unknown
+        let bad_pin_args = args.clone()
+        bad_pin_args[6] = "short"
+        assert query_missing(bad_pin_args, 3)? == .Unknown
+        assert std.sys.Fs.read_text("trace")? == ""
+    }
+}
