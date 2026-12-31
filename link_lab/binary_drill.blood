@@ -297,6 +297,9 @@ priv fn drill_command(args: Vec<str>) -> u8
         std.sys.Stdio.write_out(BINARY_CLI_HELP)?
         return 0
     }
+    if args.get_view(0) == .Some("resume") && args.get_view(1) == .Some("receive-file") {
+        return parcel_receive_command(args)
+    }
     if args.get_view(0) == .Some("resume") {
         return resume_command(args)
     }

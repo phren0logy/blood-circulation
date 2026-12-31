@@ -1,0 +1,135 @@
+namespace link_lab
+
+// Explicit local receiver staging from an existing circulation-link stage-file
+// UTF-8 envelope into an initialized binary_cli receiver store. Requires
+// independently supplied transfer labels, plan pin and payload digest.
+// Leaves the sender unconfirmed until a separate fresh status exchange.
+priv fn refuse_parcel_input(reason: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("Resume receive-file refused: $reason. No files changed and no attempt reserved. Preserve the store, destination and envelope, and recheck the transfer ID, peers, pin and digest.")
+    REFUSED
+}
+
+priv fn refuse_parcel_open(attempt: u64) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("Resume receive-file stopped while opening attempt $attempt. The attempt may be spent and destination staging is unconfirmed. Preserve the store, destination and envelope, and run resume preflight receive before a higher attempt.")
+    REFUSED
+}
+
+priv fn refuse_parcel_stage(attempt: u64, reason: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("Resume receive-file stopped after reserving attempt $attempt: $reason. Verified pieces remain in the checkpoint and destination staging is unconfirmed. Preserve the store, destination and envelope, and run resume preflight receive before a higher attempt.")
+    REFUSED
+}
+
+priv fn parcel_manifest_matches(rebuilt: ChunkManifest, saved: ChunkManifest) -> bool {
+    rebuilt.review.run == saved.review.run &&
+        rebuilt.review.sender == saved.review.sender &&
+        rebuilt.review.receiver == saved.review.receiver &&
+        rebuilt.review.digest == saved.review.digest &&
+        rebuilt.length == saved.length &&
+        rebuilt.hashes == saved.hashes &&
+        std.json.encode(rebuilt) == std.json.encode(saved)
+}
+
+priv fn parcel_receive_dispatch(args: Vec<str>) -> u8
+    needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if args.len() != 10 || args[0] != "resume" || args[1] != "receive-file" ||
+        !valid_operand_path(args[2]) || !valid_operand_path(args[3]) {
+        return 2
+    }
+    let .Some(scope) = parse_resume_scope(args.view_of(), 4) else { return 2 }
+    let store = args[2]
+    let destination = args[3]
+    let digest = args[9]
+    let ready = match check_receiver_ready(store, destination, scope)? {
+        .Ok(checked) => move checked,
+        .Err(failure) => { return report_resume_failure("receive-file", false, failure) },
+    }
+    if digest.len() != 64 || !std.enc.is_lower_hex(digest) || ready.plan.review.digest != digest {
+        return refuse_parcel_input("expected digest disagrees with the saved plan")
+    }
+    let expected = Decision {
+        run: scope.binding.id.clone(),
+        sender: scope.binding.sender.clone(),
+        receiver: scope.binding.receiver.clone(),
+        digest: digest.clone(),
+    }
+    let .Some(header) = offline_header(expected) else {
+        return refuse_parcel_input("transfer labels or digest are incompatible with a stage-file envelope")
+    }
+    if ready.plan.length == 0 || ready.plan.length > OFFLINE_LIMIT ||
+        header.len() + ready.plan.length > ENVELOPE_LIMIT {
+        return refuse_parcel_input("saved plan length exceeds the stage-file UTF-8 envelope limit")
+    }
+    let envelope_limit = header.len() + ready.plan.length
+    let raw = std.sys.Stdio.read_all_bytes(envelope_limit) catch {
+        std.sys.IoError { kind: .Invalid, .. } => {
+            return refuse_parcel_input("stdin exceeded the bounded stage-file envelope size")
+        },
+        _ => ?
+    }
+    let staged = std.bytes.Bytes.into_str(move raw) catch {
+        std.Malformed { .. } => {
+            return refuse_parcel_input("stdin is not a valid UTF-8 stage-file envelope")
+        }
+    }
+    let .Some(payload_text) = accepted_bytes(.Some(move expected), staged) else {
+        return refuse_parcel_input("stage-file envelope failed header or digest verification")
+    }
+    let body = std.bytes.of_str(payload_text)
+    let rebuilt = binary_plan(scope.binding.id, body.view_of(), scope.binding.sender, scope.binding.receiver)
+    if !parcel_manifest_matches(rebuilt, ready.plan) || binary_pin(rebuilt) != scope.pin ||
+        !binary_matches(store, rebuilt)? {
+        return refuse_parcel_input("rebuilt piece plan disagrees with the saved manifest")
+    }
+    let active: std.cell.Cell<u64> = std.cell.Cell.new(0)
+    let open_query = BinaryQuery { pin: scope.pin.clone(), number: scope.attempt }
+    let .Some(open_reply) = local_binary_status(active, store, ready.plan, true, open_query, destination)? else {
+        return refuse_parcel_open(scope.attempt)
+    }
+    if !accepts_status(open_query, open_reply, ready.plan.hashes.len()) {
+        return refuse_parcel_stage(scope.attempt, "opening checkpoint status was invalid")
+    }
+    if !open_reply.missing.is_empty() {
+        for index in open_reply.missing {
+            let start = index * CHUNK_BYTES
+            let end = std.num.min(start + CHUNK_BYTES, ready.plan.length)
+            let .Some(ack) = local_binary_put(active, store, ready.plan, true, open_query, index, body.view_of()[start..end])? else {
+                return refuse_parcel_stage(scope.attempt, "piece verification or checkpoint save was rejected")
+            }
+            if ack != piece_ack(open_query, index, ready.plan.hashes[index]) {
+                return refuse_parcel_stage(scope.attempt, "piece acknowledgement disagreed with the saved plan")
+            }
+        }
+        let close_query = BinaryQuery { pin: scope.pin.clone(), number: scope.attempt, closing: true }
+        let .Some(close_reply) = local_binary_status(active, store, ready.plan, true, close_query, destination)? else {
+            return refuse_parcel_stage(scope.attempt, "destination staging on close did not complete")
+        }
+        if !accepts_status(close_query, close_reply, ready.plan.hashes.len()) || !close_reply.missing.is_empty() {
+            return refuse_parcel_stage(scope.attempt, "closing checkpoint status remained incomplete")
+        }
+    }
+    let staged_stat: Option<std.sys.Stat> = try { .Some(std.sys.Fs.lstat("$store/staged")?) } catch {
+        std.sys.IoError { kind: .NotFound, .. } => .None,
+        _ => ?
+    }
+    let marker_regular = match staged_stat {
+        .Some(info) => info.kind == .File,
+        .None => false,
+    }
+    if !marker_regular || destination_copy(destination, ready.plan)? != .Some(true) {
+        return refuse_parcel_stage(scope.attempt, "staged destination or marker verification was incomplete")
+    }
+    let supplied_bytes = remaining_piece_bytes(ready.plan.length, open_reply.missing.view_of())
+    std.sys.Stdio.write_out(
+        "Confirmed local staged destination for attempt ${scope.attempt}: received ${open_reply.missing.len()} pieces ($supplied_bytes payload bytes). Sender remains unconfirmed; no release or application import performed.\n"
+    )?
+    0
+}
+
+priv fn parcel_receive_command(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    parcel_receive_dispatch(args) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("Resume receive-file failed due to I/O error. The attempt may be spent and local destination staging is unknown. Preserve the store, destination and envelope, and run resume preflight receive before any approved higher attempt.")
+            1
+        }
+    }
+}
