@@ -1,17 +1,24 @@
 # Circulation
 
 Circulation is an experimental [Blood](https://github.com/anomalyco/blood)
-library that helps two copies of a list catch up after offline edits. Add
-bread on your phone and tea on your laptop. When your app exchanges the
-records, each device gets the missing item. Sending the same records again
-adds nothing.
+library for apps that exchange records after working offline. It compares
+two copies, adds missing records and ignores exact repeats.
+
+This illustration of the [offline parcel exercise](docs/i2p.md#offline-parcel-and-status-exercise)
+shows a simulated file transfer. A desk computer saves two pieces of
+a trail map before the connection breaks. After a check and a new approval,
+the tablet sends only the missing pieces. When the final reply gets lost,
+a [status check](docs/architecture.md#recovery-and-disposal) confirms the
+desk saved the map without sending it again. Saving the file gives no
+permission to open or import it.
 
 <picture>
   <source media="(prefers-reduced-motion: reduce)" srcset="docs/media/circulation.png">
-  <img src="docs/media/circulation.gif" width="960" alt="Bread on the phone and tea on the laptop appear on both shopping lists, once each.">
+  <img src="docs/media/circulation.gif" width="960" alt="A tablet resumes a four-piece map transfer at piece three, then checks that the desk saved the map.">
 </picture>
 
-[Open the silent GIF (16 seconds, 0.46 MiB)](docs/media/circulation.gif?raw=true)
+[Open the silent GIF (16 seconds, 159 KiB)](docs/media/circulation.gif?raw=true)
+· [Silent MP4](docs/media/circulation.mp4?raw=true) · [Animated WebP](docs/media/circulation.webp?raw=true)
 
 The [core library](replica.blood) works in memory. Your app handles files,
 network connections and permissions.
