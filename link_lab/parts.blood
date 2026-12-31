@@ -11,21 +11,30 @@ priv fn parts_command(args: Vec<str>, cut: str = "") -> u8 needs { std.sys.Stdio
         ("plan", 6) | ("send", 8) => export_parts(args)?,
         ("review", 7) => review_parts(args)?,
         ("inspect", 5) => { return inspect_parts(args[2], args[3], args[4])? },
-        ("close", 4) | ("start", 4) | ("missing", 4) | ("put", 5) | ("accept", 5) => receive_parts(args, cut)?,
+        ("close", 4) | ("start", 4) | ("missing", 4) | ("put", 5) | ("accept", 5) => { return receive_parts(args, cut, true)? },
         _ => 2
     }
-    if code == REFUSED {
-        let hint = match args[1] {
+    if code == REFUSED { return parts_refusal(args[1]) }
+    code
+}
+
+priv fn parts_refusal(op: str, state: CheckpointState = .Open) -> u8 needs { std.sys.Stdio } {
+    let hint = if state == .Closed {
+        "Checkpoint closed. No further transfer or release."
+    } else if state == .Conflict || op == "close" {
+        "Preserve the checkpoint. Check the reviewed plan and closure record. Keep stopped transfers offline."
+    } else {
+        match op {
             "plan" | "send" => "Check the reviewed export, labels and digest.",
             "review" => "Check the independent labels and digests.",
             "start" => "Check the reviewed plan and use a new directory.",
             "accept" => "Check the plan, run parts missing and inspect the destination before retrying.",
             "put" => "Check the plan, piece index and exact bytes. Run parts missing before retrying.",
-            _ => "Preserve the checkpoint. Check the reviewed plan and closure record. Keep stopped transfers offline.",
+            _ => "Preserve the checkpoint. Verify the reviewed plan and source before starting in a new directory.",
         }
-        std.sys.Stdio.eprintln("parts ${args[1]} refused. $hint")
     }
-    code
+    std.sys.Stdio.eprintln("parts $op refused. $hint")
+    REFUSED
 }
 
 priv fn export_parts(args: Vec<str>) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
@@ -81,6 +90,10 @@ priv fn inspect_parts(pin: str, store: str, path: str) -> u8 needs { std.sys.Std
     if store.is_empty() || path.is_empty() || pin.len() != 64 || !std.enc.is_lower_hex(pin) { return 2 }
     let inspection = verified_parts(store, pin)?
     let text = match move inspection {
+        .ClosedUnverified => {
+            std.sys.Stdio.eprintln("Checkpoint not verified. Preserve the checkpoint. Release unconfirmed.")
+            return REFUSED
+        },
         .Unverified => {
             std.sys.Stdio.eprintln("Checkpoint not verified. Check the plan and run parts missing.")
             return REFUSED
@@ -106,19 +119,22 @@ priv fn inspect_parts(pin: str, store: str, path: str) -> u8 needs { std.sys.Std
     0
 }
 
-priv enum PartsInspection { Unverified, InvalidExport, Verified { text: str } }
+priv enum PartsInspection { Unverified, ClosedUnverified, InvalidExport, Verified { text: str } }
 
 // Keep the boundary between piece checks and UTF-8 validation without rereading slots.
 priv fn verified_parts(store: str, pin: str) -> PartsInspection needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     let plan = checkpoint_plan(store, pin)? ?? { return .Unverified }
-    match checkpoint_state(store, plan)? {
+    let state = checkpoint_state(store, plan)?
+    match state {
         .Conflict => { return .Unverified },
         .Closed => std.sys.Stdio.eprintln("Checkpoint closed. Inspection only."),
         .Open => (),
     }
     let body = std.bytes.Bytes.with_capacity(plan.length)
     for index in 0..plan.hashes.len() {
-        let .Intact { data } = read_chunk(store, plan, index)? else { return .Unverified }
+        let .Intact { data } = read_chunk(store, plan, index)? else {
+            return if state == .Closed { .ClosedUnverified } else { .Unverified }
+        }
         body.push_bytes(data.view_of())
     }
     let text = std.bytes.Bytes.into_str(move body) ?? { return .InvalidExport }
@@ -126,23 +142,31 @@ priv fn verified_parts(store: str, pin: str) -> PartsInspection needs { std.sys.
     .Verified { text: move text }
 }
 
-priv fn receive_parts(args: Vec<str>, cut: str) -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+// A diagnostic read after a refusal must not change its exit code.
+priv fn checkpoint_refusal(op: str, store: str, plan: ChunkManifest) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    parts_refusal(op, checkpoint_state(store, plan) ?? .Conflict)
+}
+
+priv fn receive_parts(args: Vec<str>, cut: str, cli: bool = false) -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
     let op = args[1]
     let store = args[3]
     if store.is_empty() || args[2].len() != 64 || !std.enc.is_lower_hex(args[2]) { return 2 }
     if op == "start" {
-        let plan = read_plan(args[2])? ?? { return REFUSED }
-        return if start_chunks(store,plan)? { 0 } else { REFUSED }
+        let plan = read_plan(args[2])? ?? { return parts_refusal(op) }
+        if start_chunks(store,plan)? { return 0 }
+        return checkpoint_refusal(op, store, plan)
     }
-    let plan = checkpoint_plan(store,args[2])? ?? { return REFUSED }
+    let plan = checkpoint_plan(store,args[2])? ?? { return if cli { parts_refusal(op) } else { REFUSED } }
     if op == "close" {
-        if !close_chunks(store, plan)? { return REFUSED }
+        if !close_chunks(store, plan)? { return parts_refusal(op) }
         std.sys.Stdio.eprintln("Checkpoint closed. All files retained.")
         return 0
     }
     if op == "missing" {
         let missing = missing_chunks(store,plan)? ?? {
-            if checkpoint_state(store, plan)? == .Closed {
+            let state = checkpoint_state(store, plan)?
+            if cli { return parts_refusal(op, state) }
+            if state == .Closed {
                 std.sys.Stdio.eprintln("Checkpoint closed. No further transfer or release.")
             }
             return REFUSED
@@ -156,9 +180,12 @@ priv fn receive_parts(args: Vec<str>, cut: str) -> u8 needs { std.sys.Stdio, std
     if op == "put" {
         let index = std.num.parse_u64(args[4]) ?? { return 2 }
         let piece = std.sys.Stdio.read_all_bytes(CHUNK_BYTES)?
-        return if save_chunk(store,plan,index,piece.view_of())? { 0 } else { REFUSED }
+        if save_chunk(store,plan,index,piece.view_of())? { return 0 }
+        return checkpoint_refusal(op, store, plan)
     }
-    if !release_chunks(store,plan,args[4],{ => .Some(plan.review.clone()) },cut)? { return REFUSED }
+    if !release_chunks(store,plan,args[4],{ => .Some(plan.review.clone()) },cut)? {
+        return checkpoint_refusal(op, store, plan)
+    }
     std.sys.Stdio.eprintln("Release confirmed. No application import performed.")
     0
 }

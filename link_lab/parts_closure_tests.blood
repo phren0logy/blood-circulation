@@ -39,11 +39,18 @@ test "owner retries interrupted seal and lost success without reviving a release
         assert parts_command(close)? == 0
         std.sys.Stdio.Capture.clear_stderr()
         assert parts_command(["parts","missing",pin.clone(),"store"])? == REFUSED
-        assert std.sys.Stdio.Capture.stderr_text()?.contains("Checkpoint closed.")
+        assert std.sys.Stdio.Capture.stderr_text()? == "parts missing refused. Checkpoint closed. No further transfer or release.\n"
+        std.sys.Stdio.Capture.clear_stderr()
+        assert parts_command(accept)? == REFUSED
+        assert std.sys.Stdio.Capture.stderr_text()? == "parts accept refused. Checkpoint closed. No further transfer or release.\n"
+        std.sys.Stdio.Capture.clear_stderr()
         std.sys.Stdio.Capture.feed_text("elm")
         assert parts_command(["parts","put",pin.clone(),"store","0"])? == REFUSED
+        assert std.sys.Stdio.Capture.stderr_text()? == "parts put refused. Checkpoint closed. No further transfer or release.\n"
+        std.sys.Stdio.Capture.clear_stderr()
         std.sys.Stdio.Capture.feed_text(manifest)
         assert parts_command(["parts","start",pin.clone(),"store"])? == REFUSED
+        assert std.sys.Stdio.Capture.stderr_text()? == "parts start refused. Checkpoint closed. No further transfer or release.\n"
         std.sys.Stdio.Capture.clear_stderr()
         assert parts_command(["parts","inspect",pin.clone(),"store","out"])? == 0
         assert std.sys.Stdio.Capture.stderr_text()?.contains("Checkpoint closed. Inspection only.")
@@ -64,6 +71,9 @@ test "closure rejects conflicting pieces, noncanonical manifests and oversized s
         assert std.sys.Fs.list(".")?.is_empty()
         assert start_chunks("piece", plan)?
         std.sys.write_text("piece/0", "oak")?
+        std.sys.Stdio.Capture.clear_stderr()
+        assert parts_command(["parts","missing",pin.clone(),"piece"])? == REFUSED
+        assert std.sys.Stdio.Capture.stderr_text()? == "parts missing refused. Preserve the checkpoint. Verify the reviewed plan and source before starting in a new directory.\n"
         assert parts_command(["parts","close",pin.clone(),"piece"])? == REFUSED
         assert std.sys.Fs.read_text("piece/0")? == "oak"
         assert !std.sys.Fs.exists("piece/closed")?
@@ -97,6 +107,11 @@ test "partial closure survives restart and leaves a separate transfer open" {
         assert parts_command(["parts","close",pin.clone(),"active"])? == REFUSED
         assert parts_command(["parts","close",pin.clone(),"stopped"])? == 0
         std.sim.Disk.crash(29)
+        std.sys.Stdio.Capture.clear_stderr()
+        assert parts_command(["parts","inspect",pin.clone(),"stopped","out"])? == REFUSED
+        assert std.sys.Stdio.Capture.stderr_text()? == "Checkpoint closed. Inspection only.\nCheckpoint not verified. Preserve the checkpoint. Release unconfirmed.\n"
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        assert !std.sys.Fs.exists("out")?
         assert missing_chunks("stopped", plan)?.is_none()
         assert !save_chunk("stopped", plan, 1, std.bytes.of_str("z"))?
         assert !save_chunk("stopped", plan, 0, std.bytes.of_str(first))?
