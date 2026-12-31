@@ -1,0 +1,210 @@
+namespace link_lab
+
+// Observe the boundary before the directory writer sees even the plan.
+// Cut after the first successful piece write, with no receiver involved.
+priv layer ObserveCarriage(store: str, plan: ChunkManifest, cut: bool,
+    plans: std.cell.Cell<u64>, payload: std.cell.Cell<u64>): OneWayCarrier
+    needs { OneWayCarrier, std.sys.Fs, std.r#test.Asserts } {
+    fn post(index: Option<u64>, bytes: [u8]) fails { std.sys.IoError } {
+        if index.is_none() {
+            plans.set(plans.get() + 1)
+            assert one_way_state(store, plan)? == .Some(.Unknown)
+        } else {
+            payload.set(payload.get() + bytes.len())
+        }
+        OneWayCarrier.post(index, bytes)?
+        if cut && index == .Some(0) { fail std.sys.IoError { kind: .TimedOut, path: "cut" } }
+    }
+}
+
+// Fixed outside both stores and the carried plan for this invented fixture.
+priv const ONE_WAY_A_PIN: str = "89a4063c4c64539fe1709dc6fc567ad09380d7db359cabff22180b923411eb55"
+priv const ONE_WAY_B_PIN: str = "b37c75c807e060e5fde6b875c4c5276b66e845dc5d9d65f53e588a37e79ca84e"
+
+priv fn one_way_review(pin: str) -> OneWayReview {
+    OneWayReview {
+        pin: pin.clone(), recipient: "target", limit: 5242880,
+        medium_approved: true, continuous_checks: false
+    }
+}
+
+test "one way refusals disclose neither the plan nor a piece" {
+    provide { std.sys.Host } {
+        let sender = std.r#test.TempDir.with_prefix("sender")?
+        defer std.r#test.TempDir.close_quiet(move sender)
+        let outgoing = std.r#test.TempDir.with_prefix("outgoing")?
+        defer std.r#test.TempDir.close_quiet(move outgoing)
+        one_way_refusals(sender, outgoing, std.cell.Cell.new(0u64), std.cell.Cell.new(0u64))?
+    }
+}
+
+priv fn one_way_refusals(sender: std.r#test.TempDir, outgoing: std.r#test.TempDir,
+    plans: std.cell.Cell<u64>, payload: std.cell.Cell<u64>)
+    needs { std.sys.Fs, std.r#test.Asserts } fails { std.sys.IoError } {
+    let data = trial_bytes(80)
+    let a = binary_plan("A", data)
+    let review = one_way_review(ONE_WAY_A_PIN)
+    let source = sender.join("source.bin")?
+    std.sys.Fs.write(source, data)?
+    prepare_binary(sender.path(), a)?
+    let store = sender.join("A")?
+    provide { OutgoingFiles(outgoing), ObserveCarriage(store, a, false, plans, payload) } {
+        for denied in [
+            one_way_review(ONE_WAY_B_PIN),
+            OneWayReview { recipient: "another", ..review.clone() },
+            OneWayReview { limit: 5242879, ..review.clone() },
+            OneWayReview { medium_approved: false, ..review.clone() },
+            OneWayReview { continuous_checks: true, ..review.clone() }
+        ] {
+            assert !one_way_send(sender, a, denied, 1)?
+            assert plans.get() == 0 && payload.get() == 0
+            assert std.sys.Fs.list(outgoing.path())?.is_empty()
+            assert one_way_state(store, a)? == .Some(.Prepared)
+            assert std.sys.Fs.read("$store/counter")? == Vec.filled(8, 0u8)
+            assert std.sys.Fs.list(store)?.len() == 2
+            assert std.sys.Fs.read(source)? == data
+        }
+        let changed = data.clone()
+        changed[1] = 1
+        std.sys.Fs.write(source, changed)?
+        assert !one_way_send(sender, a, review, 1)?
+        assert plans.get() == 0 && payload.get() == 0
+        assert std.sys.Fs.list(outgoing.path())?.is_empty()
+        assert one_way_state(store, a)? == .Some(.Prepared)
+        assert std.sys.Fs.read(source)? == changed
+        // Restore the frozen bytes. The same unused attempt and exact limit work.
+        std.sys.Fs.write(source, data)?
+        assert one_way_send(sender, a, review, 1)?
+        assert plans.get() == 1 && payload.get() == 5242880
+    }
+}
+
+@target(os: "linux")
+@timeout(ms: 30000)
+test "one way replay stages privately while the restarted sender remains unknown" {
+    provide { std.sys.Host } {
+        let data = trial_bytes(80)
+        assert data.len() == 5242880 && data[0] == 255 && data[1] == 0
+        let a = binary_plan("A", data)
+        if std.sys.Env.var("CIRCULATION_ONE_WAY") == .Some("reopen") {
+            // Read-only restart in the sender directory. No outgoing or
+            // receiver path, response, or previous in-memory result.
+            assert std.sys.Fs.read("source.bin")? == data
+            assert std.sys.Fs.read("A/counter")? == [0u8,0,0,0,0,0,0,2]
+            assert one_way_state("A", a)? == .Some(.Unknown)
+            return
+        }
+        let sender = std.r#test.TempDir.with_prefix("sender")?
+        defer std.r#test.TempDir.close_quiet(move sender)
+        let outgoing = std.r#test.TempDir.with_prefix("outgoing")?
+        defer std.r#test.TempDir.close_quiet(move outgoing)
+        let receiver = std.r#test.TempDir.with_prefix("receiver")?
+        defer std.r#test.TempDir.close_quiet(move receiver)
+        std.sys.Fs.write(sender.join("source.bin")?, data)?
+        prepare_binary(sender.path(), a)?
+        one_way_replay(sender, outgoing, receiver, a, std.cell.Cell.new(0u64), std.cell.Cell.new(0u64))?
+
+        let cmd = std.sys.command("/proc/self/exe")
+        cmd.args = std.os.args()
+        cmd.cwd = sender.path()
+        cmd.env = .Some(["CIRCULATION_ONE_WAY=reopen"])
+        cmd.stderr = .Inherit
+        cmd.timeout_ns = 5000000000
+        let _ = std.sys.Process.run(cmd)?
+        one_way_answers(sender, receiver, a, std.cell.Cell.new(0u64), std.cell.Cell.new(0u64), std.cell.Cell.new(0u64))?
+        assert std.sys.Fs.read(sender.join("source.bin")?)? == data
+    }
+}
+
+priv fn one_way_replay(sender: std.r#test.TempDir, outgoing: std.r#test.TempDir, receiver: std.r#test.TempDir,
+    a: ChunkManifest, plans: std.cell.Cell<u64>, payload: std.cell.Cell<u64>)
+    needs { std.sys.Fs, std.r#test.Asserts } fails { std.sys.IoError, NotFound } {
+    let store = sender.join("A")?
+    let send = one_way_review(ONE_WAY_A_PIN)
+    let expected = trial_bytes(80)
+    let local = binary_plan("A", expected)
+    let accept = one_way_review(ONE_WAY_A_PIN)
+    provide { OutgoingFiles(outgoing), ObserveCarriage(store, a, true, plans, payload) } {
+        let interrupted = try {
+            let _ = one_way_send(sender, a, send, 1)?
+            false
+        } catch { std.sys.IoError { kind: .TimedOut, path: "cut" } => true, _ => ? }
+        assert interrupted
+    }
+    assert plans.get() == 1 && payload.get() == 65536
+    assert one_way_state(store, a)? == .Some(.Unknown)
+    assert std.sys.Fs.list(outgoing.path())?.len() == 2
+    assert std.sys.Fs.read(outgoing.join("plan")?)? == std.sys.Fs.read("$store/plan")?
+    assert std.sys.Fs.read(outgoing.join("0")?)?.view_of() == expected[0..65536]
+    let withheld = OneWayReview { medium_approved: false, ..accept.clone() }
+    assert one_way_receive(receiver, outgoing, local, withheld)?.is_none()
+    let other = binary_plan("B", expected)
+    assert one_way_receive(receiver, outgoing, other, one_way_review(ONE_WAY_B_PIN))?.is_none()
+    assert std.sys.Fs.list(receiver.path())?.is_empty()
+    let partial = one_way_receive(receiver, outgoing, local, accept)?.get()?
+    assert partial == [i for i in 1..80]
+    let slot = receiver.join("A")?
+    let copy = receiver.join("A.bin")?
+    let first = std.sys.Fs.stat("$slot/0")?.file_id()
+    assert first.is_some() && std.sys.Fs.read("$slot/0")?.view_of() == expected[0..65536]
+    assert !std.sys.Fs.exists(copy)? && !std.sys.Fs.exists("$slot/staged")?
+
+    provide { OutgoingFiles(outgoing), ObserveCarriage(store, a, false, plans, payload) } {
+        assert one_way_send(sender, a, send, 2)?
+    }
+    assert plans.get() == 2 && payload.get() == 65536 + 5242880
+    assert std.sys.Fs.list(outgoing.path())?.len() == 81
+    // A changed last piece must not install even an earlier good tail.
+    let last = outgoing.join("79")?
+    let saved = std.sys.Fs.read(last)?
+    let changed = saved.clone()
+    changed[65535] = 1
+    std.sys.Fs.write(last, changed)?
+    assert one_way_receive(receiver, outgoing, local, accept)?.is_none()
+    assert std.sys.Fs.list(slot)?.len() == 3 && !std.sys.Fs.exists(copy)?
+    std.sys.Fs.write(last, saved)?
+    assert one_way_receive(receiver, outgoing, local, accept)?.get()?.is_empty()
+    assert std.sys.Fs.stat("$slot/0")?.file_id() == first
+    assert std.sys.Fs.read(copy)? == expected
+    assert std.sys.Fs.read("$slot/staged")? == std.bytes.of_str(local.review.digest)
+    let staged = std.sys.Fs.stat(copy)?.file_id()
+    assert staged.is_some()
+    assert one_way_receive(receiver, outgoing, local, accept)?.get()?.is_empty()
+    assert std.sys.Fs.stat(copy)?.file_id() == staged
+    assert std.sys.Fs.list(receiver.path())?.len() == 2
+}
+
+priv fn one_way_answers(sender: std.r#test.TempDir, receiver: std.r#test.TempDir, a: ChunkManifest,
+    opens: std.cell.Cell<u64>, closes: std.cell.Cell<u64>, payload: std.cell.Cell<u64>)
+    needs { std.sys.Env, std.sys.Fs, std.r#test.Asserts } fails { std.sys.IoError, NotFound } {
+    let sibling = std.r#test.TempDir.with_prefix("sibling")?
+    defer std.r#test.TempDir.close_quiet(move sibling)
+    let b = binary_plan("B", trial_bytes(80))
+    assert b.review.digest == a.review.digest && binary_pin(b) != binary_pin(a)
+    prepare_binary(sender.path(), b)?
+    provide { OutgoingFiles(sibling) } {
+        assert one_way_send(sender, b, one_way_review(ONE_WAY_B_PIN), 1)?
+    }
+    assert one_way_receive(receiver, sibling, b, one_way_review(ONE_WAY_B_PIN))?.get()?.is_empty()
+    let other = provide { LocalBinary(receiver.join("B")?, b, true), WireBinary } {
+        BinaryLink.status(BinaryQuery { pin: binary_pin(b), number: 3 })?.get()?
+    }
+    assert other.missing.is_empty() && other.query.number == 3
+    let store = sender.join("A")?
+    let staged = std.sys.Fs.stat(receiver.join("A.bin")?)?.file_id()
+    provide { LocalBinary(receiver.join("A")?, a, true), RestartMeter(payload), RestartStatusMeter(opens, closes), WireBinary } {
+        assert !one_way_confirm(sender, a, 3, false)?
+        assert opens.get() == 0 && can_reserve_lookup("$store/counter", 3)?
+        provide { CrossedStatus(other) } {
+            assert !one_way_confirm(sender, a, 3, true)?
+        }
+        assert opens.get() == 1 && one_way_state(store, a)? == .Some(.Unknown)
+        assert !one_way_confirm(sender, a, 3, true)?
+        assert opens.get() == 1
+        assert one_way_confirm(sender, a, 4, true)?
+    }
+    assert opens.get() == 2 && closes.get() == 0 && payload.get() == 0
+    assert one_way_state(store, a)? == .Some(.Staged)
+    assert one_way_state(sender.join("B")?, b)? == .Some(.Unknown)
+    assert std.sys.Fs.stat(receiver.join("A.bin")?)?.file_id() == staged
+}

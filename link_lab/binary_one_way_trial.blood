@@ -1,0 +1,106 @@
+namespace link_lab
+
+// Private rehearsal. Both callers supply their own review, never a decision
+// decoded from the medium. The limit covers the selected file's raw bytes.
+priv struct OneWayReview {
+    pin: str
+    recipient: str
+    limit: u64
+    medium_approved: bool
+    continuous_checks: bool
+}
+
+priv fn one_way_allowed(plan: ChunkManifest, review: OneWayReview) -> bool {
+    (plan.review.run == "A" || plan.review.run == "B") && review.pin == binary_pin(plan) &&
+        review.recipient == plan.review.receiver && review.medium_approved && !review.continuous_checks &&
+        plan.length > 0 && plan.length <= std.num.min(review.limit, BINARY_LIMIT) &&
+        plan.hashes.len() == 1 + (plan.length - 1) / CHUNK_BYTES
+}
+
+// None carries the plan. The writer knows only its outgoing directory.
+priv service OneWayCarrier {
+    fn post(index: Option<u64>, bytes: [u8]) fails { std.sys.IoError }
+}
+
+priv layer OutgoingFiles(outgoing: std.r#test.TempDir): OneWayCarrier needs { std.sys.Fs } {
+    fn post(index: Option<u64>, bytes: [u8]) fails { std.sys.IoError } {
+        let name = if index is .Some(i) { "$i" } else { "plan" }
+        std.sys.Fs.write_atomic(outgoing.join(name)?, bytes)?
+    }
+}
+
+@derive(Copy, Eq)
+priv enum OneWayState { Prepared, Unknown, Staged }
+
+priv fn one_way_state(store: str, plan: ChunkManifest) -> Option<OneWayState>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !binary_matches(store, plan)? { return .None }
+    if !std.sys.Fs.exists("$store/outcome")? { return .Some(.Prepared) }
+    let saved = std.sys.Fs.read_regular_bounded_nofollow("$store/outcome", 72)?
+    let pin = binary_pin(plan)
+    if saved.view_of() == std.bytes.of_str("unknown $pin").view_of() { return .Some(.Unknown) }
+    if saved.view_of() == std.bytes.of_str("staged $pin").view_of() { return .Some(.Staged) }
+    .None
+}
+
+// True means all outgoing writes returned. Only the separate status caller
+// below can record a staging answer. Reopen the frozen selection on each try.
+priv fn one_way_send(sender: std.r#test.TempDir, plan: ChunkManifest, review: OneWayReview, number: u64) -> bool
+    needs { std.sys.Fs, OneWayCarrier } fails { std.sys.IoError } {
+    if !one_way_allowed(plan, review) { return false }
+    let id = plan.review.run
+    let store = sender.join(id)?
+    let state = one_way_state(store, plan)? ?? { return false }
+    if state == .Staged { return false }
+    let source = std.sys.Fs.read_regular_bounded_nofollow(sender.join("source.bin")?, BINARY_LIMIT)?
+    if binary_pin(binary_plan(id, source)) != review.pin || !reserve_lookup("$store/counter", number)? { return false }
+    std.sys.Fs.write_durable("$store/outcome", "unknown ${review.pin}", .Stable)?
+    OneWayCarrier.post(.None, std.bytes.of_str(std.json.encode(plan)))?
+    for i in 0..plan.hashes.len() {
+        let start = i * CHUNK_BYTES
+        OneWayCarrier.post(.Some(i), source.view_of()[start..std.num.min(start + CHUNK_BYTES, plan.length)])?
+    }
+    true
+}
+
+// The receiver reads only the reviewed names. Check every available piece
+// before changing its slot, including repeats of pieces already retained.
+priv fn one_way_receive(receiver: std.r#test.TempDir, outgoing: std.r#test.TempDir,
+    plan: ChunkManifest, review: OneWayReview) -> Option<Vec<u64>>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !one_way_allowed(plan, review) || !binary_matches(outgoing.path(), plan)? { return .None }
+    let store = receiver.join(plan.review.run)?
+    let exists = std.sys.Fs.exists(store)?
+    if exists && binary_status(store, plan)?.is_none() { return .None }
+    let pending: Vec<(u64, std.bytes.Bytes)> = []
+    for i in 0..plan.hashes.len() {
+        match read_chunk(outgoing.path(), plan, i)? {
+            .Missing => (),
+            .Conflict => { return .None },
+            .Intact { data } => {
+                match read_chunk(store, plan, i)? {
+                    .Conflict => { return .None },
+                    .Intact { data: old } => { if old.view_of() != data.view_of() { return .None } },
+                    .Missing => pending.push((i, move data)),
+                }
+            },
+        }
+    }
+    if !exists { prepare_binary(receiver.path(), plan)? }
+    for (i, data) in pending { std.sys.Fs.write_durable("$store/$i", data, .Stable)? }
+    binary_status(store, plan, true)?
+}
+
+// A fresh, separately permitted status opening only. Even a partial answer
+// cannot cause a put. LocalBinary independently decides whether to answer.
+priv fn one_way_confirm(sender: std.r#test.TempDir, plan: ChunkManifest, number: u64, approved: bool) -> bool
+    needs { std.sys.Fs, BinaryLink } fails { std.sys.IoError } {
+    if !approved { return false }
+    let store = sender.join(plan.review.run)?
+    if one_way_state(store, plan)? != .Some(.Unknown) || !reserve_lookup("$store/counter", number)? { return false }
+    let q = BinaryQuery { pin: binary_pin(plan), number }
+    let reply = BinaryLink.status(q)? ?? { return false }
+    if !accepts_status(q, reply, plan.hashes.len()) || !reply.missing.is_empty() { return false }
+    std.sys.Fs.write_durable("$store/outcome", "staged ${q.pin}", .Stable)?
+    true
+}
