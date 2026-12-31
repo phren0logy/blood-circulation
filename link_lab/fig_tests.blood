@@ -1,0 +1,25 @@
+namespace link_lab.fig_trial
+
+test "only the exact ordered fig fixture earns its sum" {
+    let body = fixture()
+    // Arithmetic progression from zero to 4095 in steps of seven.
+    assert link_lab.fig_sum(body.view_of()) == .Some(4095 * 586 / 2)
+    assert link_lab.fig_sum(body.view_range(0,65535)) == .None
+    body.put_u32_be(65532,4094)
+    assert link_lab.fig_sum(body.view_of()) == .None
+    body.put_u32_be(65532,4095)
+    body.put_u32_be(0,0)
+    assert link_lab.fig_sum(body.view_of()) == .None
+}
+
+test "fig handler requires local approval and the paired direct path" {
+    let peer = std.text.repeat("a",64)
+    let other = std.text.repeat("b",64)
+    assert !approved([])
+    assert !approved(["approve-ssh-fig",peer.clone(),"direct"])
+    assert !approved(["approve-direct-fig",peer.clone(),other,"direct"])
+    assert !approved(["approve-direct-fig",peer.clone(),peer.clone(),"relay"])
+    assert !approved(["approve-direct-fig","bad","bad","direct"])
+    assert approved(["approve-direct-fig",peer.clone(),peer,"direct"])
+    assert approved(["approve-ssh-fig"])
+}

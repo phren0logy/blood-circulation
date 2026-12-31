@@ -778,3 +778,51 @@ temporary endpoint IDs, addresses, timing and transfer sizes.
 CIRC_WRITE_TRIAL=direct BLOOD_NO_VERDICT_CACHE=1 blood test --engine native -k 'Iroh mid-write' --show-output
 CIRC_WRITE_TRIAL=public-relay BLOOD_NO_VERDICT_CACHE=1 blood test --engine native -k 'Iroh mid-write' --show-output
 ```
+
+## A fixed calculation over paired Iroh
+
+**Observed on 2026-12-31**, Circulation base `440f1ef` with the
+[fig driver](../link_lab/fig_trial.blood), Blood 0.0.29 (`60aab0c7`)
+and the [locked Iroh 1.7.0 adapter](#resuming-across-endpoint-restarts).
+Two Linux processes first used loopback. A fresh pair on two Linux hosts
+then used explicit Tailscale addresses. Both hosts routed the other
+host's LAN address through Tailscale even with an explicit LAN source.
+The adapter can bind an address but cannot select a physical interface.
+We left routing unchanged. Neither run demonstrates an independent
+two-host LAN path or tells us how Tailscale carried traffic.
+
+Build with `blood build link_lab.fig_trial.main -o "$FIG"` using a
+private disposable output location for `FIG`. Run the binary
+with `emit` to produce exactly 65,536 bytes. Each record contains the
+twelve ASCII bytes `invented fig` followed by its four-byte big-endian
+ID, in order from 0 through 4095. The fixture SHA-256 was
+`7e43dd1e556ec32a6dbf09f889c691af0507b81b4ad8fef3ee58245a21716c4d`.
+
+Use fresh keys and reciprocal single-peer lists in private directories.
+Bind each node only to its selected address, with no relay or discovery.
+With explicit local approval for this fixture, configure the receiver
+with `--handler "$FIG" approve-direct-fig "$SENDER"` using the absolute
+binary path and independently checked sender ID. The trusted adapter
+appends the authenticated sender and sampled path. The handler checks
+both, then [validates the entire fixture](../link_lab/fig.blood) and
+returns the sum of received IDs divisible by seven as decimal text plus LF.
+Calling the handler directly cannot authenticate anyone.
+
+For each pair, the sender supplied the first 65,535 bytes to the adapter's
+`send` command, then the complete fixture in a separate call. Both short
+requests were declined with exit 4 and empty output. For each complete
+request, the bytes and reply traveled over Iroh. The sender compared the
+reply byte for byte with the independent arithmetic result, 586 terms
+times 4095 divided by two, giving `1199835` plus LF.
+
+| Complete call | Direct bytes including overhead | Iroh relay bytes |
+| --- | ---: | ---: |
+| Loopback | 90,181 | 0 |
+| Two hosts over Tailscale | 85,636 | 0 |
+
+Separately, a Tailscale SSH control piped the identical bytes to the
+remote driver's `approve-ssh-fig` invocation and returned the same result
+through SSH. This control exercised neither Iroh nor Circulation UDP.
+The driver reads only bounded stdin. No checkpoint, release, application
+import or general job execution was involved. We stopped the nodes and
+removed the disposable keys and builds.

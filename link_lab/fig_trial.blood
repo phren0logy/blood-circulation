@@ -1,0 +1,39 @@
+namespace link_lab.fig_trial
+
+// A separate lab entry point. No file, checkpoint or application input.
+priv fn fixture() -> std.bytes.Bytes {
+    let body = std.bytes.Bytes.with_capacity(65536)
+    for i in 0..4096 {
+        body.push_str("invented fig")
+        body.push_u32_be(i.to_u32())
+    }
+    move body
+}
+
+// Only the trusted adapter appends the authenticated peer and sampled path.
+// The SSH control is a distinct local invocation without adapter arguments.
+priv fn approved(args: Vec<str>) -> bool {
+    if args.len() == 1 { return args[0] == "approve-ssh-fig" }
+    args.len() == 4 && args[0] == "approve-direct-fig" &&
+        pair_protocol.valid_peer(args[1]) && args[1] == args[2] && args[3] == "direct"
+}
+
+priv fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if args.len() == 1 && args[0] == "emit" {
+        std.sys.Stdio.write_out(fixture().view_of())?
+        return 0
+    }
+    if !approved(args) { return 3 }
+    let body = std.sys.Stdio.read_all_bytes(65536)?
+    let .Some(sum) = link_lab.fig_sum(body.view_of()) else { return 3 }
+    std.sys.Stdio.write_out("$sum\n")?
+    0
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let code = run(std.os.args()) ?? 1
+        if code != 0 { std.sys.Stdio.eprintln("Fig trial failed. Discard any reply and review the fixture and local approval.") }
+        code
+    }
+}
