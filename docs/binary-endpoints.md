@@ -90,8 +90,33 @@ the empty public directory. After both successful exits, open
 `receiver/public` by path for `T1.bin`, `T2.bin` and `run` (exact ASCII,
 no newline). This exercise makes no claim about power loss, import,
 authorization or responsibility. Exit 1 indicates I/O or timeout, 2 usage
-and 3 refusal or incomplete exchange. On unexpected failure withhold output
-and start a fresh disposable trial.
+and 3 refusal or incomplete exchange. On unexpected failure withhold output.
+
+### Inspect an uncertain finish
+
+After both processes stop, use the original receiver directory and the
+separately approved run and pin. The mailbox can be offline.
+
+```sh
+(cd "$d/receiver" && ../drill inspect Trial1 "$pin")
+```
+
+Inspection reopens the saved pin and both local plans, checks the ordered
+offer against your approval and reads `public`. It writes nothing to disk,
+reserves no attempt and sends no messages.
+
+| Exit | Observation |
+| --- | --- |
+| 0 | Only the matching run marker and both files with the expected lengths and digests are visible. |
+| 3 | The diagnostic distinguishes an empty `public` directory (absent) from conflicting evidence, including a partial pair or foreign run. |
+| 1 | I/O failure leaves the outcome unknown. |
+| 2 | Check the arguments. |
+
+A rename can succeed even if the receiver loses its filesystem return.
+A lost peer reply instead leaves the sender unsure what the peer handled.
+Local visibility cannot establish peer receipt, application acceptance or
+permission to release. Keep the evidence intact. A repeated receive
+refuses an occupied `public`. Use a fresh disposable trial to repeat the drill.
 
 ## Design proposal for separate machines
 

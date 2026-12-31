@@ -1,0 +1,105 @@
+namespace link_lab
+
+// Unlike the tiny PairCut trace, this uses full-size trial files. Intercept
+// only the directory rename so the number of reads does not matter.
+priv layer LosePairReturn: std.sys.Fs needs { std.sys.Fs } {
+    fn rename(r#from: str, to: str) fails { std.sys.IoError } {
+        std.sys.Fs.rename(r#from, to)?
+        if r#from == "pending" && to == "public" {
+            fail std.sys.IoError { kind: .TimedOut, path: "public" }
+        }
+    }
+    ..
+}
+
+test "receiver inspects a committed rename after its return is lost and refuses a second receive" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let pin = "261ec08c1bbf70d452bd5e84c9c14cde443f74ce8729d23bb98128ad5e08b383"
+        let inspect: Vec<str> = ["inspect", "Trial1", pin.clone()]
+        let first = trial_bytes(80)
+        let second = trial_bytes(2)
+        let offer = DrillOffer { run: "Trial1", first: binary_plan("T1", first), second: binary_plan("T2", second) }
+        std.sys.Fs.create_dir("public")?
+        std.sys.Fs.write("T1.bin", first)?
+        std.sys.Fs.write("T2.bin", second)?
+        prepare_binary(".", offer.first)?
+        prepare_binary(".", offer.second)?
+        std.sys.write_text("pin", pin)?
+        let count: Vec<u8> = [0,0,0,0,0,0,0,2]
+        for id in ["T1", "T2"] { std.sys.Fs.write("$id/counter", count)? }
+        provide { std.sys.Stdio.Capture } {
+            assert binary_drill(inspect) == 3
+            assert std.sys.Stdio.Capture.stderr_text()?.contains("absent")
+            assert std.sys.Stdio.Capture.stdout_text()? == ""
+        }
+        let lost = try {
+            provide { LosePairReturn } { let _ = drill_publish(offer)? }
+            false
+        } catch {
+            std.sys.IoError { kind: .TimedOut, path } => path == "public",
+            _ => ?
+        }
+        assert lost
+        assert !std.sys.Fs.exists("pending")?
+        assert std.sys.Fs.read("public/T1.bin")? == first
+        assert std.sys.Fs.read("public/T2.bin")? == second
+        assert std.sys.Fs.read_text("public/run")? == "Trial1"
+        provide { std.sys.Stdio.Capture } {
+            assert binary_drill(inspect) == 0
+            assert std.sys.Stdio.Capture.stdout_text()? == "Matching pair and run visible locally.\n"
+        }
+        provide { std.sys.Stdio.Capture } {
+            assert binary_drill(["inspect", "Trial1"]) == 2
+            assert binary_drill(["inspect", "Other", pin.clone()]) == 3
+            assert binary_drill(["inspect", "Trial1", "wrong"]) == 3
+            assert std.sys.Stdio.Capture.stdout_text()? == ""
+        }
+        // Supply the original offer only for the existing receive command.
+        std.sys.Fs.create_dir("mail")?
+        std.sys.write_text("mail/offer", std.json.encode(offer))?
+        provide { std.sys.Stdio.Capture } {
+            assert binary_drill(["receive", "Trial1", "mail", "2", pin.clone()]) == 3
+            assert std.sys.Stdio.Capture.stdout_text()? == ""
+        }
+        assert std.sys.Fs.list("mail")?.len() == 1
+        assert std.sys.Fs.read_text("public/run")? == "Trial1"
+        // Negative control: both hashes still match, only the run differs.
+        std.sys.write_text("public/run", "Trial2")?
+        provide { std.sys.Stdio.Capture } {
+            assert binary_drill(inspect) == 3
+            assert std.sys.Stdio.Capture.stderr_text()?.contains("conflicts")
+            assert std.sys.Stdio.Capture.stdout_text()? == ""
+        }
+        assert std.sys.Fs.read_text("public/run")? == "Trial2"
+        assert std.sys.Fs.read("public/T1.bin")? == first
+        assert std.sys.Fs.read("public/T2.bin")? == second
+        assert std.sys.Fs.list("public")?.len() == 3
+        std.sys.write_text("public/run", "Trial1")?
+        let damaged = second.clone()
+        damaged[1] = 1
+        std.sys.Fs.write("public/T2.bin", damaged)?
+        provide { std.sys.Stdio.Capture } {
+            assert binary_drill(inspect) == 3
+            assert std.sys.Stdio.Capture.stdout_text()? == ""
+        }
+        assert std.sys.Fs.read("public/T2.bin")? == damaged
+        // Even a matching replacement plan and file cannot change the pin.
+        let replacement = std.json.encode(binary_plan("T2", damaged))
+        std.sys.write_text("T2/plan", replacement)?
+        provide { std.sys.Stdio.Capture } {
+            assert binary_drill(inspect) == 3
+            assert std.sys.Stdio.Capture.stdout_text()? == ""
+        }
+        assert std.sys.Fs.read_text("T2/plan")? == replacement
+        assert std.sys.Fs.read_text("pin")? == pin
+        std.sys.Fs.remove("pin")?
+        provide { std.sys.Stdio.Capture } {
+            assert binary_drill(inspect) == 1
+            assert std.sys.Stdio.Capture.stderr_text()?.contains("unknown")
+            assert std.sys.Stdio.Capture.stdout_text()? == ""
+        }
+        assert !std.sys.Fs.exists("pin")?
+        assert !std.sys.Fs.exists("pending")?
+        for id in ["T1", "T2"] { assert std.sys.Fs.read("$id/counter")? == count }
+    }
+}
