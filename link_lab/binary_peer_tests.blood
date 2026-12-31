@@ -1,0 +1,157 @@
+namespace link_lab
+
+// Trusted offline mailbox. One outstanding request, consumed before reply.
+// Atomic rename publishes one complete frame. Empty replies signal no answer.
+priv fn peer_take(path: str, limit: u64) -> std.bytes.Bytes
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let start = std.sys.Clock.now()
+    while !std.sys.Fs.exists(path)? {
+        if std.sys.Clock.now() - start >= 2000000000 {
+            fail std.sys.IoError { kind: .TimedOut, path: path.clone() }
+        }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    let frame = std.sys.Fs.read_regular_bounded_nofollow(path, limit)?
+    std.sys.Fs.remove(path)?
+    move frame
+}
+
+priv fn peer_request(request: [u8]) -> std.bytes.Bytes
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    std.sys.Fs.write_atomic("../mail/request", request)?
+    peer_take("../mail/reply", WIRE_HEADER + 8 * WIRE_PIECES)?
+}
+
+priv layer PeerBinary: BinaryLink needs { std.sys.Fs, std.sys.Clock } {
+    fn status(q: BinaryQuery) -> Option<BinaryReply> fails { std.sys.IoError } {
+        let request = wire_header(q, if q.closing { WIRE_CLOSE } else { WIRE_OPEN })
+        wire_status(q, peer_request(request)?)
+    }
+
+    fn put(q: BinaryQuery, index: u64, data: [u8]) -> Option<str> fails { std.sys.IoError } {
+        let request = wire_piece(q, index, data) ?? { return .None }
+        wire_ack(q, index, data, peer_request(request)?)
+    }
+}
+
+priv fn peer_receive(resume: bool, payload: std.cell.Cell<u64>)
+    needs { std.sys.Fs, std.sys.Clock, std.r#test.Asserts } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let saved = std.sys.Fs.read_text("A/plan")?
+    let plan: ChunkManifest = std.json.decode(saved)?
+    let first = if resume { std.sys.Fs.read("A/0")? } else { [] }
+    // First run: open, put. Restart: stale put, stale open, open, put, close.
+    let count: u64 = if resume { 5 } else { 2 }
+    provide { LocalBinary("A", plan, true), RestartMeter(payload) } {
+        for i in 0..count {
+            let frame = peer_take("../mail/request", WIRE_HEADER + 8 + CHUNK_BYTES)?
+            let reply = wire_exchange(frame)?
+            if resume && i < 2 {
+                assert reply.is_none()
+                assert std.sys.Fs.read_text("A/plan")? == saved
+                assert std.sys.Fs.read("A/0")? == first
+                assert std.sys.Fs.list("A")?.len() == 3
+                assert std.sys.Fs.read("A/counter")? == [0u8,0,0,0,0,0,0,1]
+                assert !std.sys.Fs.exists("A/1")? && !std.sys.Fs.exists("A.bin")?
+                assert payload.get() == 3
+                if i == 1 { payload.set(0) }
+            } else {
+                assert reply.is_some()
+            }
+            // Suppress the first successful piece acknowledgement.
+            if !resume && i == 1 {
+                std.sys.Fs.write_atomic("../mail/reply", [])?
+            } else {
+                std.sys.Fs.write_atomic("../mail/reply", reply ?? [])?
+            }
+        }
+    }
+    assert payload.get() == (if resume { 3 } else { 65536 })
+}
+
+priv fn peer_send(resume: bool, data: [u8])
+    needs { std.sys.Fs, std.sys.Clock, std.r#test.Asserts } fails { std.sys.IoError } {
+    let sent: Vec<u64> = []
+    provide { PeerBinary } {
+        if resume {
+            let old = BinaryQuery { pin: binary_pin(binary_plan("A", data)), number: 1 }
+            assert BinaryLink.put(old, 1, data[65536..])?.is_none()
+            assert BinaryLink.status(old)?.is_none()
+            assert endpoint_send("A", "A", data, 2, true, mut sent)?
+            assert sent == [1u64]
+        } else {
+            assert !endpoint_send("A", "A", data, 1, true, mut sent)?
+            assert sent == [0u64]
+        }
+    }
+}
+
+priv fn peer_command(root: str, role: str, phase: str) -> std.sys.Command needs { std.sys.Env } {
+    let cmd = std.sys.command("/proc/self/exe")
+    cmd.args = std.os.args()
+    cmd.cwd = root.clone()
+    cmd.env = .Some(["CIRCULATION_PEER=$role", "CIRCULATION_ROUND=$phase"])
+    cmd.stderr = .Inherit
+    cmd.timeout_ns = 5000000000
+    move cmd
+}
+
+priv fn peer_round(sender: str, receiver: str, phase: str)
+    needs { std.sys.Process, std.sys.Env, std.r#test.Asserts } fails { std.sys.IoError, std.sys.Nonzero } {
+    let opts = std.sys.SpawnOptions.piped()
+    opts.stdin = .Null
+    opts.stdout = .Null
+    opts.stderr = .Inherit
+    let child = std.sys.spawn_io(peer_command(receiver, "receive", phase), opts)?
+    let _ = std.sys.Process.run(peer_command(sender, "send", phase)) catch {
+        e => { child.abort(); fail e }
+    }
+    assert child.close_exit()? == .Code { code: 0 }
+}
+
+@target(os: "linux")
+@timeout(ms: 25000)
+test "binary peer processes lose first ack and restart with only three bytes" {
+    provide { std.sys.Host } {
+        let role = std.sys.Env.var("CIRCULATION_PEER") ?? "driver"
+        let phase = std.sys.Env.var("CIRCULATION_ROUND") ?? ""
+        if role != "driver" {
+            assert role == "receive" || role == "send"
+            assert phase == "first" || phase == "resume"
+            assert std.sys.Fs.read_text("../mail/phase")? == phase
+        }
+        let resume = phase == "resume"
+        if role == "receive" {
+            peer_receive(resume, std.cell.Cell.new(0u64))?
+        } else {
+            let data = Vec.filled(65539, 0u8)
+            data[0] = 255
+            data[65537] = 255
+            data[65538] = 128
+            if role == "send" {
+                peer_send(resume, data)?
+            } else {
+                let root = std.r#test.TempDir.with_prefix("binary-peer")?
+                defer std.r#test.TempDir.close_quiet(move root)
+                let sender = root.join("sender")?
+                let receiver = root.join("receiver")?
+                std.sys.Fs.create_dir(root.join("mail")?)?
+                let plan = binary_plan("A", data)
+                for dir in [sender.clone(), receiver.clone()] {
+                    std.sys.Fs.create_dir(dir)?
+                    prepare_binary(dir, plan)?
+                }
+                let marker = root.join("mail/phase")?
+                std.sys.write_text(marker, "first")?
+                peer_round(sender, receiver, "first")?
+                restart_partial(sender, receiver, std.bytes.of_str(std.json.encode(plan)), data[0..65536], 1)?
+                std.sys.write_text(marker, "resume")?
+                peer_round(sender, receiver, "resume")?
+                std.sys.Fs.remove(marker)?
+                assert std.sys.Fs.read("$receiver/A/1")? == [0u8,255,128]
+                assert std.sys.Fs.read("$receiver/A.bin")? == data
+                assert !std.sys.Fs.exists("$sender/A.bin")?
+                assert std.sys.Fs.list(root.join("mail")?)?.is_empty()
+            }
+        }
+    }
+}

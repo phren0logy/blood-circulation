@@ -62,6 +62,20 @@ priv fn wire_status(q: BinaryQuery, frame: [u8]) -> Option<BinaryReply> {
     .Some(reply)
 }
 
+priv fn wire_piece(q: BinaryQuery, index: u64, data: [u8]) -> Option<std.bytes.Bytes> {
+    if q.closing || data.len() > CHUNK_BYTES { return .None }
+    let request = wire_header(q, WIRE_PUT)
+    request.push_u64_be(index)
+    request.push_bytes(data)
+    .Some(move request)
+}
+
+priv fn wire_ack(q: BinaryQuery, index: u64, data: [u8], response: [u8]) -> Option<str> {
+    let expected = piece_ack(q, index, chunk_hash(data))
+    if response.len() != expected.len() || response != std.bytes.of_str(expected).view_of() { return .None }
+    .Some(expected)
+}
+
 priv layer WireBinary: BinaryLink needs { BinaryLink } {
     fn status(q: BinaryQuery) -> Option<BinaryReply> fails { std.sys.IoError } {
         let request = wire_header(q, if q.closing { WIRE_CLOSE } else { WIRE_OPEN })
@@ -70,14 +84,9 @@ priv layer WireBinary: BinaryLink needs { BinaryLink } {
     }
 
     fn put(q: BinaryQuery, index: u64, data: [u8]) -> Option<str> fails { std.sys.IoError } {
-        if q.closing || data.len() > CHUNK_BYTES { return .None }
-        let request = wire_header(q, WIRE_PUT)
-        request.push_u64_be(index)
-        request.push_bytes(data)
+        let request = wire_piece(q, index, data) ?? { return .None }
         let response = wire_exchange(request)? ?? { return .None }
-        let expected = piece_ack(q, index, chunk_hash(data))
-        if response.len() != expected.len() || response.view_of() != std.bytes.of_str(expected).view_of() { return .None }
-        .Some(expected)
+        wire_ack(q, index, data, response)
     }
 }
 
