@@ -144,6 +144,13 @@ pub struct ReceiverProgress {
     pub destination: DestinationState
 }
 
+/// Minimal verified payload counts for a stopped sender checkpoint.
+@derive(Copy, Eq)
+pub struct SenderCounts {
+    pub length: u64
+    pub pieces: u64
+}
+
 @derive(std.Json)
 priv struct ReceiverPreflightReport {
     version: u64
@@ -319,10 +326,10 @@ priv fn disjoint_subpath(store: str, other_dir: str) -> bool needs { std.sys.Fs 
 priv fn check_sender_ready(store: str, source_path: str, scope: ResumeScope) -> Result<SenderReady, ResumeFailure>
     needs { std.sys.Fs } fails { std.sys.IoError } {
     let peers = scope.binding
-    if peers.sender == peers.receiver || !store_directory(store)? { return .Err(.Binding) }
+    if !valid_operand_path(store) || peers.sender == peers.receiver || !store_directory(store)? { return .Err(.Binding) }
     if store_is_sealed(store)? { return .Err(.Closed) }
     let .Some(plan) = load_saved_manifest(store, scope)? else { return .Err(.Binding) }
-    if !file_outside_dir(source_path, store)? { return .Err(.Source) }
+    if !valid_operand_path(source_path) || !file_outside_dir(source_path, store)? { return .Err(.Source) }
     let source_info = std.sys.Fs.lstat(source_path) catch {
         std.sys.IoError { kind: .NotFound, .. } | std.sys.IoError { kind: .Invalid, .. } => { return .Err(.Source) },
         _ => ?
@@ -371,6 +378,19 @@ priv fn check_receiver_ready(store: str, destination: str, scope: ResumeScope) -
         destination: if state.recorded { .Staged } else if state.present { .Unmarked } else { .Absent },
     }
     .Ok(ReceiverReady { plan, progress })
+}
+
+/// Experimental local preflight for a stopped, exclusively owned sender.
+/// Reads the saved store and frozen source only, without reserving the
+/// attempt, contacting a peer, or granting release, transfer or approval.
+/// Recheck before sending; on refusal or I/O failure preserve both paths
+/// for review. Destination, Pieces and Route failures apply only to other
+/// resume operations.
+pub fn preflight_sender(store: str, source_path: str, scope: ResumeScope) -> Result<SenderCounts, ResumeFailure>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    check_sender_ready(store, source_path, scope)?.map { move ready =>
+        SenderCounts { length: ready.plan.length, pieces: ready.plan.hashes.len() }
+    }
 }
 
 /// Experimental local preflight for a stopped, privately owned receiver.
@@ -609,9 +629,9 @@ priv fn resume_dispatch(args: Vec<str>) -> u8
         }
         let .Some(scope) = parse_resume_scope(args.view_of(), 5) else { return 2 }
         if args[2] == "send" {
-            return match check_sender_ready(args[3], args[4], scope)? {
-                .Ok(ready) => {
-                    std.sys.Stdio.write_out("Local send checks passed for attempt ${scope.attempt} (${ready.plan.length} bytes, ${ready.plan.hashes.len()} pieces). No attempt reserved.\n")?
+            return match preflight_sender(args[3], args[4], scope)? {
+                .Ok(counts) => {
+                    std.sys.Stdio.write_out("Local send checks passed for attempt ${scope.attempt} (${counts.length} bytes, ${counts.pieces} pieces). No attempt reserved.\n")?
                     0
                 },
                 .Err(failure) => report_resume_failure("send", true, failure),

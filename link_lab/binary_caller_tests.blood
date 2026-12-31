@@ -157,6 +157,82 @@ priv layer UnreadableCheckpoint: std.sys.Fs needs { std.sys.Fs } {
     ..
 }
 
+test "sender preflight reports repeatable minimal counts and refuses source change or spent attempt without writes" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let data = caller_fixture()
+        let store = "sender_checkpoint"
+        let source = "frozen/payload.bin"
+        std.sys.Fs.create_dir("frozen")?
+        std.sys.Fs.write(source, data)?
+        let source_id = std.sys.Fs.stat(source)?.file_id()
+
+        let (prep_code, prep_out, prep_err) = drill_capture(
+            ["resume", "prepare", store.clone(), source.clone(), "lantern", "loom", "quay"],
+        )?
+        assert prep_code == 0 && prep_err == ""
+        let pin = prep_out.trim()
+        let plan_bytes = std.sys.Fs.read("$store/plan")?
+        assert reserve_lookup("$store/counter", 1)?
+
+        let scope = ResumeScope {
+            binding: PeerBinding { id: "lantern", sender: "loom", receiver: "quay" },
+            attempt: 2,
+            pin: pin.clone(),
+        }
+        let first = preflight_sender(store, source, scope)?.value()?
+        let second = preflight_sender(store, source, scope)?.value()?
+        assert first == second && first == SenderCounts { length: 131075, pieces: 3 }
+        let cmd: Vec<str> = ["resume", "preflight", "send", store.clone(), source.clone(),
+            "lantern", "loom", "quay", "2", pin.clone()]
+        let (cli_code, cli_out, cli_err) = drill_capture(cmd)?
+        assert cli_code == 0 && cli_err == ""
+        assert cli_out == "Local send checks passed for attempt 2 (131075 bytes, 3 pieces). No attempt reserved.\n"
+
+        provide { UnreadableCheckpoint } {
+            let (io_code, io_out, io_err) = drill_capture(cmd)?
+            assert io_code == 1 && io_out == "" && io_err.contains("No attempt was reserved")
+        }
+
+        let spent = ResumeScope { attempt: 1, ..scope.clone() }
+        let zero = ResumeScope { attempt: 0, ..scope.clone() }
+        assert preflight_sender(store, source, spent)?.err() == .Some(.Counter)
+        assert preflight_sender(store, source, zero)?.err() == .Some(.Counter)
+        let spent_cmd = cmd.clone()
+        spent_cmd[8] = "1"
+        let (spent_code, spent_out, spent_err) = drill_capture(spent_cmd)?
+        assert spent_code == 3 && spent_out == "" && spent_err.contains("saved counter")
+        assert preflight_sender("$store/", source, scope)?.err() == .Some(.Binding)
+        assert preflight_sender(store, "$source/", scope)?.err() == .Some(.Source)
+        assert std.sys.Fs.stat(source)?.file_id() == source_id
+        assert std.sys.Fs.read(source)? == data
+        assert std.sys.Fs.list(store)?.len() == 2
+        assert std.sys.Fs.read("$store/plan")? == plan_bytes
+        assert std.sys.Fs.read("$store/counter")? == counter_bytes(1)
+
+        let drifted = data.clone()
+        drifted[0] = 42
+        std.sys.Fs.write(source, drifted)?
+        let drifted_id = std.sys.Fs.stat(source)?.file_id()
+        assert preflight_sender(store, source, scope)?.err() == .Some(.Source)
+        let (drift_code, drift_out, drift_err) = drill_capture(cmd)?
+        assert drift_code == 3 && drift_out == "" && drift_err.contains("source file")
+        assert std.sys.Fs.stat(source)?.file_id() == drifted_id
+        assert std.sys.Fs.read(source)? == drifted
+        assert std.sys.Fs.list(store)?.len() == 2
+        assert std.sys.Fs.read("$store/plan")? == plan_bytes
+        assert std.sys.Fs.read("$store/counter")? == counter_bytes(1)
+
+        std.sys.Fs.write(source, data)?
+        let restored_id = std.sys.Fs.stat(source)?.file_id()
+        assert preflight_sender(store, source, scope)?.value()? == first
+        assert std.sys.Fs.stat(source)?.file_id() == restored_id
+        assert std.sys.Fs.read(source)? == data
+        assert std.sys.Fs.list(store)?.len() == 2
+        assert std.sys.Fs.read("$store/plan")? == plan_bytes
+        assert std.sys.Fs.read("$store/counter")? == counter_bytes(1)
+    }
+}
+
 test "receiver preflight distinguishes missing payload from an unfinished local stage without spending an attempt" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let data = caller_fixture()
