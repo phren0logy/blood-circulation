@@ -53,11 +53,28 @@ T1 5242880 de86a74b6856782401fc8800e1c954e7029b223ad4ebd4194aa5f38a9558db72
 T2 131072 92434215d1d4d7b7d96113ff208eb89ebdee9d037507b2cab8ed8ef732b9f73b
 ```
 
+To check both rows automatically, append all four values after the pin
+in the order `T1_BYTES T1_DIGEST T2_BYTES T2_DIGEST`. Use decimal counts
+without leading zeros and lowercase whole-file BLAKE3 digests from the
+originals. Never copy expectations from the offer or its review output.
+With the fixture pin set above, run this instead of the manual review.
+
+```sh
+blood --frozen run link_lab.binary_offer_review.main -- Trial1 "$pin" \
+  5242880 de86a74b6856782401fc8800e1c954e7029b223ad4ebd4194aa5f38a9558db72 \
+  131072 92434215d1d4d7b7d96113ff208eb89ebdee9d037507b2cab8ed8ef732b9f73b \
+  < "$d/mail/offer" || exit 1
+```
+
+The command checks all four values before printing either row. A mismatch
+refuses the offer (exit 3). A partial list or extra argument is a usage
+error (exit 2). Both forms print the same two rows on success.
+
 Exit 0 reports what the pinned plans claim. It cannot verify the source
 bytes, authenticate the sender or grant approval. Stop if either comparison
 fails or cannot be made. Exit 1 means I/O failure, 2 means usage error and
 3 means refusal with no output. Discard any partial result on failure.
-The receiver runs separately and does not enforce this manual review.
+The receiver runs separately and does not enforce either form of review.
 
 ### Start the receiver and sender
 

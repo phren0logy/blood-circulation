@@ -48,3 +48,50 @@ test "binary offer review prints only ordered whole file comparisons and refuses
         assert std.sys.Stdio.Capture.stdout_bytes().is_empty()
     }
 }
+
+test "binary offer review requires both ordered expectations before printing either row" {
+    let pin = "261ec08c1bbf70d452bd5e84c9c14cde443f74ce8729d23bb98128ad5e08b383"
+    let t1 = "de86a74b6856782401fc8800e1c954e7029b223ad4ebd4194aa5f38a9558db72"
+    let t2 = "92434215d1d4d7b7d96113ff208eb89ebdee9d037507b2cab8ed8ef732b9f73b"
+    let expected: Vec<str> = ["Trial1", pin.clone(), "5242880", t1.clone(), "131072", t2.clone()]
+    let text = std.json.encode(DrillOffer {
+        run: "Trial1",
+        first: binary_plan("T1", trial_bytes(80)),
+        second: binary_plan("T2", trial_bytes(2))
+    })
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text(text)
+        assert review_binary_offer(expected)? == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "T1 5242880 $t1\nT2 131072 $t2\n"
+        assert std.sys.Stdio.Capture.stderr_bytes().is_empty()
+    }
+
+    // Change one field at a time, keeping the offer and all other inputs fixed.
+    let replacements = ["Other", t1.clone(), "5242881", t2.clone(), "131071", t1.clone()]
+    for i in 0..expected.len() {
+        let wrong = expected.clone()
+        wrong[i] = replacements[i].clone()
+        provide { std.sys.Stdio.Capture } {
+            std.sys.Stdio.Capture.feed_text(text)
+            assert review_binary_offer(wrong)? == 3
+            assert std.sys.Stdio.Capture.stdout_bytes().is_empty()
+            assert std.sys.Stdio.Capture.stderr_bytes().is_empty()
+        }
+    }
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text(text)
+        assert review_binary_offer(["Trial1", pin.clone(), "131072", t2.clone(), "5242880", t1.clone()])? == 3
+        assert std.sys.Stdio.Capture.stdout_bytes().is_empty()
+    }
+    let extra = expected.clone()
+    extra.push("extra")
+    for n in [3u64, 4, 5, 7] {
+        provide { std.sys.Stdio.Capture } {
+            std.sys.Stdio.Capture.feed_text(text)
+            assert review_binary_offer(extra.slice(0, n))? == 2
+            assert std.sys.Stdio.Capture.stdin_left() == text.len()
+            assert std.sys.Stdio.Capture.stdout_bytes().is_empty()
+            assert std.sys.Stdio.Capture.stderr_text()?.contains("T1_BYTES T1_DIGEST T2_BYTES T2_DIGEST")
+        }
+    }
+}

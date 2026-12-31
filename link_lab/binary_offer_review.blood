@@ -12,8 +12,8 @@ priv fn review_binary_hashes(plan: ChunkManifest) -> bool {
 }
 
 priv fn review_binary_offer(args: Vec<str>) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
-    if args.len() != 2 {
-        std.sys.Stdio.eprintln("usage: blood run link_lab.binary_offer_review.main -- RUN EXPECTED_PIN < offer (3 on refusal)")
+    if args.len() != 2 && args.len() != 6 {
+        std.sys.Stdio.eprintln("usage: blood run link_lab.binary_offer_review.main -- RUN EXPECTED_PIN [T1_BYTES T1_DIGEST T2_BYTES T2_DIGEST] < offer (3 on refusal)")
         return 2
     }
     let run = args[0]
@@ -30,6 +30,10 @@ priv fn review_binary_offer(args: Vec<str>) -> u8 needs { std.sys.Stdio } fails 
         !review_binary_hashes(offer.second) || std.json.encode(offer) != text { return REFUSED }
     let first = offer.first
     let second = offer.second
+    if args.len() == 6 && (
+        args[2] != std.text.show(first.length) || args[3] != first.review.digest ||
+        args[4] != std.text.show(second.length) || args[5] != second.review.digest
+    ) { return REFUSED }
     std.sys.Stdio.write_out("T1 ${first.length} ${first.review.digest}\nT2 ${second.length} ${second.review.digest}\n")?
     0
 }
