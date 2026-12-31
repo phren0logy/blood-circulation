@@ -1,0 +1,142 @@
+namespace link_lab
+
+// Independently reviewed Trial1 fixture pin from docs/binary-endpoints.md.
+priv const RESUME_PIN: str = "261ec08c1bbf70d452bd5e84c9c14cde443f74ce8729d23bb98128ad5e08b383"
+
+// Observe posts before the other process can consume them. Even a second
+// open or an unacknowledged put must fail the traffic check.
+priv layer ResumePosts(posts: std.sync.Atomic<u64>, expected: Vec<u8>): std.sys.Fs needs { std.sys.Fs } {
+    fn rename_os(r#from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        let path = to.to_str_lossy()
+        if path == "../mail/request" || path == "../mail/reply" {
+            if posts.fetch_add(1, .Relaxed) != 0 || std.sys.Fs.read_os(r#from)? != expected {
+                posts.store(2, .Relaxed)
+                fail std.sys.IoError { kind: .Invalid, path }
+            }
+        }
+        std.sys.Fs.rename_os(r#from, to)?
+    }
+    ..
+}
+
+priv fn interrupted_pair(sender: str, receiver: str, source: Vec<u8>, first_count: u8)
+    needs { std.sys.Fs, std.r#test.Asserts } fails { std.sys.IoError, std.Malformed } {
+    let first = trial_bytes(80)
+    let second = trial_bytes(2)
+    for dir in [sender.clone(), receiver.clone()] {
+        assert std.sys.Fs.list(dir)?.len() == 5
+        assert std.sys.Fs.read_text("$dir/pin")? == RESUME_PIN
+        assert std.sys.Fs.read("$dir/T1/counter")? == [0u8,0,0,0,0,0,0,first_count]
+        assert std.sys.Fs.read("$dir/T2/counter")? == [0u8,0,0,0,0,0,0,1]
+        assert std.sys.Fs.read_text("$dir/T1/plan")? == std.json.encode(binary_plan("T1", first))
+        assert std.sys.Fs.read_text("$dir/T2/plan")? == std.json.encode(binary_plan("T2", second))
+        assert std.sys.Fs.read("$dir/T1.bin")? == first
+    }
+    assert std.sys.Fs.list("$sender/T1")?.len() == 2
+    assert std.sys.Fs.list("$sender/T2")?.len() == 2
+    assert std.sys.Fs.read("$sender/T2.bin")? == source
+    assert std.sys.Fs.list("$receiver/T1")?.len() == 83
+    assert std.sys.Fs.read_text("$receiver/T1/staged")? == chunk_hash(first)
+    for i in 0..80 {
+        assert std.sys.Fs.read("$receiver/T1/$i")?.view_of() == first[i * CHUNK_BYTES..(i + 1) * CHUNK_BYTES]
+    }
+    assert std.sys.Fs.list("$receiver/T2")?.len() == 3
+    assert std.sys.Fs.read("$receiver/T2/0")?.view_of() == second[0..CHUNK_BYTES]
+    assert !std.sys.Fs.exists("$receiver/T2.bin")?
+    assert !std.sys.Fs.exists("$receiver/pending")?
+    assert std.sys.Fs.list("$receiver/public")?.is_empty()
+}
+
+@target(os: "linux")
+@timeout(ms: 30000)
+test "binary resume distinguishes a replaced offer from a changed second source" {
+    provide { std.sys.Host } {
+        let role = std.sys.Env.var("CIRCULATION_PEER") ?? "driver"
+        let phase = std.sys.Env.var("CIRCULATION_ROUND") ?? ""
+        if role == "prepare" {
+            assert binary_drill(["fixture"]) == 0
+            assert binary_drill(["prepare", "Trial1", "../mail"]) == 0
+        } else if role != "driver" {
+            assert role == "send" || role == "receive"
+            if phase == "1" || phase == "2" {
+                assert binary_drill([role.clone(), "Trial1", "../mail", phase.clone(), RESUME_PIN]) == 0
+            } else {
+                refused_resume(role, phase == "changed", std.sync.Atomic.new(0u64))?
+            }
+        } else {
+            for replace_offer in [true, false] {
+                let root = std.r#test.TempDir.with_prefix("binary-identity")?
+                defer std.r#test.TempDir.close_quiet(move root)
+                let sender = root.join("sender")?
+                let receiver = root.join("receiver")?
+                let mail = root.join("mail")?
+                std.sys.Fs.create_dir(sender)?
+                std.sys.Fs.make_dir_all("$receiver/public")?
+                std.sys.Fs.create_dir(mail)?
+                let _ = std.sys.Process.run(peer_command(sender, "prepare", "setup"))?
+                peer_round(sender, receiver, "1")?
+                let original = std.sys.Fs.read("$mail/offer")?
+                assert chunk_hash(original) == RESUME_PIN
+                let second = trial_bytes(2)
+                interrupted_pair(sender, receiver, second, 1)?
+                if replace_offer {
+                    let offer: DrillOffer = std.json.decode(std.sys.Fs.read_text("$mail/offer")?)?
+                    offer.run = "Trial2"
+                    let other = std.bytes.of_str(std.json.encode(offer))
+                    assert drill_run(offer.run) && other.len() == original.len() && chunk_hash(other) != RESUME_PIN
+                    std.sys.Fs.write_atomic("$mail/offer", other)?
+                    for dir in [sender.clone(), receiver.clone()] {
+                        let side = if dir == sender { "send" } else { "receive" }
+                        let _ = std.sys.Process.run(peer_command(dir, side, "swap"))?
+                        interrupted_pair(sender, receiver, second, 1)?
+                        assert std.sys.Fs.list(mail)?.len() == 1 && std.sys.Fs.read("$mail/offer")? == other
+                    }
+                    std.sys.Fs.write_atomic("$mail/offer", original)?
+                    peer_round(sender, receiver, "2")?
+                    let public = "$receiver/public"
+                    assert std.sys.Fs.list(public)?.len() == 3
+                    assert std.sys.Fs.read_text("$public/run")? == "Trial1"
+                    assert std.sys.Fs.read("$public/T1.bin")? == trial_bytes(80)
+                    assert std.sys.Fs.read("$public/T2.bin")? == second
+                    for dir in [sender.clone(), receiver.clone()] {
+                        for id in ["T1", "T2"] {
+                            assert std.sys.Fs.read("$dir/$id/counter")? == [0u8,0,0,0,0,0,0,2]
+                        }
+                    }
+                } else {
+                    // Current limitation: T1 has already spent attempt 2 when
+                    // the sender checks T2. Restoring the bytes cannot undo it.
+                    let changed = second.clone()
+                    changed[CHUNK_BYTES] = 0
+                    assert changed != second && changed.len() == second.len()
+                    std.sys.Fs.write_atomic("$sender/T2.bin", changed)?
+                    peer_round(sender, receiver, "changed")?
+                    interrupted_pair(sender, receiver, changed, 2)?
+                    std.sys.Fs.write_atomic("$sender/T2.bin", second)?
+                    let _ = std.sys.Process.run(peer_command(sender, "send", "restored"))?
+                    interrupted_pair(sender, receiver, second, 2)?
+                }
+                assert std.sys.Fs.list(mail)?.len() == 1 && std.sys.Fs.read("$mail/offer")? == original
+            }
+        }
+    }
+}
+
+priv fn refused_resume(role: str, changed: bool, posts: std.sync.Atomic<u64>)
+    needs { std.sys.Fs, std.sys.Clock, std.r#test.Asserts } fails { std.Malformed } {
+    let expected = std.bytes.Bytes.new()
+    if changed {
+        let query = BinaryQuery { pin: binary_pin(binary_plan("T1", trial_bytes(80))), number: 2 }
+        expected.push_str("${RESUME_PIN}T1")
+        expected.push_bytes(wire_header(query, if role == "send" { WIRE_OPEN } else { WIRE_PARTS }))
+    }
+    provide { ResumePosts(posts, expected.into_vec()), std.sys.Stdio.Capture } {
+        let code = binary_drill([role.clone(), "Trial1", "../mail", "2", RESUME_PIN])
+        if changed && role == "receive" {
+            assert code == 1 && std.sys.Stdio.Capture.stderr_text()?.contains("timeout")
+        } else {
+            assert code == 3
+        }
+    }
+    assert posts.load(.Relaxed) == (if changed { 1 } else { 0 })
+}
