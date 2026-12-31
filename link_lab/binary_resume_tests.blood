@@ -1,0 +1,224 @@
+namespace link_lab
+
+// Two trusted local endpoints, one serialized owner and a private directory.
+// The caller retains its immutable selection and the ID for each delivery.
+// Use the chunk reader directly. The text envelope has a smaller size limit.
+priv fn binary_plan(id: str, source: [u8]) -> ChunkManifest {
+    let hashes: Vec<str> = []
+    for i in 0..(source.len() / CHUNK_BYTES) {
+        hashes.push(chunk_hash(source[i * CHUNK_BYTES..(i + 1) * CHUNK_BYTES]))
+    }
+    ChunkManifest {
+        review: offline_decision(id, "source", "target", chunk_hash(source)),
+        length: source.len(), hashes
+    }
+}
+
+priv fn prepare_binary(root: str, plan: ChunkManifest) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let store = "$root/${plan.review.run}"
+    std.sys.Fs.create_dir_mode(store, 448)?
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(root))?
+    std.sys.Fs.write_durable("$store/plan", std.bytes.of_str(std.json.encode(plan)), .Stable)?
+    std.sys.Fs.write_durable("$store/counter", Vec.filled(8, 0u8).view_of(), .Stable)?
+}
+
+// Staging is the verified set of durable pieces. Reopen every piece before
+// reporting completion. No separate completion flag or assembled file.
+priv fn binary_status(store: str, plan: ChunkManifest) -> Option<Vec<u64>>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.read("$store/plan")?.view_of() != std.bytes.of_str(std.json.encode(plan)).view_of() { return .None }
+    let missing: Vec<u64> = []
+    let body = std.bytes.Bytes.new()
+    for i in 0..plan.hashes.len() {
+        match read_chunk(store, plan, i)? {
+            .Conflict => { return .None },
+            .Missing => missing.push(i),
+            .Intact { data } => body.push_bytes(data.view_of()),
+        }
+    }
+    if missing.is_empty() && (body.len() != plan.length || chunk_hash(body.view_of()) != plan.review.digest) {
+        return .None
+    }
+    .Some(move missing)
+}
+
+@derive(Copy, Eq)
+priv enum TrialRoute { First, Second, Other }
+
+@derive(Eq)
+priv struct StageAnswer { id: str, attempt: u64, missing: Vec<u64> }
+
+priv struct Crossing {
+    queries: u64 = 0
+    pieces: Vec<u64> = []
+    reply: Option<StageAnswer> = .None
+}
+
+priv fn cross(root: str, plan: ChunkManifest, source: [u8], route: TrialRoute,
+    number: u64, budget: u64, mut trace: Crossing, approved: TrialRoute = .First) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let store = "$root/${plan.review.run}"
+    let active = approve_stream("$store/counter", number, route == approved && route != .Other)?
+    if active.is_none() { return }
+    trace.queries += 1
+    let pending = binary_status(store, plan)? ?? { return }
+    for i in pending {
+        if trace.pieces.len() >= budget { break }
+        if !begin_piece(mut active, number) { return }
+        let bytes = source[i * CHUNK_BYTES..(i + 1) * CHUNK_BYTES]
+        trace.pieces.push(i)
+        if !valid_chunk(plan, i, bytes) { return }
+        std.sys.Fs.write_durable("$store/$i", bytes, .Stable)?
+        if !finish_piece(mut active, number) { return }
+    }
+    let missing = binary_status(store, plan)? ?? { return }
+    trace.reply = .Some(StageAnswer { id: plan.review.run.clone(), attempt: number, missing })
+}
+
+priv fn confirms(reply: Option<StageAnswer>, id: str, attempt: u64) -> bool {
+    let .Some(answer) = reply else { return false }
+    answer.id == id && answer.attempt == attempt && answer.missing.is_empty()
+}
+
+priv fn trial_input(variable: str, count: u64) -> Vec<u8>
+    needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let size = count * CHUNK_BYTES
+    if std.sys.Env.var(variable) is .Some(path) {
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, size)?
+        return std.bytes.Bytes.into_vec(move bytes)
+    }
+    let data: Vec<u8> = Vec.filled(size, 0)
+    for i in 0..count { data[i * CHUNK_BYTES] = (255 - i).to_u8() }
+    data
+}
+
+@timeout(ms: 60000)
+test "binary resume recovers a lost staging answer and sends just the second piece" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("binary-resume")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.join("private")?
+        std.sys.Fs.create_dir_mode(root, 448)?
+        let large = trial_input("CIRCULATION_LARGE", 80)?
+        let small = trial_input("CIRCULATION_SMALL", 2)?
+        assert large.len() == 5242880 && small.len() == 131072
+        let a = "transfer-01"
+        let b = "transfer-02"
+        let delayed = {
+            let first = binary_plan(a, large)
+            let second = binary_plan(b, small)
+            prepare_binary(root, first)?
+            prepare_binary(root, second)?
+            let full = Crossing {}
+            let part = Crossing {}
+            cross(root, first, large, .First, 1, 80, mut full)?
+            cross(root, second, small, .First, 2, 1, mut part)?
+            assert full.pieces == [i for i in 0..80] && confirms(full.reply, a, 1)
+            assert part.pieces == [0u64]
+            assert part.reply == .Some(StageAnswer { id: b.clone(), attempt: 2, missing: [1] })
+            let lost = std.mem.take(mut full.reply)
+            assert !confirms(full.reply, a, 1)
+            lost
+        }
+
+        // Only the test transport keeps the lost answer. Recreate both
+        // caller plans and query the saved receiver directories from scratch.
+        let first = binary_plan(a, large)
+        let second = binary_plan(b, small)
+        let denied = Crossing {}
+        cross(root, first, large, .Other, 3, 80, mut denied)?
+        cross(root, second, small, .Other, 4, 2, mut denied)?
+        assert denied.queries == 0 && denied.pieces.is_empty() && denied.reply.is_none()
+        let recovered = Crossing {}
+        let resumed = Crossing {}
+        cross(root, first, large, .Second, 3, 80, mut recovered, .Second)?
+        cross(root, second, small, .Second, 4, 2, mut resumed, .Second)?
+        assert !confirms(delayed, a, 3) && !confirms(recovered.reply, b, 3)
+        assert recovered.queries == 1 && recovered.pieces.is_empty() && confirms(recovered.reply, a, 3)
+        assert resumed.queries == 1 && resumed.pieces == [1u64] && confirms(resumed.reply, b, 4)
+        for i in 0..80 {
+            assert std.sys.Fs.read("$root/$a/$i")?.view_of() == large[i * 65536..(i + 1) * 65536]
+        }
+        assert std.sys.Fs.read("$root/$b/0")?.view_of() == small[0..65536]
+        assert std.sys.Fs.read("$root/$b/1")?.view_of() == small[65536..131072]
+    }
+}
+
+// With a fixed peer, frozen bytes, intact counter and successful stable writes,
+// only a fresh permitted attempt can query. It sends exactly the complement
+// of the verified set and confirms only the current delivery. Enumerate both
+// piece slots independently, permission and counter freshness.
+@derive(Copy)
+priv struct ResumeCases {}
+
+priv fn resume_case(bits: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let source: Vec<u8> = Vec.filled(131072, 0)
+    source[65536] = 255
+    let plan = binary_plan("transfer-01", source)
+    std.sys.Fs.create_dir("trial")?
+    prepare_binary("trial", plan)?
+    let store = "trial/transfer-01"
+    if !reserve_lookup("$store/counter", 1)? { return false }
+    if bits & 1 != 0 { std.sys.Fs.write_durable("$store/0", source[0..65536], .Stable)? }
+    if bits & 2 != 0 { std.sys.Fs.write_durable("$store/1", source[65536..131072], .Stable)? }
+    let route: TrialRoute = if bits & 4 != 0 { .Second } else { .Other }
+    let number: u64 = if bits & 8 != 0 { 2 } else { 1 }
+    let trace = Crossing {}
+    cross("trial", plan, source, route, number, 2, mut trace, .Second)?
+    if bits < 12 {
+        return trace.queries == 0 && trace.pieces.is_empty() && trace.reply.is_none() &&
+            std.sys.Fs.exists("$store/0")? == (bits & 1 != 0) &&
+            std.sys.Fs.exists("$store/1")? == (bits & 2 != 0) &&
+            std.bytes.load_u64_be(std.sys.Fs.read("$store/counter")?.view_of(), 0) == 1
+    }
+    let expected: Vec<Vec<u64>> = [[0, 1], [1], [0], []]
+    trace.queries == 1 && trace.pieces == expected[bits - 12] &&
+        confirms(trace.reply, "transfer-01", 2) && !confirms(trace.reply, "transfer-01", 1) &&
+        !confirms(trace.reply, "transfer-02", 2) &&
+        std.sys.Fs.read("$store/0")?.view_of() == source[0..65536] &&
+        std.sys.Fs.read("$store/1")?.view_of() == source[65536..131072]
+}
+
+impl verify.Model<u64, u64> for ResumeCases {
+    fn init(_m: ResumeCases, mut out: Vec<u64>) { out.push(0) }
+    fn actions(_m: ResumeCases, _s: u64, mut out: Vec<u64>) {
+        for i in 0..4 { out.push(i) }
+    }
+    fn step(_m: ResumeCases, s: u64, i: u64) -> Option<u64> { .Some(s ^ (1 << i)) }
+    fn check(_m: ResumeCases, bits: u64, mut broken: Vec<verify.FailureId>) {
+        provide { std.sys.MemFs } {
+            if !(resume_case(bits) ?? false) {
+                broken.push(verify.FailureId.invariant("resume", .Custom("fresh permission and missing pieces only")))
+            }
+        }
+    }
+}
+
+test "binary resume requires a fresh approved attempt for each saved subset" {
+    let proof = verify.spec<ResumeCases, u64, u64>(ResumeCases {}).try_explore(verify.ExploreOptions {})
+    proof.verdict.assert_proved()
+    assert proof.space.is_exhausted()
+    assert proof.space.states_len() == 16 && proof.space.generated_edges() == 64
+}
+
+test "binary resume refuses a changed plan or a damaged piece before writing" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.create_dir("trial")?
+        let data: Vec<u8> = Vec.filled(131072, 0)
+        let plan = binary_plan("transfer-01", data)
+        prepare_binary("trial", plan)?
+        let first = Crossing {}
+        cross("trial", plan, data, .First, 1, 1, mut first)?
+        let changed = data.clone()
+        changed[0] = 1
+        let conflict = Crossing {}
+        cross("trial", binary_plan("transfer-01", changed), changed, .Second, 2, 2, mut conflict, .Second)?
+        assert conflict.reply.is_none() && conflict.pieces.is_empty()
+        assert std.sys.Fs.read("trial/transfer-01/0")?.view_of() == data[0..65536]
+        std.sys.Fs.write("trial/transfer-01/0", changed.slice(0, 65536))?
+        let damaged = Crossing {}
+        cross("trial", plan, data, .Second, 3, 2, mut damaged, .Second)?
+        assert damaged.reply.is_none() && damaged.pieces.is_empty()
+        assert std.sys.Fs.read("trial/transfer-01/0")?.view_of() == changed[0..65536]
+        assert !std.sys.Fs.exists("trial/transfer-01/1")?
+    }
+}

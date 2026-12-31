@@ -2,7 +2,7 @@
 
 Run `blood run workflow.main -- verify` from the workspace root with the latest
 official Blood release, including prereleases. To run just the in-workspace proofs, use
-`blood test clock_boundary_tests.blood link_lab/stage_file_tests.blood link_lab/iroh_send_tests.blood link_lab/iroh_parts_tests.blood workflow/exchange_progress_proof_tests.blood reconcile/frontier_tests.blood workflow/audit_group_tests.blood workflow/exchange_tests.blood workflow/exchange_proof_tests.blood link_lab/discovery_write_tests.blood link_lab/i2p_tests.blood reconcile/slow_link_delivery_proof_tests.blood reconcile/slow_link_proof_tests.blood link_lab/discovery_restart_tests.blood link_lab/chunk_proof_tests.blood link_lab/mesh_proof_tests.blood discovery/lookup_tests.blood pair_protocol/offer_tests.blood link_lab/pair_session_tests.blood link_lab/iroh_job_tests.blood link_lab/publication_race_proof_tests.blood link_lab/publication_crash_tests.blood link_lab/offline_proof_tests.blood link_lab/protocol_tests.blood link_lab/inbox_proof_tests.blood workflow/reservation_tests.blood workflow/session_tests.blood sender_retry_tests.blood selected_exchange_tests.blood recovery_install_tests.blood writer_recovery_tests.blood durable_review_tests.blood revision_tests.blood selection_replay_tests.blood merge_laws_tests.blood conformance_tests.blood reconcile/split_proof_tests.blood storage/ownership_proof_tests.blood storage/recovery_proof_tests.blood workflow/interleaved_proof_tests.blood workflow/ack_proof_tests.blood workflow/recovery_model_tests.blood lease_lab/lease_proof_tests.blood --engine native`.
+`blood test link_lab/binary_resume_tests.blood clock_boundary_tests.blood link_lab/stage_file_tests.blood link_lab/iroh_send_tests.blood link_lab/iroh_parts_tests.blood workflow/exchange_progress_proof_tests.blood reconcile/frontier_tests.blood workflow/audit_group_tests.blood workflow/exchange_tests.blood workflow/exchange_proof_tests.blood link_lab/discovery_write_tests.blood link_lab/i2p_tests.blood reconcile/slow_link_delivery_proof_tests.blood reconcile/slow_link_proof_tests.blood link_lab/discovery_restart_tests.blood link_lab/chunk_proof_tests.blood link_lab/mesh_proof_tests.blood discovery/lookup_tests.blood pair_protocol/offer_tests.blood link_lab/pair_session_tests.blood link_lab/iroh_job_tests.blood link_lab/publication_race_proof_tests.blood link_lab/publication_crash_tests.blood link_lab/offline_proof_tests.blood link_lab/protocol_tests.blood link_lab/inbox_proof_tests.blood workflow/reservation_tests.blood workflow/session_tests.blood sender_retry_tests.blood selected_exchange_tests.blood recovery_install_tests.blood writer_recovery_tests.blood durable_review_tests.blood revision_tests.blood selection_replay_tests.blood merge_laws_tests.blood conformance_tests.blood reconcile/split_proof_tests.blood storage/ownership_proof_tests.blood storage/recovery_proof_tests.blood workflow/interleaved_proof_tests.blood workflow/ack_proof_tests.blood workflow/recovery_model_tests.blood lease_lab/lease_proof_tests.blood --engine native`.
 A change to the model, its bounds or its observation function requires
 reviewing the associated claim. A partial exploration fails the proof tests.
 
@@ -274,3 +274,32 @@ cooperating workers sharing a stable sentinel, a stable snapshot per audit
 and an intact sender query counter. The models do not establish end-to-end
 liveness across arbitrary crashes, starvation freedom under unlimited
 contention, authentication or protection from writers bypassing the lock.
+
+## Binary transfer example
+
+**Proved for one retry.** With intact saved pieces and a single owner, a
+refused route or reused attempt makes no query or write. A fresh approved
+attempt sends exactly the missing indices and returns a staging answer
+bound to that attempt and delivery. The [example](link_lab/binary_resume_tests.blood)
+runs the actual retry on MemFs for every subset of two distinct 64 KiB
+pieces, both permission decisions and both counter cases. The 16 states
+and 64 bit flips enumerate inputs independently, not crash histories.
+Assume a private store, successful stable writes, an intact counter,
+unchanged caller selection, collision-free hashes and a trusted local
+carrier to the same peer. The fresh attempt number doubles as the query
+challenge. IDs are fixed within a fresh disposable directory.
+
+**Observed on disk.** Run `blood test --engine native -k 'binary resume'`
+with generated data or set `CIRCULATION_LARGE` and `CIRCULATION_SMALL`
+to disposable regular files of exactly 5,242,880 and 131,072 bytes.
+Disable verdict caching with `BLOOD_NO_VERDICT_CACHE=1` for caller inputs.
+The first route stages pieces 0–79 of the large file and loses the reply.
+Only piece 0 of the small file arrives. After dropping volatile attempt
+state, a denied route carries nothing. Fresh attempts on the second
+approved route recover the first answer without resending data and send
+only piece 1 of the small file. The test compares all reopened bytes.
+Separate MemFs checks reject conflicting descriptions and damaged pieces.
+
+This test-only example simulates restart and route approval. It establishes
+no process crash or power-loss guarantee, live authentication, retention,
+release or application action. It leaves the text checkpoint format alone.
