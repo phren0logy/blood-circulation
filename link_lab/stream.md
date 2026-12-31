@@ -54,22 +54,20 @@ banners or output filters. The two endpoint commands are
 
 For example, in a supervised Bash session on the sender, a fresh private
 local FIFO can carry the return direction. It stays on the sender. Run
-only with the agreed remote command and validated pin. Refuse a failed
-`mkfifo` before starting either peer, capture both `PIPESTATUS` entries
-immediately in sender then SSH order, print them and return nonzero if
+only with the agreed remote command and validated pin. If FIFO creation
+fails, neither peer starts. The subshell lets the pipeline finish even
+under `bash -e` so it can report both statuses. It returns nonzero if
 either peer fails.
 
 ```bash
 (
-  mkfifo -m 600 /tmp/fern/replies-1 || exit
-  if /tmp/fern/binary_cli resume stream send /tmp/fern/tx /tmp/fern/item.bin parcel1 pad1 desk1 1 "$pin" < /tmp/fern/replies-1 |
-    ssh -T desk1 "/tmp/fern/binary_cli resume stream receive /tmp/fern/rx /tmp/fern/out.bin parcel1 pad1 desk1 1 $pin" > /tmp/fern/replies-1; then
-    ps=("${PIPESTATUS[@]}")
-  else
-    ps=("${PIPESTATUS[@]}")
-  fi
-  printf 'sender %s, ssh %s\n' "${ps[0]}" "${ps[1]}"
-  [ "${ps[0]}" = 0 ] && [ "${ps[1]}" = 0 ]
+  mkfifo -m 600 /tmp/fern/replies-1 || exit 1
+  set +e
+  /tmp/fern/binary_cli resume stream send /tmp/fern/tx /tmp/fern/item.bin parcel1 pad1 desk1 1 "$pin" < /tmp/fern/replies-1 |
+    ssh -T desk1 "/tmp/fern/binary_cli resume stream receive /tmp/fern/rx /tmp/fern/out.bin parcel1 pad1 desk1 1 $pin" > /tmp/fern/replies-1
+  statuses=("${PIPESTATUS[@]}")
+  printf 'sender %s, ssh %s\n' "${statuses[0]}" "${statuses[1]}"
+  [ "${statuses[0]}" = 0 ] && [ "${statuses[1]}" = 0 ]
 )
 ```
 
