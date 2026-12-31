@@ -1,0 +1,513 @@
+namespace link_lab
+
+priv fn parcel_utf8_fixture() -> str {
+    let body = std.text.with_capacity(2 * CHUNK_BYTES + 35)
+    body.push(std.text.repeat("a", CHUNK_BYTES - 1))
+    body.push("ø")
+    body.push(std.text.repeat("b", CHUNK_BYTES - 2))
+    body.push("€")
+    body.push("\r\n\"note\": <!-- do not import -->\n")
+    move body
+}
+
+priv fn capture_parcel(args: Vec<str>, stdin: [u8], split: bool = false) -> (u8, str, str, u64)
+    needs { std.sys.Fs, std.sys.Clock } fails { std.Malformed } {
+    provide { std.sys.Stdio.Capture } {
+        if !stdin.is_empty() { std.sys.Stdio.Capture.feed(stdin) }
+        let code = if split {
+            run_split_drill(args)
+        } else {
+            binary_drill(args)
+        }
+        (
+            code,
+            std.sys.Stdio.Capture.stdout_text()?,
+            std.sys.Stdio.Capture.stderr_text()?,
+            std.sys.Stdio.Capture.stdin_left(),
+        )
+    }
+}
+
+priv fn assert_parcel_private_stderr(err: str, pin: str, digest: str)
+    needs { std.r#test.Asserts } {
+    assert !err.is_empty()
+    assert !err.contains(pin) && !err.contains(digest)
+    assert !err.contains("parcel-01") && !err.contains("pad-node") && !err.contains("desk-node")
+    assert !err.contains("sender/") && !err.contains("receiver/") && !err.contains("landing/")
+}
+
+priv layer FailDestinationDirSync(target_dir: str): std.sys.Fs needs { std.sys.Fs } {
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } {
+        let resolved = std.path.resolve(target_dir)?
+        if dir == std.path.OsPath.from_str(target_dir) || dir == std.path.OsPath.from_str(resolved) {
+            fail std.sys.io_of(std.os.EIO, target_dir)
+        }
+        std.sys.Fs.sync_dir_os(dir)?
+    }
+    ..
+}
+
+test "parcel receive-file stages a stage-file UTF-8 envelope across fresh sparse and unmarked checkpoints without duplicate copies" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        for dir in ["sender", "receiver", "landing", "/outgoing"] {
+            std.sys.Fs.make_dir_all(dir)?
+        }
+        let text = parcel_utf8_fixture()
+        let bytes = std.bytes.of_str(text)
+        assert bytes.len() == 2 * CHUNK_BYTES + 35
+        // Both 64 KiB piece boundaries split multi-byte UTF-8 scalars ("ø" and "€").
+        assert !text.is_char_boundary(CHUNK_BYTES) && !text.is_char_boundary(2 * CHUNK_BYTES)
+
+        let source = "sender/export.md"
+        std.sys.Fs.write(source, bytes)?
+        let digest = payload_digest(text)
+        assert digest == chunk_hash(bytes.view_of())
+
+        provide { std.sys.Stdio.Capture } {
+            std.sys.Stdio.Capture.feed_text(text)
+            assert offline(["stage-file", "parcel-01", "pad-node", "desk-node", digest.clone(), "/outgoing/parcel.env"])? == 0
+            assert std.sys.Stdio.Capture.stdout_bytes().is_empty()
+        }
+        let envelope = std.sys.Fs.read("/outgoing/parcel.env")?
+
+        let (prep_code, prep_out, prep_err) = drill_capture(
+            ["resume", "prepare", "sender/tx", source.clone(), "parcel-01", "pad-node", "desk-node"],
+        )?
+        assert prep_code == 0 && prep_err == ""
+        let pin = prep_out.trim()
+        let plan_bytes = std.sys.Fs.read("sender/tx/plan")?
+
+        // 1. Fresh receiver store stages all 3 pieces over fragmented stdin reads.
+        let (init_fresh, _, _) = drill_capture(
+            ["resume", "init", "receiver/rx_fresh", "landing/fresh.md", "parcel-01", "pad-node", "desk-node", pin.clone()],
+            plan_bytes.view_of(),
+        )?
+        assert init_fresh == 0
+        let (f_code, f_out, f_err, f_left) = capture_parcel(
+            ["resume", "receive-file", "receiver/rx_fresh", "landing/fresh.md", "parcel-01", "pad-node", "desk-node", "1", pin.clone(), digest.clone()],
+            envelope.view_of(),
+            true,
+        )?
+        assert f_code == 0 && f_err == "" && f_left == 0
+        assert f_out == "Confirmed local staged destination for attempt 1: received 3 pieces (131107 payload bytes). Sender remains unconfirmed; no release or application import performed.\n"
+        assert std.sys.Fs.read("landing/fresh.md")? == bytes
+        assert std.sys.Fs.read_text("receiver/rx_fresh/staged")? == digest
+        assert std.sys.Fs.read("receiver/rx_fresh/counter")? == counter_bytes(1)
+        assert !std.sys.Fs.exists("receiver/rx_fresh.bin")?
+        // Sender store counter was never touched by local receive-file.
+        assert std.sys.Fs.read("sender/tx/counter")? == counter_bytes(0)
+
+        // 2. Sparse partial recovery (pieces 0 and 2 retained from attempt 1; only missing piece 1 written on attempt 2).
+        let (init_part, _, _) = drill_capture(
+            ["resume", "init", "receiver/rx_part", "landing/part.md", "parcel-01", "pad-node", "desk-node", pin.clone()],
+            plan_bytes.view_of(),
+        )?
+        assert init_part == 0
+        assert reserve_lookup("receiver/rx_part/counter", 1)?
+        std.sys.Fs.write_durable("receiver/rx_part/0", bytes[0..CHUNK_BYTES], .Stable)?
+        std.sys.Fs.write_durable("receiver/rx_part/2", bytes[2 * CHUNK_BYTES..bytes.len()], .Stable)?
+        let p0_id = std.sys.Fs.stat("receiver/rx_part/0")?.file_id()
+        let p2_id = std.sys.Fs.stat("receiver/rx_part/2")?.file_id()
+
+        let scope2 = ResumeScope {
+            binding: PeerBinding { id: "parcel-01", sender: "pad-node", receiver: "desk-node" },
+            attempt: 2,
+            pin: pin.clone(),
+        }
+        let pre2 = preflight_receiver("receiver/rx_part", "landing/part.md", scope2)?.value()?
+        assert pre2.missing == [1] && pre2.remaining_bytes == CHUNK_BYTES && pre2.destination == .Absent
+
+        let (p_code, p_out, p_err, p_left) = capture_parcel(
+            ["resume", "receive-file", "receiver/rx_part", "landing/part.md", "parcel-01", "pad-node", "desk-node", "2", pin.clone(), digest.clone()],
+            envelope.view_of(),
+            true,
+        )?
+        assert p_code == 0 && p_err == "" && p_left == 0
+        assert p_out == "Confirmed local staged destination for attempt 2: received 1 pieces (65536 payload bytes). Sender remains unconfirmed; no release or application import performed.\n"
+        assert std.sys.Fs.stat("receiver/rx_part/0")?.file_id() == p0_id
+        assert std.sys.Fs.stat("receiver/rx_part/2")?.file_id() == p2_id
+        assert std.sys.Fs.read("receiver/rx_part/1")?.view_of() == bytes[CHUNK_BYTES..2 * CHUNK_BYTES]
+        assert std.sys.Fs.read("landing/part.md")? == bytes
+        assert std.sys.Fs.read_text("receiver/rx_part/staged")? == digest
+        assert std.sys.Fs.read("receiver/rx_part/counter")? == counter_bytes(2)
+
+        // 3. Higher attempt on an already-staged store supplies 0 pieces and preserves every file identity.
+        let p1_id = std.sys.Fs.stat("receiver/rx_part/1")?.file_id()
+        let dest_id = std.sys.Fs.stat("landing/part.md")?.file_id()
+        let marker_id = std.sys.Fs.stat("receiver/rx_part/staged")?.file_id()
+        // Also test unnormalized spelling of the bound destination path.
+        let (r_code, r_out, r_err, r_left) = capture_parcel(
+            ["resume", "receive-file", "receiver/rx_part", "receiver/../landing/part.md", "parcel-01", "pad-node", "desk-node", "5", pin.clone(), digest.clone()],
+            envelope.view_of(),
+        )?
+        assert r_code == 0 && r_err == "" && r_left == 0
+        assert r_out == "Confirmed local staged destination for attempt 5: received 0 pieces (0 payload bytes). Sender remains unconfirmed; no release or application import performed.\n"
+        assert std.sys.Fs.read("receiver/rx_part/counter")? == counter_bytes(5)
+        assert std.sys.Fs.stat("receiver/rx_part/0")?.file_id() == p0_id
+        assert std.sys.Fs.stat("receiver/rx_part/1")?.file_id() == p1_id
+        assert std.sys.Fs.stat("receiver/rx_part/2")?.file_id() == p2_id
+        assert std.sys.Fs.stat("landing/part.md")?.file_id() == dest_id
+        assert std.sys.Fs.stat("receiver/rx_part/staged")?.file_id() == marker_id
+    }
+}
+
+test "parcel receive-file bounds stdin and leaves state unchanged on malformed conflicting stale and closed inputs" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        for dir in ["sender", "receiver", "landing", "/outgoing"] {
+            std.sys.Fs.make_dir_all(dir)?
+        }
+        let text = std.text.repeat("k", CHUNK_BYTES)
+        text.push("tail-utf8-α\n")
+        let bytes = std.bytes.of_str(text)
+        std.sys.Fs.write("sender/export.txt", bytes)?
+        let digest = payload_digest(text)
+        provide { std.sys.Stdio.Capture } {
+            std.sys.Stdio.Capture.feed_text(text)
+            assert offline(["stage-file", "parcel-01", "pad-node", "desk-node", digest.clone(), "/outgoing/parcel.env"])? == 0
+        }
+        let envelope = std.sys.Fs.read("/outgoing/parcel.env")?
+
+        let (prep_code, prep_out, _) = drill_capture(
+            ["resume", "prepare", "sender/tx", "sender/export.txt", "parcel-01", "pad-node", "desk-node"],
+        )?
+        assert prep_code == 0
+        let pin = prep_out.trim()
+        let plan_bytes = std.sys.Fs.read("sender/tx/plan")?
+
+        // Usage errors (exit 2) neither read stdin nor touch disk.
+        let usage_cases: Vec<Vec<str>> = [
+            ["resume", "receive-file"],
+            ["resume", "receive-file", "--help"],
+            ["resume", "receive-file", "receiver/rx", "landing/out.txt", "parcel-01", "pad-node", "desk-node", "2", pin.clone()],
+            ["resume", "receive-file", "receiver/rx", "landing/out.txt", "parcel-01", "pad-node", "desk-node", "2", pin.clone(), digest.clone(), "extra"],
+            ["resume", "receive-file", "receiver/rx/", "landing/out.txt", "parcel-01", "pad-node", "desk-node", "2", pin.clone(), digest.clone()],
+            ["resume", "receive-file", "receiver/rx", "landing/out.txt/", "parcel-01", "pad-node", "desk-node", "2", pin.clone(), digest.clone()],
+            ["resume", "receive-file", "receiver/rx", "landing/out.txt", "bad/id", "pad-node", "desk-node", "2", pin.clone(), digest.clone()],
+            ["resume", "receive-file", "receiver/rx", "landing/out.txt", "parcel-01", "pad-node", "desk-node", "0", pin.clone(), digest.clone()],
+            ["resume", "receive-file", "receiver/rx", "landing/out.txt", "parcel-01", "pad-node", "desk-node", "02", pin.clone(), digest.clone()],
+        ]
+        for bad in usage_cases {
+            let (u_code, u_out, u_err, u_left) = capture_parcel(bad, envelope.view_of())?
+            assert u_code == 2 && u_out == "" && u_err.contains("usage:") && u_left == envelope.len()
+        }
+
+        // Seed partial receiver checkpoint (attempt 1 spent, piece 0 saved, piece 1 missing, destination absent).
+        let (init_code, _, _) = drill_capture(
+            ["resume", "init", "receiver/rx", "landing/out.txt", "parcel-01", "pad-node", "desk-node", pin.clone()],
+            plan_bytes.view_of(),
+        )?
+        assert init_code == 0 && reserve_lookup("receiver/rx/counter", 1)?
+        std.sys.Fs.write_durable("receiver/rx/0", bytes[0..CHUNK_BYTES], .Stable)?
+        let p0_id = std.sys.Fs.stat("receiver/rx/0")?.file_id()
+        let bound_dest = std.sys.Fs.read_text("receiver/rx/destination")?
+
+        let base_cmd: Vec<str> = [
+            "resume", "receive-file", "receiver/rx", "landing/out.txt",
+            "parcel-01", "pad-node", "desk-node", "2", pin.clone(), digest.clone(),
+        ]
+        let other_text = "other-export\n"
+        let other_digest = payload_digest(other_text)
+        provide { std.sys.Stdio.Capture } {
+            std.sys.Stdio.Capture.feed_text(other_text)
+            assert offline(["stage-file", "parcel-01", "pad-node", "desk-node", other_digest.clone(), "/outgoing/other.env"])? == 0
+        }
+        let other_env = std.sys.Fs.read("/outgoing/other.env")?
+        let other_pin = binary_pin(binary_plan("parcel-01", bytes.view_of(), "pad-node", "other-node"))
+
+        // Pre-reservation readiness, label, pin, digest and stale-attempt refusals.
+        let arg_refusals: Vec<(Vec<str>, Vec<u8>)> = [
+            // Stale / spent attempt 1
+            (["resume", "receive-file", "receiver/rx", "landing/out.txt", "parcel-01", "pad-node", "desk-node", "1", pin.clone(), digest.clone()], envelope.clone()),
+            // Wrong ID, FROM, TO, equal peers, wrong PIN, recomputed wrong-peer PIN
+            (["resume", "receive-file", "receiver/rx", "landing/out.txt", "parcel-99", "pad-node", "desk-node", "2", pin.clone(), digest.clone()], envelope.clone()),
+            (["resume", "receive-file", "receiver/rx", "landing/out.txt", "parcel-01", "other-src", "desk-node", "2", pin.clone(), digest.clone()], envelope.clone()),
+            (["resume", "receive-file", "receiver/rx", "landing/out.txt", "parcel-01", "pad-node", "other-node", "2", pin.clone(), digest.clone()], envelope.clone()),
+            (["resume", "receive-file", "receiver/rx", "landing/out.txt", "parcel-01", "pad-node", "other-node", "2", other_pin, digest.clone()], envelope.clone()),
+            (["resume", "receive-file", "receiver/rx", "landing/out.txt", "parcel-01", "pad-node", "pad-node", "2", pin.clone(), digest.clone()], envelope.clone()),
+            (["resume", "receive-file", "receiver/rx", "landing/out.txt", "parcel-01", "pad-node", "desk-node", "2", "badpin", digest.clone()], envelope.clone()),
+            // Malformed or mismatched expected DIGEST (even when matching other_env on stdin)
+            (["resume", "receive-file", "receiver/rx", "landing/out.txt", "parcel-01", "pad-node", "desk-node", "2", pin.clone(), "NOT_HEX"], envelope.clone()),
+            (["resume", "receive-file", "receiver/rx", "landing/out.txt", "parcel-01", "pad-node", "desk-node", "2", pin.clone(), other_digest.clone()], envelope.clone()),
+            (["resume", "receive-file", "receiver/rx", "landing/out.txt", "parcel-01", "pad-node", "desk-node", "2", pin.clone(), other_digest.clone()], other_env),
+            // Drifted destination path (absent sibling or inside store)
+            (["resume", "receive-file", "receiver/rx", "landing/other.txt", "parcel-01", "pad-node", "desk-node", "2", pin.clone(), digest.clone()], envelope.clone()),
+            (["resume", "receive-file", "receiver/rx", "receiver/rx/out.txt", "parcel-01", "pad-node", "desk-node", "2", pin.clone(), digest.clone()], envelope.clone()),
+        ]
+        for (cmd, input) in arg_refusals {
+            let (code, out, err, _) = capture_parcel(cmd, input.view_of())?
+            assert code == 3 && out == ""
+            assert_parcel_private_stderr(err, pin, digest)
+        }
+        assert !std.sys.Fs.exists("landing/other.txt")? && !std.sys.Fs.exists("receiver/rx/out.txt")?
+
+        // Closed and expired checkpoints, conflicting destination occupants and corrupt retained piece.
+        for seal in ["receiver/rx/closed", "receiver/rx/expired"] {
+            std.sys.write_text(seal, "sealed")?
+            let (c_code, c_out, c_err, c_left) = capture_parcel(base_cmd, envelope.view_of())?
+            assert c_code == 3 && c_out == "" && c_left == envelope.len()
+            assert_parcel_private_stderr(c_err, pin, digest)
+            std.sys.Fs.remove(seal)?
+        }
+
+        std.sys.write_text("landing/out.txt", "occupant")?
+        let occ_id = std.sys.Fs.stat("landing/out.txt")?.file_id()
+        let (occ_code, occ_out, occ_err, _) = capture_parcel(base_cmd, envelope.view_of())?
+        assert occ_code == 3 && occ_out == "" && std.sys.Fs.read_text("landing/out.txt")? == "occupant"
+        assert std.sys.Fs.stat("landing/out.txt")?.file_id() == occ_id
+        assert_parcel_private_stderr(occ_err, pin, digest)
+        std.sys.Fs.remove("landing/out.txt")?
+
+        std.sys.Fs.symlink("../sender/export.txt", "landing/out.txt")?
+        let (sym_code, sym_out, sym_err, _) = capture_parcel(base_cmd, envelope.view_of())?
+        assert sym_code == 3 && sym_out == "" && std.sys.Fs.lstat("landing/out.txt")?.kind == .Symlink
+        assert_parcel_private_stderr(sym_err, pin, digest)
+        std.sys.Fs.remove("landing/out.txt")?
+
+        std.sys.Fs.write("receiver/rx/0", [1u8, 2, 3])?
+        let (cor_code, cor_out, cor_err, _) = capture_parcel(base_cmd, envelope.view_of())?
+        assert cor_code == 3 && cor_out == ""
+        assert_parcel_private_stderr(cor_err, pin, digest)
+        std.sys.Fs.write_durable("receiver/rx/0", bytes[0..CHUNK_BYTES], .Stable)?
+        let restored_p0_id = std.sys.Fs.stat("receiver/rx/0")?.file_id()
+
+        // Bounded stdin: extra trailing bytes stop reading after 1 probe byte past expected envelope size.
+        let oversized = envelope.clone()
+        for _ in 0..64 { oversized.push('z') }
+        let (ov_code, ov_out, ov_err, ov_left) = capture_parcel(base_cmd, oversized.view_of())?
+        assert ov_code == 3 && ov_out == "" && ov_left == 63
+        assert_parcel_private_stderr(ov_err, pin, digest)
+
+        // Malformed and conflicting stdin envelopes: empty, truncated, raw body, CRLF header, non-canonical JSON, flipped payload byte, invalid UTF-8.
+        let flipped = envelope.clone()
+        let last = flipped.len() - 2
+        flipped[last] = 'z'
+        let env_text = std.text.from_utf8_slice(envelope.view_of())?
+        let crlf_env = std.bytes.of_str(env_text.replace("\n", "\r\n"))
+        let spaced_header = "{ \"run\": \"parcel-01\", \"sender\": \"pad-node\", \"receiver\": \"desk-node\", \"digest\": \"$digest\" }\n$text"
+        let wrong_header_to = "{\"run\":\"parcel-01\",\"sender\":\"pad-node\",\"receiver\":\"other-to\",\"digest\":\"$digest\"}\n$text"
+        let bad_utf8 = envelope.slice(0, envelope.len() - 4)
+        bad_utf8.push(255)
+        bad_utf8.push(254)
+        bad_utf8.push(128)
+        bad_utf8.push(0)
+        let bad_envelopes: Vec<Vec<u8>> = [
+            [],
+            envelope.slice(0, envelope.len() - 1),
+            bytes.clone(),
+            crlf_env,
+            std.bytes.of_str(spaced_header),
+            std.bytes.of_str(wrong_header_to),
+            flipped,
+            bad_utf8,
+        ]
+        for bad_env in bad_envelopes {
+            let (e_code, e_out, e_err, _) = capture_parcel(base_cmd, bad_env.view_of())?
+            assert e_code == 3 && e_out == ""
+            assert_parcel_private_stderr(e_err, pin, digest)
+        }
+
+        // Verify partial checkpoint and destination remain completely untouched across all refusals.
+        assert std.sys.Fs.list("receiver/rx")?.len() == 4
+        assert std.sys.Fs.read("receiver/rx/plan")? == plan_bytes
+        assert std.sys.Fs.read("receiver/rx/counter")? == counter_bytes(1)
+        assert std.sys.Fs.read_text("receiver/rx/destination")? == bound_dest
+        assert std.sys.Fs.stat("receiver/rx/0")?.file_id() == restored_p0_id
+        assert p0_id.is_some()
+        assert !std.sys.Fs.exists("receiver/rx/1")?
+        assert !std.sys.Fs.exists("receiver/rx/staged")?
+        assert !std.sys.Fs.exists("landing/out.txt")?
+
+        // Short (<8 char) binary ID, >OFFLINE_LIMIT binary plan, non-UTF-8 binary payload with matching digest,
+        // and saved manifest with conflicting piece hash MUST all be refused BEFORE reserving counter.
+        let short_plan = binary_plan("short7", bytes.view_of(), "pad-node", "desk-node")
+        let short_pin = binary_pin(short_plan)
+        let (s_init, _, _) = drill_capture(
+            ["resume", "init", "receiver/rx_short", "landing/short.txt", "short7", "pad-node", "desk-node", short_pin.clone()],
+            std.bytes.of_str(std.json.encode(short_plan)).view_of(),
+        )?
+        assert s_init == 0
+        let (s_code, s_out, _, s_left) = capture_parcel(
+            ["resume", "receive-file", "receiver/rx_short", "landing/short.txt", "short7", "pad-node", "desk-node", "1", short_pin, digest.clone()],
+            envelope.view_of(),
+        )?
+        assert s_code == 3 && s_out == "" && s_left == envelope.len()
+        assert std.sys.Fs.read("receiver/rx_short/counter")? == counter_bytes(0)
+
+        let over_plan = ChunkManifest {
+            review: Decision { run: "parcel-02", sender: "pad-node", receiver: "desk-node", digest: digest.clone() },
+            length: OFFLINE_LIMIT + 1,
+            hashes: Vec.filled(65, digest.clone()),
+        }
+        let over_pin = binary_pin(over_plan)
+        let (o_init, _, _) = drill_capture(
+            ["resume", "init", "receiver/rx_over", "landing/over.bin", "parcel-02", "pad-node", "desk-node", over_pin.clone()],
+            std.bytes.of_str(std.json.encode(over_plan)).view_of(),
+        )?
+        assert o_init == 0
+        let (o_code, o_out, _, o_left) = capture_parcel(
+            ["resume", "receive-file", "receiver/rx_over", "landing/over.bin", "parcel-02", "pad-node", "desk-node", "1", over_pin, digest.clone()],
+            envelope.view_of(),
+        )?
+        assert o_code == 3 && o_out == "" && o_left == envelope.len()
+        assert std.sys.Fs.read("receiver/rx_over/counter")? == counter_bytes(0)
+
+        let raw_bin: Vec<u8> = [0u8, 255, 128, 64]
+        let bin_plan = binary_plan("parcel-03", raw_bin.view_of(), "pad-node", "desk-node")
+        let bin_pin = binary_pin(bin_plan)
+        let bin_digest = bin_plan.review.digest.clone()
+        let (b_init, _, _) = drill_capture(
+            ["resume", "init", "receiver/rx_bin", "landing/raw.bin", "parcel-03", "pad-node", "desk-node", bin_pin.clone()],
+            std.bytes.of_str(std.json.encode(bin_plan)).view_of(),
+        )?
+        assert b_init == 0
+        let forged_bin_env = std.bytes.Bytes.new()
+        forged_bin_env.push_str("{\"run\":\"parcel-03\",\"sender\":\"pad-node\",\"receiver\":\"desk-node\",\"digest\":\"$bin_digest\"}\n")
+        forged_bin_env.push_bytes(raw_bin.view_of())
+        let (b_code, b_out, _, _) = capture_parcel(
+            ["resume", "receive-file", "receiver/rx_bin", "landing/raw.bin", "parcel-03", "pad-node", "desk-node", "1", bin_pin, bin_digest],
+            forged_bin_env.view_of(),
+        )?
+        assert b_code == 3 && b_out == ""
+        assert std.sys.Fs.read("receiver/rx_bin/counter")? == counter_bytes(0)
+        assert !std.sys.Fs.exists("landing/raw.bin")?
+
+        let bad_hashes_plan = binary_plan("parcel-01", bytes.view_of(), "pad-node", "desk-node")
+        bad_hashes_plan.hashes[1] = other_digest
+        let bad_hashes_pin = binary_pin(bad_hashes_plan)
+        let (h_init, _, _) = drill_capture(
+            ["resume", "init", "receiver/rx_bad_hash", "landing/bad_hash.txt", "parcel-01", "pad-node", "desk-node", bad_hashes_pin.clone()],
+            std.bytes.of_str(std.json.encode(bad_hashes_plan)).view_of(),
+        )?
+        assert h_init == 0
+        let (h_code, h_out, h_err, _) = capture_parcel(
+            ["resume", "receive-file", "receiver/rx_bad_hash", "landing/bad_hash.txt", "parcel-01", "pad-node", "desk-node", "1", bad_hashes_pin.clone(), digest.clone()],
+            envelope.view_of(),
+        )?
+        assert h_code == 3 && h_out == ""
+        assert_parcel_private_stderr(h_err, bad_hashes_pin, digest)
+        assert std.sys.Fs.read("receiver/rx_bad_hash/counter")? == counter_bytes(0)
+        assert !std.sys.Fs.exists("receiver/rx_bad_hash/0")?
+        assert !std.sys.Fs.exists("landing/bad_hash.txt")?
+    }
+}
+
+test "parcel receive-file preserves uncertain I/O outcomes and leaves sender unconfirmed until fresh status recovery" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        for dir in ["sender", "receiver", "landing", "/outgoing"] {
+            std.sys.Fs.make_dir_all(dir)?
+        }
+        let text = std.text.repeat("m", CHUNK_BYTES)
+        text.push("parcel-tail\n")
+        let bytes = std.bytes.of_str(text)
+        std.sys.Fs.write("sender/doc.md", bytes)?
+        let digest = payload_digest(text)
+        provide { std.sys.Stdio.Capture } {
+            std.sys.Stdio.Capture.feed_text(text)
+            assert offline(["stage-file", "parcel-01", "pad-node", "desk-node", digest.clone(), "/outgoing/doc.env"])? == 0
+        }
+        let envelope = std.sys.Fs.read("/outgoing/doc.env")?
+
+        let (prep_code, prep_out, _) = drill_capture(
+            ["resume", "prepare", "sender/tx", "sender/doc.md", "parcel-01", "pad-node", "desk-node"],
+        )?
+        assert prep_code == 0
+        let pin = prep_out.trim()
+        let plan_bytes = std.sys.Fs.read("sender/tx/plan")?
+        let (init_code, _, _) = drill_capture(
+            ["resume", "init", "receiver/rx", "landing/doc.md", "parcel-01", "pad-node", "desk-node", pin.clone()],
+            plan_bytes.view_of(),
+        )?
+        assert init_code == 0
+
+        // Attempt 1 spent during an interrupted transfer that saved piece 0 on receiver; sender remains unconfirmed at counter 1.
+        assert reserve_lookup("sender/tx/counter", 1)? && reserve_lookup("receiver/rx/counter", 1)?
+        std.sys.Fs.write_durable("receiver/rx/0", bytes[0..CHUNK_BYTES], .Stable)?
+        let p0_id = std.sys.Fs.stat("receiver/rx/0")?.file_id()
+
+        // 1. Pre-reservation I/O failure exits 1 with empty stdout and uncertain-outcome diagnostic; counter stays 1.
+        let recv2: Vec<str> = [
+            "resume", "receive-file", "receiver/rx", "landing/doc.md",
+            "parcel-01", "pad-node", "desk-node", "2", pin.clone(), digest.clone(),
+        ]
+        provide { UnreadableCheckpoint } {
+            let (io_code, io_out, io_err, _) = capture_parcel(recv2, envelope.view_of())?
+            assert io_code == 1 && io_out == "" && io_err.contains("unknown")
+            assert_parcel_private_stderr(io_err, pin, digest)
+        }
+        assert std.sys.Fs.read("receiver/rx/counter")? == counter_bytes(1)
+
+        // 2. Mid-staging I/O failure after reserving attempt 2, saving piece 1 and linking destination (before rx/staged marker).
+        provide { FailDestinationDirSync("landing") } {
+            let (mid_code, mid_out, mid_err, _) = capture_parcel(recv2, envelope.view_of())?
+            assert mid_code == 1 && mid_out == "" && mid_err.contains("unknown")
+            assert_parcel_private_stderr(mid_err, pin, digest)
+        }
+        // Uncertain outcome is preserved without rollback: counter is 2, pieces 0 and 1 exist, destination is unmarked.
+        assert std.sys.Fs.read("receiver/rx/counter")? == counter_bytes(2)
+        assert std.sys.Fs.stat("receiver/rx/0")?.file_id() == p0_id
+        assert std.sys.Fs.read("landing/doc.md")? == bytes
+        assert !std.sys.Fs.exists("receiver/rx/staged")?
+        let unmarked_dest_id = std.sys.Fs.stat("landing/doc.md")?.file_id()
+        let (pre3_code, pre3_out, _) = drill_capture(
+            ["resume", "preflight", "receive-json", "receiver/rx", "landing/doc.md", "parcel-01", "pad-node", "desk-node", "3", pin.clone()],
+        )?
+        assert pre3_code == 0
+        assert pre3_out == "{\"version\":1,\"attempt\":3,\"missing\":[],\"remaining_bytes\":0,\"destination\":\"unmarked\"}\n"
+
+        // Stream status answer on unmarked destination still refuses to claim staged before marker completion.
+        let q3_probe = BinaryQuery { pin: pin.clone(), number: 3 }
+        let open3_pkt = stream_framed_packet(bound_packet(pin, wire_header(q3_probe, WIRE_OPEN)))
+        let (ans_unmarked, ans_wire, _, _) = capture_stream(
+            ["resume", "stream", "answer", "receiver/rx", "landing/doc.md", "parcel-01", "pad-node", "desk-node", "3", pin.clone()],
+            open3_pkt.view_of(),
+        )?
+        assert ans_unmarked == 3 && ans_wire.is_empty()
+        assert std.sys.Fs.read("receiver/rx/counter")? == counter_bytes(2)
+
+        // 3. Recovery on attempt 3 records rx/staged without rewriting piece 0, piece 1 or destination; sender is STILL unconfirmed at counter 1.
+        let p1_id = std.sys.Fs.stat("receiver/rx/1")?.file_id()
+        let recv3: Vec<str> = [
+            "resume", "receive-file", "receiver/rx", "landing/doc.md",
+            "parcel-01", "pad-node", "desk-node", "3", pin.clone(), digest.clone(),
+        ]
+        let (rec_code, rec_out, rec_err, _) = capture_parcel(recv3, envelope.view_of())?
+        assert rec_code == 0 && rec_err == ""
+        assert rec_out == "Confirmed local staged destination for attempt 3: received 0 pieces (0 payload bytes). Sender remains unconfirmed; no release or application import performed.\n"
+        assert std.sys.Fs.stat("landing/doc.md")?.file_id() == unmarked_dest_id
+        assert std.sys.Fs.stat("receiver/rx/0")?.file_id() == p0_id
+        assert std.sys.Fs.stat("receiver/rx/1")?.file_id() == p1_id
+        assert std.sys.Fs.read_text("receiver/rx/staged")? == digest
+        let marker_id = std.sys.Fs.stat("receiver/rx/staged")?.file_id()
+        assert std.sys.Fs.read("receiver/rx/counter")? == counter_bytes(3)
+        assert std.sys.Fs.read("sender/tx/counter")? == counter_bytes(1)
+
+        // 4. Later fresh status exchange on attempt 4 (> both counters) confirms staging to sender with 0 payload bytes.
+        let (sp4_code, sp4_out, _) = drill_capture(
+            ["resume", "preflight", "send", "sender/tx", "sender/doc.md", "parcel-01", "pad-node", "desk-node", "4", pin.clone()],
+        )?
+        assert sp4_code == 0 && sp4_out.contains("attempt 4")
+        let (rp4_code, rp4_out, _) = drill_capture(
+            ["resume", "preflight", "receive-json", "receiver/rx", "landing/doc.md", "parcel-01", "pad-node", "desk-node", "4", pin.clone()],
+        )?
+        assert rp4_code == 0
+        assert rp4_out == "{\"version\":1,\"attempt\":4,\"missing\":[],\"remaining_bytes\":0,\"destination\":\"staged\"}\n"
+
+        let q4 = BinaryQuery { pin: pin.clone(), number: 4 }
+        let expected_open4 = stream_framed_packet(bound_packet(pin, wire_header(q4, WIRE_OPEN)))
+        let expected_parts4 = stream_framed_packet(bound_packet(pin, wire_header(q4, WIRE_PARTS)))
+        let status_ex = run_status_exchange(
+            ["resume", "stream", "query", "sender/tx", "sender/doc.md", "parcel-01", "pad-node", "desk-node", "4", pin.clone()],
+            ["resume", "stream", "answer", "receiver/rx", "landing/doc.md", "parcel-01", "pad-node", "desk-node", "4", pin.clone()],
+            expected_open4.view_of(),
+        )?
+        assert status_ex.tx_code == 0 && status_ex.rx_code == 0
+        assert status_ex.tx_wire.len() == 141 && status_ex.rx_wire == expected_parts4
+        assert_parcel_private_stderr(status_ex.tx_err, pin, digest)
+        assert_parcel_private_stderr(status_ex.rx_err, pin, digest)
+        assert std.sys.Fs.read("sender/tx/counter")? == counter_bytes(4)
+        assert std.sys.Fs.read("receiver/rx/counter")? == counter_bytes(4)
+        assert std.sys.Fs.stat("landing/doc.md")?.file_id() == unmarked_dest_id
+        assert std.sys.Fs.stat("receiver/rx/staged")?.file_id() == marker_id
+        assert std.sys.Fs.read("landing/doc.md")? == bytes
+    }
+}
