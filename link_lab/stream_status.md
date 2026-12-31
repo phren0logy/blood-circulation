@@ -15,23 +15,26 @@ Stop both peers, preserve both stores and the destination, and run local
 ([inspect an uncertain finish](stream.md#inspect-an-uncertain-finish)). Stop
 on any local conflict.
 
-When a trusted launcher checks remote staging without transferring payload,
-it must obtain fresh approval for a strictly higher positive attempt than
-both saved `STORE/counter` files and pair the two explicit endpoints on one
-fresh authenticated, confidential, binary-clean full-duplex stream (see
-[pair the endpoints](stream.md#pair-the-endpoints) for stream wiring):
+The trusted launcher needs fresh approval and an attempt number higher
+than both saved counters. Connect the two commands on a [fresh, authenticated,
+confidential stream](stream.md#pair-the-endpoints). Run this command on
+the sender.
 
 ```sh
 /tmp/fern/binary_cli resume stream query /tmp/fern/tx /tmp/fern/item.bin parcel1 pad1 desk1 2 "$pin"
+```
+
+Run its counterpart on the receiver.
+
+```sh
 /tmp/fern/binary_cli resume stream answer /tmp/fern/rx /tmp/fern/out.bin parcel1 pad1 desk1 2 "$pin"
 ```
 
 **Do not mix status and transfer roles.** `query` and `answer` reuse the
 same `WIRE_OPEN` and `WIRE_PARTS` wire opening as ordinary `send` and
-`receive`. Pairing ordinary `send` with `answer` could cause `send` to emit
-payload frames (which `answer` rejects as oversized, spending the attempt);
-pairing `query` with ordinary `receive` could cause `receive` to stage or
-advance transfer state.
+`receive`. If an ordinary sender gets a list of missing pieces from
+`answer`, it can start sending file bytes after `answer` has finished.
+An ordinary receiver can stage a file in response to `query`.
 
 ## Exchange rules, reservations and exit codes
 
@@ -72,9 +75,9 @@ Require two zero exits before treating remote staging as confirmed:
 Run from the workspace root with `BLOOD_DB` and `BLOOD_TOOLCHAIN` unset:
 
 ```sh
-BLOOD_JOBS=1 BLOOD_NO_VERDICT_CACHE=1 nice -n 19 taskset -c 19 blood --frozen test --engine native link_lab/stream_tests.blood --skip-tag desktop
-BLOOD_JOBS=1 nice -n 19 taskset -c 19 blood --frozen check
-BLOOD_JOBS=1 nice -n 19 taskset -c 19 blood --frozen lint link_lab/stream.blood link_lab/stream_status.blood link_lab/stream_tests.blood
+BLOOD_NO_VERDICT_CACHE=1 blood --frozen test --engine native link_lab/stream_tests.blood --skip-tag desktop
+blood --frozen check
+blood --frozen lint
 ```
 
 Observed on Linux with `blood 0.0.28 (#de7e0ab5, store vintage #b6a0044a)`.
