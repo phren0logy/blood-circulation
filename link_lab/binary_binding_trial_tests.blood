@@ -1,0 +1,134 @@
+namespace link_lab
+
+// Invented application inputs. The caller receives the current revision
+// and permission separately from the route being tried.
+priv struct TrialBinding { device: u64, revision: u64, label: str, address: str }
+
+priv fn try_binding(selected: TrialBinding, route: TrialBinding, current: u64, permitted: bool,
+    data: [u8], attempt: u64, mut sent: Vec<u64>) -> bool
+    needs { std.sys.Fs, BinaryLink } fails { std.sys.IoError } {
+    if route.device != selected.device || route.revision != current || !permitted { return false }
+    endpoint_send("sender/A", "A", data, attempt, true, mut sent)?
+}
+
+// Observe decoded requests before LocalBinary can refuse them and replies
+// before any loss or delay. Keep the actual first answer for a late callback.
+priv struct BindingTrace {
+    opens: u64 = 0
+    closes: u64 = 0
+    payload: u64 = 0
+    replies: u64 = 0
+    first: Option<BinaryReply> = .None
+}
+
+priv layer BindingMeter(log: std.sync.Mutex<BindingTrace>): BinaryLink needs { BinaryLink } {
+    fn status(q: BinaryQuery) -> Option<BinaryReply> fails { std.sys.IoError } {
+        log.with { mut t =>
+            if q.closing { t.closes += 1 } else { t.opens += 1 }
+        }
+        let reply = BinaryLink.status(q)?
+        if reply.is_some() {
+            log.with { mut t =>
+                t.replies += 1
+                if t.first.is_none() { t.first = reply.clone() }
+            }
+        }
+        reply
+    }
+
+    fn put(q: BinaryQuery, index: u64, data: [u8]) -> Option<str> fails { std.sys.IoError } {
+        log.with { mut t => t.payload += data.len() }
+        let ack = BinaryLink.put(q, index, data)?
+        if ack.is_some() { log.with { mut t => t.replies += 1 } }
+        ack
+    }
+}
+
+// Substitute only after the fresh opening crossed the wire successfully.
+priv layer RetiredCallback(old: BinaryReply): BinaryLink needs { BinaryLink, std.r#test.Asserts } {
+    fn status(q: BinaryQuery) -> Option<BinaryReply> fails { std.sys.IoError } {
+        let reply = BinaryLink.status(q)?
+        let .Some(now) = reply else { assert false; return .None }
+        assert !q.closing && q.number == 2 && now.query == q && now.missing == [1u64]
+        assert old.query.pin == q.pin && old.query.number == 1 && old.missing == [0u64,1]
+        .Some(old.clone())
+    }
+    ..
+}
+
+test "binary binding trial refuses before lookup then resumes on the same device" {
+    let log = std.sync.Mutex.new(BindingTrace {})
+    defer { let _ = std.sync.Mutex.into_inner(move log) }
+    provide { std.sys.MemFs } { binding_trial(log, false)? }
+}
+
+test "binary binding trial rejects the retired opening callback during a fresh attempt" {
+    let log = std.sync.Mutex.new(BindingTrace {})
+    defer { let _ = std.sync.Mutex.into_inner(move log) }
+    provide { std.sys.MemFs } { binding_trial(log, true)? }
+}
+
+priv fn binding_trial(log: std.sync.Mutex<BindingTrace>, delayed: bool)
+    needs { std.sys.Fs, std.r#test.Asserts } fails { std.sys.IoError, NotFound } {
+    let original = TrialBinding { device: 41, revision: 7, label: "Finch", address: "perch" }
+    let renewed = TrialBinding { device: 41, revision: 8, label: "Kite", address: "roost" }
+    let data = Vec.filled(65539, 19u8)
+    data[65536] = 0
+    data[65537] = 252
+    data[65538] = 135
+    std.sys.Fs.create_dir("sender")?
+    std.sys.Fs.create_dir("receiver")?
+    provision_pair("A", data)?
+    let saved = std.sys.Fs.read("sender/A/plan")?
+    let plan = binary_plan("A", data)
+    let sent: Vec<u64> = []
+    provide { LocalBinary("receiver/A", plan, true), BindingMeter(log), WireBinary, LoseBinaryAnswer(false) } {
+        assert !try_binding(original, original, 7, true, data, 1, mut sent)?
+    }
+    assert sent == [0u64]
+    sent.clear()
+    assert log.with { t => t.opens == 1 && t.closes == 0 && t.payload == 65536 && t.replies == 2 }
+    restart_partial("sender", "receiver", saved, data[0..65536], 1)?
+
+    // The application now supplies revision 8. Every probe has a usable
+    // attempt number and a willing receiver behind the caller guard.
+    provide { LocalBinary("receiver/A", plan, true), BindingMeter(log), WireBinary } {
+        let replacement = TrialBinding { device: 52, revision: 8, label: "Finch", address: "perch" }
+        let probes = [
+            (TrialBinding { address: "nest", ..replacement.clone() }, true),
+            (TrialBinding { label: "Swift", ..replacement.clone() }, true),
+            (replacement, true),
+            (original.clone(), true),
+            (TrialBinding { revision: 9, ..renewed.clone() }, true),
+            (renewed.clone(), false)
+        ]
+        for (route, permitted) in probes {
+            let accepted = try_binding(original, route, 8, permitted, data, 2, mut sent)?
+            assert log.with { t => t.opens } == 1
+            assert log.with { t => t.closes == 0 && t.payload == 65536 && t.replies == 2 }
+            assert !accepted && sent.is_empty()
+            restart_partial("sender", "receiver", saved, data[0..65536], 1)?
+        }
+        if delayed {
+            let old = log.with { t => t.first.clone() }.get()?
+            provide { RetiredCallback(old) } {
+                assert !try_binding(original, renewed, 8, true, data, 2, mut sent)?
+            }
+            assert sent.is_empty()
+            assert log.with { t => t.opens == 2 && t.closes == 0 && t.payload == 65536 && t.replies == 3 }
+            restart_partial("sender", "receiver", saved, data[0..65536], 2)?
+            return
+        }
+        assert try_binding(original, renewed, 8, true, data, 2, mut sent)?
+    }
+    assert sent == [1u64]
+    assert log.with { t => t.opens == 2 && t.closes == 1 && t.payload == 65539 && t.replies == 5 }
+    for root in ["sender", "receiver"] {
+        assert std.sys.Fs.read("$root/A/plan")? == saved
+        assert std.sys.Fs.read("$root/A/counter")? == [0u8,0,0,0,0,0,0,2]
+    }
+    assert std.sys.Fs.read("receiver/A/1")? == [0u8,252,135]
+    assert std.sys.Fs.read("receiver/A.bin")? == data
+    assert std.sys.Fs.read("receiver/A/staged")? == std.bytes.of_str(plan.review.digest)
+    assert !std.sys.Fs.exists("sender/A.bin")?
+}
