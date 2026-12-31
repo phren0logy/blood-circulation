@@ -1,0 +1,1408 @@
+namespace link_lab.recovery
+
+priv const TEST_CLI: str = "/bin/trusted-binary-cli"
+priv const TEST_ID: str = "recover-xfer-01"
+priv const TEST_ID_B: str = "recover-xfer-02"
+priv const TEST_FROM: str = "pad-alpha"
+priv const TEST_TO: str = "desk-beta"
+
+priv fn two_piece_65539_fixture() -> Vec<u8> {
+    let total = PIECE_MAX_BYTES + 3
+    let data = Vec.filled(total, 37u8)
+    data[0] = 0
+    data[1] = 251
+    data[PIECE_MAX_BYTES - 1] = 128
+    data[PIECE_MAX_BYTES] = 200
+    data[PIECE_MAX_BYTES + 1] = 0
+    data[PIECE_MAX_BYTES + 2] = 254
+    move data
+}
+
+priv fn three_piece_fixture() -> Vec<u8> {
+    let total = 2 * PIECE_MAX_BYTES + 17
+    let data = Vec.filled(total, 53u8)
+    data[0] = 255
+    data[1] = 0
+    data[PIECE_MAX_BYTES - 1] = 129
+    data[PIECE_MAX_BYTES] = 191
+    data[2 * PIECE_MAX_BYTES] = 0
+    data[total - 1] = 252
+    move data
+}
+
+priv fn counter_u64_bytes(value: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(8)
+    b.push_u64_be(value)
+    b.into_vec()
+}
+
+priv fn capture_drill(args: Vec<str>, stdin: [u8] = []) -> (u8, str, str)
+    needs { std.sys.Fs, std.sys.Clock } fails { std.Malformed } {
+    provide { std.sys.Stdio.Capture } {
+        if !stdin.is_empty() { std.sys.Stdio.Capture.feed(stdin) }
+        let code = link_lab.binary_drill(args)
+        (code, std.sys.Stdio.Capture.stdout_text()?, std.sys.Stdio.Capture.stderr_text()?)
+    }
+}
+
+priv fn capture_recovery(
+    args: [str],
+    stdin: [u8] = [],
+    budget_ns: u64 = DEFAULT_BUDGET_NS,
+) -> (u8, str, str, u64)
+    needs { std.sys.Fs, RecoveryRunner } fails { std.Malformed } {
+    provide { std.sys.Stdio.Capture } {
+        if !stdin.is_empty() { std.sys.Stdio.Capture.feed(stdin) }
+        let code = run_recovery(args, budget_ns)
+        let unread = std.bytes.Bytes.new()
+        let left = std.sys.Stdio.read_in(mut unread) ?? 0
+        (
+            code,
+            std.sys.Stdio.Capture.stdout_text()?,
+            std.sys.Stdio.Capture.stderr_text()?,
+            left,
+        )
+    }
+}
+
+priv struct RecoveryPaths {
+    cli: str
+    tx_store: str
+    source_path: str
+    rx_store: str
+    dest_path: str
+    new_mail: str
+}
+
+priv fn test_binding(id: str = TEST_ID, from: str = TEST_FROM, to: str = TEST_TO) -> link_lab.PeerBinding {
+    link_lab.PeerBinding {
+        id: id.clone(),
+        sender: from.clone(),
+        receiver: to.clone(),
+    }
+}
+
+priv fn build_confirm_args(
+    paths: RecoveryPaths,
+    binding: link_lab.PeerBinding,
+    pin: str,
+    approved_attempt: str,
+) -> Vec<str> {
+    [
+        "confirm",
+        paths.cli.clone(),
+        paths.tx_store.clone(),
+        paths.source_path.clone(),
+        paths.rx_store.clone(),
+        paths.dest_path.clone(),
+        paths.new_mail.clone(),
+        binding.id.clone(),
+        binding.sender.clone(),
+        binding.receiver.clone(),
+        pin.clone(),
+        approved_attempt.clone(),
+    ]
+}
+
+priv fn assert_redacted_output(
+    text: str,
+    pin: str,
+    paths: RecoveryPaths,
+    extra_secrets: [str] = [],
+) needs { std.r#test.Asserts } {
+    for secret in [
+        paths.cli.clone(),
+        pin.clone(),
+        paths.tx_store.clone(),
+        paths.source_path.clone(),
+        paths.rx_store.clone(),
+        paths.dest_path.clone(),
+        paths.new_mail.clone(),
+        TEST_ID,
+        TEST_ID_B,
+        TEST_FROM,
+        TEST_TO,
+    ] {
+        if !secret.is_empty() {
+            assert !text.contains(secret)
+        }
+    }
+    for extra in extra_secrets {
+        if !extra.is_empty() {
+            assert !text.contains(extra)
+        }
+    }
+}
+
+/// Computes what `binary_cli resume inspect-pair` reports on stopped local checkpoints,
+/// using only read-only `link_lab` preflight and counter inspection so tests work on a
+/// base revision where `binary_cli` does not yet implement `resume inspect-pair`.
+priv fn simulate_inspect_pair_on_fs(args: [str]) -> (u8, Vec<u8>, Vec<u8>)
+    needs { std.sys.Fs } {
+    if args.len() != 10 || args[0] != "resume" || args[1] != "inspect-pair" {
+        return (2, [], std.bytes.of_str("usage"))
+    }
+    let tx = args[2]
+    let source = args[3]
+    let rx = args[4]
+    let dest = args[5]
+    let id = args[6]
+    let from = args[7]
+    let to = args[8]
+    let pin = args[9]
+    if !valid_operand_path(tx) || !valid_operand_path(source) ||
+        !valid_operand_path(rx) || !valid_operand_path(dest) ||
+        !valid_label(id) || !valid_label(from) || !valid_label(to) {
+        return (2, [], std.bytes.of_str("usage"))
+    }
+    if from == to || !valid_pin(pin) {
+        return (3, [], std.bytes.of_str("inspect-pair refused binding"))
+    }
+    let outcome: Result<(u8, Vec<u8>, Vec<u8>), bool> = try {
+        let .Some(real_tx) = resolve_existing_dir(tx)? else {
+            return (3, [], std.bytes.of_str("inspect-pair refused tx"))
+        }
+        let .Some(real_rx) = resolve_existing_dir(rx)? else {
+            return (3, [], std.bytes.of_str("inspect-pair refused rx"))
+        }
+        let .Some(real_src) = canonical_target_in_existing_dir(source)? else {
+            return (3, [], std.bytes.of_str("inspect-pair refused source"))
+        }
+        let .Some(real_dst) = canonical_target_in_existing_dir(dest)? else {
+            return (3, [], std.bytes.of_str("inspect-pair refused dest"))
+        }
+        if !paths_disjoint(real_tx, real_rx) || !paths_disjoint(real_tx, real_src) ||
+            !paths_disjoint(real_rx, real_src) || !paths_disjoint(real_tx, real_dst) ||
+            !paths_disjoint(real_rx, real_dst) || !paths_disjoint(real_src, real_dst) {
+            return (3, [], std.bytes.of_str("inspect-pair refused overlap"))
+        }
+        let .Some(tx_counter) = read_store_counter(tx)? else {
+            return (3, [], std.bytes.of_str("inspect-pair refused tx counter"))
+        }
+        let .Some(rx_counter) = read_store_counter(rx)? else {
+            return (3, [], std.bytes.of_str("inspect-pair refused rx counter"))
+        }
+        if tx_counter == std.u64.MAX || rx_counter == std.u64.MAX {
+            return (3, [], std.bytes.of_str("inspect-pair refused exhausted counter"))
+        }
+        let next_attempt = std.num.max(tx_counter, rx_counter) + 1
+        let scope = link_lab.ResumeScope {
+            binding: link_lab.PeerBinding {
+                id: id.clone(),
+                sender: from.clone(),
+                receiver: to.clone(),
+            },
+            attempt: next_attempt,
+            pin: pin.clone(),
+        }
+        let .Ok(_) = link_lab.preflight_sender(tx, source, scope)? else {
+            return (3, [], std.bytes.of_str("inspect-pair refused sender"))
+        }
+        let .Ok(rx_prog) = link_lab.preflight_receiver(rx, dest, scope)? else {
+            return (3, [], std.bytes.of_str("inspect-pair refused receiver"))
+        }
+        let report = PairInspectionReport {
+            version: 1,
+            sender_counter: tx_counter,
+            receiver_counter: rx_counter,
+            next_attempt,
+            missing: rx_prog.missing,
+            remaining_bytes: rx_prog.remaining_bytes,
+            destination: destination_label(rx_prog.destination),
+        }
+        .Ok((0, std.bytes.of_str("${std.json.encode(report)}\n"), []))
+    } catch {
+        std.sys.IoError { .. } => .Err(false),
+    }
+    match outcome {
+        .Ok(res) => move res,
+        .Err(_) => (1, [], std.bytes.of_str("inspect-pair io error")),
+    }
+}
+
+priv struct SimControl {
+    inspect_calls: u64 = 0
+    pair_calls: u64 = 0
+    last_inspect_args: Vec<str> = []
+    last_answer_args: Vec<str> = []
+    last_query_args: Vec<str> = []
+    inspect_fault: Option<ExecFault> = .None
+    inspect_override: Option<ChildCapture> = .None
+    pair_fault: Option<ExecFault> = .None
+    pair_override: Option<(ChildCapture, ChildCapture)> = .None
+    leave_mail_file: bool = false
+    skip_tx_counter: bool = false
+    skip_rx_counter: bool = false
+}
+
+priv layer SimRecoveryRunner(ctrl: std.sync.Mutex<SimControl>):
+    RecoveryRunner needs { std.sys.Fs, std.sys.Process } {
+    fn run_inspect(
+        cli: str,
+        move args: Vec<str>,
+        _budget_ns: u64,
+    ) -> Result<ChildCapture, ExecFault> {
+        let probe = std.sys.command(cli)
+        let probe_out = std.sys.Process.run(probe) catch {
+            std.sys.IoError { .. } | std.sys.Nonzero { .. } => { return .Err(.Spawn) },
+        }
+        if probe_out.status != (.Code { code: 0 }) {
+            return .Err(.Spawn)
+        }
+        let snap = args.clone()
+        let configured_fault = ctrl.with { mut c =>
+            c.inspect_calls += 1
+            c.last_inspect_args = snap
+            c.inspect_fault
+        }
+        if configured_fault is .Some(f) { return .Err(f) }
+        let override_cap: Option<ChildCapture> = ctrl.with { c =>
+            match c.inspect_override {
+                .Some(cap) => .Some(ChildCapture {
+                    status: cap.status,
+                    stdout: cap.stdout.clone(),
+                    stderr: cap.stderr.clone(),
+                }),
+                .None => .None,
+            }
+        }
+        if override_cap is .Some(cap) { return .Ok(move cap) }
+        let (code, out, err) = simulate_inspect_pair_on_fs(args.view_of())
+        .Ok(ChildCapture { status: .Code { code }, stdout: move out, stderr: move err })
+    }
+
+    fn run_status_pair(
+        cli: str,
+        move answer_args: Vec<str>,
+        move query_args: Vec<str>,
+        _budget_ns: u64,
+    ) -> Result<(ChildCapture, ChildCapture), ExecFault> {
+        if answer_args.len() != 10 || answer_args[0] != "resume" || answer_args[1] != "answer" ||
+            query_args.len() != 10 || query_args[0] != "resume" || query_args[1] != "query" {
+            return .Err(.Io)
+        }
+        let probe = std.sys.command(cli)
+        let _ = std.sys.Process.run(probe) catch {
+            std.sys.IoError { .. } | std.sys.Nonzero { .. } => { return .Err(.Spawn) },
+        }
+        let a_copy = answer_args.clone()
+        let q_copy = query_args.clone()
+        let (fault, leave_file, skip_tx, skip_rx) = ctrl.with { mut c =>
+            c.pair_calls += 1
+            c.last_answer_args = a_copy
+            c.last_query_args = q_copy
+            (c.pair_fault, c.leave_mail_file, c.skip_tx_counter, c.skip_rx_counter)
+        }
+        if fault is .Some(f) { return .Err(f) }
+
+        let tx_store = query_args[2].clone()
+        let rx_store = answer_args[2].clone()
+        let mail_dir = answer_args[4].clone()
+        if mail_dir != query_args[4] {
+            return .Err(.Io)
+        }
+        let attempt = std.num.parse_u64(answer_args[8]) catch {
+            std.Malformed { .. } | std.Overflow { .. } => { return .Err(.Io) },
+        }
+
+        let (_, inspect_out, _) = simulate_inspect_pair_on_fs([
+            "resume",
+            "inspect-pair",
+            tx_store.clone(),
+            query_args[3].clone(),
+            rx_store.clone(),
+            answer_args[3].clone(),
+            answer_args[5].clone(),
+            answer_args[6].clone(),
+            answer_args[7].clone(),
+            answer_args[9].clone(),
+        ])
+        let .Some(report) = decode_canonical_pair_report(inspect_out.view_of()) else {
+            return .Err(.Io)
+        }
+
+        if !skip_rx {
+            std.sys.Fs.write_durable("$rx_store/counter", counter_u64_bytes(attempt).view_of(), .Stable) catch {
+                std.sys.IoError { .. } => { return .Err(.Io) },
+            }
+        }
+        if !skip_tx {
+            std.sys.Fs.write_durable("$tx_store/counter", counter_u64_bytes(attempt).view_of(), .Stable) catch {
+                std.sys.IoError { .. } => { return .Err(.Io) },
+            }
+        }
+        if leave_file {
+            std.sys.Fs.write("$mail_dir/status-request", [1u8, 2, 3]) catch {
+                std.sys.IoError { .. } => { return .Err(.Io) },
+            }
+        }
+
+        let override_pair: Option<(ChildCapture, ChildCapture)> = ctrl.with { c =>
+            match c.pair_override {
+                .Some((rx_c, tx_c)) => .Some((
+                    ChildCapture {
+                        status: rx_c.status,
+                        stdout: rx_c.stdout.clone(),
+                        stderr: rx_c.stderr.clone(),
+                    },
+                    ChildCapture {
+                        status: tx_c.status,
+                        stdout: tx_c.stdout.clone(),
+                        stderr: tx_c.stderr.clone(),
+                    },
+                )),
+                .None => .None,
+            }
+        }
+        if override_pair is .Some(pair) { return .Ok(move pair) }
+
+        if report.missing.is_empty() {
+            return .Ok((
+                ChildCapture {
+                    status: .Code { code: 0 },
+                    stdout: expected_staged_answer_stdout(attempt),
+                    stderr: [],
+                },
+                ChildCapture {
+                    status: .Code { code: 0 },
+                    stdout: expected_staged_query_stdout(attempt),
+                    stderr: [],
+                },
+            ))
+        }
+        .Ok((
+            ChildCapture {
+                status: .Code { code: 3 },
+                stdout: [],
+                stderr: expected_partial_answer_stderr(
+                    attempt,
+                    report.missing.view_of(),
+                    report.remaining_bytes,
+                ),
+            },
+            ChildCapture {
+                status: .Code { code: 3 },
+                stdout: [],
+                stderr: expected_partial_query_stderr(
+                    attempt,
+                    report.missing.view_of(),
+                    report.remaining_bytes,
+                ),
+            },
+        ))
+    }
+}
+
+priv fn capture_sim_recovery(
+    ctrl: std.sync.Mutex<SimControl>,
+    args: [str],
+    stdin: [u8] = [],
+    budget_ns: u64 = DEFAULT_BUDGET_NS,
+) -> (u8, str, str, u64)
+    needs { std.sys.Fs, std.sys.Process } fails { std.Malformed } {
+    provide { SimRecoveryRunner(ctrl) } {
+        capture_recovery(args, stdin, budget_ns)?
+    }
+}
+
+test "recovery help usage and pre-exchange refusals spend no counter create no mailbox and leak nothing" {
+    let ctrl = std.sync.Mutex.new(SimControl {})
+    defer { let _ = std.sync.Mutex.into_inner(move ctrl) }
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test } {
+        let help_cases: Vec<Vec<str>> = [
+            ["--help"],
+            ["-h"],
+            ["confirm", "--help"],
+            ["confirm", "-h"],
+        ]
+        for help_args in help_cases {
+            let (h_code, h_out, h_err, _) = capture_sim_recovery(ctrl, help_args)?
+            assert h_code == 0 && h_err == ""
+            assert h_out.contains("recovery confirm CLI_ABSOLUTE TX SOURCE RX DEST NEW_MAIL ID FROM TO PIN APPROVED_ATTEMPT < reviewed.json")
+            assert h_out.contains("4 verified partial") && h_out.contains("3 pre-exchange refusal")
+            assert h_out.contains("no acceptance, release, collection, or import")
+        }
+
+        for dir in ["/bin", "sender-root", "receiver-root", "landing", "mail-parent"] {
+            std.sys.Fs.make_dir_all(dir)?
+        }
+        std.sys.Fs.write(TEST_CLI, [127u8, 69, 76, 70])?
+
+        let data = two_piece_65539_fixture()
+        assert data.len() == 65539
+        std.sys.Fs.write("sender-root/source.bin", data)?
+        let (prep_code, prep_out, _) = capture_drill(
+            ["resume", "prepare", "sender-root/tx", "sender-root/source.bin", TEST_ID, TEST_FROM, TEST_TO],
+        )?
+        assert prep_code == 0
+        let pin = prep_out.trim()
+        let plan_bytes = std.sys.Fs.read("sender-root/tx/plan")?
+        let (init_code, _, _) = capture_drill(
+            ["resume", "init", "receiver-root/rx", "landing/dest.bin", TEST_ID, TEST_FROM, TEST_TO, pin.clone()],
+            plan_bytes.view_of(),
+        )?
+        assert init_code == 0
+
+        let paths = RecoveryPaths {
+            cli: TEST_CLI,
+            tx_store: "sender-root/tx",
+            source_path: "sender-root/source.bin",
+            rx_store: "receiver-root/rx",
+            dest_path: "landing/dest.bin",
+            new_mail: "mail-parent/box-1",
+        }
+
+        // Canonical initial inspect-pair report matches the exact wire schema and key order.
+        let (insp_code, reviewed_initial, _) = simulate_inspect_pair_on_fs([
+            "resume",
+            "inspect-pair",
+            paths.tx_store.clone(),
+            paths.source_path.clone(),
+            paths.rx_store.clone(),
+            paths.dest_path.clone(),
+            TEST_ID,
+            TEST_FROM,
+            TEST_TO,
+            pin.clone(),
+        ])
+        assert insp_code == 0
+        let expected_wire = "{\"version\":1,\"sender_counter\":0,\"receiver_counter\":0,\"next_attempt\":1,\"missing\":[0,1],\"remaining_bytes\":65539,\"destination\":\"absent\"}\n"
+        assert reviewed_initial == std.bytes.of_str(expected_wire)
+
+        let base = build_confirm_args(paths, test_binding(), pin, "1")
+
+        // 1. Usage validation exits 2 without reading stdin, creating NEW_MAIL, or spawning inspect-pair.
+        let empty_args: Vec<str> = []
+        let short_args = base.slice(0, 11)
+        let extra_args = base.clone()
+        extra_args.push("extra")
+        let wrong_sub = base.clone()
+        wrong_sub[0] = "send"
+        let rel_cli = base.clone()
+        rel_cli[1] = "bin/trusted-binary-cli"
+        let slash_cli = base.clone()
+        slash_cli[1] = "/bin/"
+        let slash_mail = base.clone()
+        slash_mail[6] = "mail-parent/box-1/"
+        let bad_id = base.clone()
+        bad_id[7] = "bad/id"
+        let overlong_from = base.clone()
+        overlong_from[8] = std.text.repeat("a", 49)
+        let zero_attempt = base.clone()
+        zero_attempt[11] = "0"
+        let leading_zero_attempt = base.clone()
+        leading_zero_attempt[11] = "01"
+        let neg_attempt = base.clone()
+        neg_attempt[11] = "-1"
+        let overflow_attempt = base.clone()
+        overflow_attempt[11] = "18446744073709551616"
+
+        for bad_usage in [
+            empty_args,
+            short_args,
+            extra_args,
+            wrong_sub,
+            rel_cli,
+            slash_cli,
+            slash_mail,
+            bad_id,
+            overlong_from,
+            zero_attempt,
+            leading_zero_attempt,
+            neg_attempt,
+            overflow_attempt,
+        ] {
+            let (u_code, u_out, u_err, u_left) = capture_sim_recovery(ctrl, bad_usage, reviewed_initial.view_of())?
+            assert u_code == 2 && u_out == "" && u_err.contains("usage:")
+            assert u_left == reviewed_initial.len()
+            assert_redacted_output(u_err, pin, paths)
+        }
+        assert ctrl.with { c => c.inspect_calls == 0 && c.pair_calls == 0 }
+        assert !std.sys.Fs.exists(paths.new_mail)?
+
+        // 2. Malformed, oversized, non-canonical, reordered, wrong-version, and inconsistent reviewed JSON refuse (exit 3).
+        let oversized_json = Vec.filled(REVIEWED_JSON_LIMIT + 10, 'a')
+        let no_newline = expected_wire[..expected_wire.len() - 1]
+        let crlf_line = "${no_newline}\r\n"
+        let two_lines = "$expected_wire$expected_wire"
+        let pretty_spaced = "{ \"version\": 1, \"sender_counter\": 0, \"receiver_counter\": 0, \"next_attempt\": 1, \"missing\": [0, 1], \"remaining_bytes\": 65539, \"destination\": \"absent\" }\n"
+        let reordered_keys = "{\"sender_counter\":0,\"version\":1,\"receiver_counter\":0,\"next_attempt\":1,\"missing\":[0,1],\"remaining_bytes\":65539,\"destination\":\"absent\"}\n"
+        let extra_field = "{\"version\":1,\"sender_counter\":0,\"receiver_counter\":0,\"next_attempt\":1,\"missing\":[0,1],\"remaining_bytes\":65539,\"destination\":\"absent\",\"extra\":true}\n"
+        let bad_version = "{\"version\":2,\"sender_counter\":0,\"receiver_counter\":0,\"next_attempt\":1,\"missing\":[0,1],\"remaining_bytes\":65539,\"destination\":\"absent\"}\n"
+        let bad_dest = "{\"version\":1,\"sender_counter\":0,\"receiver_counter\":0,\"next_attempt\":1,\"missing\":[0,1],\"remaining_bytes\":65539,\"destination\":\"released\"}\n"
+        let unsorted_missing = "{\"version\":1,\"sender_counter\":0,\"receiver_counter\":0,\"next_attempt\":1,\"missing\":[1,0],\"remaining_bytes\":65539,\"destination\":\"absent\"}\n"
+        let dup_missing = "{\"version\":1,\"sender_counter\":0,\"receiver_counter\":0,\"next_attempt\":1,\"missing\":[0,0],\"remaining_bytes\":65539,\"destination\":\"absent\"}\n"
+        let over_80_missing = "{\"version\":1,\"sender_counter\":0,\"receiver_counter\":0,\"next_attempt\":1,\"missing\":[80],\"remaining_bytes\":1,\"destination\":\"absent\"}\n"
+        let zero_rem_with_missing = "{\"version\":1,\"sender_counter\":0,\"receiver_counter\":0,\"next_attempt\":1,\"missing\":[1],\"remaining_bytes\":0,\"destination\":\"absent\"}\n"
+        let staged_with_missing = "{\"version\":1,\"sender_counter\":0,\"receiver_counter\":0,\"next_attempt\":1,\"missing\":[1],\"remaining_bytes\":3,\"destination\":\"staged\"}\n"
+        let empty_missing_absent = "{\"version\":1,\"sender_counter\":0,\"receiver_counter\":0,\"next_attempt\":1,\"missing\":[],\"remaining_bytes\":0,\"destination\":\"absent\"}\n"
+        let empty_missing_unmarked = "{\"version\":1,\"sender_counter\":0,\"receiver_counter\":0,\"next_attempt\":1,\"missing\":[],\"remaining_bytes\":0,\"destination\":\"unmarked\"}\n"
+        let empty_missing_nonzero_bytes = "{\"version\":1,\"sender_counter\":0,\"receiver_counter\":0,\"next_attempt\":1,\"missing\":[],\"remaining_bytes\":3,\"destination\":\"staged\"}\n"
+        let exhausted_json = "{\"version\":1,\"sender_counter\":18446744073709551615,\"receiver_counter\":0,\"next_attempt\":1,\"missing\":[0,1],\"remaining_bytes\":65539,\"destination\":\"absent\"}\n"
+        let bad_next_math = "{\"version\":1,\"sender_counter\":1,\"receiver_counter\":1,\"next_attempt\":4,\"missing\":[0,1],\"remaining_bytes\":65539,\"destination\":\"absent\"}\n"
+
+        let malformed_inputs: Vec<Vec<u8>> = [
+            [],
+            oversized_json,
+            [255u8, 254, '\n'],
+            std.bytes.of_str(no_newline),
+            std.bytes.of_str(crlf_line),
+            std.bytes.of_str(two_lines),
+            std.bytes.of_str(pretty_spaced),
+            std.bytes.of_str(reordered_keys),
+            std.bytes.of_str(extra_field),
+            std.bytes.of_str(bad_version),
+            std.bytes.of_str(bad_dest),
+            std.bytes.of_str(unsorted_missing),
+            std.bytes.of_str(dup_missing),
+            std.bytes.of_str(over_80_missing),
+            std.bytes.of_str(zero_rem_with_missing),
+            std.bytes.of_str(staged_with_missing),
+            std.bytes.of_str(empty_missing_absent),
+            std.bytes.of_str(empty_missing_unmarked),
+            std.bytes.of_str(empty_missing_nonzero_bytes),
+            std.bytes.of_str(exhausted_json),
+            std.bytes.of_str(bad_next_math),
+        ]
+        for bad_in in malformed_inputs {
+            let (r_code, r_out, r_err, _) = capture_sim_recovery(ctrl, base, bad_in.view_of())?
+            assert r_code == 3 && r_out == "" && r_err.contains("refused before exchange")
+            assert_redacted_output(r_err, pin, paths)
+            assert !std.sys.Fs.exists(paths.new_mail)?
+        }
+        assert ctrl.with { c => c.inspect_calls == 0 && c.pair_calls == 0 }
+
+        // 3. Approved attempt mismatch (higher or lower than reviewed next_attempt), bad PIN, FROM == TO.
+        let unreviewed_higher = build_confirm_args(paths, test_binding(), pin, "2")
+        let same_peers = build_confirm_args(paths, test_binding(TEST_ID, TEST_FROM, TEST_FROM), pin, "1")
+        let short_pin = build_confirm_args(paths, test_binding(), "abcd", "1")
+        let upper_pin = build_confirm_args(paths, test_binding(), std.text.repeat("A", 64), "1")
+        let wrong_pin = build_confirm_args(paths, test_binding(), std.text.repeat("0", 64), "1")
+        for bad_arg_case in [unreviewed_higher, same_peers, short_pin, upper_pin, wrong_pin] {
+            let (r_code, r_out, r_err, _) = capture_sim_recovery(ctrl, bad_arg_case, reviewed_initial.view_of())?
+            assert r_code == 3 && r_out == "" && r_err.contains("refused before exchange")
+            assert_redacted_output(r_err, pin, paths)
+            assert !std.sys.Fs.exists(paths.new_mail)?
+        }
+
+        // 4. Overlapping mailbox, existing mailbox (dir, file, dangling symlink), bad CLI, and non-dir parent refuse.
+        std.sys.Fs.create_dir("mail-parent/occupied-dir")?
+        std.sys.Fs.write("mail-parent/occupied-file", [7u8])?
+        std.sys.Fs.symlink("nonexistent-target", "mail-parent/dangling-link")?
+        std.sys.Fs.symlink(TEST_CLI, "/bin/cli-symlink")?
+        std.sys.Fs.symlink("mail-parent", "mail-parent-link")?
+
+        let bad_path_cases: Vec<Vec<str>> = [
+            build_confirm_args(RecoveryPaths { cli: "/bin/missing-cli", tx_store: paths.tx_store.clone(), source_path: paths.source_path.clone(), rx_store: paths.rx_store.clone(), dest_path: paths.dest_path.clone(), new_mail: paths.new_mail.clone() }, test_binding(), pin, "1"),
+            build_confirm_args(RecoveryPaths { cli: "/bin", tx_store: paths.tx_store.clone(), source_path: paths.source_path.clone(), rx_store: paths.rx_store.clone(), dest_path: paths.dest_path.clone(), new_mail: paths.new_mail.clone() }, test_binding(), pin, "1"),
+            build_confirm_args(RecoveryPaths { cli: "/bin/cli-symlink", tx_store: paths.tx_store.clone(), source_path: paths.source_path.clone(), rx_store: paths.rx_store.clone(), dest_path: paths.dest_path.clone(), new_mail: paths.new_mail.clone() }, test_binding(), pin, "1"),
+            build_confirm_args(RecoveryPaths { cli: TEST_CLI, tx_store: paths.tx_store.clone(), source_path: paths.source_path.clone(), rx_store: paths.rx_store.clone(), dest_path: paths.dest_path.clone(), new_mail: "mail-parent/occupied-dir" }, test_binding(), pin, "1"),
+            build_confirm_args(RecoveryPaths { cli: TEST_CLI, tx_store: paths.tx_store.clone(), source_path: paths.source_path.clone(), rx_store: paths.rx_store.clone(), dest_path: paths.dest_path.clone(), new_mail: "mail-parent/occupied-file" }, test_binding(), pin, "1"),
+            build_confirm_args(RecoveryPaths { cli: TEST_CLI, tx_store: paths.tx_store.clone(), source_path: paths.source_path.clone(), rx_store: paths.rx_store.clone(), dest_path: paths.dest_path.clone(), new_mail: "mail-parent/dangling-link" }, test_binding(), pin, "1"),
+            build_confirm_args(RecoveryPaths { cli: TEST_CLI, tx_store: paths.tx_store.clone(), source_path: paths.source_path.clone(), rx_store: paths.rx_store.clone(), dest_path: paths.dest_path.clone(), new_mail: "missing-parent/box-1" }, test_binding(), pin, "1"),
+            build_confirm_args(RecoveryPaths { cli: TEST_CLI, tx_store: paths.tx_store.clone(), source_path: paths.source_path.clone(), rx_store: paths.rx_store.clone(), dest_path: paths.dest_path.clone(), new_mail: "mail-parent/occupied-file/box-1" }, test_binding(), pin, "1"),
+            build_confirm_args(RecoveryPaths { cli: TEST_CLI, tx_store: paths.tx_store.clone(), source_path: paths.source_path.clone(), rx_store: paths.rx_store.clone(), dest_path: paths.dest_path.clone(), new_mail: "mail-parent-link/box-1" }, test_binding(), pin, "1"),
+            build_confirm_args(RecoveryPaths { cli: TEST_CLI, tx_store: paths.tx_store.clone(), source_path: paths.source_path.clone(), rx_store: paths.rx_store.clone(), dest_path: paths.dest_path.clone(), new_mail: "sender-root/tx/nested-mail" }, test_binding(), pin, "1"),
+            build_confirm_args(RecoveryPaths { cli: TEST_CLI, tx_store: paths.tx_store.clone(), source_path: paths.source_path.clone(), rx_store: paths.rx_store.clone(), dest_path: paths.dest_path.clone(), new_mail: "receiver-root/rx/nested-mail" }, test_binding(), pin, "1"),
+            build_confirm_args(RecoveryPaths { cli: TEST_CLI, tx_store: paths.tx_store.clone(), source_path: paths.source_path.clone(), rx_store: paths.rx_store.clone(), dest_path: paths.dest_path.clone(), new_mail: "landing/dest.bin" }, test_binding(), pin, "1"),
+            build_confirm_args(RecoveryPaths { cli: TEST_CLI, tx_store: paths.tx_store.clone(), source_path: paths.source_path.clone(), rx_store: "sender-root/tx", dest_path: paths.dest_path.clone(), new_mail: paths.new_mail.clone() }, test_binding(), pin, "1"),
+        ]
+        for bad_path_args in bad_path_cases {
+            let (p_code, p_out, p_err, _) = capture_sim_recovery(ctrl, bad_path_args, reviewed_initial.view_of())?
+            assert p_code == 3 && p_out == "" && p_err.contains("refused before exchange")
+            assert_redacted_output(p_err, pin, paths, ["occupied-dir", "occupied-file", "dangling-link", "cli-symlink"])
+        }
+        assert std.sys.Fs.read("mail-parent/occupied-file")? == [7u8]
+        assert std.sys.Fs.lstat("mail-parent/dangling-link")?.kind == .Symlink
+        assert !std.sys.Fs.exists(paths.new_mail)?
+        assert ctrl.with { c => c.pair_calls == 0 }
+
+        // 5. Stale reviewed JSON, live inspect-pair byte-for-byte drift, non-canonical live output,
+        //    inspect-pair exit 3, exhausted live counters, and empty missing without staged all refuse (exit 3)
+        //    before creating NEW_MAIL; inspect-pair exit 1 / timeout fail closed with exit 1 without creating NEW_MAIL.
+        std.sys.Fs.write_durable("sender-root/tx/counter", counter_u64_bytes(1).view_of(), .Stable)?
+        let (stale_code, stale_out, stale_err, _) = capture_sim_recovery(ctrl, base, reviewed_initial.view_of())?
+        assert stale_code == 3 && stale_out == "" && stale_err.contains("refused before exchange")
+        assert_redacted_output(stale_err, pin, paths)
+        assert !std.sys.Fs.exists(paths.new_mail)?
+        std.sys.Fs.write_durable("sender-root/tx/counter", counter_u64_bytes(0).view_of(), .Stable)?
+
+        ctrl.with { mut c =>
+            c.inspect_override = .Some(ChildCapture {
+                status: .Code { code: 0 },
+                stdout: std.bytes.of_str(pretty_spaced),
+                stderr: std.bytes.of_str("private-child-inspect=$pin"),
+            })
+        }
+        let (nc_code, nc_out, nc_err, _) = capture_sim_recovery(ctrl, base, reviewed_initial.view_of())?
+        assert nc_code == 3 && nc_out == ""
+        assert_redacted_output(nc_err, pin, paths, ["private-child-inspect"])
+        assert !std.sys.Fs.exists(paths.new_mail)?
+
+        ctrl.with { mut c =>
+            c.inspect_override = .Some(ChildCapture {
+                status: .Code { code: 3 },
+                stdout: [],
+                stderr: std.bytes.of_str("secret-inspect-refusal=${paths.tx_store}"),
+            })
+        }
+        let (ir_code, ir_out, ir_err, _) = capture_sim_recovery(ctrl, base, reviewed_initial.view_of())?
+        assert ir_code == 3 && ir_out == ""
+        assert_redacted_output(ir_err, pin, paths, ["secret-inspect-refusal"])
+        assert !std.sys.Fs.exists(paths.new_mail)?
+
+        ctrl.with { mut c =>
+            c.inspect_override = .Some(ChildCapture {
+                status: .Code { code: 1 },
+                stdout: [],
+                stderr: std.bytes.of_str("secret-inspect-io=$pin"),
+            })
+        }
+        let (io_code, io_out, io_err, _) = capture_sim_recovery(ctrl, base, reviewed_initial.view_of())?
+        assert io_code == 1 && io_out == "" && io_err.contains("unknown before mailbox creation")
+        assert_redacted_output(io_err, pin, paths, ["secret-inspect-io"])
+        assert !std.sys.Fs.exists(paths.new_mail)?
+
+        ctrl.with { mut c =>
+            c.inspect_override = .None
+            c.inspect_fault = .Some(.TimedOut)
+        }
+        let (to_code, to_out, to_err, _) = capture_sim_recovery(ctrl, base, reviewed_initial.view_of())?
+        assert to_code == 1 && to_out == "" && to_err.contains("unknown before mailbox creation")
+        assert_redacted_output(to_err, pin, paths)
+        assert !std.sys.Fs.exists(paths.new_mail)?
+        ctrl.with { mut c => c.inspect_fault = .None }
+
+        // Exhausted counter on disk refuses before creating NEW_MAIL.
+        std.sys.Fs.write_durable("sender-root/tx/counter", counter_u64_bytes(std.u64.MAX).view_of(), .Stable)?
+        let (ex_code, ex_out, ex_err, _) = capture_sim_recovery(ctrl, base, reviewed_initial.view_of())?
+        assert ex_code == 3 && ex_out == ""
+        assert_redacted_output(ex_err, pin, paths)
+        assert !std.sys.Fs.exists(paths.new_mail)?
+        std.sys.Fs.write_durable("sender-root/tx/counter", counter_u64_bytes(0).view_of(), .Stable)?
+
+        // All pieces saved in RX without rx/staged (absent and unmarked) refuse before creating NEW_MAIL.
+        std.sys.Fs.write_durable("receiver-root/rx/0", data.view_of()[..PIECE_MAX_BYTES], .Stable)?
+        std.sys.Fs.write_durable("receiver-root/rx/1", data.view_of()[PIECE_MAX_BYTES..], .Stable)?
+        let (abs_i_code, abs_reviewed, _) = simulate_inspect_pair_on_fs([
+            "resume", "inspect-pair", paths.tx_store.clone(), paths.source_path.clone(),
+            paths.rx_store.clone(), paths.dest_path.clone(), TEST_ID, TEST_FROM, TEST_TO, pin.clone(),
+        ])
+        assert abs_i_code == 0
+        let (abs_code, abs_out, abs_err, _) = capture_sim_recovery(ctrl, base, abs_reviewed.view_of())?
+        assert abs_code == 3 && abs_out == "" && abs_err.contains("without a verified staged destination")
+        assert_redacted_output(abs_err, pin, paths)
+        assert !std.sys.Fs.exists(paths.new_mail)?
+
+        std.sys.Fs.write_durable("landing/dest.bin", data.view_of(), .Stable)?
+        let (unm_i_code, unm_reviewed, _) = simulate_inspect_pair_on_fs([
+            "resume", "inspect-pair", paths.tx_store.clone(), paths.source_path.clone(),
+            paths.rx_store.clone(), paths.dest_path.clone(), TEST_ID, TEST_FROM, TEST_TO, pin.clone(),
+        ])
+        assert unm_i_code == 0
+        let (unm_code, unm_out, unm_err, _) = capture_sim_recovery(ctrl, base, unm_reviewed.view_of())?
+        assert unm_code == 3 && unm_out == "" && unm_err.contains("without a verified staged destination")
+        assert_redacted_output(unm_err, pin, paths)
+        assert !std.sys.Fs.exists(paths.new_mail)?
+        assert std.sys.Fs.read("sender-root/tx/counter")? == counter_u64_bytes(0)
+        assert std.sys.Fs.read("receiver-root/rx/counter")? == counter_u64_bytes(0)
+        assert ctrl.with { c => c.pair_calls == 0 }
+    }
+}
+
+test "recovery distinguishes verified staged verified partial and fail-closed ambiguous outcomes" {
+    let ctrl = std.sync.Mutex.new(SimControl {})
+    defer { let _ = std.sync.Mutex.into_inner(move ctrl) }
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test } {
+        for dir in ["/bin", "left", "right", "out", "boxes"] {
+            std.sys.Fs.make_dir_all(dir)?
+        }
+        std.sys.Fs.write(TEST_CLI, [127u8, 69, 76, 70])?
+
+        let data = three_piece_fixture()
+        std.sys.Fs.write("left/blob.bin", data)?
+        let (prep_code, prep_out, _) = capture_drill(
+            ["resume", "prepare", "left/tx", "left/blob.bin", TEST_ID, TEST_FROM, TEST_TO],
+        )?
+        assert prep_code == 0
+        let pin = prep_out.trim()
+        let plan_bytes = std.sys.Fs.read("left/tx/plan")?
+        let (init_code, _, _) = capture_drill(
+            ["resume", "init", "right/rx", "out/blob.bin", TEST_ID, TEST_FROM, TEST_TO, pin.clone()],
+            plan_bytes.view_of(),
+        )?
+        assert init_code == 0
+
+        // Seed partial progress: piece 0 and piece 2 present, piece 1 (65536 bytes) missing.
+        std.sys.Fs.write_durable("right/rx/0", data.view_of()[..PIECE_MAX_BYTES], .Stable)?
+        std.sys.Fs.write_durable("right/rx/2", data.view_of()[2 * PIECE_MAX_BYTES..], .Stable)?
+
+        // 1. Consistent partial exchange -> exit 4, empty stdout, redacted stderr, NEW_MAIL created once.
+        let p1 = RecoveryPaths {
+            cli: TEST_CLI,
+            tx_store: "left/tx",
+            source_path: "left/blob.bin",
+            rx_store: "right/rx",
+            dest_path: "out/blob.bin",
+            new_mail: "boxes/m1",
+        }
+        let (_, rev1, _) = simulate_inspect_pair_on_fs([
+            "resume", "inspect-pair", p1.tx_store.clone(), p1.source_path.clone(),
+            p1.rx_store.clone(), p1.dest_path.clone(), TEST_ID, TEST_FROM, TEST_TO, pin.clone(),
+        ])
+        let (c1, o1, e1, _) = capture_sim_recovery(
+            ctrl,
+            build_confirm_args(p1, test_binding(), pin, "1"),
+            rev1.view_of(),
+        )?
+        assert c1 == 4 && o1 == ""
+        assert e1.contains("verified partial: 1 missing pieces (65536 payload bytes remaining, 0 payload bytes transferred)")
+        assert_redacted_output(e1, pin, p1)
+        assert std.sys.Fs.exists("boxes/m1")? && std.sys.Fs.list("boxes/m1")?.is_empty()
+        assert std.sys.Fs.read("left/tx/counter")? == counter_u64_bytes(1)
+        assert std.sys.Fs.read("right/rx/counter")? == counter_u64_bytes(1)
+        assert !std.sys.Fs.exists("out/blob.bin")? && !std.sys.Fs.exists("right/rx/staged")?
+
+        // Verify exact CLI invocations passed to inspect-pair, answer, and query.
+        ctrl.with { c =>
+            assert c.last_inspect_args == [
+                "resume", "inspect-pair", "left/tx", "left/blob.bin", "right/rx", "out/blob.bin",
+                TEST_ID, TEST_FROM, TEST_TO, pin.clone(),
+            ]
+            assert c.last_answer_args == [
+                "resume", "answer", "right/rx", "out/blob.bin", "boxes/m1",
+                TEST_ID, TEST_FROM, TEST_TO, "1", pin.clone(),
+            ]
+            assert c.last_query_args == [
+                "resume", "query", "left/tx", "left/blob.bin", "boxes/m1",
+                TEST_ID, TEST_FROM, TEST_TO, "1", pin.clone(),
+            ]
+        }
+
+        // 2. Ambiguous exit-3 cases MUST fail closed with exit 1 (never exit 4), preserving mailbox and stores.
+        // 2a: Both exit 3, but query emitted a refusal message instead of matching partial report.
+        let p2 = RecoveryPaths {
+            cli: TEST_CLI, tx_store: "left/tx", source_path: "left/blob.bin",
+            rx_store: "right/rx", dest_path: "out/blob.bin", new_mail: "boxes/m2",
+        }
+        let (_, rev2, _) = simulate_inspect_pair_on_fs([
+            "resume", "inspect-pair", p2.tx_store.clone(), p2.source_path.clone(),
+            p2.rx_store.clone(), p2.dest_path.clone(), TEST_ID, TEST_FROM, TEST_TO, pin.clone(),
+        ])
+        ctrl.with { mut c =>
+            c.pair_override = .Some((
+                ChildCapture {
+                    status: .Code { code: 3 },
+                    stdout: [],
+                    stderr: expected_partial_answer_stderr(2, [1], 65536),
+                },
+                ChildCapture {
+                    status: .Code { code: 3 },
+                    stdout: [],
+                    stderr: std.bytes.of_str("Resume query refused a stale reply after reserving attempt 2. secret=$pin\n"),
+                },
+            ))
+        }
+        let (c2, o2, e2, _) = capture_sim_recovery(
+            ctrl,
+            build_confirm_args(p2, test_binding(), pin, "2"),
+            rev2.view_of(),
+        )?
+        assert c2 == 1 && o2 == "" && e2.contains("outcome unknown")
+        assert_redacted_output(e2, pin, p2, ["secret="])
+        assert std.sys.Fs.exists("boxes/m2")?
+
+        // 2b: Both exit 3, but answer and query disagree on missing piece indices ([0,1] vs [1]).
+        let p3 = RecoveryPaths {
+            cli: TEST_CLI, tx_store: "left/tx", source_path: "left/blob.bin",
+            rx_store: "right/rx", dest_path: "out/blob.bin", new_mail: "boxes/m3",
+        }
+        let (_, rev3, _) = simulate_inspect_pair_on_fs([
+            "resume", "inspect-pair", p3.tx_store.clone(), p3.source_path.clone(),
+            p3.rx_store.clone(), p3.dest_path.clone(), TEST_ID, TEST_FROM, TEST_TO, pin.clone(),
+        ])
+        ctrl.with { mut c =>
+            c.pair_override = .Some((
+                ChildCapture {
+                    status: .Code { code: 3 },
+                    stdout: [],
+                    stderr: expected_partial_answer_stderr(3, [0, 1], 131072),
+                },
+                ChildCapture {
+                    status: .Code { code: 3 },
+                    stdout: [],
+                    stderr: expected_partial_query_stderr(3, [1], 65536),
+                },
+            ))
+        }
+        let (c3, o3, e3, _) = capture_sim_recovery(
+            ctrl,
+            build_confirm_args(p3, test_binding(), pin, "3"),
+            rev3.view_of(),
+        )?
+        assert c3 == 1 && o3 == "" && e3.contains("outcome unknown")
+        assert_redacted_output(e3, pin, p3)
+        assert std.sys.Fs.exists("boxes/m3")?
+
+        // 2c: Both exit 3 with empty stderr -> ambiguous exit 3 alone MUST fail closed with exit 1.
+        let p4 = RecoveryPaths {
+            cli: TEST_CLI, tx_store: "left/tx", source_path: "left/blob.bin",
+            rx_store: "right/rx", dest_path: "out/blob.bin", new_mail: "boxes/m4",
+        }
+        let (_, rev4, _) = simulate_inspect_pair_on_fs([
+            "resume", "inspect-pair", p4.tx_store.clone(), p4.source_path.clone(),
+            p4.rx_store.clone(), p4.dest_path.clone(), TEST_ID, TEST_FROM, TEST_TO, pin.clone(),
+        ])
+        ctrl.with { mut c =>
+            c.pair_override = .Some((
+                ChildCapture { status: .Code { code: 3 }, stdout: [], stderr: [] },
+                ChildCapture { status: .Code { code: 3 }, stdout: [], stderr: [] },
+            ))
+        }
+        let (c4, o4, e4, _) = capture_sim_recovery(
+            ctrl,
+            build_confirm_args(p4, test_binding(), pin, "4"),
+            rev4.view_of(),
+        )?
+        assert c4 == 1 && o4 == "" && e4.contains("outcome unknown")
+        assert_redacted_output(e4, pin, p4)
+
+        // 2d: Leftover unconsumed file in NEW_MAIL or unadvanced counter fails closed with exit 1 and preserves mailbox file.
+        let p5 = RecoveryPaths {
+            cli: TEST_CLI, tx_store: "left/tx", source_path: "left/blob.bin",
+            rx_store: "right/rx", dest_path: "out/blob.bin", new_mail: "boxes/m5",
+        }
+        let (_, rev5, _) = simulate_inspect_pair_on_fs([
+            "resume", "inspect-pair", p5.tx_store.clone(), p5.source_path.clone(),
+            p5.rx_store.clone(), p5.dest_path.clone(), TEST_ID, TEST_FROM, TEST_TO, pin.clone(),
+        ])
+        ctrl.with { mut c =>
+            c.pair_override = .None
+            c.leave_mail_file = true
+        }
+        let (c5, o5, e5, _) = capture_sim_recovery(
+            ctrl,
+            build_confirm_args(p5, test_binding(), pin, "5"),
+            rev5.view_of(),
+        )?
+        assert c5 == 1 && o5 == "" && e5.contains("outcome unknown")
+        assert std.sys.Fs.read("boxes/m5/status-request")? == [1u8, 2, 3]
+        ctrl.with { mut c => c.leave_mail_file = false }
+
+        let p6 = RecoveryPaths {
+            cli: TEST_CLI, tx_store: "left/tx", source_path: "left/blob.bin",
+            rx_store: "right/rx", dest_path: "out/blob.bin", new_mail: "boxes/m6",
+        }
+        let (_, rev6, _) = simulate_inspect_pair_on_fs([
+            "resume", "inspect-pair", p6.tx_store.clone(), p6.source_path.clone(),
+            p6.rx_store.clone(), p6.dest_path.clone(), TEST_ID, TEST_FROM, TEST_TO, pin.clone(),
+        ])
+        ctrl.with { mut c => c.skip_rx_counter = true }
+        let (c6, o6, e6, _) = capture_sim_recovery(
+            ctrl,
+            build_confirm_args(p6, test_binding(), pin, "6"),
+            rev6.view_of(),
+        )?
+        assert c6 == 1 && o6 == "" && e6.contains("outcome unknown")
+        ctrl.with { mut c => c.skip_rx_counter = false }
+
+        // 2e: Both children exit 0 while pre-exchange evidence was partial -> fail closed with exit 1!
+        let p7 = RecoveryPaths {
+            cli: TEST_CLI, tx_store: "left/tx", source_path: "left/blob.bin",
+            rx_store: "right/rx", dest_path: "out/blob.bin", new_mail: "boxes/m7",
+        }
+        let (_, rev7, _) = simulate_inspect_pair_on_fs([
+            "resume", "inspect-pair", p7.tx_store.clone(), p7.source_path.clone(),
+            p7.rx_store.clone(), p7.dest_path.clone(), TEST_ID, TEST_FROM, TEST_TO, pin.clone(),
+        ])
+        ctrl.with { mut c =>
+            c.pair_override = .Some((
+                ChildCapture { status: .Code { code: 0 }, stdout: expected_staged_answer_stdout(7), stderr: [] },
+                ChildCapture { status: .Code { code: 0 }, stdout: expected_staged_query_stdout(7), stderr: [] },
+            ))
+        }
+        let (c7, o7, e7, _) = capture_sim_recovery(
+            ctrl,
+            build_confirm_args(p7, test_binding(), pin, "7"),
+            rev7.view_of(),
+        )?
+        assert c7 == 1 && o7 == "" && e7.contains("outcome unknown")
+        ctrl.with { mut c => c.pair_override = .None }
+
+        // 3. Complete staging locally (piece 1 + dest + rx/staged), then verify staged confirmation (exit 0)
+        //    and fail-closed behavior if either staged child exits nonzero or emits unexpected stderr.
+        let digest = std.enc.hex_32(std.hash.blake3(data.view_of()))
+        std.sys.Fs.write_durable("right/rx/1", data.view_of()[PIECE_MAX_BYTES .. 2 * PIECE_MAX_BYTES], .Stable)?
+        std.sys.Fs.write_durable("out/blob.bin", data.view_of(), .Stable)?
+        std.sys.Fs.write_durable("right/rx/staged", std.bytes.of_str(digest).view_of(), .Stable)?
+
+        let p8 = RecoveryPaths {
+            cli: TEST_CLI, tx_store: "left/tx", source_path: "left/blob.bin",
+            rx_store: "right/rx", dest_path: "out/blob.bin", new_mail: "boxes/m8",
+        }
+        let (_, rev8, _) = simulate_inspect_pair_on_fs([
+            "resume", "inspect-pair", p8.tx_store.clone(), p8.source_path.clone(),
+            p8.rx_store.clone(), p8.dest_path.clone(), TEST_ID, TEST_FROM, TEST_TO, pin.clone(),
+        ])
+        ctrl.with { mut c =>
+            c.pair_override = .Some((
+                ChildCapture { status: .Code { code: 0 }, stdout: expected_staged_answer_stdout(8), stderr: std.bytes.of_str("noisy-child=$pin") },
+                ChildCapture { status: .Code { code: 0 }, stdout: expected_staged_query_stdout(8), stderr: [] },
+            ))
+        }
+        let (c8, o8, e8, _) = capture_sim_recovery(
+            ctrl,
+            build_confirm_args(p8, test_binding(), pin, "8"),
+            rev8.view_of(),
+        )?
+        assert c8 == 1 && o8 == ""
+        assert_redacted_output(e8, pin, p8, ["noisy-child"])
+        ctrl.with { mut c => c.pair_override = .None }
+
+        let p9 = RecoveryPaths {
+            cli: TEST_CLI, tx_store: "left/tx", source_path: "left/blob.bin",
+            rx_store: "right/rx", dest_path: "out/blob.bin", new_mail: "boxes/m9",
+        }
+        let (_, rev9, _) = simulate_inspect_pair_on_fs([
+            "resume", "inspect-pair", p9.tx_store.clone(), p9.source_path.clone(),
+            p9.rx_store.clone(), p9.dest_path.clone(), TEST_ID, TEST_FROM, TEST_TO, pin.clone(),
+        ])
+        let (c9, o9, e9, _) = capture_sim_recovery(
+            ctrl,
+            build_confirm_args(p9, test_binding(), pin, "9"),
+            rev9.view_of(),
+        )?
+        assert c9 == 0 && e9 == ""
+        assert o9 == "Recovery confirmation staged: confirmed 0 missing pieces (0 payload bytes transferred, no staging writes). Staged only; no acceptance, release, collection, or import performed.\n"
+        assert_redacted_output(o9, pin, p9)
+        assert std.sys.Fs.read("left/tx/counter")? == counter_u64_bytes(9)
+        assert std.sys.Fs.read("right/rx/counter")? == counter_u64_bytes(9)
+        assert std.sys.Fs.list("boxes/m9")?.is_empty()
+
+        // 4. Asymmetric counters (sender ahead of receiver after an interrupted opening) confirm on max + 1.
+        std.sys.Fs.write_durable("left/tx/counter", counter_u64_bytes(11).view_of(), .Stable)?
+        let p12 = RecoveryPaths {
+            cli: TEST_CLI, tx_store: "left/tx", source_path: "left/blob.bin",
+            rx_store: "right/rx", dest_path: "out/blob.bin", new_mail: "boxes/m12",
+        }
+        let (_, rev12, _) = simulate_inspect_pair_on_fs([
+            "resume", "inspect-pair", p12.tx_store.clone(), p12.source_path.clone(),
+            p12.rx_store.clone(), p12.dest_path.clone(), TEST_ID, TEST_FROM, TEST_TO, pin.clone(),
+        ])
+        assert std.text.from_utf8_slice(rev12.view_of())?.contains("\"sender_counter\":11,\"receiver_counter\":9,\"next_attempt\":12")
+        let (c12, o12, e12, _) = capture_sim_recovery(
+            ctrl,
+            build_confirm_args(p12, test_binding(), pin, "12"),
+            rev12.view_of(),
+        )?
+        assert c12 == 0 && e12 == "" && o12.contains("Recovery confirmation staged")
+        assert std.sys.Fs.read("left/tx/counter")? == counter_u64_bytes(12)
+        assert std.sys.Fs.read("right/rx/counter")? == counter_u64_bytes(12)
+    }
+}
+
+priv layer SelfTestChildSpawn(
+    runner_args: Vec<str>,
+    fault: str,
+    pids: std.sync.Mutex<Vec<u32>>,
+    answer_first_marker: str,
+): ChildSpawn needs { std.sys.Process } {
+    fn spawn(_cli: str, move args: Vec<str>, timeout_ns: u64) -> std.sys.IoChild
+        fails { std.sys.IoError } {
+        let cmd = std.sys.command("/proc/self/exe")
+        cmd.args = runner_args.clone()
+        cmd.timeout_ns = timeout_ns
+        let env_vars: Vec<str> = [
+            "CIRCULATION_RECOVERY_CHILD=1",
+            "CIRCULATION_RECOVERY_FAULT=${fault.clone()}",
+            "CIRCULATION_RECOVERY_ORDER=${answer_first_marker.clone()}",
+            "CIRCULATION_RECOVERY_ARGC=${args.len()}",
+        ]
+        for i in 0..args.len() {
+            env_vars.push("CIRCULATION_RECOVERY_ARG_$i=${args[i]}")
+        }
+        cmd.env = .Some(move env_vars)
+        let opts = std.sys.SpawnOptions {
+            stdin: .Null,
+            stdout: .Capture,
+            stderr: .Capture,
+            own_group: true,
+            reset_sigpipe: false,
+        }
+        let child = std.sys.spawn_io(cmd, opts)?
+        let pid = child.pid()
+        pids.with { mut list => list.push(pid) }
+        move child
+    }
+}
+
+priv fn recovery_child_entry() -> bool
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process }
+    fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    if std.sys.Env.var("CIRCULATION_RECOVERY_CHILD") != .Some("1") {
+        return false
+    }
+    let fault = std.sys.Env.var("CIRCULATION_RECOVERY_FAULT") ?? "none"
+    let order_file = std.sys.Env.var("CIRCULATION_RECOVERY_ORDER") ?? ""
+    let argc = std.num.parse_u64(std.sys.Env.var("CIRCULATION_RECOVERY_ARGC") ?? "0")?
+    let args: Vec<str> = Vec.with_capacity(argc)
+    for i in 0..argc {
+        args.push(std.sys.Env.var("CIRCULATION_RECOVERY_ARG_$i") ?? "")
+    }
+    let op = args.get_cloned(1) ?? ""
+    if op == "inspect-pair" {
+        let (code, out, err) = simulate_inspect_pair_on_fs(args.view_of())
+        if !out.is_empty() { std.sys.Stdio.write_out(out.view_of())? }
+        if !err.is_empty() { std.sys.Stdio.write_err_bytes_no_sigpipe(err.view_of())? }
+        std.sys.Process.exit(code)
+        return true
+    }
+
+    assert op == "answer" || op == "query"
+    if !order_file.is_empty() && op == "answer" && !std.sys.Fs.exists(order_file)? {
+        std.sys.write_text(order_file, "answer")?
+    }
+    if fault == "stall_query" && op == "query" {
+        std.sys.write_text("${args[4]}/status-reply", "stalled-frame")?
+        std.time.sleep(std.time.seconds(10))
+        std.sys.Process.exit(0)
+        return true
+    }
+    if fault == "flood_stderr" && op == "query" {
+        let noisy = std.text.repeat("secret-child-flood=${args[9]}:${args[2]}\n", 300)
+        std.sys.Stdio.write_err_bytes_no_sigpipe(std.bytes.of_str(noisy).view_of())?
+        std.sys.Process.exit(3)
+        return true
+    }
+    if fault == "plant_stale_reply" && op == "answer" {
+        // Plant an unconsumed malformed status-reply so query refuses with exit 3 while answer also exits 3.
+        std.sys.Fs.write_atomic("${args[4]}/status-reply", [0u8, 1, 2, 3, 4])?
+        std.sys.Stdio.eprintln("Resume answer refused a simulated fault.")
+        std.sys.Process.exit(3)
+        return true
+    }
+
+    let code = link_lab.binary_drill(args)
+    std.sys.Process.exit(code)
+    true
+}
+
+priv fn assert_pids_reaped(pids: std.sync.Mutex<Vec<u32>>, expected_count: u64)
+    needs { std.sys.Process, std.r#test.Asserts } {
+    let recorded = pids.with { list => list.clone() }
+    assert recorded.len() == expected_count
+    for pid in recorded {
+        assert (try std.sys.Process.kill(pid.to_u64(), 0)).is_err()
+    }
+}
+
+priv fn set_dir_mode_posix(path: str, mode: u32)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.set_file_mode(fd, mode)?
+}
+
+priv fn run_live_case(
+    runner_args: Vec<str>,
+    fault: str,
+    pids: std.sync.Mutex<Vec<u32>>,
+    order_marker: str,
+    args: [str],
+    stdin: [u8],
+    budget_ns: u64 = DEFAULT_BUDGET_NS,
+) -> (u8, str, str, u64)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock }
+    fails { std.Malformed } {
+    provide {
+        SelfTestChildSpawn(runner_args, fault, pids, order_marker),
+        LiveRecoveryRunner,
+    } {
+        capture_recovery(args, stdin, budget_ns)?
+    }
+}
+
+@target(os: "linux")
+@timeout(ms: 30000)
+test "recovery creates exclusive 0700 mailbox under private parent and runs concurrent answer and query processes" {
+    provide { std.sys.Host } {
+        if recovery_child_entry()? { return }
+
+        let runner_args = std.os.args()
+        let self_exe = std.sys.Process.self_path()?
+        let root = std.r#test.TempDir.with_prefix("recovery-live")?
+        defer std.r#test.TempDir.close_quiet(move root)
+
+        let priv_boxes = root.join("priv-boxes")?
+        std.sys.Fs.create_dir_mode(priv_boxes, 448)?
+        let shared_boxes = root.join("shared-boxes")?
+        std.sys.Fs.create_dir_mode(shared_boxes, 448)?
+        set_dir_mode_posix(shared_boxes, 493)?
+
+        let out_dir = root.join("landing")?
+        std.sys.Fs.create_dir_mode(out_dir, 448)?
+        let source = root.join("selected.bin")?
+        let tx_a = root.join("tx_a")?
+        let rx_a = root.join("rx_a")?
+        let dest_a = "$out_dir/staged_a.bin"
+        let tx_b = root.join("tx_b")?
+        let rx_b = root.join("rx_b")?
+        let dest_b = "$out_dir/staged_b.bin"
+
+        let data = three_piece_fixture()
+        std.sys.Fs.write(source, data)?
+
+        let (pa_code, pa_out, _) = capture_drill(
+            ["resume", "prepare", tx_a.clone(), source.clone(), TEST_ID, TEST_FROM, TEST_TO],
+        )?
+        let (pb_code, pb_out, _) = capture_drill(
+            ["resume", "prepare", tx_b.clone(), source.clone(), TEST_ID_B, TEST_FROM, TEST_TO],
+        )?
+        assert pa_code == 0 && pb_code == 0
+        let pin_a = pa_out.trim()
+        let pin_b = pb_out.trim()
+        assert pin_a != pin_b
+        let (ia_code, _, _) = capture_drill(
+            ["resume", "init", rx_a.clone(), dest_a.clone(), TEST_ID, TEST_FROM, TEST_TO, pin_a.clone()],
+            std.sys.Fs.read("$tx_a/plan")?.view_of(),
+        )?
+        let (ib_code, _, _) = capture_drill(
+            ["resume", "init", rx_b.clone(), dest_b.clone(), TEST_ID_B, TEST_FROM, TEST_TO, pin_b.clone()],
+            std.sys.Fs.read("$tx_b/plan")?.view_of(),
+        )?
+        assert ia_code == 0 && ib_code == 0
+
+        // Seed interrupted partial progress on transfer A (attempt 1 spent; pieces 0 and 2 saved, piece 1 missing).
+        std.sys.Fs.write_durable("$tx_a/counter", counter_u64_bytes(1).view_of(), .Stable)?
+        std.sys.Fs.write_durable("$rx_a/counter", counter_u64_bytes(1).view_of(), .Stable)?
+        std.sys.Fs.write_durable("$rx_a/0", data.view_of()[..PIECE_MAX_BYTES], .Stable)?
+        std.sys.Fs.write_durable("$rx_a/2", data.view_of()[2 * PIECE_MAX_BYTES..], .Stable)?
+        let piece0_id = std.sys.Fs.stat("$rx_a/0")?.file_id()
+        let piece2_id = std.sys.Fs.stat("$rx_a/2")?.file_id()
+
+        let (_, reviewed_partial, _) = simulate_inspect_pair_on_fs([
+            "resume", "inspect-pair", tx_a.clone(), source.clone(),
+            rx_a.clone(), dest_a.clone(), TEST_ID, TEST_FROM, TEST_TO, pin_a.clone(),
+        ])
+
+        // 1. Non-private parent directory (0755) is refused with exit 3 before spawning any child or creating NEW_MAIL.
+        let public_paths = RecoveryPaths {
+            cli: self_exe.clone(),
+            tx_store: tx_a.clone(),
+            source_path: source.clone(),
+            rx_store: rx_a.clone(),
+            dest_path: dest_a.clone(),
+            new_mail: "$shared_boxes/mail-2",
+        }
+        let pids_pub = std.sync.Mutex.new(Vec.new<u32>())
+        defer { let _ = std.sync.Mutex.into_inner(move pids_pub) }
+        let (pub_code, pub_out, pub_err, _) = run_live_case(
+            runner_args,
+            "none",
+            pids_pub,
+            "",
+            build_confirm_args(public_paths, test_binding(), pin_a, "2"),
+            reviewed_partial.view_of(),
+        )?
+        assert pub_code == 3 && pub_out == "" && pub_err.contains("private directory")
+        assert_redacted_output(pub_err, pin_a, public_paths)
+        assert pids_pub.with { list => list.is_empty() }
+        assert !std.sys.Fs.exists("$shared_boxes/mail-2")?
+
+        // 2. Real concurrent partial status recovery on private parent creates 0700 mailbox once, exits 4, reaps all 3 children.
+        let order_marker = root.join("spawn_order")?
+        let partial_mail = "$priv_boxes/mail-2"
+        let partial_paths = RecoveryPaths {
+            cli: self_exe.clone(),
+            tx_store: tx_a.clone(),
+            source_path: source.clone(),
+            rx_store: rx_a.clone(),
+            dest_path: dest_a.clone(),
+            new_mail: partial_mail.clone(),
+        }
+        let pids_partial = std.sync.Mutex.new(Vec.new<u32>())
+        defer { let _ = std.sync.Mutex.into_inner(move pids_partial) }
+        let (part_code, part_out, part_err, _) = run_live_case(
+            runner_args,
+            "none",
+            pids_partial,
+            order_marker,
+            build_confirm_args(partial_paths, test_binding(), pin_a, "2"),
+            reviewed_partial.view_of(),
+        )?
+        assert part_code == 4 && part_out == ""
+        assert part_err.contains("verified partial: 1 missing pieces (65536 payload bytes remaining, 0 payload bytes transferred)")
+        assert_redacted_output(part_err, pin_a, partial_paths)
+        assert_pids_reaped(pids_partial, 3)
+        assert std.sys.Fs.read_text(order_marker)? == "answer"
+        let mail2_stat = std.sys.Fs.lstat(partial_mail)?
+        assert mail2_stat.kind == .Dir && (mail2_stat.mode & 511) == 448
+        assert std.sys.Fs.list(partial_mail)?.is_empty()
+        assert std.sys.Fs.read("$tx_a/counter")? == counter_u64_bytes(2)
+        assert std.sys.Fs.read("$rx_a/counter")? == counter_u64_bytes(2)
+        assert std.sys.Fs.stat("$rx_a/0")?.file_id() == piece0_id
+        assert std.sys.Fs.stat("$rx_a/2")?.file_id() == piece2_id
+        assert !std.sys.Fs.exists("$rx_a/1")? && !std.sys.Fs.exists(dest_a)? && !std.sys.Fs.exists("$rx_a/staged")?
+
+        // 3. Replaying old reviewed_partial after attempt 2 was spent refuses pre-exchange (exit 3) without creating mail-3.
+        let stale_paths = RecoveryPaths {
+            cli: self_exe.clone(),
+            tx_store: tx_a.clone(),
+            source_path: source.clone(),
+            rx_store: rx_a.clone(),
+            dest_path: dest_a.clone(),
+            new_mail: "$priv_boxes/mail-3-uncreated",
+        }
+        let pids_stale = std.sync.Mutex.new(Vec.new<u32>())
+        defer { let _ = std.sync.Mutex.into_inner(move pids_stale) }
+        let (st_code, st_out, st_err, _) = run_live_case(
+            runner_args,
+            "none",
+            pids_stale,
+            "",
+            build_confirm_args(stale_paths, test_binding(), pin_a, "2"),
+            reviewed_partial.view_of(),
+        )?
+        assert st_code == 3 && st_out == ""
+        assert_redacted_output(st_err, pin_a, stale_paths)
+        assert_pids_reaped(pids_stale, 1)
+        assert !std.sys.Fs.exists("$priv_boxes/mail-3-uncreated")?
+
+        // 4. Fault drills on partial checkpoint: planted stale reply (ambiguous double exit-3), output flood, and query stall
+        //    all fail closed with exit 1, redact child output, preserve NEW_MAIL and stores, and reap every child PID.
+        let fault_cases: Vec<(str, str, str, u64)> = [
+            ("plant_stale_reply", "$priv_boxes/mail-fault-stale", "3", DEFAULT_BUDGET_NS),
+            ("flood_stderr", "$priv_boxes/mail-fault-flood", "4", DEFAULT_BUDGET_NS),
+            ("stall_query", "$priv_boxes/mail-fault-stall", "4", 300000000),
+        ]
+        for (fault_name, fault_mail, attempt_text, budget) in fault_cases {
+            let (_, rev_fault, _) = simulate_inspect_pair_on_fs([
+                "resume", "inspect-pair", tx_a.clone(), source.clone(),
+                rx_a.clone(), dest_a.clone(), TEST_ID, TEST_FROM, TEST_TO, pin_a.clone(),
+            ])
+            let f_paths = RecoveryPaths {
+                cli: self_exe.clone(),
+                tx_store: tx_a.clone(),
+                source_path: source.clone(),
+                rx_store: rx_a.clone(),
+                dest_path: dest_a.clone(),
+                new_mail: fault_mail.clone(),
+            }
+            let pids_f = std.sync.Mutex.new(Vec.new<u32>())
+            defer { let _ = std.sync.Mutex.into_inner(move pids_f) }
+            let (f_code, f_out, f_err, _) = run_live_case(
+                runner_args,
+                fault_name,
+                pids_f,
+                "",
+                build_confirm_args(f_paths, test_binding(), pin_a, attempt_text),
+                rev_fault.view_of(),
+                budget,
+            )?
+            assert f_code == 1 && f_out == "" && f_err.contains("outcome unknown")
+            assert_redacted_output(f_err, pin_a, f_paths, ["secret-child-flood"])
+            assert_pids_reaped(pids_f, 3)
+            assert std.sys.Fs.exists(fault_mail)?
+            if fault_name == "stall_query" {
+                assert std.sys.Fs.read_text("$fault_mail/status-reply")? == "stalled-frame"
+            }
+        }
+
+        // 5. Simulate lost final reply after receiver durably staged on attempt 4, then confirm staged (exit 0) on attempt 5
+        //    with 0 payload bytes, unchanged file_ids, and without satisfying transfer B of identical bytes.
+        let digest = std.enc.hex_32(std.hash.blake3(data.view_of()))
+        std.sys.Fs.write_durable("$tx_a/counter", counter_u64_bytes(4).view_of(), .Stable)?
+        std.sys.Fs.write_durable("$rx_a/counter", counter_u64_bytes(4).view_of(), .Stable)?
+        std.sys.Fs.write_durable("$rx_a/1", data.view_of()[PIECE_MAX_BYTES .. 2 * PIECE_MAX_BYTES], .Stable)?
+        std.sys.Fs.write_durable(dest_a, data.view_of(), .Stable)?
+        std.sys.Fs.write_durable("$rx_a/staged", std.bytes.of_str(digest).view_of(), .Stable)?
+        let dest_a_id = std.sys.Fs.stat(dest_a)?.file_id()
+        let marker_a_id = std.sys.Fs.stat("$rx_a/staged")?.file_id()
+
+        let (_, reviewed_staged, _) = simulate_inspect_pair_on_fs([
+            "resume", "inspect-pair", tx_a.clone(), source.clone(),
+            rx_a.clone(), dest_a.clone(), TEST_ID, TEST_FROM, TEST_TO, pin_a.clone(),
+        ])
+        let staged_mail = "$priv_boxes/mail-5"
+        let staged_paths = RecoveryPaths {
+            cli: self_exe.clone(),
+            tx_store: tx_a.clone(),
+            source_path: source.clone(),
+            rx_store: rx_a.clone(),
+            dest_path: dest_a.clone(),
+            new_mail: staged_mail.clone(),
+        }
+        let pids_staged = std.sync.Mutex.new(Vec.new<u32>())
+        defer { let _ = std.sync.Mutex.into_inner(move pids_staged) }
+        let (ok_code, ok_out, ok_err, _) = run_live_case(
+            runner_args,
+            "none",
+            pids_staged,
+            "",
+            build_confirm_args(staged_paths, test_binding(), pin_a, "5"),
+            reviewed_staged.view_of(),
+        )?
+        assert ok_code == 0 && ok_err == ""
+        assert ok_out == "Recovery confirmation staged: confirmed 0 missing pieces (0 payload bytes transferred, no staging writes). Staged only; no acceptance, release, collection, or import performed.\n"
+        assert_redacted_output(ok_out, pin_a, staged_paths)
+        assert_pids_reaped(pids_staged, 3)
+        let mail5_stat = std.sys.Fs.lstat(staged_mail)?
+        assert mail5_stat.kind == .Dir && (mail5_stat.mode & 511) == 448
+        assert std.sys.Fs.list(staged_mail)?.is_empty()
+        assert std.sys.Fs.read("$tx_a/counter")? == counter_u64_bytes(5)
+        assert std.sys.Fs.read("$rx_a/counter")? == counter_u64_bytes(5)
+        assert std.sys.Fs.stat(dest_a)?.file_id() == dest_a_id
+        assert std.sys.Fs.stat("$rx_a/staged")?.file_id() == marker_a_id
+
+        // Transfer B of identical bytes remains independent: cross-pin refuses without creating mailbox, and its own report is partial (exit 4).
+        let (_, reviewed_b, _) = simulate_inspect_pair_on_fs([
+            "resume", "inspect-pair", tx_b.clone(), source.clone(),
+            rx_b.clone(), dest_b.clone(), TEST_ID_B, TEST_FROM, TEST_TO, pin_b.clone(),
+        ])
+        let cross_b_paths = RecoveryPaths {
+            cli: self_exe.clone(),
+            tx_store: tx_b.clone(),
+            source_path: source.clone(),
+            rx_store: rx_b.clone(),
+            dest_path: dest_b.clone(),
+            new_mail: "$priv_boxes/mail-b-cross",
+        }
+        let pids_cross = std.sync.Mutex.new(Vec.new<u32>())
+        defer { let _ = std.sync.Mutex.into_inner(move pids_cross) }
+        let (xb_code, xb_out, xb_err, _) = run_live_case(
+            runner_args,
+            "none",
+            pids_cross,
+            "",
+            build_confirm_args(cross_b_paths, test_binding(TEST_ID_B), pin_a, "1"),
+            reviewed_b.view_of(),
+        )?
+        assert xb_code == 3 && xb_out == ""
+        assert_redacted_output(xb_err, pin_a, cross_b_paths, [pin_b.clone()])
+        assert !std.sys.Fs.exists("$priv_boxes/mail-b-cross")?
+
+        let b_paths = RecoveryPaths {
+            cli: self_exe,
+            tx_store: tx_b.clone(),
+            source_path: source,
+            rx_store: rx_b.clone(),
+            dest_path: dest_b.clone(),
+            new_mail: "$priv_boxes/mail-b-1",
+        }
+        let pids_b = std.sync.Mutex.new(Vec.new<u32>())
+        defer { let _ = std.sync.Mutex.into_inner(move pids_b) }
+        let (b_code, b_out, b_err, _) = run_live_case(
+            runner_args,
+            "none",
+            pids_b,
+            "",
+            build_confirm_args(b_paths, test_binding(TEST_ID_B), pin_b, "1"),
+            reviewed_b.view_of(),
+        )?
+        assert b_code == 4 && b_out == ""
+        assert b_err.contains("verified partial: 3 missing pieces")
+        assert_redacted_output(b_err, pin_b, b_paths, [pin_a])
+        assert_pids_reaped(pids_b, 3)
+        assert !std.sys.Fs.exists(dest_b)? && !std.sys.Fs.exists("$rx_b/staged")?
+    }
+}
