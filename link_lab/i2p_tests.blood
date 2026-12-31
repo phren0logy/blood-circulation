@@ -117,6 +117,31 @@ test "SAM full-size fixture, cut and fresh stream use distinct indexed bytes" {
     assert body.view_of()[65534] == 15 && body.view_of()[65535] == 255
     provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv } {
         std.sim.Env.seed(0)
+        // Split the cut inside an index. The last byte arrives after 2 ms
+        // and EOF after 4 ms. Progress must not restart the body deadline.
+        for start_ms in [89994i64, 89996] {
+            let (client, server) = std.sim.SimNet.pair()?
+            defer std.sys.Net.close_quiet(move client)
+            defer std.sys.Net.close_quiet(move server)
+            std.sys.Net.set_nonblocking(server, true)?
+            let timer = std.time.Timer.start()
+            std.sim.Env.advance(std.time.millis(start_ms))
+            std.sys.Net.send(client, body.view_of()[0..4095])?
+            std.sim.Env.set_net_faults(std.sim.NetFaults { base_delay_ns: 2000000 })
+            std.sys.Net.send(client, body.view_of()[4095..4096])?
+            std.sim.Env.set_net_faults(std.sim.NetFaults { base_delay_ns: 4000000 })
+            std.sys.Net.shutdown_write(client)?
+            std.sim.Env.set_net_faults(std.sim.NetFaults.none())
+            assert std.sys.Net.readable(server)? == 4095
+            let buf = std.bytes.Bytes.new()
+            let result = try receive_rest(server, mut buf, body.view_of(), timer, fig_reply)
+            assert timer.elapsed_ms() == start_ms.to_u64() + 4
+            assert buf.view_of() == body.view_of()[0..4096]
+            assert std.sys.Net.readable(client)? == 0
+            if start_ms == 89994 { assert result is .Ok(4096) }
+            else { assert result is .Err(e) && e.kind == .TimedOut && e.path == "body" }
+        }
+        assert std.sim.NetCtrl.open_socket_count() == 0
         for cut in [true, false] {
             let (client, server) = std.sim.SimNet.pair()?
             defer std.sys.Net.close_quiet(move client)

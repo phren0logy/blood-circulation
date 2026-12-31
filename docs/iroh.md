@@ -119,7 +119,7 @@ and the [67,691-byte Marrow export](#reviewed-marrow-export-across-two-hosts).
 No application import ran.
 
 **Proved** separately with the [sender tests](../link_lab/iroh_send_tests.blood)
-and Blood 0.0.28. The three-piece proof uses one fixed pin, two 65,536-byte
+and Blood 0.0.29. The three-piece proof uses one fixed pin, two 65,536-byte
 pieces and a three-byte tail. A scripted adapter starts with piece 1 retained
 and reports `[0,2]`. It compares every query and put byte for byte against
 independently built frames. `send_missing` sends piece 0 then piece 2.
@@ -132,8 +132,16 @@ and four outcomes for the last query. Only `[]` succeeds. Silence and
 `[]` with a newline both fail. The fourth outcome is a reported gap
 (`[2]` on a final check) or duplicate indices (`[2,2]` on a retry).
 Both fail. Calls are serialized in fault-free MemFs.
+
+Within those 16 cases the proof repeats the four where both receipts
+were lost. This time the scripted adapter returns piece 0's valid digest
+while the resumed sender waits for piece 2's receipt. The sender stops
+without a final query. Only a separate call can check what was saved.
+Replay with `blood test link_lab/iroh_send_tests.blood --engine native -k 'Iroh sender queries again'`.
+This checks a reply for a different frame. For two attempts with
+identical frames, see the [attempt check](#withdrawal-during-a-live-write).
 The script models saves and assumes authorization for each call. It cannot
-establish receiver durability, live transport behavior, release or import.
+establish receiver durability, QUIC behavior, release or import.
 
 **Simulated** separately with the [query tests](../link_lab/iroh_query_tests.blood)
 and Blood 0.0.28. Using simulated `NodeStatus` and `PieceLink` layers in

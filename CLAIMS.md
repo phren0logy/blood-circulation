@@ -188,6 +188,9 @@ associativity violation and a trace showing distinct outer operands.
 * [SAM reset](link_lab/i2p_tests.blood) uses SimNet seed 0. A reset after
   the receiver queues its checked reply leaves the sender uncertain.
   Repeating the invented fixture is a separate driver decision.
+  With the same seed, the [fragmented prefix](docs/i2p.md#proved-for-bounded-frames)
+  earns no reply. EOF at 89,998 ms returns a short count and EOF at
+  90,000 ms times out. These are two simulated observations.
 * A disposable Blood integration used the [workflow codec](workflow/frame.blood)
   for the offer, answer, repair frames and receipt. Host snapshots and the
   saved offer reopened before the repair. One writer with every fourth entry
@@ -220,8 +223,11 @@ associativity violation and a trace showing distinct outer operands.
   The three-piece proof exhausts 16 states and 64 bit flips. With piece 1
   retained, `send_missing` sends exactly piece 0 then the three-byte tail.
   Loss of either or both receipts stops each affected call. Each explicit
-  retry queries first and skips saved pieces. Only an exact `[]` completes
-  a call. Both proofs check frame bytes and order with a scripted adapter,
+  retry queries first and skips saved pieces. Within the same four cases
+  that lose both receipts, a second run substitutes piece 0's valid
+  digest for the tail receipt. The sender stops before the final query.
+  Only an exact `[]` completes a call. Both proofs check frame bytes
+  and order with a scripted adapter,
   serialized calls and fault-free MemFs. They assume a fixed export and pin.
   Actual retention and truthful reports depend on the receiver. The
   [restart trials](docs/iroh.md#resume-one-reviewed-file) observed two

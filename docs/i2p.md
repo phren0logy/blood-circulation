@@ -363,6 +363,15 @@ entire buffer. In a disposable copy, comparing only the unread suffix
 violated the reply invariant after two steps. An overfull buffer has a
 separate refusal test.
 
+**Observed at the deadline.** On Blood 0.0.29, the full-size fixture
+test sends 4,095 bytes of the 4,096-byte prefix. SimNet delivers the
+last byte two milliseconds later and EOF two milliseconds after that.
+With EOF at 89,998 ms the receiver reports the cut. With EOF at 90,000 ms
+the receiver times out. Neither stream earns a reply. The last byte does
+not extend the original deadline. Replay this virtual clock check with
+`blood test link_lab/i2p_tests.blood --engine native -k 'SAM full-size fixture'`
+(SimNet seed 0). It needs no router.
+
 The [caller regression](../link_lab/i2p_tests.blood) scripts the SAM
 handshake in SimNet, then uses the real command path and transfer code.
 A connect refusal and a reset after the first checked reply both stop
