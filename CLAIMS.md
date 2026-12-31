@@ -306,7 +306,7 @@ contention, authentication or protection from writers bypassing the lock.
 
 ### Disjoint binary endpoints
 
-**Proved on Blood 0.0.28.** The [in-process adapter](link_lab/binary_endpoint_adapter_tests.blood)
+**Proved on Blood 0.0.28.** The [in-process adapter](link_lab/binary_endpoint_adapter.blood)
 binds a status to the entire independently retained plan, attempt and
 opening or closing query. For the [endpoint proof](link_lab/binary_endpoint_tests.blood),
 two IDs have identical 65,537-byte selections. Each receiver slot can
@@ -316,6 +316,17 @@ the expected holes and publishes only a complete copy. The sender's
 status check accepts its own second answer and refuses the first or
 either answer for the other ID. Keying by payload digest alone broke
 this invariant at the initial state.
+
+**Observed on Linux.** The [pair drill](link_lab/binary_drill_tests.blood)
+uses separate sender and receiver processes on one machine. A wrong run
+leaves both receiver slots absent. The first round leaves the public
+directory empty. After restart, the sender transmits only the second
+piece of the smaller file. The receiver checks both copies before
+publishing them together with the run ID. Require both successful exits
+before consuming the files. Publication can precede delivery of the last
+reply. See the [rehearsal](docs/binary-endpoints.md) for the trust assumptions.
+The proof above does not cover this directory rename, power loss or
+recovery from a crash during publication.
 
 **Observed in MemFs.** Run `BLOOD_NO_VERDICT_CACHE=1 blood test --engine native -k 'binary endpoint'`.
 The sender and receiver have separate directories, plans and durable
