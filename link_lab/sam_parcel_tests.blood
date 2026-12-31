@@ -1,0 +1,656 @@
+namespace link_lab.sam_parcel
+
+priv const TEST_CLI: str = "/bin/trusted-binary-cli"
+priv const TEST_ID: str = "parcel-sam-01"
+priv const TEST_FROM: str = "pad-alpha"
+priv const TEST_TO: str = "desk-beta"
+priv const TEST_TX_DEST_1: str = "sam-pad-dest-1"
+priv const TEST_RX_DEST_1: str = "sam-desk-dest-1"
+priv const TEST_TX_DEST_2: str = "sam-pad-dest-2"
+priv const TEST_RX_DEST_2: str = "sam-desk-dest-2"
+
+priv fn three_piece_binary_fixture() -> Vec<u8> {
+    let total = 2 * PIECE_MAX_BYTES + 19
+    let data = Vec.filled(total, 23u8)
+    data[0] = 0
+    data[1] = 255
+    data[PIECE_MAX_BYTES - 1] = 128
+    data[PIECE_MAX_BYTES] = 0
+    data[PIECE_MAX_BYTES + 1] = 254
+    data[2 * PIECE_MAX_BYTES - 1] = 193
+    data[2 * PIECE_MAX_BYTES] = 0
+    data[total - 2] = 129
+    data[total - 1] = 255
+    move data
+}
+
+priv fn counter_u64_bytes(value: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(8)
+    b.push_u64_be(value)
+    b.into_vec()
+}
+
+priv fn capture_drill(args: Vec<str>, stdin: [u8] = []) -> (u8, str, str)
+    needs { std.sys.Fs, std.sys.Clock } fails { std.Malformed } {
+    provide { std.sys.Stdio.Capture } {
+        if !stdin.is_empty() { std.sys.Stdio.Capture.feed(stdin) }
+        let code = link_lab.binary_drill(args)
+        (code, std.sys.Stdio.Capture.stdout_text()?, std.sys.Stdio.Capture.stderr_text()?)
+    }
+}
+
+priv fn capture_sam(
+    args: [str],
+    budget_ns: u64 = DEFAULT_BUDGET_NS,
+) -> (u8, str, str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, EndpointSpawn }
+    fails { std.Malformed } {
+    provide { std.sys.Stdio.Capture } {
+        let code = run_sam_parcel(args, budget_ns)
+        (code, std.sys.Stdio.Capture.stdout_text()?, std.sys.Stdio.Capture.stderr_text()?)
+    }
+}
+
+priv struct ParcelPaths {
+    cli: str
+    tx_store: str
+    source_path: str
+    rx_store: str
+    dest_path: str
+}
+
+priv fn assert_no_private_leak(
+    text: str,
+    pin: str,
+    paths: ParcelPaths,
+) needs { std.r#test.Asserts } {
+    for secret in [
+        TEST_CLI,
+        pin.clone(),
+        paths.tx_store.clone(),
+        paths.source_path.clone(),
+        paths.rx_store.clone(),
+        paths.dest_path.clone(),
+        TEST_ID,
+        TEST_FROM,
+        TEST_TO,
+        TEST_TX_DEST_1,
+        TEST_RX_DEST_1,
+        TEST_TX_DEST_2,
+        TEST_RX_DEST_2,
+    ] {
+        assert !text.contains(secret)
+    }
+}
+
+priv fn build_cli_args(
+    paths: ParcelPaths,
+    mode: str,
+    attempt: str,
+    pin: str,
+    approved: str,
+    observed: str,
+) -> Vec<str> {
+    [
+        paths.cli.clone(),
+        mode.clone(),
+        paths.tx_store.clone(),
+        paths.source_path.clone(),
+        paths.rx_store.clone(),
+        paths.dest_path.clone(),
+        TEST_ID,
+        TEST_FROM,
+        TEST_TO,
+        attempt.clone(),
+        pin.clone(),
+        approved.clone(),
+        observed.clone(),
+    ]
+}
+
+test "sam parcel help usage and pre-spawn binding or readiness refusals spend no counter and start no child" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test, LiveEndpoints } {
+        for flag in ["--help", "-h"] {
+            let (h_code, h_out, h_err) = capture_sam([flag.clone()])?
+            assert h_code == 0 && h_err == ""
+            assert h_out.contains("CLI_ABSOLUTE send|query|drop-final TX SOURCE RX DEST ID FROM TO ATTEMPT PIN APPROVED OBSERVED")
+            assert h_out.contains("FROM:TO:REVISION:SENDER_DEST:RECEIVER_DEST")
+            assert h_out.contains("4 partial") && h_out.contains("3 refused") && h_out.contains("1 unknown")
+        }
+
+        std.sys.Fs.make_dir_all("/bin")?
+        std.sys.Fs.make_dir_all("left")?
+        std.sys.Fs.make_dir_all("right")?
+        std.sys.Fs.make_dir_all("landing")?
+        std.sys.Fs.write(TEST_CLI, [127u8, 69, 76, 70])?
+
+        let data = three_piece_binary_fixture()
+        std.sys.Fs.write("left/item.bin", data)?
+        let (prep_code, prep_out, _) = capture_drill(
+            ["resume", "prepare", "left/tx", "left/item.bin", TEST_ID, TEST_FROM, TEST_TO],
+        )?
+        assert prep_code == 0
+        let pin = prep_out.trim()
+        let plan_bytes = std.sys.Fs.read("left/tx/plan")?
+        let (init_code, _, _) = capture_drill(
+            ["resume", "init", "right/rx", "landing/out.bin", TEST_ID, TEST_FROM, TEST_TO, pin.clone()],
+            plan_bytes.view_of(),
+        )?
+        assert init_code == 0
+
+        let mem_paths = ParcelPaths {
+            cli: TEST_CLI,
+            tx_store: "left/tx",
+            source_path: "left/item.bin",
+            rx_store: "right/rx",
+            dest_path: "landing/out.bin",
+        }
+        let valid_binding = "$TEST_FROM:$TEST_TO:1:$TEST_TX_DEST_1:$TEST_RX_DEST_1"
+        let base = build_cli_args(
+            mem_paths,
+            "send",
+            "1",
+            pin,
+            valid_binding,
+            valid_binding,
+        )
+
+        // CLI usage errors exit 2 with empty stdout and zero state changes.
+        let short_args = base.slice(0, 12)
+        let extra_args = base.clone()
+        extra_args.push("extra")
+        let bad_mode = base.clone()
+        bad_mode[1] = "receive"
+        let bad_mode2 = base.clone()
+        bad_mode2[1] = "answer"
+        let rel_cli = base.clone()
+        rel_cli[0] = "bin/trusted-binary-cli"
+        let slash_cli = base.clone()
+        slash_cli[0] = "/bin/"
+        let slash_tx = base.clone()
+        slash_tx[2] = "left/tx/"
+        let bad_id = base.clone()
+        bad_id[6] = "bad.id"
+        let zero_attempt = base.clone()
+        zero_attempt[9] = "0"
+        let padded_attempt = base.clone()
+        padded_attempt[9] = "01"
+
+        let empty_args: Vec<str> = []
+        for usage_case in [
+            empty_args,
+            short_args,
+            extra_args,
+            bad_mode,
+            bad_mode2,
+            rel_cli,
+            slash_cli,
+            slash_tx,
+            bad_id,
+            zero_attempt,
+            padded_attempt,
+        ] {
+            let (u_code, u_out, u_err) = capture_sam(usage_case)?
+            assert u_code == 2 && u_out == "" && !u_err.is_empty()
+            assert_no_private_leak(u_err, pin, mem_paths)
+        }
+
+        // Changed, malformed and mismatched simulated bindings refuse (exit 3) before spawn/counter/disclosure.
+        let overlong_dest = std.text.repeat("d", 49)
+        let bad_bindings: Vec<(str, str)> = [
+            ("malformed-four-fields", valid_binding.clone()),
+            ("$TEST_FROM:$TEST_TO:1:$TEST_TX_DEST_1", valid_binding.clone()),
+            ("$TEST_FROM:$TEST_TO:1:$TEST_TX_DEST_1:$TEST_RX_DEST_1:extra", valid_binding.clone()),
+            ("$TEST_FROM:$TEST_TO:0:$TEST_TX_DEST_1:$TEST_RX_DEST_1", valid_binding.clone()),
+            ("$TEST_FROM:$TEST_TO:01:$TEST_TX_DEST_1:$TEST_RX_DEST_1", valid_binding.clone()),
+            ("$TEST_FROM:$TEST_TO:-1:$TEST_TX_DEST_1:$TEST_RX_DEST_1", valid_binding.clone()),
+            ("$TEST_FROM:$TEST_FROM:1:$TEST_TX_DEST_1:$TEST_RX_DEST_1", valid_binding.clone()),
+            ("$TEST_FROM:$TEST_TO:1:$TEST_TX_DEST_1:$TEST_TX_DEST_1", valid_binding.clone()),
+            (valid_binding.clone(), "$TEST_FROM:$TEST_TO:1:real.b32.i2p:$TEST_RX_DEST_1"),
+            (valid_binding.clone(), "$TEST_FROM:$TEST_TO:1:key~token==:$TEST_RX_DEST_1"),
+            (valid_binding.clone(), "$TEST_FROM:$TEST_TO:1:$overlong_dest:$TEST_RX_DEST_1"),
+            (valid_binding.clone(), "$TEST_FROM:$TEST_TO:1:$TEST_TX_DEST_1:$TEST_RX_DEST_1\n"),
+            ("other-from:$TEST_TO:1:$TEST_TX_DEST_1:$TEST_RX_DEST_1", "other-from:$TEST_TO:1:$TEST_TX_DEST_1:$TEST_RX_DEST_1"),
+            ("$TEST_FROM:other-to:1:$TEST_TX_DEST_1:$TEST_RX_DEST_1", "$TEST_FROM:other-to:1:$TEST_TX_DEST_1:$TEST_RX_DEST_1"),
+            (valid_binding.clone(), "other-from:$TEST_TO:1:$TEST_TX_DEST_1:$TEST_RX_DEST_1"),
+            (valid_binding.clone(), "$TEST_FROM:other-to:1:$TEST_TX_DEST_1:$TEST_RX_DEST_1"),
+            (valid_binding.clone(), "$TEST_TO:$TEST_FROM:1:$TEST_TX_DEST_1:$TEST_RX_DEST_1"),
+            ("$TEST_FROM:$TEST_TO:2:$TEST_TX_DEST_2:$TEST_RX_DEST_2", valid_binding.clone()),
+            (valid_binding.clone(), "$TEST_FROM:$TEST_TO:2:$TEST_TX_DEST_1:$TEST_RX_DEST_1"),
+            (valid_binding.clone(), "$TEST_FROM:$TEST_TO:1:$TEST_TX_DEST_2:$TEST_RX_DEST_1"),
+            (valid_binding.clone(), "$TEST_FROM:$TEST_TO:1:$TEST_TX_DEST_1:$TEST_RX_DEST_2"),
+            (valid_binding.clone(), "$TEST_FROM:$TEST_TO:1:$TEST_RX_DEST_1:$TEST_TX_DEST_1"),
+        ]
+
+        for (approved_case, observed_case) in bad_bindings {
+            for mode in ["send", "query", "drop-final"] {
+                let candidate = build_cli_args(
+                    mem_paths,
+                    mode,
+                    "1",
+                    pin,
+                    approved_case,
+                    observed_case,
+                )
+                let (r_code, r_out, r_err) = capture_sam(candidate)?
+                assert r_code == 3 && r_out == "" && r_err.contains("refused")
+                assert_no_private_leak(r_err, pin, mem_paths)
+            }
+        }
+
+        // Bad CLI_ABSOLUTE, bad PIN, overlapping paths, changed source, wrong dest, spent counter.
+        let missing_cli = base.clone()
+        missing_cli[0] = "/bin/missing-cli"
+        let dir_cli = base.clone()
+        dir_cli[0] = "/bin"
+        let bad_pin = base.clone()
+        bad_pin[10] = std.text.repeat("0", 64)
+        let short_pin = base.clone()
+        short_pin[10] = "abcd"
+        let wrong_dest = base.clone()
+        wrong_dest[5] = "landing/other.bin"
+        let same_stores = base.clone()
+        same_stores[4] = "left/tx"
+
+        for refusal_case in [missing_cli, dir_cli, bad_pin, short_pin, wrong_dest, same_stores] {
+            let (r_code, r_out, r_err) = capture_sam(refusal_case)?
+            assert r_code == 3 && r_out == "" && r_err.contains("refused")
+            assert_no_private_leak(r_err, pin, mem_paths)
+        }
+
+        // Changed source bytes after prepare must refuse before starting any child or spending counter.
+        let mutated = data.clone()
+        mutated[10] = 99
+        std.sys.Fs.write("left/item.bin", mutated)?
+        let (src_code, src_out, src_err) = capture_sam(base)?
+        assert src_code == 3 && src_out == "" && src_err.contains("refused")
+        assert_no_private_leak(src_err, pin, mem_paths)
+        std.sys.Fs.write("left/item.bin", data)?
+
+        // Query when all pieces exist locally without rx/staged marker must refuse before spending tx/counter.
+        std.sys.Fs.write("right/rx/0", data.slice(0, PIECE_MAX_BYTES))?
+        std.sys.Fs.write("right/rx/1", data.slice(PIECE_MAX_BYTES, 2 * PIECE_MAX_BYTES))?
+        std.sys.Fs.write("right/rx/2", data.slice(2 * PIECE_MAX_BYTES, data.len()))?
+        let query_args = base.clone()
+        query_args[1] = "query"
+        let (abs_code, abs_out, abs_err) = capture_sam(query_args)?
+        assert abs_code == 3 && abs_out == "" && abs_err.contains("refused")
+        assert_no_private_leak(abs_err, pin, mem_paths)
+
+        std.sys.Fs.write("landing/out.bin", data)?
+        let (unm_code, unm_out, unm_err) = capture_sam(query_args)?
+        assert unm_code == 3 && unm_out == "" && unm_err.contains("refused")
+        assert_no_private_leak(unm_err, pin, mem_paths)
+
+        assert std.sys.Fs.read("left/tx/counter")? == counter_u64_bytes(0)
+        assert std.sys.Fs.read("right/rx/counter")? == counter_u64_bytes(0)
+        assert !std.sys.Fs.exists("right/rx/staged")?
+    }
+}
+
+priv layer SelfTestEndpoints(
+    runner_args: Vec<str>,
+    fault: str,
+    marker_path: str,
+    pids: std.sync.Mutex<Vec<u32>>,
+): EndpointSpawn needs { std.sys.Process } {
+    fn spawn(_cli: str, move args: Vec<str>, timeout_ns: u64) -> std.sys.IoChild
+        fails { std.sys.IoError } {
+        let cmd = std.sys.command("/proc/self/exe")
+        cmd.args = runner_args.clone()
+        cmd.timeout_ns = timeout_ns
+        let env_vars: Vec<str> = [
+            "CIRCULATION_SAM_CHILD=1",
+            "CIRCULATION_SAM_FAULT=${fault.clone()}",
+            "CIRCULATION_SAM_MARKER=${marker_path.clone()}",
+            "CIRCULATION_SAM_ARGC=${args.len()}",
+        ]
+        for i in 0..args.len() {
+            env_vars.push("CIRCULATION_SAM_ARG_$i=${args[i]}")
+        }
+        cmd.env = .Some(move env_vars)
+        let opts = std.sys.SpawnOptions.piped()
+        opts.own_group = true
+        let child = std.sys.spawn_io(cmd, opts)?
+        let pid = child.pid()
+        pids.with { mut recorded => recorded.push(pid) }
+        move child
+    }
+}
+
+priv fn child_mode_entry() -> bool
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process }
+    fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    if std.sys.Env.var("CIRCULATION_SAM_CHILD") != .Some("1") {
+        return false
+    }
+    let fault = std.sys.Env.var("CIRCULATION_SAM_FAULT") ?? "none"
+    let marker = std.sys.Env.var("CIRCULATION_SAM_MARKER") ?? ""
+    let argc = std.num.parse_u64(std.sys.Env.var("CIRCULATION_SAM_ARGC") ?? "0")?
+    let args: Vec<str> = Vec.with_capacity(argc)
+    for i in 0..argc {
+        args.push(std.sys.Env.var("CIRCULATION_SAM_ARG_$i") ?? "")
+    }
+    let role_op = args.get_cloned(2) ?? ""
+
+    if fault == "trickle_stall" {
+        if role_op == "send" {
+            std.sys.Stdio.write_out_no_sigpipe([0u8, 0])?
+            std.time.sleep(std.time.millis(20))
+            std.sys.Stdio.write_out_no_sigpipe([0u8])?
+        }
+        std.time.sleep(std.time.seconds(10))
+        std.sys.Process.exit(0)
+        return true
+    }
+    if fault == "payload_on_query" {
+        if role_op == "query" {
+            let fake_put = std.bytes.Bytes.with_capacity(200)
+            fake_put.push_u32_be(146)
+            for _ in 0..146 { fake_put.push_byte(3) }
+            std.sys.Stdio.write_out_no_sigpipe(fake_put)?
+            std.sys.Process.exit(0)
+            return true
+        }
+        let incoming = std.bytes.Bytes.new()
+        let got = std.sys.Stdio.read_in(mut incoming)?
+        if got > 0 && !marker.is_empty() {
+            std.sys.write_text(marker, "disclosed")?
+        }
+        std.sys.Process.exit(3)
+        return true
+    }
+    if fault == "oversize_header" {
+        if role_op == "send" {
+            let huge = std.bytes.Bytes.with_capacity(8)
+            huge.push_u32_be(65682)
+            huge.push_bytes([1u8, 2, 3, 4])
+            std.sys.Stdio.write_out_no_sigpipe(huge)?
+            std.sys.Process.exit(1)
+            return true
+        }
+        let sink = std.bytes.Bytes.new()
+        let _ = std.sys.Stdio.read_in(mut sink)?
+        std.sys.Process.exit(1)
+        return true
+    }
+    if fault == "truncate_body" {
+        if role_op == "send" {
+            let cut = std.bytes.Bytes.with_capacity(12)
+            cut.push_u32_be(137)
+            cut.push_bytes([1u8, 2, 3, 4, 5, 6, 7, 8])
+            std.sys.Stdio.write_out_no_sigpipe(cut)?
+            std.sys.Process.exit(0)
+            return true
+        }
+        let sink = std.bytes.Bytes.new()
+        let _ = std.sys.Stdio.read_in(mut sink)?
+        std.sys.Process.exit(1)
+        return true
+    }
+    if fault == "noisy_stderr" {
+        for item in args {
+            std.sys.Stdio.eprintln("secret-child-detail=$item $TEST_TX_DEST_1 $TEST_RX_DEST_1")
+        }
+        std.sys.Process.exit(1)
+        return true
+    }
+    let code = link_lab.binary_drill(args)
+    if fault == "trailing_bytes" && role_op == "receive" && code == 0 {
+        std.sys.Stdio.write_out_no_sigpipe([99u8])?
+    }
+    std.sys.Process.exit(code)
+    true
+}
+
+priv fn run_self_case(
+    runner_args: Vec<str>,
+    fault: str,
+    marker_path: str,
+    pids: std.sync.Mutex<Vec<u32>>,
+    args: [str],
+    budget_ns: u64 = DEFAULT_BUDGET_NS,
+) -> (u8, str, str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock }
+    fails { std.Malformed } {
+    provide { SelfTestEndpoints(runner_args, fault, marker_path, pids) } {
+        capture_sam(args, budget_ns)?
+    }
+}
+
+priv fn assert_all_children_reaped(pids: std.sync.Mutex<Vec<u32>>)
+    needs { std.sys.Process, std.r#test.Asserts } {
+    let recorded = pids.with { list => list.clone() }
+    assert recorded.len() >= 2
+    for pid in recorded {
+        assert (try std.sys.Process.kill(pid.to_u64(), 0)).is_err()
+    }
+}
+
+@target(os: "linux")
+@timeout(ms: 30000)
+test "sam parcel relays two IoChild endpoints for partial resume drop-final query and faults" {
+    provide { std.sys.Host } {
+        if child_mode_entry()? { return }
+
+        let runner_args = std.os.args()
+        let self_exe = std.sys.Process.self_path()?
+        let root = std.r#test.TempDir.with_prefix("sam-parcel")?
+        defer std.r#test.TempDir.close_quiet(move root)
+
+        let tx_dir = root.join("tx_store")?
+        let rx_dir = root.join("rx_store")?
+        let out_dir = root.join("landing")?
+        std.sys.Fs.create_dir_mode(out_dir, 448)?
+        let source = root.join("selected.bin")?
+        let dest = "$out_dir/staged.bin"
+
+        let data = three_piece_binary_fixture()
+        std.sys.Fs.write(source, data)?
+
+        let (prep_code, prep_out, _) = capture_drill(
+            ["resume", "prepare", tx_dir.clone(), source.clone(), TEST_ID, TEST_FROM, TEST_TO],
+        )?
+        assert prep_code == 0
+        let pin = prep_out.trim()
+        let plan_bytes = std.sys.Fs.read("$tx_dir/plan")?
+        let (init_code, _, _) = capture_drill(
+            ["resume", "init", rx_dir.clone(), dest.clone(), TEST_ID, TEST_FROM, TEST_TO, pin.clone()],
+            plan_bytes.view_of(),
+        )?
+        assert init_code == 0
+
+        let main_paths = ParcelPaths {
+            cli: self_exe.clone(),
+            tx_store: tx_dir.clone(),
+            source_path: source.clone(),
+            rx_store: rx_dir.clone(),
+            dest_path: dest.clone(),
+        }
+
+        // Seed sparse partial progress from attempt 1 (pieces 0 and 2 saved, piece 1 missing).
+        std.sys.Fs.write_durable("$tx_dir/counter", counter_u64_bytes(1).view_of(), .Stable)?
+        std.sys.Fs.write_durable("$rx_dir/counter", counter_u64_bytes(1).view_of(), .Stable)?
+        std.sys.Fs.write_durable("$rx_dir/0", data.view_of()[0..PIECE_MAX_BYTES], .Stable)?
+        std.sys.Fs.write_durable("$rx_dir/2", data.view_of()[2 * PIECE_MAX_BYTES .. data.len()], .Stable)?
+        let piece0_id = std.sys.Fs.stat("$rx_dir/0")?.file_id()
+        let piece2_id = std.sys.Fs.stat("$rx_dir/2")?.file_id()
+
+        let bind_v1 = "$TEST_FROM:$TEST_TO:1:$TEST_TX_DEST_1:$TEST_RX_DEST_1"
+        let bind_v2 = "$TEST_FROM:$TEST_TO:2:$TEST_TX_DEST_2:$TEST_RX_DEST_2"
+        let marker_file = root.join("rx_saw_query_payload")?
+
+        // 1. Query on partial checkpoint reports partial (exit 4) with 0 payload bytes and no staging writes.
+        let pids_partial = std.sync.Mutex.new(Vec.new<u32>())
+        defer { let _ = std.sync.Mutex.into_inner(move pids_partial) }
+        let (q_code, q_out, q_err) = run_self_case(
+            runner_args,
+            "none",
+            marker_file,
+            pids_partial,
+            build_cli_args(main_paths, "query", "2", pin, bind_v1, bind_v1),
+        )?
+        assert q_code == 4 && q_out == ""
+        assert q_err.contains("partial: 1 of 3 pieces missing (65536 payload bytes remaining, 0 payload bytes sent)")
+        assert q_err.contains("no release, collection, import, or work responsibility")
+        assert_no_private_leak(q_err, pin, main_paths)
+        assert_all_children_reaped(pids_partial)
+        assert std.sys.Fs.read("$tx_dir/counter")? == counter_u64_bytes(2)
+        assert std.sys.Fs.read("$rx_dir/counter")? == counter_u64_bytes(2)
+        assert !std.sys.Fs.exists("$rx_dir/1")? && !std.sys.Fs.exists(dest)? && !std.sys.Fs.exists("$rx_dir/staged")?
+
+        // 2. Stale binding observation against rotated expected revision 2 is refused before spawning children.
+        let pids_refused = std.sync.Mutex.new(Vec.new<u32>())
+        defer { let _ = std.sync.Mutex.into_inner(move pids_refused) }
+        let (r_code, r_out, r_err) = run_self_case(
+            runner_args,
+            "none",
+            marker_file,
+            pids_refused,
+            build_cli_args(main_paths, "send", "3", pin, bind_v2, bind_v1),
+        )?
+        assert r_code == 3 && r_out == "" && r_err.contains("refused")
+        assert_no_private_leak(r_err, pin, main_paths)
+        assert pids_refused.with { list => list.is_empty() }
+        assert std.sys.Fs.read("$tx_dir/counter")? == counter_u64_bytes(2)
+        assert std.sys.Fs.read("$rx_dir/counter")? == counter_u64_bytes(2)
+
+        // 3. drop-final on attempt 3 resumes only missing piece 1, stages verified dest, drops closing reply -> exit 1 unknown.
+        let pids_drop = std.sync.Mutex.new(Vec.new<u32>())
+        defer { let _ = std.sync.Mutex.into_inner(move pids_drop) }
+        let (d_code, d_out, d_err) = run_self_case(
+            runner_args,
+            "none",
+            marker_file,
+            pids_drop,
+            build_cli_args(main_paths, "drop-final", "3", pin, bind_v2, bind_v2),
+        )?
+        assert d_code == 1 && d_out == ""
+        assert d_err.contains("outcome unknown") && d_err.contains("no release, collection, import, or work responsibility")
+        assert_no_private_leak(d_err, pin, main_paths)
+        assert_all_children_reaped(pids_drop)
+        assert std.sys.Fs.read("$tx_dir/counter")? == counter_u64_bytes(3)
+        assert std.sys.Fs.read("$rx_dir/counter")? == counter_u64_bytes(3)
+        assert std.sys.Fs.stat("$rx_dir/0")?.file_id() == piece0_id
+        assert std.sys.Fs.stat("$rx_dir/2")?.file_id() == piece2_id
+        assert std.sys.Fs.read(dest)? == data
+        assert std.sys.Fs.exists("$rx_dir/staged")?
+        let staged_dest_id = std.sys.Fs.stat(dest)?.file_id()
+        let staged_marker_id = std.sys.Fs.stat("$rx_dir/staged")?.file_id()
+        assert staged_dest_id.is_some() && staged_marker_id.is_some()
+
+        // 4. Higher separate query on attempt 4 confirms staged with 0 payload bytes without replacing destination.
+        let pids_confirm = std.sync.Mutex.new(Vec.new<u32>())
+        defer { let _ = std.sync.Mutex.into_inner(move pids_confirm) }
+        let (c_code, c_out, c_err) = run_self_case(
+            runner_args,
+            "none",
+            marker_file,
+            pids_confirm,
+            build_cli_args(main_paths, "query", "4", pin, bind_v2, bind_v2),
+        )?
+        assert c_code == 0 && c_err == ""
+        assert c_out == "SAM simulated query staged: confirmed 0 missing pieces (0 payload bytes sent). Staged only; no release, collection, import, or work responsibility.\n"
+        assert_no_private_leak(c_out, pin, main_paths)
+        assert_all_children_reaped(pids_confirm)
+        assert std.sys.Fs.read("$tx_dir/counter")? == counter_u64_bytes(4)
+        assert std.sys.Fs.read("$rx_dir/counter")? == counter_u64_bytes(4)
+        assert std.sys.Fs.stat(dest)?.file_id() == staged_dest_id
+        assert std.sys.Fs.stat("$rx_dir/staged")?.file_id() == staged_marker_id
+        assert std.sys.Fs.read(dest)? == data
+
+        // 5. Fault checks: absolute stall deadline, payload-on-query rejection, bad frames, private stderr, child cleanup.
+        let tx2_dir = root.join("tx_fault")?
+        let rx2_dir = root.join("rx_fault")?
+        let src2 = root.join("small.bin")?
+        let dest2 = "$out_dir/small_out.bin"
+        let small: Vec<u8> = [0u8, 255, 17, 128, 42]
+        std.sys.Fs.write(src2, small)?
+        let (p2_code, p2_out, _) = capture_drill(
+            ["resume", "prepare", tx2_dir.clone(), src2.clone(), TEST_ID, TEST_FROM, TEST_TO],
+        )?
+        assert p2_code == 0
+        let pin2 = p2_out.trim()
+        let plan2 = std.sys.Fs.read("$tx2_dir/plan")?
+        let (i2_code, _, _) = capture_drill(
+            ["resume", "init", rx2_dir.clone(), dest2.clone(), TEST_ID, TEST_FROM, TEST_TO, pin2.clone()],
+            plan2.view_of(),
+        )?
+        assert i2_code == 0
+        let fault_paths = ParcelPaths {
+            cli: self_exe.clone(),
+            tx_store: tx2_dir.clone(),
+            source_path: src2.clone(),
+            rx_store: rx2_dir.clone(),
+            dest_path: dest2.clone(),
+        }
+
+        let faults: Vec<(str, str, u64)> = [
+            ("trickle_stall", "send", 120000000),
+            ("payload_on_query", "query", DEFAULT_BUDGET_NS),
+            ("oversize_header", "send", DEFAULT_BUDGET_NS),
+            ("truncate_body", "send", DEFAULT_BUDGET_NS),
+            ("noisy_stderr", "send", DEFAULT_BUDGET_NS),
+            ("trailing_bytes", "send", DEFAULT_BUDGET_NS),
+        ]
+        let attempt_num: u64 = 1
+        for (fault_kind, mode_name, budget) in faults {
+            let fault_pids = std.sync.Mutex.new(Vec.new<u32>())
+            defer { let _ = std.sync.Mutex.into_inner(move fault_pids) }
+            let (f_code, f_out, f_err) = run_self_case(
+                runner_args,
+                fault_kind,
+                marker_file,
+                fault_pids,
+                build_cli_args(fault_paths, mode_name, "$attempt_num", pin2, bind_v2, bind_v2),
+                budget,
+            )?
+            assert f_code == 1 && f_out == "" && f_err.contains("outcome unknown")
+            assert_no_private_leak(f_err, pin2, fault_paths)
+            assert_all_children_reaped(fault_pids)
+            if fault_kind == "payload_on_query" {
+                assert !std.sys.Fs.exists(marker_file)?
+            }
+            attempt_num += 1
+        }
+
+        // Fresh ordinary send on another prepared pair completes cleanly with exit 0.
+        let tx3_dir = root.join("tx_clean")?
+        let rx3_dir = root.join("rx_clean")?
+        let dest3 = "$out_dir/clean_out.bin"
+        let (p3_code, p3_out, _) = capture_drill(
+            ["resume", "prepare", tx3_dir.clone(), src2.clone(), TEST_ID, TEST_FROM, TEST_TO],
+        )?
+        assert p3_code == 0
+        let pin3 = p3_out.trim()
+        let plan3 = std.sys.Fs.read("$tx3_dir/plan")?
+        let (i3_code, _, _) = capture_drill(
+            ["resume", "init", rx3_dir.clone(), dest3.clone(), TEST_ID, TEST_FROM, TEST_TO, pin3.clone()],
+            plan3.view_of(),
+        )?
+        assert i3_code == 0
+        let clean_paths = ParcelPaths {
+            cli: self_exe,
+            tx_store: tx3_dir.clone(),
+            source_path: src2,
+            rx_store: rx3_dir.clone(),
+            dest_path: dest3.clone(),
+        }
+        let pids_send = std.sync.Mutex.new(Vec.new<u32>())
+        defer { let _ = std.sync.Mutex.into_inner(move pids_send) }
+        let (s_code, s_out, s_err) = run_self_case(
+            runner_args,
+            "none",
+            marker_file,
+            pids_send,
+            build_cli_args(clean_paths, "send", "1", pin3, bind_v2, bind_v2),
+        )?
+        assert s_code == 0 && s_err == ""
+        assert s_out == "SAM simulated send staged: transferred 1 pieces (5 payload bytes sent). Staged only; no release, collection, import, or work responsibility.\n"
+        assert_no_private_leak(s_out, pin3, clean_paths)
+        assert_all_children_reaped(pids_send)
+        assert std.sys.Fs.read(dest3)? == small
+        assert std.sys.Fs.read("$tx3_dir/counter")? == counter_u64_bytes(1)
+        assert std.sys.Fs.read("$rx3_dir/counter")? == counter_u64_bytes(1)
+    }
+}
