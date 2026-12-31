@@ -1,27 +1,26 @@
 # Circulation
 
+Circulation is an experimental [Blood](https://github.com/anomalyco/blood)
+library that helps two copies of a list catch up after offline edits. Add
+bread on your phone and tea on your laptop. When your app exchanges the
+records, each device gets the missing item. Sending the same records again
+adds nothing.
+
 <picture>
   <source media="(prefers-reduced-motion: reduce)" srcset="docs/media/circulation.png">
-  <img src="docs/media/circulation.webp" width="960" alt="The sender reviews tags.txt and stages a local file. A person moves it privately. The receiver approves saving it, but a different tags.txt already exists. Circulation leaves both originals unchanged. Nothing is imported.">
+  <img src="docs/media/circulation.gif" width="900" alt="A receiver approves a file transfer, but Circulation keeps the existing tags.txt unchanged.">
 </picture>
 
-[Watch with sound (MP4, 18 seconds, 1.2 MB)](docs/media/circulation.mp4?raw=true)
+[Open the silent GIF (18 seconds, 3.0 MiB)](docs/media/circulation.gif?raw=true)
 
-This [Bloodshot](https://github.com/anomalyco/bloodshot) illustration uses
-invented data to show an [offline handoff](docs/paired-link.md#stage-from-an-application).
-`stage-file` prepares one reviewed file locally. You move it privately.
-The receiver decides whether to save it. Even with approval, Circulation
-won't overwrite a different file. Import is a separate choice in the app.
+In this [offline handoff](docs/paired-link.md#stage-from-an-application),
+the sender reviews an invented `tags.txt` and uses `stage-file` to prepare a
+local copy. You move it privately. The receiver approves the save, but a
+different `tags.txt` already exists. Both originals stay intact. The app
+still decides what to import.
 
-Circulation helps devices catch up after working offline. Suppose you add
-items to a shopping list on your laptop and your phone. When the devices
-next exchange records, Circulation works out what each one
-is missing and adds it once, even if a delivery arrives twice.
-
-It is an experimental library for programmers using
-[Blood](https://github.com/anomalyco/blood), an early-stage programming
-language. It is not a sync app or a service. The [library](replica.blood) works
-in memory. It cannot open files or use the network, and it needs no server.
+The [core library](replica.blood) works in memory. Your app handles files,
+network connections and permissions.
 
 | Circulation does | Your application does |
 | --- | --- |
