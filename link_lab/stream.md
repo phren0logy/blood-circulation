@@ -94,6 +94,26 @@ counters, repeat setup, discard pieces or replace an occupied destination.
 The receiver reports missing indices. A matching staged copy can confirm
 again without sending payload.
 
+## Switch carriers after mailbox staging
+
+A caller can switch from the CLI mailbox (`resume receive` and
+`resume send`) to a paired stream on the same prepared stores, frozen
+source, bound destination and reviewed `pin`. Stop both peers, preserve
+both stores, the destination and the mailbox directory, and run local
+`resume preflight send` and `resume preflight receive` for an attempt
+higher than both saved counters. Stop on any conflict.
+
+To confirm staging without sending file bytes or touching the destination
+or staging marker, pair `resume stream query` on the sender with
+`resume stream answer` on the receiver over a fresh authenticated,
+confidential, binary-clean stream under fresh approval
+([stream_status.md](stream_status.md)). Never reset counters, repeat
+`prepare` or `init`, or mix status (`query`/`answer`) with transfer
+(`send`/`receive`) roles. Require two zero exits before treating staging
+as confirmed; exit 3 with missing pieces requires fresh approval and a
+higher attempt with `resume stream send` and `resume stream receive`.
+Confirming staging grants no permission to release, collect or import.
+
 ## Local evidence and limits
 
 From the workspace root, after building the CLI above, run
@@ -104,7 +124,7 @@ blood --frozen run link_lab.stream_trial.main -- /tmp/fern/binary_cli
 ```
 
 Observed on Linux with Blood 0.0.28 (#de7e0ab5, store #b6a0044a) on
-the change based on 2c22ca3.
+the change based on 2a65419.
 The [relay](stream_trial.blood) ran separate CLI processes in distinct
 temporary directories, checking wire-reported missing piece indices,
 payload counts, closing replies, no extra frames, exit codes with
@@ -112,12 +132,21 @@ drained stderr, retained piece and destination files, unchanged file
 identity, and exact bytes without gating on terminal status text. It
 exercised a 65,539-byte transfer, a cut inside piece 1 after
 acknowledging piece 0, local receive preflight, a three-byte retry, a
-lost final answer after staging, and zero-payload confirmation with
-unchanged file identity. The [focused tests](stream_tests.blood) cover
-short reads, invalid sizes, truncation and unchanged state on refusals.
+lost final answer after staging, zero-payload confirmation with
+unchanged file identity, and a carrier switch from a local private
+mailbox (`resume receive` then `resume send`, attempt 1, disregarding
+mailbox reports for the status decision) to a fresh paired stream
+(`resume stream query` and `resume stream answer`, attempt 2) with one
+opening, one empty-missing reply, zero payload, no extra frames,
+unchanged destination and `rx/staged` marker identities and exact bytes,
+and both counters advanced from 1 to 2. The [focused tests](stream_tests.blood)
+cover short reads, invalid sizes, truncation and unchanged state on
+refusals.
 
-These observations cover local pipes only. They provide no OS isolation,
-two-host SSH, power-loss or new delivery proof. The existing
-[staging assumptions](../CLAIMS.md#single-store-binary-trial) still apply.
-Automating route approval, independent setup, supervision and reconnection
-remains the caller's responsibility.
+These observations cover local pipes and a local temporary mailbox only.
+The carrier-switch trial disregards mailbox reports rather than injecting
+mailbox reply loss, so it does not claim actual mailbox reply loss. They
+provide no OS isolation, two-host SSH, power-loss or new delivery proof.
+The existing [staging assumptions](../CLAIMS.md#single-store-binary-trial)
+still apply. Automating route approval, independent setup, supervision
+and reconnection remains the caller's responsibility.
