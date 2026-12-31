@@ -390,14 +390,28 @@ test "inspect-pair refuses counter exhaustion corruption binding conflicts isola
         assert inspect_recovery_pair(alt_paths, binding, alt_pin)?.err() == .Some(.Isolation)
         assert_pair_snapshot(tx, src, rx, dst, snap)?
 
-        for seal in ["$tx/closed", "$tx/expired", "$rx/closed", "$rx/expired"] {
-            std.sys.write_text(seal, "sealed")?
+        // A marker entry stops inspection even when it resembles another
+        // checkpoint's evidence, or is a dangling symlink with no bytes.
+        for (marker, contents) in [
+            ("$tx/closed", "closed $pin\n"), ("$tx/expired", "expired $pin 10"),
+            ("$rx/closed", "scratched record"), ("$rx/expired", ""),
+        ] {
+            std.sys.write_text(marker, contents)?
             assert inspect_recovery_pair(pair_paths, binding, pin)?.err() == .Some(.Closed)
             let (s_code, s_out, s_err) = drill_capture(base_cmd)?
-            assert s_code == 3 && s_out == "" && s_err.contains("closed")
+            assert s_code == 3 && s_out == "" && s_err.contains("stop marker")
+            assert s_err.contains("Closure is unverified") && s_err.contains("do not retry")
             assert_redacted_pair_stderr(s_err, tx, src, rx, dst, binding, pin, digest)
-            std.sys.Fs.remove(seal)?
+            assert std.sys.Fs.read_text(marker)? == contents
+            std.sys.Fs.remove(marker)?
         }
+        let dangling = "$rx/closed"
+        std.sys.Fs.symlink("missing-mark", dangling)?
+        let (m_code, m_out, m_err) = drill_capture(base_cmd)?
+        assert m_code == 3 && m_out == "" && m_err.contains("Closure is unverified")
+        assert_redacted_pair_stderr(m_err, tx, src, rx, dst, binding, pin, digest)
+        assert std.sys.Fs.lstat(dangling)?.kind == .Symlink
+        std.sys.Fs.remove(dangling)?
         assert_pair_snapshot(tx, src, rx, dst, snap)?
 
         // 4. Cross-path isolation: aliased stores, nested stores, source/dest inside either store, source == dest,

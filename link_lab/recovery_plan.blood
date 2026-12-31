@@ -3,6 +3,7 @@ namespace link_lab
 /// Distinct failure classes for read-only inspection of a stopped transfer pair.
 @derive(Copy, Eq)
 pub enum PairInspectionFailure {
+    /// Either store has a `closed` or `expired` stop marker. Closure is unverified.
     Closed
     Binding
     Isolation
@@ -237,7 +238,7 @@ pub fn inspect_recovery_pair(
         !disjoint_subpath(tx_store, rx_store)? {
         return .Err(.Isolation)
     }
-    if store_is_sealed(tx_store)? || store_is_sealed(rx_store)? {
+    if store_has_stop_marker(tx_store)? || store_has_stop_marker(rx_store)? {
         return .Err(.Closed)
     }
 
@@ -357,7 +358,7 @@ pub fn inspect_recovery_pair(
 priv fn report_pair_inspection_failure(failure: PairInspectionFailure) -> u8
     needs { std.sys.Stdio } {
     let detail = match failure {
-        .Closed => "Local pair inspection refused: a checkpoint is closed or expired. No files changed and no attempt was reserved. Keep both peers stopped, preserve both stores and do not retry this transfer.",
+        .Closed => "Local pair inspection refused: found a checkpoint stop marker (closed or expired). Closure is unverified. No files changed and no attempt was reserved. Keep both peers stopped, preserve both stores and the destination for review, and do not retry this transfer.",
         .Binding => "Local pair inspection refused: saved plan, store directory or approved peer binding mismatch. No files changed and no attempt was reserved. Keep both peers stopped, preserve both stores and recheck the transfer ID, peers and plan pin.",
         .Isolation => "Local pair inspection refused: sender and receiver stores, counters or file paths alias or overlap. No files changed and no attempt was reserved. Keep both peers stopped and preserve separate disjoint directories and files for review.",
         .Source => "Local pair inspection refused: frozen source file is missing, non-regular, inside a store or disagrees with the saved sender plan. No files changed and no attempt was reserved. Keep both peers stopped and preserve the sender store and frozen source for review.",

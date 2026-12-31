@@ -593,7 +593,8 @@ priv fn check_independent_resume(mail_log: std.sync.Mutex<Transcript>, route_log
         std.sys.Fs.write_durable("$rx/2", rig.tail, .Stable)?
 
         std.sys.write_text("$rx/closed", "closed")?
-        let _ = assert_route_refused(receiver_args(rig, false, dest, "desk-1", "2", pin), "checkpoint is closed")?
+        let stopped_err = assert_route_refused(receiver_args(rig, false, dest, "desk-1", "2", pin), "stop marker")?
+        assert stopped_err.contains("Closure is unverified") && std.sys.Fs.read_text("$rx/closed")? == "closed"
         std.sys.Fs.remove("$rx/closed")?
 
         route_log.with { mut t => t.capacity.sender.request = pin.len() + DRILL_REQUEST_FRAME - 1 }

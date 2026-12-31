@@ -48,6 +48,15 @@ incorrect usage and 3 for a refusal. Discard output on any failure.
 Keep the exact decimal counters when reviewing JSON. Do not round or
 reformat the numbers.
 
+A `closed` or `expired` entry in either binary store is a stop marker.
+Inspection refuses with exit 3 and empty stdout. It leaves closure, expiry
+and staging unverified, even if the marker looks like a closure record.
+Damaged checkpoint evidence also blocks inspection and has its own refusal.
+Keep both peers stopped and preserve the markers, stores and destination
+for review. Do not retry a transfer with a stop marker. The separate
+[`parts close` command](../docs/chunks.md#close-a-stopped-checkpoint)
+verifies its own plan-bound seal for a parts checkpoint.
+
 For the original attempt 1 examples, compare these outcomes.
 
 - **Lost reply** (`missing` empty, `remaining_bytes` 0, `destination`

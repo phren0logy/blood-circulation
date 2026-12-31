@@ -35,7 +35,7 @@ Independent single-transfer commands (no fixed directory layout):
       (outside STORE), retained pieces (0..N-1) and STORE/staged. Receive preflight
       reports missing piece indices, remaining payload bytes and destination state
       (absent, unmarked or staged). Contacts no mailbox, writes nothing and reserves
-      no attempt.
+      no attempt. A stop marker causes a refusal (see inspect-pair below).
 
   resume preflight receive-json STORE DESTINATION ID FROM TO ATTEMPT PIN
       Same read-only receiver checks. Success writes one JSON line to stdout
@@ -58,7 +58,11 @@ Independent single-transfer commands (no fixed directory layout):
       requires an approved transfer attempt on next_attempt because status-only
       query/answer never stages). Contacts no peer, starts no child, writes
       nothing, reserves no attempt and grants no authority, release or import.
-      Refuses conflicts or exhausted counters with exit 3 and empty stdout.
+      Refuses conflicts, exhausted counters or a closed or expired marker in
+      either store with exit 3 and empty stdout. Such an entry blocks further
+      attempts by this CLI. Closure, expiry and staging are unverified on that
+      refusal. Keep both peers stopped and preserve the stores and destination
+      for review. Do not remove the marker or retry this transfer.
 
   resume stream send STORE SOURCE ID FROM TO ATTEMPT PIN
   resume stream receive STORE DESTINATION ID FROM TO ATTEMPT PIN
@@ -187,6 +191,7 @@ pub struct ResumeScope {
 
 @derive(Copy, Eq)
 pub enum ResumeFailure {
+    /// A `closed` or `expired` stop marker exists. Closure is unverified.
     Closed
     Binding
     Source
@@ -330,7 +335,9 @@ priv fn store_directory(store: str) -> bool needs { std.sys.Fs } fails { std.sys
     info.kind == .Dir
 }
 
-priv fn store_is_sealed(store: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+// Any entry blocks work, including a dangling symlink. Leave the marker
+// unread: binary resume has no verified closure record of its own.
+priv fn store_has_stop_marker(store: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.exists("$store/closed")? || std.sys.Fs.exists("$store/expired")?
 }
 
@@ -403,7 +410,7 @@ priv fn check_sender_ready(store: str, source_path: str, scope: ResumeScope) -> 
     needs { std.sys.Fs } fails { std.sys.IoError } {
     let peers = scope.binding
     if !valid_operand_path(store) || peers.sender == peers.receiver || !store_directory(store)? { return .Err(.Binding) }
-    if store_is_sealed(store)? { return .Err(.Closed) }
+    if store_has_stop_marker(store)? { return .Err(.Closed) }
     let .Some(plan) = load_saved_manifest(store, scope)? else { return .Err(.Binding) }
     if !valid_operand_path(source_path) || !file_outside_dir(source_path, store)? { return .Err(.Source) }
     let source_info = std.sys.Fs.lstat(source_path) catch {
@@ -427,7 +434,7 @@ priv fn check_receiver_ready(store: str, destination: str, scope: ResumeScope) -
     needs { std.sys.Fs } fails { std.sys.IoError } {
     if !valid_operand_path(store) || scope.binding.sender == scope.binding.receiver ||
         !store_directory(store)? { return .Err(.Binding) }
-    if store_is_sealed(store)? { return .Err(.Closed) }
+    if store_has_stop_marker(store)? { return .Err(.Closed) }
     let .Some(plan) = load_saved_manifest(store, scope)? else { return .Err(.Binding) }
     let .Some(target) = canonical_target_path(destination)? else { return .Err(.Destination) }
     if !file_outside_dir(destination, store)? || !bound_destination_matches(store, target)? ||
@@ -482,7 +489,7 @@ pub fn preflight_receiver(store: str, destination: str, scope: ResumeScope) -> R
 priv fn report_resume_failure(role: str, preflight: bool, failure: ResumeFailure) -> u8 needs { std.sys.Stdio } {
     let phase = if preflight { "Local $role preflight" } else { "Resume $role" }
     let detail = match failure {
-        .Closed => "$phase refused: checkpoint is closed. No files changed and no attempt reserved. Keep the checkpoint intact and do not retry this transfer.",
+        .Closed => "$phase refused: found a checkpoint stop marker (closed or expired). Closure is unverified. No files changed and no attempt reserved. Keep both peers stopped, preserve the checkpoint and destination for review, and do not retry this transfer.",
         .Binding => "$phase refused: saved plan or approved peer binding mismatch. No files changed and no attempt reserved. Preserve the store and recheck the transfer ID, sender, destination peer and pin.",
         .Source => "$phase refused: source file disagrees with the saved plan or lies inside the store or mailbox. No files changed and no attempt reserved. Preserve the store and keep the frozen source outside the store and any mailbox.",
         .Destination => "$phase refused: destination conflicts with the bound destination path, saved checkpoint or staged record. No files changed and no attempt reserved. Preserve both the checkpoint and destination for review.",

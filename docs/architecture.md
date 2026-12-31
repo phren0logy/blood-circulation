@@ -158,6 +158,11 @@ forgetting it, ensure those approvals can no longer open a transfer.
 An unsolicited piece can never create one. A new delivery needs fresh
 authorization and a new ID.
 
+The [binary checkpoint inspection](../link_lab/recovery.md#inspect-without-spending-an-attempt)
+refuses when it finds a stop marker and leaves closure unverified. The
+[parts checkpoint](chunks.md#close-a-stopped-checkpoint) has its own
+plan-bound closure record.
+
 The sender retires its frozen copy separately. If another authorized
 transfer or queue still needs the same stored bytes, remove only the
 closing transfer's access and report that the bytes remain. Reclaim

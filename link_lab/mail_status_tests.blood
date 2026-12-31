@@ -429,17 +429,17 @@ priv fn check_mail_status_isolation(route_log: std.sync.Mutex<Transcript>)
         let q_base: Vec<str> = ["resume", "query", tx.clone(), source.clone(), mail.clone(), "iso-1", "pad-1", "desk-1", "2", pin.clone()]
         let a_base: Vec<str> = ["resume", "answer", rx.clone(), dest.clone(), mail.clone(), "iso-1", "pad-1", "desk-1", "2", pin.clone()]
 
-        // 1. Closed and expired checkpoints refuse before touching mail or counters.
+        // 1. Stop markers block status before touching mail or counters.
         for marker in ["closed", "expired"] {
             std.sys.write_text("$tx/$marker", marker)?
             let (qc, qo, qe) = drill_capture(q_base)?
-            assert qc == 3 && qo == "" && qe.contains("checkpoint is closed")
+            assert qc == 3 && qo == "" && qe.contains("Closure is unverified")
             assert_mail_private_err(qe, secrets.view_of())
             std.sys.Fs.remove("$tx/$marker")?
 
             std.sys.write_text("$rx/$marker", marker)?
             let (ac, ao, ae) = drill_capture(a_base)?
-            assert ac == 3 && ao == "" && ae.contains("checkpoint is closed")
+            assert ac == 3 && ao == "" && ae.contains("Closure is unverified")
             assert_mail_private_err(ae, secrets.view_of())
             std.sys.Fs.remove("$rx/$marker")?
         }
