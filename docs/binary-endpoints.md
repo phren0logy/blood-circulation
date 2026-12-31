@@ -10,6 +10,9 @@ Working directories provide separation by convention, without OS isolation.
 The mailbox carries plaintext and has no peer authentication.
 
 From the workspace root on Linux, use a fresh directory for each trial.
+Run the blocks below in one dedicated disposable shell (`sh`) so `exit 1`
+stops the trial without closing your interactive shell. If a block exits
+early, preserve `$d` for inspection.
 The fixture creates T1 (80 pieces) and T2 (two pieces), each with 65,536
 bytes per piece. Piece i contains zeros with first byte 255 − i.
 Only the sender reads the sources. For another invented pair, place files
@@ -17,12 +20,12 @@ named T1.bin and T2.bin of exactly 5,242,880 and 131,072 bytes in the
 sender directory in place of the fixture command.
 
 ```sh
-umask 077
-d=$(mktemp -d)
-blood --frozen build link_lab.binary_cli.main -o "$d/drill"
-mkdir -p "$d/sender" "$d/receiver/public" "$d/mail"
-(cd "$d/sender" && ../drill fixture)
-(cd "$d/sender" && ../drill prepare Trial1 "$d/mail")
+umask 077 || exit 1
+d=$(mktemp -d) || exit 1
+blood --frozen build link_lab.binary_cli.main -o "$d/drill" || exit 1
+mkdir -p "$d/sender" "$d/receiver/public" "$d/mail" || exit 1
+(cd "$d/sender" && ../drill fixture) || exit 1
+(cd "$d/sender" && ../drill prepare Trial1 "$d/mail") || exit 1
 ```
 
 Choose a run of 1–64 ASCII letters or digits. Confirm the run, intended
@@ -78,28 +81,38 @@ The receiver runs separately and does not enforce either form of review.
 
 ### Start the receiver and sender
 
-Run each block in the same shell. Check **both** exits before continuing.
+Run each block in that same disposable shell. Always wait for the receiver
+even if the sender fails, and stop if either peer or a directory check fails.
 Each mailbox wait allows two seconds. The outer timeout caps each process
 at 30 seconds. A wrong run with the correct pin must exit 3 before either
 receiver slot exists.
 
 ```sh
-(cd "$d/receiver" && ../drill receive Other "$d/mail" 1 "$pin")
-test "$?" -eq 3 && test ! -e "$d/receiver/T1" && test ! -e "$d/receiver/T2"
+if (cd "$d/receiver" && ../drill receive Other "$d/mail" 1 "$pin"); then
+  exit 1
+else
+  test "$?" -eq 3 || exit 1
+fi
+test ! -e "$d/receiver/T1" && test ! -e "$d/receiver/T2" || exit 1
 ```
 
 ```sh
 (cd "$d/receiver" && timeout 30 ../drill receive Trial1 "$d/mail" 1 "$pin") &
 receiver=$!
-(cd "$d/sender" && timeout 30 ../drill send Trial1 "$d/mail" 1 "$pin")
-sender_exit=$?
-wait "$receiver" && test "$sender_exit" -eq 0
-test -z "$(ls -A "$d/receiver/public")"
+sender_exit=0
+(cd "$d/sender" && timeout 30 ../drill send Trial1 "$d/mail" 1 "$pin") || sender_exit=$?
+receiver_exit=0
+wait "$receiver" || receiver_exit=$?
+test "$receiver_exit" -eq 0 && test "$sender_exit" -eq 0 || exit 1
+public_entries=$(ls -A "$d/receiver/public") || exit 1
+test -z "$public_entries" || exit 1
 ```
 
 Round 1 stages T1 privately and drops its closing status. T2 stops after
 piece 0 when its acknowledgement is dropped. An empty bound reply models
 each lost answer. Exit 0 here means the planned interruption occurred.
+If round 1 stops early, preserve `$d` and inspect the receiver with
+`pieces` below and `inspect` under [Inspect an uncertain finish](#inspect-an-uncertain-finish).
 
 With both processes stopped, check the private receiver pieces against
 the independently reviewed run and pin. The mailbox can be offline.
@@ -218,7 +231,7 @@ else
 fi
 test "$result" = "Route denied for T1 and T2. No lookup or payload sent. Attempt 2 remains available." || exit 1
 test ! -e "$d/mail" || exit 1
-mv "$d/offline" "$d/mail"
+mv "$d/offline" "$d/mail" || exit 1
 ```
 
 Restart both processes with the original directories and confirmed pin.
@@ -226,10 +239,12 @@ Restart both processes with the original directories and confirmed pin.
 ```sh
 (cd "$d/receiver" && timeout 30 ../drill receive Trial1 "$d/mail" 2 "$pin") &
 receiver=$!
-(cd "$d/sender" && timeout 30 ../drill send Trial1 "$d/mail" 2 "$pin")
-sender_exit=$?
-wait "$receiver" && test "$sender_exit" -eq 0
-printf Trial1 | cmp - "$d/receiver/public/run"
+sender_exit=0
+(cd "$d/sender" && timeout 30 ../drill send Trial1 "$d/mail" 2 "$pin") || sender_exit=$?
+receiver_exit=0
+wait "$receiver" || receiver_exit=$?
+test "$receiver_exit" -eq 0 && test "$sender_exit" -eq 0 || exit 1
+printf Trial1 | cmp - "$d/receiver/public/run" || exit 1
 ```
 
 Both roles check that T1 sends zero payload and T2 sends only index 1.
@@ -238,7 +253,8 @@ the empty public directory. After both successful exits, open
 `receiver/public` by path for `T1.bin`, `T2.bin` and `run` (exact ASCII,
 no newline). This exercise makes no claim about power loss, import,
 authorization or responsibility. Exit 1 indicates I/O or timeout, 2 usage
-and 3 refusal or incomplete exchange. On unexpected failure withhold output.
+and 3 refusal or incomplete exchange. On unexpected failure withhold output,
+preserve `$d` and run `inspect` below.
 
 ### Inspect an uncertain finish
 
