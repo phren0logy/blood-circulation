@@ -48,21 +48,41 @@ priv fn finish(mut peer: std.sys.IoChild, code: u8)
     while peer.read_stderr_within(mut report, 3000000000)? != 0 {}
 }
 
+priv fn counter(path: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let raw = std.sys.Fs.read(path)?
+    assert raw.len() == 8
+    std.bytes.load_u64_be(raw.view_of(), 0)
+}
+
+priv fn mailbox_stage(t: Trial) needs { std.sys.Fs, std.sys.Process, std.sys.Env }
+    fails { std.sys.IoError } {
+    let mail = std.r#test.TempDir.with_prefix("fern-mail")?
+    defer std.r#test.TempDir.close_quiet(move mail)
+    let rx = child(t.exe, t.receiver, ["resume", "receive", "rx", "copy.bin", mail.path().clone(), "fern", "pad", "desk", "1", t.pin.clone()])?
+    defer std.sys.IoChild.abort(move rx)
+    let tx = child(t.exe, t.sender, ["resume", "send", "tx", "seed.bin", mail.path().clone(), "fern", "pad", "desk", "1", t.pin.clone()])?
+    defer std.sys.IoChild.abort(move tx)
+    assert tx.wait_within(3000000000)?.is_some()
+    assert rx.wait_within(3000000000)?.is_some()
+}
+
 @derive(Copy, Eq)
-priv enum Run { Cut, Resume, Replay, Complete, LostFinal }
+priv enum Run { Cut, Resume, Replay, Complete, LostFinal, Query }
 
 // Verify actual wire frames and exits without gating on CLI status text.
 // Cut inside the second piece after the first has been acknowledged.
 priv fn relay(t: Trial, mode: Run) needs { std.sys.Process } fails { std.sys.IoError } {
-    let attempt = match mode { .Cut | .Complete | .LostFinal => "1", .Resume => "2", .Replay => "3" }
-    let tx = child(t.exe, t.sender, ["resume", "stream", "send", "tx", "seed.bin", "fern", "pad", "desk", attempt.clone(), t.pin.clone()])?
+    let attempt = match mode { .Cut | .Complete | .LostFinal => "1", .Resume | .Query => "2", .Replay => "3" }
+    let tx_op = if mode == .Query { "query" } else { "send" }
+    let rx_op = if mode == .Query { "answer" } else { "receive" }
+    let tx = child(t.exe, t.sender, ["resume", "stream", tx_op, "tx", "seed.bin", "fern", "pad", "desk", attempt.clone(), t.pin.clone()])?
     defer std.sys.IoChild.abort(move tx)
-    let rx = child(t.exe, t.receiver, ["resume", "stream", "receive", "rx", "copy.bin", "fern", "pad", "desk", attempt.clone(), t.pin.clone()])?
+    let rx = child(t.exe, t.receiver, ["resume", "stream", rx_op, "rx", "copy.bin", "fern", "pad", "desk", attempt.clone(), t.pin.clone()])?
     defer std.sys.IoChild.abort(move rx)
     let tags: Vec<u8> = match mode {
         .Cut => [1, 3, 3],
         .Resume => [1, 3, 2],
-        .Replay => [1],
+        .Replay | .Query => [1],
         .Complete | .LostFinal => [1, 3, 3, 2],
     }
     let payload: u64 = 0
@@ -70,6 +90,9 @@ priv fn relay(t: Trial, mode: Run) needs { std.sys.Process } fails { std.sys.IoE
         let request = packet(mut tx)?
         let bytes = request.view_of()
         assert bytes.len() >= 141 && bytes[68] == tag
+        if tag == 1 {
+            assert bytes.len() == 141
+        }
         if tag == 3 {
             let index = std.bytes.load_u64_be(bytes, 141)
             assert index == (if mode == .Resume || payload > 0 { 1 } else { 0 })
@@ -88,9 +111,12 @@ priv fn relay(t: Trial, mode: Run) needs { std.sys.Process } fails { std.sys.IoE
             let expected_missing: Vec<u64> = match mode {
                 .Cut | .Complete | .LostFinal => [0, 1],
                 .Resume => [1],
-                .Replay => [],
+                .Replay | .Query => [],
             }
             assert missing_indices(reply.view_of()) == expected_missing
+            if expected_missing.is_empty() {
+                assert reply.view_of().len() == 141
+            }
         }
         if tag == 2 {
             assert reply.view_of().len() == 141 && reply.view_of()[68] == 5
@@ -104,7 +130,7 @@ priv fn relay(t: Trial, mode: Run) needs { std.sys.Process } fails { std.sys.IoE
         tx.write_all(reply)?
     }
     let expected: u64 = match mode {
-        .Resume => 3, .Replay => 0, .Complete => 65539,
+        .Resume => 3, .Replay | .Query => 0, .Complete => 65539,
         .Cut | .LostFinal => { assert false; return },
     }
     assert payload == expected
@@ -134,6 +160,25 @@ priv fn trial(exe: str, first: Run) needs { std.sys.Fs, std.sys.Process, std.sys
     assert init.wait_within(3000000000)? == .Some(.Code { code: 0 })
     let t = Trial { exe: exe.clone(), sender: left.path().clone(), receiver: right.path().clone(), pin }
     let dest = right.join("copy.bin")?
+    if first == .Query {
+        mailbox_stage(t)?
+        let tx_counter = left.join("tx/counter")?
+        let rx_counter = right.join("rx/counter")?
+        let marker = right.join("rx/staged")?
+        assert counter(tx_counter)? == 1 && counter(rx_counter)? == 1
+        assert std.sys.Fs.read(dest)? == data
+        let dest_id = std.sys.Fs.stat(dest)?.file_id()
+        let marker_id = std.sys.Fs.stat(marker)?.file_id()
+        let marker_bytes = std.sys.Fs.read(marker)?
+        assert dest_id.is_some() && marker_id.is_some() && marker_bytes.len() == 64
+        relay(t, .Query)?
+        assert std.sys.Fs.stat(dest)?.file_id() == dest_id
+        assert std.sys.Fs.stat(marker)?.file_id() == marker_id
+        assert std.sys.Fs.read(marker)? == marker_bytes
+        assert counter(tx_counter)? == 2 && counter(rx_counter)? == 2
+        assert std.sys.Fs.read(dest)? == data
+        return
+    }
     relay(t, first)?
     if first == .Cut {
         assert std.sys.Fs.read(right.join("rx/0")?)?.view_of() == data[..65536]
@@ -163,7 +208,8 @@ pub fn main() -> u8 {
             trial(args[0], .Complete)?
             trial(args[0], .Cut)?
             trial(args[0], .LostFinal)?
-            std.sys.Stdio.eprintln("Stream drill passed. Full 65539 bytes, interrupted after piece 0, resumed 3 bytes, lost final reply, replayed 0.")
+            trial(args[0], .Query)?
+            std.sys.Stdio.eprintln("Stream drill passed. Full 65539 bytes, interrupted after piece 0, resumed 3 bytes, lost final reply, replayed 0, mailbox to stream query 0.")
             0
         } catch {
             std.sys.IoError { .. } => {
