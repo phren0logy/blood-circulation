@@ -350,6 +350,13 @@ Metadata checks and descriptor closes have no separate visibility effect
 in this model. It excludes competing writers, other inputs, crash recovery
 and power-loss durability.
 
+**Observed in MemFs.** The [changed-copy regression](link_lab/binary_copy_change_tests.blood)
+changes one byte of the second private file after verification and before
+publication begins. With the same small pair as the proof, publication
+refuses the changed copy. Both copies remain in `pending` without a run
+marker and `public` stays empty. The intact control publishes the pair and
+marker. Neither case exercises a concurrent writer.
+
 **Observed in MemFs.** Run `BLOOD_NO_VERDICT_CACHE=1 blood test --engine native -k 'binary endpoint'`.
 The sender and receiver have separate directories, plans and durable
 attempt counters. After losing A's final reply and B's acknowledgement
