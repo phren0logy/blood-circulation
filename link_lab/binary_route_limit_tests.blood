@@ -1,0 +1,72 @@
+namespace link_lab
+
+// Return the whole packet even when the caller requested a smaller read.
+priv layer UnboundedRoute(data: Vec<u8>): DrillRoute {
+    fn empty() -> bool { false }
+    fn post(kind: DrillMessage, packet: [u8]) {}
+    fn read(kind: DrillMessage, limit: u64) -> std.bytes.Bytes {
+        let packet = std.bytes.Bytes.new()
+        packet.push_bytes(data)
+        move packet
+    }
+}
+
+test "paired offer limit precedes receiver provisioning even with a matching pin" {
+    let offer = DrillOffer {
+        run: "Kite",
+        first: binary_plan("T1", trial_bytes(80)),
+        second: binary_plan("T2", trial_bytes(2)),
+    }
+    let bytes = std.bytes.of_str(std.json.encode(offer))
+    // JSON whitespace changes the pinned length without changing the pair.
+    while bytes.len() < 8192 { bytes.push(32) }
+    for size in [8192u64, 8193] {
+        assert bytes.len() == size
+        let pin = chunk_hash(bytes)
+        provide { std.sys.MemFs, UnboundedRoute(bytes) } {
+            std.sys.Fs.create_dir("public")?
+            // The route has no valid opening request after the offer.
+            assert !drill_round("Kite", pin, 1, true)?
+            if size == 8192 {
+                assert std.sys.Fs.read_text("pin")? == pin
+                assert std.sys.Fs.exists("T1/plan")? && std.sys.Fs.exists("T2/plan")?
+            } else {
+                assert std.sys.Fs.list(".")?.len() == 1
+                assert std.sys.Fs.list("public")?.is_empty()
+            }
+        }
+        bytes.push(32)
+    }
+}
+
+test "oversized bound request leaves the receiver attempt available" {
+    let plan = binary_plan("T1", [1u8])
+    let q = BinaryQuery { pin: binary_pin(plan), number: 1 }
+    let frame = wire_header(q, WIRE_OPEN)
+    frame.push_bytes(Vec.filled(8 + CHUNK_BYTES, 0u8))
+    let packet = bound_packet("KiteT1", frame)
+    let limit = WIRE_HEADER + 8 + CHUNK_BYTES
+    assert bound_frame(packet, "KiteT1", limit) == .Some(frame.view_of().to_vec())
+    packet.push_byte(0)
+    provide { std.sys.MemFs, UnboundedRoute(packet.view_of().to_vec()) } {
+        prepare_binary(".", plan)?
+        assert !drill_receive("Kite", plan, 1)?
+        assert std.sys.Fs.read("T1/counter")? == Vec.filled(8, 0u8)
+    }
+    // The inner decoder would also refuse this frame. Check the outer cut here.
+    assert bound_frame(packet, "KiteT1", limit).is_none()
+}
+
+test "bound request returns a full size reply and withholds one extra byte" {
+    let dropped = std.cell.Cell.new(false)
+    let reply = Vec.filled(WIRE_HEADER + 8 * WIRE_PIECES, 42u8)
+    let packet = bound_packet("KiteT1", reply)
+    provide { UnboundedRoute(packet.view_of().to_vec()) } {
+        assert bound_request("KiteT1", [1u8], dropped)? == reply
+    }
+    packet.push_byte(42)
+    provide { UnboundedRoute(packet.into_vec()) } {
+        assert bound_request("KiteT1", [1u8], dropped)?.is_empty()
+        assert !dropped.get()
+    }
+}
