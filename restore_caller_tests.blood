@@ -1,0 +1,98 @@
+namespace circulation
+
+// Caller example only. One owner serializes the entire restore, including
+// the interval between the installer's unlock and recording activation.
+@derive(Copy, std.Json)
+priv enum RestoreRecord { Reserved(u64), Activated(u64) }
+
+// The application has already reserved this writer. Creating the directory
+// once prevents setup from resetting an existing or damaged record.
+priv fn begin_restore(root: str, writer: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.create_dir("$root/owner")?
+    std.sys.write_text("$root/owner/state", std.json.encode(RestoreRecord.Reserved(writer)))?
+}
+
+// A restart supplies only the original directory. Never infer permission
+// to install from the presence, contents or absence of the active store.
+priv fn resume_restore(root: str) -> Install needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad, InvalidSnapshot, Collision } {
+    let state = "$root/owner/state"
+    let active = "$root/active"
+    let record = std.json.decode<RestoreRecord>(std.sys.Fs.read_text(state)?)?
+    let (writer, reservation): (u64, Reservation) = match record {
+        .Reserved(id) => (id, .Reserved),
+        .Activated(id) => (id, .Activated)
+    }
+    let result = install_history("$root/backup", active, writer, reservation)?
+    if result != .Ready { return result }
+    let .Some(owner) = std.sys.Fs.try_lock_path(active)? else { return .Busy }
+    defer owner.release()
+    std.sys.write_text(state, std.json.encode(RestoreRecord.Activated(writer)))?
+    .Ready
+}
+
+test "a used restore writer stays retired after rollback or loss of its store" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("restore-owner")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let active = tmp.join("active")?
+        let backup = tmp.join("backup")?
+        let state = tmp.join("owner/state")?
+        let original = Replica.new(31)
+        original.append("kite", "blue")?
+        publish_disk_replica(backup, original)?
+        begin_restore(root, 54)?
+        let pending = std.sys.Fs.read(state)?
+        let busy = {
+            let blocker = std.sys.Fs.lock_path(active)?
+            defer blocker.release()
+            resume_restore(root)?
+        }
+        assert busy == .Busy
+        assert std.sys.Fs.read(state)? == pending && !std.sys.Fs.exists(active)?
+
+        assert resume_restore(root)? == .Ready
+        let activated = std.sys.Fs.read(state)?
+        let installed = std.sys.Fs.read(active)?
+        let log = read_disk_replica(active)?
+        log.append("kite", "green")?
+        let edit = log.entries.get(1)?
+        assert edit.writer == 54 && edit.tick == 2
+        publish_disk_replica(active, log)?
+
+        // Even an exact copy of the initial installation is now stale.
+        std.sys.Fs.write(active, installed)?
+        assert resume_restore(root)? == .Reused
+        assert std.sys.Fs.read(active)? == installed
+        std.sys.Fs.remove(active)?
+        let reset = try begin_restore(root, 54)
+        assert reset.is_err()
+        assert resume_restore(root)? == .Reused
+        assert !std.sys.Fs.exists(active)?
+        assert std.sys.Fs.read(state)? == activated
+        assert std.sys.Fs.read_text(backup)? == original.snapshot()
+    }
+}
+
+test "restart cannot infer a pending restore from missing or damaged owner state" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.create_dir("job")?
+        let backup = sample_profile_snapshot()
+        std.sys.write_text("job/backup", backup)?
+        begin_restore("job", 54)?
+        let state = "job/owner/state"
+        std.sys.Fs.remove(state)?
+        let missing = try {
+            let _ = resume_restore("job")?
+            false
+        } catch { std.sys.IoError { kind: .NotFound, .. } => true, _ => ? }
+        assert missing && !std.sys.Fs.exists(state)? && !std.sys.Fs.exists("job/active")?
+        std.sys.write_text(state, "{")?
+        let damaged = try {
+            let _ = resume_restore("job")?
+            false
+        } catch { std.json.Bad { .. } => true, _ => ? }
+        assert damaged && std.sys.Fs.read_text(state)? == "{" && !std.sys.Fs.exists("job/active")?
+        assert std.sys.Fs.read_text("job/backup")? == backup
+    }
+}
