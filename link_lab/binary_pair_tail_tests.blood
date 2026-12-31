@@ -1,0 +1,86 @@
+namespace link_lab
+
+// Each child opens both stores afresh. Meter decoded puts below the wire
+// adapter so a repeated put counts even if the sender lists its index once.
+priv fn pair_tail_attempt(plan: ChunkManifest, data: [u8], phase: str, payload: std.cell.Cell<u64>) -> bool
+    needs { std.sys.Fs, std.r#test.Asserts } fails { std.sys.IoError } {
+    let id = plan.review.run
+    let sent: Vec<u64> = []
+    provide { LocalBinary(id, plan, true), RestartMeter(payload), WireBinary } {
+        if phase == "first" {
+            provide { LoseBinaryAnswer(id == "T1") } {
+                assert !endpoint_send("sender/$id", id, data, 1, true, mut sent)?
+            }
+            assert sent == drill_indices(id, 1)
+            assert payload.get() == (if id == "T1" { data.len() } else { 65536 })
+            return false
+        }
+        let complete = endpoint_send("sender/$id", id, data, 2, true, mut sent)?
+        if id == "T1" {
+            assert complete && sent.is_empty() && payload.get() == 0
+        } else if phase == "damaged" {
+            assert !complete && sent.is_empty() && payload.get() == 0
+        } else {
+            assert payload.get() == 3
+            assert complete && sent == [1u64]
+        }
+        complete
+    }
+}
+
+@target(os: "linux")
+@timeout(ms: 30000)
+test "binary pair restart publishes only after the three-byte T2 tail and refuses retained damage" {
+    provide { std.sys.Host } {
+        let first = trial_bytes(80)
+        let second = Vec.filled(65539, 0u8)
+        second[0] = 42
+        second[65537] = 255
+        second[65538] = 128
+        let offer = DrillOffer { run: "TailPair", first: binary_plan("T1", first), second: binary_plan("T2", second) }
+        if std.sys.Env.var("CIRCULATION_BINARY_PHASE") is .Some(phase) {
+            assert std.sys.Fs.read_text("binary-process.phase")? == phase
+            assert phase == "first" || phase == "resume" || phase == "damaged"
+            let one = pair_tail_attempt(offer.first, first, phase, std.cell.Cell.new(0u64))?
+            let two = pair_tail_attempt(offer.second, second, phase, std.cell.Cell.new(0u64))?
+            if one && two { assert drill_publish(offer)? }
+        } else {
+            for damaged in [false, true] {
+                let root = std.r#test.TempDir.with_prefix("binary-pair-tail")?
+                defer std.r#test.TempDir.close_quiet(move root)
+                let dir = root.path()
+                std.sys.Fs.create_dir("$dir/sender")?
+                std.sys.Fs.create_dir("$dir/public")?
+                for store in [dir.clone(), "$dir/sender"] {
+                    prepare_binary(store, offer.first)?
+                    prepare_binary(store, offer.second)?
+                }
+                binary_child(dir, "first")?
+                assert std.sys.Fs.read("$dir/T1.bin")? == first
+                assert std.sys.Fs.read_text("$dir/T1/staged")? == offer.first.review.digest
+                assert std.sys.Fs.list("$dir/public")?.is_empty()
+                let retained = std.sys.Fs.read("$dir/T2/0")?
+                assert retained.view_of() == second[0..65536]
+                assert !std.sys.Fs.exists("$dir/T2/1")? && !std.sys.Fs.exists("$dir/T2.bin")?
+                if damaged {
+                    retained[65535] = 1
+                    std.sys.Fs.write_atomic("$dir/T2/0", retained)?
+                    binary_child(dir, "damaged")?
+                    assert std.sys.Fs.read("$dir/T2/counter")? == [0u8,0,0,0,0,0,0,2]
+                    assert std.sys.Fs.read("$dir/T2/0")? == retained
+                    assert !std.sys.Fs.exists("$dir/T2/1")? && !std.sys.Fs.exists("$dir/T2/staged")?
+                    assert !std.sys.Fs.exists("$dir/T2.bin")? && !std.sys.Fs.exists("$dir/pending")?
+                    assert std.sys.Fs.read("$dir/T1.bin")? == first
+                    assert std.sys.Fs.list("$dir/public")?.is_empty()
+                } else {
+                    binary_child(dir, "resume")?
+                    assert std.sys.Fs.read("$dir/T2/1")? == [0u8,255,128]
+                    assert std.sys.Fs.list("$dir/public")?.len() == 3
+                    assert std.sys.Fs.read_text("$dir/public/run")? == "TailPair"
+                    assert std.sys.Fs.read("$dir/public/T1.bin")? == first
+                    assert std.sys.Fs.read("$dir/public/T2.bin")? == second
+                }
+            }
+        }
+    }
+}
