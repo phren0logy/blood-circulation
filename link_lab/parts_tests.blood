@@ -90,3 +90,59 @@ test "help names the link executable in every command list" {
         }
     }
 }
+
+test "parts inspect compares only a verified checkpoint and preserves a different destination" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let review = Decision { run: "check-01", sender: "east", receiver: "west", digest: payload_digest("fern") }
+        let plan = freeze_chunks(review, "fern") ?? { assert false; return }
+        let manifest = std.json.encode(plan)
+        let pin = payload_digest(manifest)
+        let inspect: Vec<str> = ["parts","inspect",pin.clone(),"store","out"]
+        assert parts_command(["parts","inspect",pin.clone(),"store"])? == 2
+        assert parts_command(["parts","inspect",pin.clone(),"store",""])? == 2
+        assert start_chunks("store", plan)?
+        assert parts_command(inspect)? == REFUSED
+        assert std.sys.Stdio.Capture.stderr_text()? == "Checkpoint not verified. Check the plan and run parts missing.\n"
+        assert !std.sys.Fs.exists("store/0")? && !std.sys.Fs.exists("out")?
+        std.sys.Stdio.Capture.clear_stderr()
+        assert save_chunk("store", plan, 0, std.bytes.of_str("fern").view_of())?
+        assert parts_command(inspect)? == REFUSED
+        assert std.sys.Stdio.Capture.stderr_text()? == "Destination absent. Release unconfirmed.\n"
+        assert !std.sys.Fs.exists("out")?
+        std.sys.Stdio.Capture.clear_stderr()
+        std.sys.write_text("out", "fErn")?
+        assert parts_command(inspect)? == REFUSED
+        assert std.sys.Stdio.Capture.stderr_text()? == "Destination differs. Preserve both copies for review.\n"
+        assert std.sys.Fs.read_text("out")? == "fErn"
+        assert std.sys.Fs.list("store")?.len() == 2
+        assert std.sys.Fs.read_text("store/manifest")? == manifest
+        assert std.sys.Fs.read_text("store/0")? == "fern"
+        std.sys.Stdio.Capture.clear_stderr()
+        std.sys.write_text("out", "fern")?
+        assert parts_command(inspect)? == 0
+        assert std.sys.Stdio.Capture.stderr_text()? == "Destination matches. Prior acceptance unknown.\n"
+        std.sys.Stdio.Capture.clear_stderr()
+        let uncertain = try {
+            let _ = parts_command(["parts","inspect",pin.clone(),"store","store"])?
+            false
+        } catch {
+            std.sys.IoError { kind: .IsDir, .. } => true,
+            _ => ?
+        }
+        assert uncertain && std.sys.Stdio.Capture.stderr_text()? == ""
+        assert parts_command(["parts","inspect",review.digest.clone(),"store","out"])? == REFUSED
+        std.sys.write_text("store/0", "moss")?
+        assert parts_command(inspect)? == REFUSED
+        assert std.sys.Fs.read_text("store/0")? == "moss"
+        std.sys.write_text("store/0", "fern")?
+        let padded = "$manifest\n"
+        std.sys.write_text("store/manifest", padded)?
+        assert parts_command(["parts","inspect",payload_digest(padded),"store","out"])? == REFUSED
+        plan.review.digest = payload_digest("moss")
+        let inconsistent = std.json.encode(plan)
+        std.sys.write_text("store/manifest", inconsistent)?
+        assert parts_command(["parts","inspect",payload_digest(inconsistent),"store","out"])? == REFUSED
+        assert std.sys.Fs.read_text("out")? == "fern"
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+    }
+}
