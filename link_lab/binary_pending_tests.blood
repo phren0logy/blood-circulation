@@ -1,0 +1,66 @@
+namespace link_lab
+
+@target(os: "linux")
+@timeout(ms: 30000)
+test "binary drill leaves a partial private pending directory intact on restart" {
+    provide { std.sys.Host } {
+        let pin = "261ec08c1bbf70d452bd5e84c9c14cde443f74ce8729d23bb98128ad5e08b383"
+        let role = std.sys.Env.var("CIRCULATION_PEER") ?? "driver"
+        let phase = std.sys.Env.var("CIRCULATION_ROUND") ?? ""
+        if role == "prepare" {
+            assert binary_drill(["fixture"]) == 0
+            assert binary_drill(["prepare", "Trial1", "../mail"]) == 0
+        } else if role == "send" || role == "receive" {
+            let round = if phase == "pending" { "2" } else { phase.clone() }
+            provide { std.sys.Stdio.Capture } {
+                let code = binary_drill([role.clone(), "Trial1", "../mail", round, pin.clone()])
+                if phase == "pending" && role == "receive" {
+                    assert code == 1
+                    assert std.sys.Stdio.Capture.stdout_text()? == ""
+                    assert std.sys.Stdio.Capture.stderr_text()? == "Binary drill I/O failure or timeout.\n"
+                } else {
+                    assert code == 0
+                }
+            }
+        } else {
+            assert role == "driver"
+            for interrupted in [true, false] {
+                let root = std.r#test.TempDir.with_prefix("binary-pending")?
+                defer std.r#test.TempDir.close_quiet(move root)
+                let sender = root.join("sender")?
+                let receiver = root.join("receiver")?
+                let public = root.join("receiver/public")?
+                let pending = root.join("receiver/pending")?
+                std.sys.Fs.create_dir(sender)?
+                std.sys.Fs.make_dir_all(public)?
+                std.sys.Fs.create_dir(root.join("mail")?)?
+                let _ = std.sys.Process.run(peer_command(sender, "prepare", "setup"))?
+                peer_round(sender, receiver, "1")?
+                assert std.sys.Fs.list(public)?.is_empty()
+                assert !std.sys.Fs.exists(pending)?
+
+                if interrupted {
+                    // A previous publisher left only one pair member and unrelated bytes.
+                    let partial: Vec<u8> = [19, 0, 241, 7]
+                    let sentinel: Vec<u8> = [128, 10, 0, 255, 13]
+                    std.sys.Fs.create_dir_mode(pending, 448)?
+                    std.sys.Fs.write("$pending/T1.bin", partial)?
+                    std.sys.Fs.write("$pending/marker.dat", sentinel)?
+                    peer_round(sender, receiver, "pending")?
+                    assert std.sys.Fs.list(public)?.is_empty()
+                    assert std.sys.Fs.read("$pending/T1.bin")? == partial
+                    assert std.sys.Fs.read("$pending/marker.dat")? == sentinel
+                    assert std.sys.Fs.list(pending)?.len() == 2
+                } else {
+                    peer_round(sender, receiver, "2")?
+                    assert !std.sys.Fs.exists(pending)?
+                    assert std.sys.Fs.list(public)?.len() == 3
+                    assert std.sys.Fs.read_text("$public/run")? == "Trial1"
+                    for name in ["T1.bin", "T2.bin"] {
+                        assert std.sys.Fs.read("$public/$name")? == std.sys.Fs.read("$sender/$name")?
+                    }
+                }
+            }
+        }
+    }
+}
