@@ -5,6 +5,7 @@ namespace link_lab
 // then contains exactly the verified pair and run, even on lost return.
 // Each state replays drill_publish on a fresh MemFs to one Fs boundary.
 // No competing writers, restart, or power-loss durability is modeled.
+@derive(Copy)
 priv struct PairVisibility {}
 
 // Fail before each operation except "published", which loses the rename

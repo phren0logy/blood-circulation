@@ -13,7 +13,7 @@ test "binary drill leaves a partial private pending directory intact on restart"
         } else if role == "send" || role == "receive" {
             let round = if phase == "pending" { "2" } else { phase.clone() }
             provide { std.sys.Stdio.Capture } {
-                let code = binary_drill([role.clone(), "Trial1", "../mail", round, pin.clone()])
+                let code = binary_drill([role.clone(), "Trial1", "../mail", round, pin])
                 if phase == "pending" && role == "receive" {
                     assert code == 1
                     assert std.sys.Stdio.Capture.stdout_text()? == ""
