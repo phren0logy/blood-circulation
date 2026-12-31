@@ -88,14 +88,22 @@ Inputs:
                  preflight or receive must be absent or match the exact whole digest
                  once all pieces are saved.
 
-Example (invented local paths; start receiver first, fresh empty mailbox per attempt):
-  pin=$$(binary_cli resume prepare /tmp/t/tx /tmp/t/item.bin xfer1 pad1 desk1)
-  binary_cli resume init /tmp/t/rx /tmp/t/out.bin xfer1 pad1 desk1 "$$pin" < /tmp/t/tx/plan
-  binary_cli resume preflight receive /tmp/t/rx /tmp/t/out.bin xfer1 pad1 desk1 1 "$$pin"
-  mkdir -p /tmp/t/mail-1
-  binary_cli resume receive /tmp/t/rx /tmp/t/out.bin /tmp/t/mail-1 xfer1 pad1 desk1 1 "$$pin" &
-  rx=$$!; binary_cli resume send /tmp/t/tx /tmp/t/item.bin /tmp/t/mail-1 xfer1 pad1 desk1 1 "$$pin"; wait "$$rx"
-  # After an interrupted attempt, preserve /tmp/t/mail-1, preflight, and retry with /tmp/t/mail-2 and ATTEMPT 2.
+Example (invented private paths; start receiver first, fresh empty mailbox per attempt):
+  (
+    set -eu
+    dir=$$(mktemp -d)
+    printf 'demo' > "$$dir/item.bin"
+    pin=$$(binary_cli resume prepare "$$dir/tx" "$$dir/item.bin" xfer1 pad1 desk1)
+    binary_cli resume init "$$dir/rx" "$$dir/out.bin" xfer1 pad1 desk1 "$$pin" < "$$dir/tx/plan"
+    binary_cli resume preflight receive "$$dir/rx" "$$dir/out.bin" xfer1 pad1 desk1 1 "$$pin"
+    mkdir -m 0700 "$$dir/mail-1"
+    binary_cli resume receive "$$dir/rx" "$$dir/out.bin" "$$dir/mail-1" xfer1 pad1 desk1 1 "$$pin" &
+    rx=$$!; tx_rc=0; rx_rc=0
+    binary_cli resume send "$$dir/tx" "$$dir/item.bin" "$$dir/mail-1" xfer1 pad1 desk1 1 "$$pin" || tx_rc=$$?
+    wait "$$rx" || rx_rc=$$?
+    [ "$$tx_rc" -eq 0 ] && [ "$$rx_rc" -eq 0 ]
+  )
+  # After an interrupted attempt, preserve "$$dir/mail-1", preflight, and retry with a fresh "$$dir/mail-2" and ATTEMPT 2.
 
 Fixed two-file drill commands (run inside disposable sender/receiver directories):
   fixture | prepare RUN MAIL | send|receive RUN MAIL 1|2 PIN | deny RUN MAIL 2 PIN
