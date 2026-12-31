@@ -172,11 +172,19 @@ The receiver checks retained pieces and private copies for conflicts
 and requires an empty `public` directory. Missing pieces can pass this
 check. Compare the `pieces` output above with the expected interruption.
 
+Publication needs to create a fresh `pending` directory. Receiver preflight
+lists the receiver directory and refuses any entry named `pending` (exit 3),
+including an empty directory or a dangling link, without opening the entry.
+Keep both processes stopped, preserve the entry and run `inspect` on the
+receiver. Do not delete or rename evidence to force a retry.
+
 Exit 0 reports only local evidence at that instant. Preflight never
 opens the mailbox, writes files or reserves an attempt. It cannot establish
 peer readiness, guarantee a retry, authorize transfer or confirm acceptance.
-The live exchange repeats its checks. On any failure (1 for I/O, 2 for
-usage, 3 for conflict), keep both roles stopped. Preserve both directories
+The live exchange rechecks the plans and counters. If `pending` appears
+after preflight, publication can still fail after both peers spend their
+attempts. On any failure (1 for I/O, 2 for usage, 3 for conflict), keep
+both roles stopped. Preserve both directories
 and the mailbox, check the reviewed values and originals, and run `pieces`
 and `inspect` on the receiver. Never reset counters to force a retry.
 

@@ -73,6 +73,17 @@ test "binary resume distinguishes a replaced offer from a changed second source"
                         assert std.sys.Stdio.Capture.stdout_text()? == ""
                     }
                 }
+                if phase == "offline" && role == "receive" {
+                    let marker: Vec<u8> = [41, 0, 203]
+                    std.sys.Fs.write("pending", marker)?
+                    provide { std.sys.Stdio.Capture } {
+                        assert binary_drill(["preflight", "receive", "Trial1", RESUME_PIN]) == 3
+                        assert std.sys.Stdio.Capture.stdout_text()? == ""
+                        assert std.sys.Stdio.Capture.stderr_text()?.contains("pending")
+                    }
+                    assert std.sys.Fs.read("pending")? == marker
+                    std.sys.Fs.remove("pending")?
+                }
             } else {
                 refused_resume(role, std.sync.Atomic.new(0u64))
             }
