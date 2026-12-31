@@ -151,8 +151,9 @@ test "binary cli help explains independent resume inputs mailbox retry and refus
             let args: Vec<str> = if flag == "resume" { ["resume", "--help"] } else { [flag.clone()] }
             let (code, out, err) = drill_capture(args)?
             assert code == 0 && err == ""
-            assert out.contains("resume prepare NEW_STORE SOURCE ID FROM TO")
-            assert out.contains("resume init NEW_STORE DESTINATION ID FROM TO PIN")
+            assert out.contains("resume prepare NEW_STORE SOURCE ID FROM TO [DIGEST]")
+            assert out.contains("resume init NEW_STORE DESTINATION ID FROM TO PIN [DIGEST] < PLAN")
+            assert out.contains("distinct from PIN")
             assert out.contains("resume preflight receive-json STORE DESTINATION ID FROM TO ATTEMPT PIN")
             assert out.contains("must not exist yet at resume init")
             assert out.contains("fresh empty MAIL directory")
@@ -164,6 +165,14 @@ test "binary cli help explains independent resume inputs mailbox retry and refus
             ["resume"],
             ["resume", "unknown"],
             ["resume", "init", "rx", "xfer1", "pad1", "desk1", "pin"],
+            ["resume", "prepare", "tx", "src.bin", "xfer1", "pad1", "desk1", "abcd"],
+            ["resume", "prepare", "tx", "src.bin", "xfer1", "pad1", "desk1", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"],
+            ["resume", "prepare", "tx", "src.bin", "xfer1", "pad1", "desk1", "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"],
+            ["resume", "prepare", "tx", "src.bin", "xfer1", "pad1", "desk1", "0000000000000000000000000000000000000000000000000000000000000000", "extra"],
+            ["resume", "init", "rx", "out.bin", "xfer1", "pad1", "desk1", "pin", "abcd"],
+            ["resume", "init", "rx", "out.bin", "xfer1", "pad1", "desk1", "pin", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"],
+            ["resume", "init", "rx", "out.bin", "xfer1", "pad1", "desk1", "pin", "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"],
+            ["resume", "init", "rx", "out.bin", "xfer1", "pad1", "desk1", "pin", "0000000000000000000000000000000000000000000000000000000000000000", "extra"],
             ["resume", "send", "tx", "src.bin", "mail", "xfer1", "pad1", "desk1", "0", "pin"],
             ["resume", "send", "tx", "src.bin", "mail", "xfer1", "pad1", "desk1", "01", "pin"],
             ["resume", "receive", "rx/", "out.bin", "mail", "xfer1", "pad1", "desk1", "2", "pin"],
@@ -174,6 +183,91 @@ test "binary cli help explains independent resume inputs mailbox retry and refus
             let (code, out, err) = drill_capture(bad)?
             assert code == 2 && out == "" && err.contains("resume init NEW_STORE DESTINATION")
         }
+    }
+}
+
+test "resume prepare and init bind optional payload digest without writing on malformed or mismatched input" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let data = caller_fixture()
+        let digest = chunk_hash(data.view_of())
+        let other_digest = chunk_hash([1u8, 2, 3])
+        assert digest != other_digest
+        let expected_plan = binary_plan("parcel-9", data, "pad-1", "desk-1")
+        let plan_bytes = std.bytes.of_str(std.json.encode(expected_plan))
+        let pin = binary_pin(expected_plan)
+        assert pin != digest && expected_plan.review.digest == digest
+
+        std.sys.Fs.create_dir("src")?
+        std.sys.Fs.create_dir("dst")?
+        let source = "src/item.bin"
+        let dest = "dst/item.bin"
+        let tx = "tx_store"
+        let rx = "rx_store"
+        std.sys.Fs.write(source, data)?
+
+        // Malformed optional DIGEST returns usage error 2 with empty stdout and no writes.
+        let upper_digest = "A000000000000000000000000000000000000000000000000000000000000000"
+        let short_digest = "0123456789abcdef"
+        let non_hex_digest = "g000000000000000000000000000000000000000000000000000000000000000"
+        for bad_digest in ["", short_digest, upper_digest, non_hex_digest] {
+            let (p_code, p_out, p_err) = drill_capture(
+                ["resume", "prepare", tx.clone(), source.clone(), "parcel-9", "pad-1", "desk-1", bad_digest.clone()],
+            )?
+            assert p_code == 2 && p_out == "" && p_err.contains("resume prepare NEW_STORE SOURCE ID FROM TO [DIGEST]")
+            assert !std.sys.Fs.exists(tx)?
+
+            let (i_code, i_out, i_err) = drill_capture(
+                ["resume", "init", rx.clone(), dest.clone(), "parcel-9", "pad-1", "desk-1", pin.clone(), bad_digest.clone()],
+                plan_bytes,
+            )?
+            assert i_code == 2 && i_out == "" && i_err.contains("resume init NEW_STORE DESTINATION ID FROM TO PIN [DIGEST] < PLAN")
+            assert !std.sys.Fs.exists(rx)? && !std.sys.Fs.exists(dest)?
+        }
+
+        // Mismatched DIGEST (including passing PIN as DIGEST) refuses with exit 3, empty stdout, and no writes.
+        for wrong in [other_digest.clone(), pin.clone()] {
+            let (p_code, p_out, p_err) = drill_capture(
+                ["resume", "prepare", tx.clone(), source.clone(), "parcel-9", "pad-1", "desk-1", wrong.clone()],
+            )?
+            assert p_code == 3 && p_out == "" && p_err.contains("payload digest")
+            assert !p_err.contains(wrong) && !p_err.contains(digest) && !p_err.contains(tx) && !p_err.contains(source)
+            assert !std.sys.Fs.exists(tx)?
+
+            // Valid PIN with wrong expected DIGEST must refuse before creating store, counter, or destination binding.
+            let (i_code, i_out, i_err) = drill_capture(
+                ["resume", "init", rx.clone(), dest.clone(), "parcel-9", "pad-1", "desk-1", pin.clone(), wrong.clone()],
+                plan_bytes,
+            )?
+            assert i_code == 3 && i_out == "" && i_err.contains("payload digest")
+            assert !i_err.contains(wrong) && !i_err.contains(digest) && !i_err.contains(pin) && !i_err.contains(rx) && !i_err.contains(dest)
+            assert !std.sys.Fs.exists(rx)? && !std.sys.Fs.exists("$rx/counter")? && !std.sys.Fs.exists("$rx/destination")? && !std.sys.Fs.exists(dest)?
+        }
+
+        // Matching DIGEST succeeds identically to omitting DIGEST.
+        let (prep_code, prep_out, prep_err) = drill_capture(
+            ["resume", "prepare", tx.clone(), source.clone(), "parcel-9", "pad-1", "desk-1", digest.clone()],
+        )?
+        assert prep_code == 0 && prep_err == "" && prep_out.trim() == pin
+        assert std.sys.Fs.read("$tx/plan")? == plan_bytes
+        assert std.sys.Fs.read("$tx/counter")? == counter_bytes(0)
+
+        let (init_code, init_out, init_err) = drill_capture(
+            ["resume", "init", rx.clone(), dest.clone(), "parcel-9", "pad-1", "desk-1", pin.clone(), digest.clone()],
+            plan_bytes,
+        )?
+        assert init_code == 0 && init_err == "" && init_out.contains("131075 bytes, 3 pieces")
+        assert std.sys.Fs.read("$rx/plan")? == plan_bytes
+        assert std.sys.Fs.read("$rx/counter")? == counter_bytes(0)
+        assert std.sys.Fs.exists("$rx/destination")? && !std.sys.Fs.exists(dest)?
+
+        let scope = ResumeScope {
+            binding: PeerBinding { id: "parcel-9", sender: "pad-1", receiver: "desk-1" },
+            attempt: 1,
+            pin: pin.clone(),
+        }
+        assert preflight_sender(tx, source, scope)?.value()? == SenderCounts { length: 131075, pieces: 3 }
+        let progress = preflight_receiver(rx, dest, scope)?.value()?
+        assert progress.missing == [0, 1, 2] && progress.destination == .Absent
     }
 }
 
