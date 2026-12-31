@@ -1,0 +1,91 @@
+namespace link_lab
+
+// Finish T1 and send only the T2 open. Detect an unexpected reply while
+// the receiver is still waiting for a piece, before its mailbox times out.
+priv fn partial_answered(mut child: std.sys.IoChild, mail: str, pin: str, one: BinaryQuery, two: BinaryQuery) -> bool
+    needs { std.sys.Fs, std.sys.Clock, std.r#test.Asserts } fails { std.sys.IoError } {
+    let reply = peer_request(mail, "${pin}T1", wire_header(one, WIRE_OPEN), std.cell.Cell.new(false))?
+    assert reply.view_of() == wire_header(one, WIRE_PARTS).view_of()
+    peer_post("$mail/request", "${pin}T2", wire_header(two, WIRE_OPEN))?
+    while child.wait_within(5000000)?.is_none() {
+        if std.sys.Fs.exists("$mail/reply")? { return true }
+    }
+    std.sys.Fs.exists("$mail/reply")?
+}
+
+@target(os: "linux")
+@timeout(ms: 30000)
+test "binary drill refuses a damaged retained piece of T2 before answering the resume" {
+    provide { std.sys.Host } {
+        let pin = "261ec08c1bbf70d452bd5e84c9c14cde443f74ce8729d23bb98128ad5e08b383"
+        let role = std.sys.Env.var("CIRCULATION_PEER") ?? "driver"
+        let phase = std.sys.Env.var("CIRCULATION_ROUND") ?? ""
+        if role == "prepare" {
+            assert binary_drill(["fixture"]) == 0
+            assert binary_drill(["prepare", "Trial1", "../mail"]) == 0
+        } else if role == "damaged" {
+            assert binary_drill(["receive", "Trial1", "../mail", "2", pin.clone()]) == 3
+        } else if role == "driver" {
+            for damaged in [false, true] {
+                let root = std.r#test.TempDir.with_prefix("binary-partial")?
+                defer std.r#test.TempDir.close_quiet(move root)
+                let sender = root.join("sender")?
+                let receiver = root.join("receiver")?
+                let mail = root.join("mail")?
+                std.sys.Fs.create_dir(sender)?
+                std.sys.Fs.make_dir_all("$receiver/public")?
+                std.sys.Fs.create_dir(mail)?
+                let _ = std.sys.Process.run(peer_command(sender, "prepare", "setup"))?
+                peer_round(sender, receiver, "1")?
+
+                let first = std.sys.Fs.read("$sender/T1.bin")?
+                let second = std.sys.Fs.read("$sender/T2.bin")?
+                let marker = std.sys.Fs.read_text("$receiver/T1/staged")?
+                assert marker == chunk_hash(first)
+                assert std.sys.Fs.read("$receiver/T1.bin")? == first
+                let piece = std.sys.Fs.read("$receiver/T2/0")?
+                assert piece.view_of() == second[0..CHUNK_BYTES]
+                assert !std.sys.Fs.exists("$receiver/T2/1")?
+                assert !std.sys.Fs.exists("$receiver/T2/staged")?
+                assert !std.sys.Fs.exists("$receiver/T2.bin")?
+                assert std.sys.Fs.list("$receiver/public")?.is_empty()
+
+                if !damaged {
+                    peer_round(sender, receiver, "2")?
+                    assert std.sys.Fs.read_text("$receiver/public/run")? == "Trial1"
+                    assert std.sys.Fs.read("$receiver/public/T1.bin")? == first
+                    assert std.sys.Fs.read("$receiver/public/T2.bin")? == second
+                    continue
+                }
+                assert piece[0] == 255
+                piece[0] = 0
+                std.sys.Fs.write_atomic("$receiver/T2/0", piece)?
+
+                let one = BinaryQuery { pin: binary_pin(binary_plan("T1", first)), number: 2 }
+                let two = BinaryQuery { pin: binary_pin(binary_plan("T2", second)), number: 2 }
+                let opts = std.sys.SpawnOptions.piped()
+                opts.stdin = .Null
+                opts.stdout = .Null
+                opts.stderr = .Inherit
+                let child = std.sys.spawn_io(peer_command(receiver, "damaged", "2"), opts)?
+                let answered = partial_answered(mut child, mail, pin, one, two) catch {
+                    e => { child.abort(); fail e }
+                }
+                if answered { child.abort() } else { assert child.close_exit()? == .Code { code: 0 } }
+                assert !answered
+                assert !std.sys.Fs.exists("$mail/request")?
+                assert std.sys.Fs.read("$receiver/T2/counter")? == [0u8,0,0,0,0,0,0,2]
+                assert std.sys.Fs.read("$receiver/T2/0")? == piece
+                assert !std.sys.Fs.exists("$receiver/T2/1")?
+                assert !std.sys.Fs.exists("$receiver/T2/staged")?
+                assert !std.sys.Fs.exists("$receiver/T2.bin")?
+                assert std.sys.Fs.read("$receiver/T1.bin")? == first
+                assert std.sys.Fs.read_text("$receiver/T1/staged")? == marker
+                assert std.sys.Fs.list("$receiver/public")?.is_empty()
+            }
+        } else {
+            assert role == "send" || role == "receive"
+            assert binary_drill([role.clone(), "Trial1", "../mail", phase.clone(), pin.clone()]) == 0
+        }
+    }
+}
