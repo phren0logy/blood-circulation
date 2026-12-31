@@ -1,0 +1,79 @@
+namespace circulation
+
+// Single-host caller exercise combining backup restore onto a fresh reserved
+// writer with competing offline note edits, disk reconciliation, stale-head
+// refusal, and explicit two-parent resolution.
+test "restored fresh writer preserves competing offline note edits until explicit resolution" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("restore-review")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let backup = tmp.join("backup")?
+        let original_path = tmp.join("original")?
+        let restored_path = tmp.join("restored")?
+
+        let original = Replica.new(7)
+        record_revision(mut original, [], .Replace("lantern draft"))
+        let base = version_key(original.entries[0])
+        publish_disk_replica(backup, original)?
+        publish_disk_replica(original_path, original)?
+        let saved_backup = std.sys.Fs.read_text(backup)?
+
+        assert decide(original_path, [base.clone()], "north lantern")? == .Saved
+        let original_after = read_disk_replica(original_path)?
+        let original_edit = version_key(original_after.entries[1])
+        assert original_edit.writer == 7 && original_edit.tick == 2
+
+        assert install_history(backup, restored_path, 7, .Reserved)? == .Reused
+        assert !std.sys.Fs.exists(restored_path)?
+        assert install_history(backup, restored_path, 8, .Reserved)? == .Ready
+        let reopened_restored = read_disk_replica(restored_path)?
+        assert reopened_restored.writer_id() == 8
+        assert revision_heads(reopened_restored) == .Some([base.clone()])
+
+        assert decide(restored_path, [base.clone()], "south lantern")? == .Saved
+        let restored_after = read_disk_replica(restored_path)?
+        let restored_edit = version_key(restored_after.entries[1])
+        assert restored_edit.writer == 8 && restored_edit.tick == 2
+        assert install_history(backup, restored_path, 8, .Activated)? == .Reused
+
+        let left = read_disk_replica(original_path)?
+        let right = read_disk_replica(restored_path)?
+        assert left.receive(right)? == 1
+        assert right.receive(left)? == 1
+        publish_disk_replica(original_path, left)?
+        publish_disk_replica(restored_path, right)?
+
+        let conflict: Vec<VersionKey> = [original_edit.clone(), restored_edit.clone()]
+        assert revision_heads(read_disk_replica(original_path)?) == .Some(conflict.clone())
+        assert revision_heads(read_disk_replica(restored_path)?) == .Some(conflict.clone())
+
+        let before_conflict = std.sys.Fs.read(restored_path)?
+        assert decide(restored_path, [base.clone()], "stale base")? == .Stale
+        assert decide(restored_path, [original_edit.clone()], "drop restored")? == .Stale
+        assert decide(restored_path, [restored_edit.clone()], "drop original")? == .Stale
+        assert std.sys.Fs.read(restored_path)? == before_conflict
+
+        assert decide(restored_path, conflict, "combined lantern")? == .Saved
+        let resolved = read_disk_replica(restored_path)?
+        assert resolved.entry_count() == 4 && resolved.clock == 3
+        let resolution_entry = resolved.entries.get(3)?
+        let resolution = std.json.decode<Revision>(resolution_entry.text)?
+        let .Replace(body) = resolution.body else { assert false; return }
+        assert body == "combined lantern" && resolution.parents == conflict
+        assert resolution_entry.writer == 8 && resolution_entry.tick == 3
+        let resolution_key = version_key(resolution_entry)
+        assert revision_heads(resolved) == .Some([resolution_key.clone()])
+
+        let resolved_bytes = std.sys.Fs.read(restored_path)?
+        assert decide(restored_path, conflict, "duplicate resolution")? == .Stale
+        assert std.sys.Fs.read(restored_path)? == resolved_bytes
+
+        let peer = read_disk_replica(original_path)?
+        assert peer.receive(resolved)? == 1
+        publish_disk_replica(original_path, peer)?
+        let reopened_peer = read_disk_replica(original_path)?
+        assert reopened_peer.lines("note") == resolved.lines("note")
+        assert revision_heads(reopened_peer) == .Some([resolution_key])
+        assert std.sys.Fs.read_text(backup)? == saved_backup
+    }
+}
