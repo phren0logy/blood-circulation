@@ -103,15 +103,15 @@ both stores, the destination and the mailbox directory, and run local
 `resume preflight send` and `resume preflight receive` for an attempt
 higher than both saved counters. Stop on any conflict.
 
-To confirm staging without sending file bytes or touching the destination
+To confirm staging without sending file bytes or rewriting the destination
 or staging marker, pair `resume stream query` on the sender with
 `resume stream answer` on the receiver over a fresh authenticated,
 confidential, binary-clean stream under fresh approval
 ([stream_status.md](stream_status.md)). Never reset counters, repeat
 `prepare` or `init`, or mix status (`query`/`answer`) with transfer
 (`send`/`receive`) roles. Require two zero exits before treating staging
-as confirmed; exit 3 with missing pieces requires fresh approval and a
-higher attempt with `resume stream send` and `resume stream receive`.
+as confirmed. If exit 3 reports missing pieces, get fresh approval before
+using `resume stream send` and `resume stream receive` on a higher attempt.
 Confirming staging grants no permission to release, collect or import.
 
 ## Local evidence and limits
@@ -133,20 +133,21 @@ identity, and exact bytes without gating on terminal status text. It
 exercised a 65,539-byte transfer, a cut inside piece 1 after
 acknowledging piece 0, local receive preflight, a three-byte retry, a
 lost final answer after staging, zero-payload confirmation with
-unchanged file identity, and a carrier switch from a local private
-mailbox (`resume receive` then `resume send`, attempt 1, disregarding
-mailbox reports for the status decision) to a fresh paired stream
-(`resume stream query` and `resume stream answer`, attempt 2) with one
-opening, one empty-missing reply, zero payload, no extra frames,
-unchanged destination and `rx/staged` marker identities and exact bytes,
-and both counters advanced from 1 to 2. The [focused tests](stream_tests.blood)
+unchanged file identity.
+
+In a separate trial, both processes exited successfully after staging
+through a private mailbox on attempt 1. On attempt 2, the paired stream
+carried one query and one reply reporting no missing pieces. It carried
+no payload or extra frames. Both counters advanced from 1 to 2. The
+destination and `rx/staged` marker retained their contents and file
+identities. The [focused tests](stream_tests.blood)
 cover short reads, invalid sizes, truncation and unchanged state on
 refusals.
 
 These observations cover local pipes and a local temporary mailbox only.
-The carrier-switch trial disregards mailbox reports rather than injecting
-mailbox reply loss, so it does not claim actual mailbox reply loss. They
-provide no OS isolation, two-host SSH, power-loss or new delivery proof.
+The trial ignored the mailbox reports when checking staging. It did not
+simulate a lost mailbox reply. These checks establish no OS isolation,
+two-host SSH, power-loss recovery or new delivery proof.
 The existing [staging assumptions](../CLAIMS.md#single-store-binary-trial)
 still apply. Automating route approval, independent setup, supervision
 and reconnection remains the caller's responsibility.

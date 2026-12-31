@@ -62,8 +62,10 @@ priv fn mailbox_stage(t: Trial) needs { std.sys.Fs, std.sys.Process, std.sys.Env
     defer std.sys.IoChild.abort(move rx)
     let tx = child(t.exe, t.sender, ["resume", "send", "tx", "seed.bin", mail.path().clone(), "fern", "pad", "desk", "1", t.pin.clone()])?
     defer std.sys.IoChild.abort(move tx)
-    assert tx.wait_within(3000000000)?.is_some()
-    assert rx.wait_within(3000000000)?.is_some()
+    // Require a successful setup. Only the subsequent exchange confirms
+    // what the receiver still holds.
+    assert tx.wait_within(3000000000)? == .Some(.Code { code: 0 })
+    assert rx.wait_within(3000000000)? == .Some(.Code { code: 0 })
 }
 
 @derive(Copy, Eq)
