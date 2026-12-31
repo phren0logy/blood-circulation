@@ -1,0 +1,116 @@
+namespace link_lab
+
+// Keep the two mailboxes separate. Forward both opens and the piece exchange,
+// then leave the closing status in the receiver's mailbox until publication.
+priv fn forward_until_close(pin: str)
+    needs { std.sys.Fs, std.sys.Clock, std.r#test.Asserts } fails { std.sys.IoError } {
+    for id in ["T1", "T2", "T2", "T2"] {
+        let binding = "$pin$id"
+        let request = peer_read("../out/request", binding, WIRE_HEADER + 8 + CHUNK_BYTES)? ?? []
+        assert !request.is_empty()
+        peer_post("../mail/request", binding, request)?
+        if request[0] == WIRE_CLOSE {
+            assert id == "T2"
+            return
+        }
+        let reply = peer_take("../mail/reply", binding.len() + WIRE_HEADER + 8 * WIRE_PIECES)?
+        std.sys.Fs.write_atomic("../out/reply", reply)?
+    }
+    assert false
+}
+
+priv fn relay_final(pin: str, lost: bool)
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.r#test.Asserts }
+    fails { std.sys.IoError, std.Malformed } {
+    let opts = std.sys.SpawnOptions.piped()
+    opts.stdin = .Null
+    opts.stdout = .Null
+    opts.stderr = .Inherit
+    let child = std.sys.spawn_io(peer_command(".", "receive", "2"), opts)?
+    forward_until_close(pin) catch { e => { child.abort(); fail e } }
+    assert child.close_exit()? == .Code { code: 0 }
+
+    // The receiver posts before rename. Only its exit and the public files
+    // establish publication here. The final status acknowledges T2 alone.
+    assert std.sys.Fs.list("public")?.len() == 3
+    assert std.sys.Fs.read_text("public/run")? == "Trial1"
+    for name in ["T1.bin", "T2.bin"] {
+        assert std.sys.Fs.read("public/$name")? == std.sys.Fs.read("../sender/$name")?
+    }
+    let plan = binary_plan("T2", std.sys.Fs.read("../sender/T2.bin")?)
+    let q = BinaryQuery { pin: binary_pin(plan), number: 2, closing: true }
+    let final = peer_read("../mail/reply", "${pin}T2", WIRE_HEADER)? ?? []
+    assert final.view_of() == wire_header(q, WIRE_FINAL).view_of()
+    if lost { final.clear() }
+    peer_post("../out/reply", "${pin}T2", final)?
+}
+
+@target(os: "linux")
+@timeout(ms: 30000)
+test "binary pair publication cannot confirm a missing closing status to the sender" {
+    provide { std.sys.Host } {
+        let pin = "261ec08c1bbf70d452bd5e84c9c14cde443f74ce8729d23bb98128ad5e08b383"
+        let role = std.sys.Env.var("CIRCULATION_PEER") ?? "driver"
+        let phase = std.sys.Env.var("CIRCULATION_ROUND") ?? ""
+        if role == "driver" {
+            for scenario in ["endpoint", "lost", "intact"] {
+                let root = std.r#test.TempDir.with_prefix("binary-final")?
+                defer std.r#test.TempDir.close_quiet(move root)
+                let sender = root.join("sender")?
+                let receiver = root.join("receiver")?
+                let mail = root.join("mail")?
+                let out = root.join("out")?
+                std.sys.Fs.create_dir(sender)?
+                std.sys.Fs.make_dir_all("$receiver/public")?
+                std.sys.Fs.create_dir(mail)?
+                std.sys.Fs.create_dir(out)?
+                let _ = std.sys.Process.run(peer_command(sender, "prepare", "setup"))?
+                peer_round(sender, receiver, "1")?
+                assert std.sys.Fs.list("$receiver/public")?.is_empty()
+                std.sys.Fs.write("$out/offer", std.sys.Fs.read("$mail/offer")?)?
+                peer_round(sender, receiver, scenario)?
+                for dir in [mail.clone(), out.clone()] {
+                    assert !std.sys.Fs.exists("$dir/request")?
+                    assert !std.sys.Fs.exists("$dir/reply")?
+                }
+            }
+        } else if role == "prepare" {
+            assert binary_drill(["fixture"]) == 0
+            assert binary_drill(["prepare", "Trial1", "../mail"]) == 0
+        } else if phase == "1" || phase == "2" {
+            assert binary_drill([role.clone(), "Trial1", "../mail", phase.clone(), pin.clone()]) == 0
+        } else if role == "receive" {
+            relay_final(pin, phase != "intact")?
+        } else if phase == "endpoint" {
+            check_lost_status(pin, std.cell.Cell.new(false))?
+        } else {
+            provide { std.sys.Stdio.Capture } {
+                let code = binary_drill(["send", "Trial1", "../out", "2", pin.clone()])
+                if phase == "lost" {
+                    assert code == 3
+                    assert std.sys.Stdio.Capture.stdout_text()? == ""
+                    assert std.sys.Stdio.Capture.stderr_text()? == "Binary drill refused or incomplete.\n"
+                } else {
+                    assert phase == "intact"
+                    assert code == 0
+                    assert std.sys.Stdio.Capture.stdout_text()? == "Round 2 verified T1 zero payload, T2 piece 1 only.\n"
+                    assert std.sys.Stdio.Capture.stderr_text()? == ""
+                }
+            }
+        }
+    }
+}
+
+// Check the endpoint independently of drill_send's dropped flag.
+priv fn check_lost_status(pin: str, dropped: std.cell.Cell<bool>)
+    needs { std.sys.Fs, std.sys.Clock, std.r#test.Asserts } fails { std.sys.IoError } {
+    let first = binary_plan("T1", std.sys.Fs.read("T1.bin")?)
+    assert drill_send(std.cell.Cell.new(false), "../out", pin, first, 2, true)?
+    let sent: Vec<u64> = []
+    let confirmed = provide { PeerBinary("../out", "${pin}T2", dropped) } {
+        endpoint_send("T2", "T2", std.sys.Fs.read("T2.bin")?, 2, true, mut sent)?
+    }
+    assert sent == [1u64]
+    assert dropped.get()
+    assert !confirmed
+}
