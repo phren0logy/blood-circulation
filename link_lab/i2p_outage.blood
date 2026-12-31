@@ -177,17 +177,26 @@ priv fn before_body(path: str) -> bool {
 
 // Repeats this invented probe only while no body byte was written. A failure
 // after that has an unknown outcome and stops the drill.
-priv fn await_transfer(trial: Trial, sender: str, receiver: str, budget_ms: u64) -> str
-    needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+priv fn await_transfer(lab: Lab, trial: Trial, sender: str, receiver: str, budget_ms: u64) -> str
+    needs { std.sys.Net, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
     let timer = std.time.Timer.start()
     let refused: u64 = 0
     let silent: u64 = 0
     loop {
+        lab.note("contact attempt=${refused + silent + 1} elapsed_ms=${timer.elapsed_ms()}")?
         match try sam_stream(trial, sender, receiver, .Transfer) {
             .Ok(report) => { return "refused=$refused silent=$silent checked_ms=${timer.elapsed_ms()} $report" }
             .Err(e) => {
-                if !before_body(e.path) || timer.elapsed_ms() >= budget_ms { fail e.clone() }
-                if e.path == REFUSED { refused += 1 } else { silent += 1 }
+                if !before_body(e.path) { fail e.clone() }
+                if e.path == REFUSED {
+                    refused += 1
+                    lab.note("contact refused stage=connect body_sent=false")?
+                } else {
+                    if e.kind == std.sys.io_of(std.os.EINVAL, "").kind { fail oops("unexpected SAM or peer reply") }
+                    silent += 1
+                    lab.note("contact silent stage=${e.path} body_sent=false")?
+                }
+                if timer.elapsed_ms() >= budget_ms { fail oops("contact budget exhausted. Check router readiness before a new drill.") }
             }
         }
         std.time.sleep(std.time.millis(2000))
@@ -210,7 +219,7 @@ priv fn dial(port: u16, receiver: str) -> str
 priv fn result_label(result: Result<u64, std.sys.IoError>) -> str {
     match result {
         .Ok(n) => "bytes=$n"
-        .Err(e) => "error=${e.path}:${e.kind.message()}"
+        .Err(e) => "error=${e.kind.message()}"
     }
 }
 
@@ -233,12 +242,12 @@ priv fn interrupted(lab: Lab, trial: Trial, mut a: Side, mut b: Side, case: Case
     let rest = std.bytes.Bytes.new()
     rest.push_bytes(body.view_of()[4096..body.len()])
     let sent = try { send_body(pair.outgoing, rest, std.time.Timer.start())?; rest.len() }
-    lab.note("sender_write ${result_label(sent)}")?
-    let ended = try receive_rest(pair.incoming, mut got, body.view_of(), std.time.Timer.start())
+    lab.note("sender_write ${result_label(sent)} unconfirmed. Wait for the receiver check.")?
+    let ended = try receive_rest(pair.incoming, mut got, body.view_of(), std.time.Timer.start(), fig_reply)
     lab.note("receiver_end ${result_label(ended)} received=${got.len()}")?
-    let reply = try { sam_expect(pair.outgoing, "reply", "checked fig")?; body.len() }
-    lab.note("sender_reply ${result_label(reply)}")?
-    if got.len() >= body.len() || reply is .Ok(_) { fail oops("fault did not interrupt the body") }
+    let reply = try sam_line(pair.outgoing, "reply")
+    if got.len() >= body.len() || reply is .Ok(_) { fail oops("unexpected body or reply. Check the receiver before retrying.") }
+    lab.note("sender_reply unconfirmed. Receiver incomplete. Only the fixed fixture will restart from byte zero.")?
 }
 
 priv fn Lab.seed(lab: Lab) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
@@ -289,7 +298,7 @@ priv fn drill(lab: Lab, from: u64, to: u64, outage_ms: u64, case: Case)
     lab.note("sessions ready")?
     let trial = Trial { port: sam_port(from), target: sam_port(to), publish: true, recovery: true }
     std.time.sleep(std.time.millis(15000))
-    lab.note("baseline ${await_transfer(trial, a.name, b.name, 120000)?}")?
+    lab.note("baseline ${await_transfer(lab, trial, a.name, b.name, 120000)?}")?
     interrupted(lab, trial, mut a, mut b, case)?
     if outage_ms > 0 {
         std.time.sleep(std.time.millis(outage_ms.to_i64()))
@@ -300,7 +309,7 @@ priv fn drill(lab: Lab, from: u64, to: u64, outage_ms: u64, case: Case)
     if case.break_sender { a.repair(lab, case.fault)? } else { b.repair(lab, case.fault)? }
     if case.renew { a.renew()? }
     lab.note("repaired session_ms=${timer.elapsed_ms()} renewed_sender=${case.renew}")?
-    let report = await_transfer(trial, a.name, b.name, 1200000)?
+    let report = await_transfer(lab, trial, a.name, b.name, 1200000)?
     lab.note("recovered since_repair_ms=${timer.elapsed_ms()} $report")?
     lab.note("complete")?
 }
@@ -315,6 +324,19 @@ priv fn outage_args(args: Vec<str>) -> Option<(u64, u64, u64, Case)> {
     .Some((from, to, seconds * 1000, case))
 }
 
+// File errors can carry a caller's path. Export only known drill messages.
+priv fn drill_advice(path: str) -> str {
+    for message in [
+        UNKNOWN_BODY, "contact budget exhausted. Check router readiness before a new drill.",
+        "unexpected body or reply. Check the receiver before retrying.",
+        "refusing: not PID 1 with a private /proc", "refusing: interfaces besides loopback",
+        "refusing: lab directory is not empty",
+    ] {
+        if path == message { return message.clone() }
+    }
+    "Check the isolated lab and receiver before retrying. No further transfer confirmed."
+}
+
 priv fn run_outage(args: Vec<str>) -> u8
     needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Stdio } {
     let .Some((from, to, outage_ms, case)) = outage_args(args) else {
@@ -323,7 +345,7 @@ priv fn run_outage(args: Vec<str>) -> u8
     }
     let lab = Lab { prefix: args[1].clone(), dir: args[2].clone(), clock: std.time.Timer.start() }
     drill(lab, from, to, outage_ms, case) catch {
-        std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("drill stopped t_ms=${lab.clock.elapsed_ms()}: $path (${kind.message()})"); return 1 }
+        std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("drill stopped t_ms=${lab.clock.elapsed_ms()}: ${drill_advice(path)} (${kind.message()})"); return 1 }
     }
     0
 }
