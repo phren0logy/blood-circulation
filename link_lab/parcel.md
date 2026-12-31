@@ -1,93 +1,71 @@
-# Binding a reviewed payload digest for one parcel
+# Carry one reviewed parcel by file or stream
 
-Use invented, disposable data in private directories with one exclusive
-owner per store or folder. Circulation transports only explicitly selected
-bytes. Staging a file or creating an offline envelope never grants
-permission to release, collect, import, or resolve application conflicts,
-and document text never authorizes an action.
+Keep the exporting application's immutable file and its independently
+reviewed BLAKE3 digest. Use the exact bytes, including line endings.
+Give each intentional delivery a fresh ID, even for identical content.
+Use one trusted owner per private store and disposable invented inputs.
 
-## Choose the carrier and size limit
+For either route to work, choose nonempty UTF-8 up to 4 MiB, an ID of
+8–48 characters and distinct sender and receiver labels of 1–48 characters.
+Use ASCII letters, digits, hyphens or underscores. A stream alone can
+carry arbitrary bytes up to 5 MiB. Stop before disclosure if the chosen
+route cannot carry the file or enforce the approved path and privacy rules.
+Never split or re-encode an application export to make it fit.
 
-Circulation provides two separate single-file paths with different payload
-limits and rules:
+## Bind the same bytes at both ends
 
-| Path | Payload limit and format | Role |
-| --- | --- | --- |
-| `circulation-link stage-file` | 1 to 4,194,304 bytes (4 MiB) of UTF-8 text | Creates one fresh offline envelope file bound to `RUN`, `FROM`, `TO`, and the reviewed BLAKE3 payload `DIGEST` ([paired-link.md](../docs/paired-link.md#offline-handoff)). Opens no socket. |
-| `binary_cli resume` + `stream` | 1 to 5,242,880 bytes (5 MiB) of opaque binary bytes (zero bytes and invalid UTF-8 allowed) in 65,536-byte pieces | Prepares single-transfer sender and receiver stores and transfers pieces over a fresh externally authenticated, confidential, binary-clean duplex stream ([stream.md](stream.md), [stream_status.md](stream_status.md)). |
+Use the [stream setup](stream.md#set-up-once) to build the CLI. These
+examples use separate private directories named `/tmp/parcel-demo` on
+each machine. Stop on any failed command. Set `DIGEST` independently at
+both ends to the 64 lowercase hex digits for the original file.
 
-## Distinct `DIGEST` vs `PIN`
-
-- **`DIGEST`** is the 64 lowercase hexadecimal BLAKE3 digest of the raw
-  payload bytes (`plan.review.digest`). The caller reviews or obtains it
-  independently before preparing or initializing a transfer.
-- **`PIN`** is the 64 lowercase hexadecimal BLAKE3 digest of the canonical
-  `STORE/plan` JSON bytes (which commit to `ID`, `FROM`, `TO`, byte
-  length, `DIGEST`, and per-piece hashes).
-
-`DIGEST` and `PIN` are distinct values. Neither authenticates a peer,
-establishes delivery, or authorizes release or import. Supplying the
-optional final `DIGEST` to `resume prepare` and `resume init` lets a
-caller bind store creation directly to its independently reviewed payload
-digest before any store, counter, or destination binding is written, even
-when an incoming `PLAN` carries a matching `PIN` for different bytes.
-Omitting `DIGEST` preserves the existing `PIN`-only setup.
-
-## Offline UTF-8 envelope (up to 4 MiB)
-
-Stage an independently reviewed UTF-8 export to a new absolute path with
-`stage-file` (no network or live peer):
-
-```sh
-circulation-link stage-file parcel-01 pad1 desk1 "$DIGEST" /tmp/parcel-demo/pending.env < /tmp/parcel-demo/export.txt
-```
-
-Creating the envelope locally gives the sender no confirmation that any
-receiver accepted or staged the bytes. The receiver must independently
-verify and approve the exact payload before accepting it.
-
-## Binary stream setup with payload digest binding (up to 5 MiB)
-
-Build `binary_cli` once from the pinned revision:
-
-```sh
-blood --frozen build link_lab.binary_cli.main -o /tmp/parcel-demo/binary_cli
-```
-
-On the sender, bind `resume prepare` to the reviewed payload `DIGEST` and
-capture the distinct plan `PIN`:
+On the sender, prepare the selected file once.
 
 ```sh
 PIN=$(/tmp/parcel-demo/binary_cli resume prepare /tmp/parcel-demo/tx /tmp/parcel-demo/item.bin parcel-01 pad1 desk1 "$DIGEST")
 ```
 
-On the receiver, pass both the independently verified `PIN` and the
-reviewed payload `DIGEST` when initializing from the canonical plan bytes
-on stdin:
+The printed `PIN` covers the canonical plan, including the transfer ID,
+peer labels, file digest, length and piece hashes. Confirm it separately
+through a trusted channel. Neither digest authenticates the peer. Carry
+only the authorized plan bytes from `tx/plan` to the receiver as
+`incoming.plan`. Keep the private stores local.
 
 ```sh
-/tmp/parcel-demo/binary_cli resume init /tmp/parcel-demo/rx /tmp/parcel-demo/out.bin parcel-01 pad1 desk1 "$PIN" "$DIGEST" < /tmp/parcel-demo/tx/plan
+/tmp/parcel-demo/binary_cli resume init /tmp/parcel-demo/rx /tmp/parcel-demo/out.bin parcel-01 pad1 desk1 "$PIN" "$DIGEST" < /tmp/parcel-demo/incoming.plan
 ```
 
-Then pair `resume stream send` and `resume stream receive` over a fresh
-authenticated, confidential, binary-clean duplex stream as described in
-[stream.md](stream.md). After an interrupted finish or lost reply, keep
-both stores and the destination intact, run local `resume preflight`, and
-confirm staging with `resume stream query` and `resume stream answer` on a
-higher attempt ([stream_status.md](stream_status.md)). Never reset
-counters or repeat `prepare` or `init`.
+Both commands reject a malformed digest with exit 2 or a mismatch with
+exit 3 before creating a store. The receiver checks the digest declared
+by the plan at setup. Actual payload verification comes during staging.
 
-## Refusals and limits
+## Choose a route
 
-- **Exit 2 (usage error):** Malformed `DIGEST` (not 64 lowercase hex) or
-  wrong argument count. Stdout is empty and nothing is written.
-- **Exit 3 (refused or unconfirmed):** `DIGEST` does not match the
-  prepared `plan.review.digest` (including valid `PIN` with a mismatched
-  `DIGEST`). Stdout is empty and no store, counter, or destination binding
-  is created.
-- **No implicit release or sender confirmation:** Staging confirms only
-  that the receiver saved and verified those bytes at that point. A
-  one-way or offline carrier leaves remote status unknown to the sender,
-  and neither staging nor confirmation authorizes release, collection,
-  import, or conflict resolution
-  ([architecture.md](../docs/architecture.md), [CLAIMS.md](../CLAIMS.md)).
+For a [paired stream](stream.md#pair-the-endpoints), use the same ID,
+labels, pin and local paths above. After a lost reply, stop both peers,
+preserve the stores and destination, and [check status](stream_status.md)
+with fresh approval and a higher attempt. Do not repeat setup.
+
+For an [offline envelope](../docs/paired-link.md#offline-handoff), verify
+the recipient and approve protection for the plaintext medium first.
+Keep the same ID, labels and reviewed digest. Use a fresh absolute path.
+
+```sh
+circulation-link stage-file parcel-01 pad1 desk1 "$DIGEST" /tmp/parcel-demo/pending.env < /tmp/parcel-demo/item.bin
+```
+
+Creating the envelope leaves remote staging unknown. Never infer release,
+collection or import from staging. The receiving application must verify
+the original file digest and decide whether to accept the exact file.
+
+## Where a route change stops
+
+[Iroh](../docs/iroh.md) derives labels from endpoint IDs and the route.
+Direct and relay plans for identical bytes have different pins. Review a
+new binding separately. A path sample cannot enforce a direct-only policy
+throughout transfer. A piece report does not prove a released file exists.
+
+The [I2P experiment](../docs/i2p.md) checks a fixed 64 KiB fixture only.
+It cannot carry this parcel or recover its checkpoint. A short read with
+EOF shows an interruption. A lost reply after writing leaves the outcome
+unknown. Neither is a durable receipt.

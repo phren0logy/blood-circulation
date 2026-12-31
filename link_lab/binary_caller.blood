@@ -9,21 +9,16 @@ Independent single-transfer commands (no fixed directory layout):
   resume prepare NEW_STORE SOURCE ID FROM TO [DIGEST]
       Read regular SOURCE (1..=5242880 bytes, no symlink), create private NEW_STORE
       with plan and zero counter, and print the 64-hex BLAKE3 plan PIN on stdout.
-      When optional DIGEST (64 lowercase hex BLAKE3 digest of raw payload bytes,
-      distinct from PIN) is supplied, compare it against the prepared plan's payload
-      digest before creating NEW_STORE; malformed DIGEST exits 2, mismatch exits 3
-      with empty stdout and writes nothing. Spends no attempt, confirms no delivery,
-      and sends nothing.
+      If supplied, check DIGEST against the source before creating NEW_STORE.
+      Spends no attempt and sends nothing.
 
   resume init NEW_STORE DESTINATION ID FROM TO PIN [DIGEST] < PLAN
       Verify canonical plan bytes from stdin (up to 8192 bytes) against ID, FROM,
       TO and PIN, check absent DESTINATION outside NEW_STORE, and create
       private NEW_STORE with plan, zero counter and local destination binding.
-      When optional DIGEST (64 lowercase hex BLAKE3 digest of raw payload bytes,
-      distinct from PIN) is supplied, compare it against the plan's payload digest
-      before creating NEW_STORE (even when PIN matches PLAN); malformed DIGEST exits
-      2, mismatch exits 3 with empty stdout and writes nothing. Local paths stay out
-      of STORE/plan, PIN and wire packets. Spends no attempt and grants no release.
+      If supplied, check DIGEST against the plan even when PIN matches.
+      Local paths stay out of STORE/plan, PIN and wire packets.
+      Spends no attempt and grants no release.
 
   resume preflight send STORE SOURCE ID FROM TO ATTEMPT PIN
   resume preflight receive STORE DESTINATION ID FROM TO ATTEMPT PIN
@@ -88,8 +83,10 @@ Inputs:
   ID, FROM, TO   1-48 ASCII letters, digits, '-' or '_' (FROM must differ from TO).
   ATTEMPT        Positive decimal integer strictly greater than saved STORE/counter.
   PIN            64 lowercase hex BLAKE3 digest of canonical STORE/plan JSON.
-  DIGEST         Optional 64 lowercase hex BLAKE3 digest of raw payload bytes
-                 (distinct from PIN; reviewed independently to bind prepare/init).
+  DIGEST         Independently reviewed BLAKE3 of file bytes, distinct from PIN.
+                 Optional for prepare and init. Both reject malformed values
+                 (expected 64 lowercase hex digits) with exit 2 and mismatches
+                 with exit 3, leaving stdout empty and creating no store.
   STORE, MAIL    Existing disjoint directories (NEW_STORE must not exist yet; use a
                  fresh empty MAIL directory per attempt).
   SOURCE         Existing regular file (1..=5242880 bytes) outside STORE and MAIL.
