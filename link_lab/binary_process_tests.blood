@@ -1,0 +1,85 @@
+namespace link_lab
+
+// Offline Linux drill from the workspace root:
+// BLOOD_NO_VERDICT_CACHE=1 blood --frozen test --engine native -k 'binary process restart'
+// Re-exec the native test with its original runner arguments (including
+// the cohort selector). Wait for each exit before checking the stores.
+// This exercises a lost reply and orderly restart, not power loss.
+@target(os: "linux")
+test "binary process restart refuses attempt one and sends only the three-byte tail" {
+    provide { std.sys.Host } {
+        let data = Vec.filled(65539, 0u8)
+        data[0] = 255
+        data[65537] = 255
+        data[65538] = 128
+        if std.sys.Env.var("CIRCULATION_BINARY_PHASE") is .Some(phase) {
+            assert std.sys.Fs.read_text("binary-process.phase")? == phase
+            if phase == "first" {
+                process_first_piece("sender", "receiver", data, std.cell.Cell.new(0u64))?
+            } else {
+                assert phase == "resume"
+                process_resume("sender", "receiver", data, std.cell.Cell.new(0u64))?
+            }
+        } else {
+            let root = std.r#test.TempDir.with_prefix("binary-process")?
+            defer std.r#test.TempDir.close_quiet(move root)
+            let sender = root.join("sender")?
+            let receiver = root.join("receiver")?
+            std.sys.Fs.create_dir(sender)?
+            std.sys.Fs.create_dir(receiver)?
+            binary_child(root.path(), "first")?
+            let saved = std.bytes.of_str(std.json.encode(binary_plan("A", data)))
+            restart_partial(sender, receiver, saved, data[0..65536], 1)?
+            binary_child(root.path(), "resume")?
+            assert std.sys.Fs.read("$receiver/A/1")? == [0u8,255,128]
+            assert std.sys.Fs.read("$receiver/A.bin")? == data
+            assert !std.sys.Fs.exists("$sender/A.bin")?
+        }
+    }
+}
+
+priv fn binary_child(root: str, phase: str)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    std.sys.write_text("$root/binary-process.phase", phase)?
+    let cmd = std.sys.command("/proc/self/exe")
+    cmd.args = std.os.args()
+    cmd.cwd = root.clone()
+    cmd.env = .Some(["CIRCULATION_BINARY_PHASE=$phase"])
+    cmd.stderr = .Inherit
+    cmd.timeout_ns = 5000000000
+    let _ = std.sys.Process.run(cmd)?
+}
+
+priv fn process_first_piece(sender: str, receiver: str, data: [u8], payload: std.cell.Cell<u64>)
+    needs { std.sys.Fs, std.r#test.Asserts } fails { std.sys.IoError } {
+    let plan = binary_plan("A", data)
+    prepare_binary(sender, plan)?
+    prepare_binary(receiver, plan)?
+    let sent: Vec<u64> = []
+    provide { LocalBinary("$receiver/A", plan, true), RestartMeter(payload), WireBinary, LoseBinaryAnswer(false) } {
+        assert !endpoint_send("$sender/A", "A", data, 1, true, mut sent)?
+    }
+    assert sent == [0u64] && payload.get() == 65536
+}
+
+priv fn process_resume(sender: str, receiver: str, data: [u8], payload: std.cell.Cell<u64>)
+    needs { std.sys.Fs, std.r#test.Asserts } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let text = std.sys.Fs.read_text("$receiver/A/plan")?
+    let saved = std.bytes.of_str(text)
+    let plan: ChunkManifest = std.json.decode(text)?
+    let old = BinaryQuery { pin: binary_pin(plan), number: 1 }
+    let sent: Vec<u64> = []
+    provide { LocalBinary("$receiver/A", plan, true), RestartMeter(payload), WireBinary } {
+        assert BinaryLink.put(old, 1, data[65536..65539])?.is_none()
+        assert payload.get() == 3
+        payload.set(0)
+        restart_partial(sender, receiver, saved, data[0..65536], 1)?
+        assert BinaryLink.status(old)?.is_none()
+        restart_partial(sender, receiver, saved, data[0..65536], 1)?
+        assert !endpoint_send("$sender/A", "A", data, 1, true, mut sent)?
+        assert sent.is_empty() && payload.get() == 0
+        restart_partial(sender, receiver, saved, data[0..65536], 1)?
+        assert endpoint_send("$sender/A", "A", data, 2, true, mut sent)?
+    }
+    assert sent == [1u64] && payload.get() == 3
+}
