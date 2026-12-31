@@ -1,6 +1,6 @@
 namespace link_lab
 
-priv const BINARY_CLI_USAGE: str = "usage: --help\n       resume prepare NEW_STORE SOURCE ID FROM TO\n       resume init NEW_STORE DESTINATION ID FROM TO PIN < PLAN\n       resume preflight send STORE SOURCE ID FROM TO ATTEMPT PIN\n       resume preflight receive STORE DESTINATION ID FROM TO ATTEMPT PIN\n       resume preflight receive-json STORE DESTINATION ID FROM TO ATTEMPT PIN\n       resume stream send STORE SOURCE ID FROM TO ATTEMPT PIN\n       resume stream receive STORE DESTINATION ID FROM TO ATTEMPT PIN\n       resume send STORE SOURCE MAIL ID FROM TO ATTEMPT PIN\n       resume receive STORE DESTINATION MAIL ID FROM TO ATTEMPT PIN\n       fixture | prepare RUN MAIL | send|receive RUN MAIL 1|2 PIN | deny RUN MAIL 2 PIN | inspect RUN PIN | pieces RUN PIN | preflight send|receive RUN PIN\nExit codes: 0 success, 1 I/O failure or timeout, 2 usage error, 3 refused or unconfirmed."
+priv const BINARY_CLI_USAGE: str = "usage: --help\n       resume prepare NEW_STORE SOURCE ID FROM TO\n       resume init NEW_STORE DESTINATION ID FROM TO PIN < PLAN\n       resume preflight send STORE SOURCE ID FROM TO ATTEMPT PIN\n       resume preflight receive STORE DESTINATION ID FROM TO ATTEMPT PIN\n       resume preflight receive-json STORE DESTINATION ID FROM TO ATTEMPT PIN\n       resume stream send STORE SOURCE ID FROM TO ATTEMPT PIN\n       resume stream receive STORE DESTINATION ID FROM TO ATTEMPT PIN\n       resume stream query STORE SOURCE ID FROM TO ATTEMPT PIN\n       resume stream answer STORE DESTINATION ID FROM TO ATTEMPT PIN\n       resume send STORE SOURCE MAIL ID FROM TO ATTEMPT PIN\n       resume receive STORE DESTINATION MAIL ID FROM TO ATTEMPT PIN\n       fixture | prepare RUN MAIL | send|receive RUN MAIL 1|2 PIN | deny RUN MAIL 2 PIN | inspect RUN PIN | pieces RUN PIN | preflight send|receive RUN PIN\nExit codes: 0 success, 1 I/O failure or timeout, 2 usage error, 3 refused or unconfirmed."
 
 priv const BINARY_CLI_HELP: str = """
 Binary transfer CLI for mailbox or stream staging (up to 5,242,880 bytes in 65,536-byte pieces).
@@ -43,6 +43,16 @@ Independent single-transfer commands (no fixed directory layout):
       On interruption stop both peers, preserve both stores and the destination,
       run resume preflight locally and retry with a higher ATTEMPT on a new stream.
       An attempt may be spent even if staging is unknown. Never reset counters.
+
+  resume stream query STORE SOURCE ID FROM TO ATTEMPT PIN
+  resume stream answer STORE DESTINATION ID FROM TO ATTEMPT PIN
+      To check staging after a lost reply, use a fresh approved stream and
+      a higher ATTEMPT. The trusted launcher must pair query with answer.
+      The opening packet is the same as for a transfer. Mixing roles can
+      cause send to transmit file bytes or receive to stage a file.
+      This pair spends an attempt without sending file bytes or staging a copy.
+      Check both exits. Exit 0 confirms staging only. Exit 3 can mean pieces
+      are missing. Get fresh approval before resending anything.
 
   resume receive STORE DESTINATION MAIL ID FROM TO ATTEMPT PIN
   resume send STORE SOURCE MAIL ID FROM TO ATTEMPT PIN
