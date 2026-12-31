@@ -256,6 +256,26 @@ test "Iroh query refuses invalid frozen inputs before preflight or transport" {
     }
 }
 
+priv layer UnavailableNode: NodeStatus {
+    fn status(_args: Vec<str>) -> Option<str> fails { std.sys.IoError } {
+        fail std.sys.IoError { path: QUERY_SOCKET, kind: .Denied }
+    }
+}
+
+test "Iroh query with unavailable local adapter keeps its path private and sends nothing" {
+    let data = query_export_three_pieces()
+    let pin = query_pin("direct", data)
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, UnavailableNode, RecordingQueryLink(pin, .Missing) } {
+        std.sys.Stdio.Capture.feed(std.bytes.of_str(data).view_of())
+        assert iroh_query(query_args("direct", data, pin))? == 1
+        assert !std.sys.Fs.exists("trace")?
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains("No query sent")
+        assert_no_private_fields(err, data, pin)
+    }
+}
+
 test "Iroh query refuses unready or mismatched adapter preflight before PieceLink" {
     let data = query_export_three_pieces()
     let raw = std.bytes.of_str(data)

@@ -75,20 +75,21 @@ socket, address, output name or approval from the file.
    loopback 127.0.0.1 or a paired address in 100.64.0.0/10 with a nonzero
    port. For a private relay, configure relay-only endpoints, use `relay`
    throughout and omit the address. Changing routes requires a new review.
-5. Exit 1 means delivery is uncertain. To check what the receiver currently
-   reports without uploading pieces, run
+5. Exit 1 means delivery is uncertain. On the receiver, inspect
+   `parts missing PIN DIR` locally. If it reports
+   [`Checkpoint closed`](chunks.md#close-a-stopped-checkpoint), stop
+   after local inspection. For an open checkpoint, get fresh approval
+   for the lookup and route before sending even the plan pin. To check
+   the receiver without uploading pieces, run
    `circulation-link iroh-query RUN SENDER_ID RECEIVER_ID direct|relay DIGEST PIN NODE SOCKET [DIRECT_ADDR] < EXPORT`
    with the same reviewed arguments and frozen export as `iroh-send`. It
    reuses the same local validation, route constraints and adapter preflight,
    then sends one 64-byte pin-only query and never puts or retries. Exit 0
    prints the checked missing indices (`[]` when none are reported missing, or
-   a strictly ascending list when partial) without private fields; exit 1
-   means status is unknown (empty stdout), exit 2 means bad arguments and
+   a strictly ascending list when partial). Exit 1 means status is unknown
+   or I/O failed. Discard any partial output. Exit 2 means bad arguments and
    exit 3 means refusal. A query reply establishes neither durable staging nor
-   release. On the receiver itself, inspect `parts missing PIN DIR` locally.
-   If it reports [`Checkpoint closed`](chunks.md#close-a-stopped-checkpoint),
-   inspect locally only. Do not retry transfer or release, even with prior
-   approval. If the checkpoint is open, get fresh authorization before
+   release. Get separate authorization before
    repeating `iroh-send` to query the receiver and send only missing
    pieces. For `iroh-send`, exit 2 means bad arguments, 3 means refusal, and
    0 means the receiver reported no gaps; it cannot establish that anyone

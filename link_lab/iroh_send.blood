@@ -174,7 +174,14 @@ priv fn iroh_query(args: Vec<str>) -> u8
     needs { NodeStatus, PieceLink, std.sys.Stdio } fails { std.sys.IoError } {
     if args.is_empty() || args[0] != "iroh-query" || !valid_iroh_transfer_args(args) { return 2 }
     let (_, plan) = validated_transfer_plan(args)? ?? { return refuse_iroh_query() }
-    let .Some(card) = NodeStatus.status(args)? else { return refuse_iroh_query() }
+    // Adapter failures can name private paths. Keep them out of diagnostics.
+    let card_result = NodeStatus.status(args) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("Adapter status unavailable. No query sent. Check the local adapter before retrying.")
+            return 1
+        }
+    }
+    let .Some(card) = card_result else { return refuse_iroh_query() }
     if !route_ready(args,card) { return refuse_iroh_query() }
     report_query(args,plan.hashes.len())?
 }
@@ -210,13 +217,17 @@ priv fn iroh_command(args: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Stdi
     } else {
         if args[0] != "iroh-send" || !valid_iroh_transfer_args(args) { return 2 }
     }
-    let data = read_export(OFFLINE_LIMIT)? ?? { return REFUSED }
-    let plan = paired_plan(args,data) ?? { return REFUSED }
-    let raw = manifest_bytes(plan) ?? { return REFUSED }
-    if planning { std.sys.Stdio.write_out(raw.view_of())?; return 0 }
-    if chunk_hash(raw.view_of()) != args[6] { return REFUSED }
-    let status = node_call(args[7],["status","--socket",args[8].clone()],"")?
-    if status.status != (.Code { code: 0 }) || status.timed_out || !route_ready(args,status.stdout) { return REFUSED }
+    if planning {
+        let data = read_export(OFFLINE_LIMIT)? ?? { return REFUSED }
+        let plan = paired_plan(args,data) ?? { return REFUSED }
+        let raw = manifest_bytes(plan) ?? { return REFUSED }
+        std.sys.Stdio.write_out(raw.view_of())?
+        return 0
+    }
+    let (data, plan) = validated_transfer_plan(args)? ?? { return REFUSED }
+    let status = provide { LiveNodeStatus } { NodeStatus.status(args)? }
+    let .Some(card) = status else { return REFUSED }
+    if !route_ready(args,card) { return REFUSED }
     let complete = provide { LivePieces } { send_missing(args,data,plan.hashes.len()) ?? false }
     if !complete {
         std.sys.Stdio.eprintln("Delivery uncertain. Check the receiver before a new authorized attempt.")
