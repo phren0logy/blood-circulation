@@ -1,0 +1,113 @@
+namespace link_lab
+
+// A receiver waiting for close can read only what the sender actually posted.
+priv layer FiniteRequests(log: std.sync.Mutex<Transcript>): DrillRoute needs { DrillRoute, std.r#test.Asserts } {
+    fn read(kind: DrillMessage, limit: u64) -> std.bytes.Bytes fails { std.sys.IoError } {
+        if kind is .Request && (log.with { t => t.request == t.requests.len() }) {
+            fail std.sys.IoError { kind: .TimedOut, path: "request" }
+        }
+        if kind is .Reply {
+            // A sender advancing past a stale ACK would ask for a closing reply.
+            assert log.with { t => t.reply < t.replies.len() }
+        }
+        DrillRoute.read(kind, limit)?
+    }
+    ..
+}
+
+test "paired sender refuses the delayed T2 first piece acknowledgement before close" {
+    stale_pair("delayed")?
+}
+
+test "paired sender refuses the T2 tail acknowledgement from a stale attempt" {
+    stale_pair("attempt")?
+}
+
+test "paired sender closes and publishes with the current T2 tail acknowledgement" {
+    stale_pair("current")?
+}
+
+priv fn stale_pair(mode: str) needs { std.r#test.Asserts } fails { std.sys.IoError, NotFound } {
+    let log = std.sync.Mutex.new(Transcript {})
+    defer { let _ = std.sync.Mutex.into_inner(move log) }
+    replay_stale_pair(log, mode)?
+}
+
+priv fn replay_stale_pair(log: std.sync.Mutex<Transcript>, mode: str)
+    needs { std.r#test.Asserts } fails { std.sys.IoError, NotFound } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, MemoryRoute(log), FiniteRequests(log) } {
+        assert drill_command(["fixture"])? == 0
+        assert drill_prepare("Trial1")?
+        let first = trial_requests(RESUME_PIN, 1)?
+        let second = trial_requests(RESUME_PIN, 2)?
+        let current = mode == "current"
+        let count: u64 = if current { 88 } else { 87 }
+        // Obtain the replies from the expected request prefix in a separate root.
+        provide { std.sys.MemFs } {
+            std.sys.Fs.create_dir("public")?
+            for packet in first { DrillRoute.post(.Request, packet)? }
+            assert drill_round("Trial1", RESUME_PIN, 1, true, false)?
+            for i in 0..count - 84 { DrillRoute.post(.Request, second[i])? }
+            receive_tail(current)?
+        }
+        let replies = log.with { mut t =>
+            assert t.request == count && t.replies.len() == count
+            t.requests.clear()
+            t.request = 0
+            t.replies.clone()
+        }
+        let binding = "${RESUME_PIN}T2"
+        let data = std.sys.Fs.read("T2.bin")?
+        let pin = binary_pin(binary_plan("T2", data))
+        let head = chunk_hash(data[0..CHUNK_BYTES])
+        let tail = chunk_hash(data[CHUNK_BYTES..])
+        assert replies[83] == std.bytes.of_str("${binding}${pin}:1:0:$head")
+        assert replies[86] == std.bytes.of_str("${binding}${pin}:2:1:$tail")
+        log.with { mut t =>
+            // Simulate the usual first-round loss, keeping the real ACK for replay.
+            t.replies[83] = std.bytes.of_str(binding)
+            if mode == "delayed" { t.replies[86] = replies[83].clone() }
+            if mode == "attempt" { t.replies[86] = std.bytes.of_str("${binding}${pin}:1:1:$tail") }
+        }
+        assert drill_round("Trial1", RESUME_PIN, 1, false)?
+        assert log.with { t => t.requests == first && t.reply == 84 }
+        let accepted = drill_round("Trial1", RESUME_PIN, 2, false)?
+        assert accepted == current
+        log.with { mut t =>
+            assert t.requests.len() == count && t.reply == count
+            assert t.requests[84..] == second[0..count - 84]
+            t.replies.clear()
+        }
+        // Replay only the real sender's packets, including close only in the control.
+        provide { std.sys.MemFs } {
+            std.sys.Fs.create_dir("public")?
+            assert drill_round("Trial1", RESUME_PIN, 1, true, false)?
+            withdrawal_partial()?
+            receive_tail(current)?
+            if current {
+                assert std.sys.Fs.read("public/run")? == std.bytes.of_str("Trial1")
+                assert std.sys.Fs.read("public/T1.bin")? == trial_bytes(80)
+                assert std.sys.Fs.read("public/T2.bin")? == data
+            } else {
+                assert std.sys.Fs.read("T1.bin")? == trial_bytes(80)
+                assert std.sys.Fs.read("T2/0")?.view_of() == data[0..CHUNK_BYTES]
+                assert std.sys.Fs.read("T2/1")?.view_of() == data[CHUNK_BYTES..]
+                assert !std.sys.Fs.exists("T2/staged")? && !std.sys.Fs.exists("T2.bin")?
+                assert !std.sys.Fs.exists("pending")? && std.sys.Fs.list("public")?.is_empty()
+            }
+            assert log.with { t => t.request == count && t.replies == replies }
+        }
+    }
+}
+
+priv fn receive_tail(current: bool) needs { std.sys.Fs, DrillRoute, std.r#test.Asserts } fails { std.sys.IoError } {
+    if current {
+        assert drill_round("Trial1", RESUME_PIN, 2, true)?
+    } else {
+        let unavailable = try {
+            let _ = drill_round("Trial1", RESUME_PIN, 2, true)?
+            false
+        } catch { std.sys.IoError { kind: .TimedOut, path: "request" } => true, _ => ? }
+        assert unavailable
+    }
+}
