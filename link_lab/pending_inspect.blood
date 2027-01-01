@@ -1,0 +1,50 @@
+namespace link_lab
+
+priv const PENDING_USAGE: str = "usage: pending_inspect RUN FROM TO DIGEST MAX_PAYLOAD_BYTES ABSOLUTE_PENDING\nSupply independent review values and a limit of 1 to 4194304 bytes. Read only. Recheck at release.\nExit 0 verified, 1 I/O failure, 2 usage or help, 3 refused."
+
+priv fn pending_size(path: str, move expected: Decision, limit: u64) -> Option<u64>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    // Classify a final link as a refusal across hosts. Still enforce no-follow at open.
+    if std.sys.Fs.lstat(path)?.kind != .File { return .None }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, limit + (ENVELOPE_LIMIT - OFFLINE_LIMIT))?
+    let staged = bytes.to_str() ?? { return .None }
+    let .Some(data) = accepted_bytes(.Some(move expected), staged) else { return .None }
+    if data.len() > limit { return .None }
+    .Some(data.len())
+}
+
+priv fn inspect_pending() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let args: Vec<str> = []
+    for raw in std.os.args_bytes() {
+        let arg = raw.to_str() ?? { std.sys.Stdio.eprintln(PENDING_USAGE); return 2 }
+        args.push(move arg)
+    }
+    if args.len() != 6 || !std.path.OsPath.from_str(args[5]).is_absolute() || args[5].ends_with("/") {
+        std.sys.Stdio.eprintln(PENDING_USAGE)
+        return 2
+    }
+    let limit = std.num.parse_u64(args[4]) ?? 0
+    if limit == 0 || limit > OFFLINE_LIMIT {
+        std.sys.Stdio.eprintln(PENDING_USAGE)
+        return 2
+    }
+    let expected = Decision { run: args[0].clone(), sender: args[1].clone(), receiver: args[2].clone(), digest: args[3].clone() }
+    let result = pending_size(args[5], move expected, limit) catch {
+        std.sys.IoError { kind: .NotFound, .. } => .None,
+        std.sys.IoError { kind: .Invalid, .. } => .None,
+        std.sys.IoError { kind: .IsDir, .. } => .None,
+        _ => { std.sys.Stdio.eprintln("Pending file unavailable. Stop and check access."); return 1 }
+    }
+    let .Some(size) = result else {
+        std.sys.Stdio.eprintln("Pending file not verified. Check the file, review and limit.")
+        return REFUSED
+    }
+    std.sys.Stdio.write_out("Verified payload bytes: $size\n") ?? { return 1 }
+    0
+}
+
+namespace link_lab.pending_inspect
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } { link_lab.inspect_pending() }
+}

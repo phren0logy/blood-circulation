@@ -236,6 +236,36 @@ the exact bytes for the correct one. The recipient cancelled, then accepted
 in Fibril. The sender's selection stayed intact and the recipient's Inbox
 stayed empty. No note was copied.
 
+#### Inspect a pending file before choosing a destination
+
+The receiver can check one pending file without the sender's original,
+stdin or an output path. From the checkout, build the [read-only
+helper](../link_lab/pending_inspect.blood) in the private lab directory.
+
+```sh
+blood --frozen build link_lab.pending_inspect.main --opt 1 -o "${LAB:?}/pending_inspect"
+```
+
+Run `pending_inspect RUN FROM TO DIGEST MAX_PAYLOAD_BYTES ABSOLUTE_PENDING`.
+Take the run, both labels and the whole payload digest from an independent
+review. Never copy them from the file. Supply the receiving application's
+limit in bytes, from 1 to 4,194,304. Keep the parent directories trusted
+and stable. The helper reads one bounded regular file and refuses a final
+symlink. It checks the exact header and the digest of the nonempty UTF-8
+body. Only the body counts toward the application limit.
+
+Exit 0 prints only the verified payload byte count. For example, an
+invented `abc` followed by LF prints `Verified payload bytes: 4` at a
+limit of 4. The same review at 3 fails. Exit 3 means a missing, unsuitable
+or unverified file, including an oversized payload. Exit 2 prints usage
+on stderr, including for `--help`. Exit 1 means an I/O failure. On any
+failure, discard partial output, preserve the file and check the review
+and limit before retrying.
+
+Inspection writes no files, grants no permission and proves neither
+origin nor application compatibility. It checks only the bytes read
+during that invocation. Recheck the file and limit at release.
+
 #### Release directly to a picker
 
 Use two disposable homes with one owner each and an invented tag.
@@ -297,20 +327,33 @@ failure. The envelope is plaintext.
 "$LINK" stage-file picker-01 desk laptop "${SENDER_REVIEW:?}" "${PENDING:?}" < "${SOURCE:?}"
 ```
 
-On the receiving side independently confirm the run, both labels,
-payload digest and destination. Only after approval, supply the trusted
-digest as `RECEIVER_REVIEW` and release directly to the final path.
+On the receiving side, independently confirm the run and both labels.
+Set `RECEIVER_REVIEW` to the reviewed whole payload digest. Then
+[inspect the pending file](#inspect-a-pending-file-before-choosing-a-destination)
+with the picker's 1,048,576-byte limit. A correctly reviewed 1,048,577-byte
+export fits the general offline limit but fails this check.
 
 ```sh
-"$LINK" accept picker-01 desk laptop "${RECEIVER_REVIEW:?}" "${OUTPUT:?}" < "${PENDING:?}"
+"${LAB:?}/pending_inspect" picker-01 desk laptop "${RECEIVER_REVIEW:?}" 1048576 "${PENDING:?}"
 ```
 
-Require exit 0 and empty stdout before opening the picker. On failure,
-stop. Inspect the destination after an uncertain result. With renewed
-approval, an exact `accept` retry can confirm matching bytes after a
-directory sync. A conflict leaves the destination alone. Once release
-succeeds, cancelling Fibril leaves the file in place. To review again,
-repeat only the picker command with the same path and approved digest.
+After a match, confirm the exact destination and obtain fresh approval.
+Keep the file and its parents stable. The shell follows links on input
+redirection and `accept` checks the general offline limit. Stop if the
+path could change. Repeat the picker check immediately before release.
+
+```sh
+"${LAB:?}/pending_inspect" picker-01 desk laptop "${RECEIVER_REVIEW:?}" 1048576 "${PENDING:?}" &&
+  "$LINK" accept picker-01 desk laptop "${RECEIVER_REVIEW:?}" "${OUTPUT:?}" < "${PENDING:?}"
+```
+
+Require both exits to be 0 and `accept` to emit nothing before opening
+the picker. On failure, stop. Inspect the destination after an uncertain
+result. With renewed approval and a fresh picker check, an exact `accept`
+retry can confirm matching bytes after a directory sync. A conflict
+leaves the destination alone. Once release succeeds, cancelling Fibril
+leaves the file in place. To review again, repeat only the picker
+command with the same path and approved digest.
 
 Pass the same absolute path and **the digest retained at receiver
 approval** to the [Fibril picker](https://github.com/phren0logy/blood-fibril/blob/c086200bba12e08baaed42004534ec45a243ed5f/docs/picker.md#from-another-program).

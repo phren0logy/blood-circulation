@@ -1,0 +1,95 @@
+namespace link_lab
+
+priv const PENDING_DIGEST: str = "aa95faeede7041e63c6056bdcf10e6fbf709a355e539259da51a067e5dd27802"
+priv const PENDING_REFUSAL: str = "Pending file not verified. Check the file, review and limit.\n"
+
+priv fn expect_pending(args: Vec<str>, status: u8, out: str, err: str) needs { std.sys.Fs } fails { std.Malformed } {
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+        for arg in args { std.sys.Env.Test.push_arg(arg) }
+        std.sys.Stdio.Capture.feed_text("unselected")
+        assert inspect_pending() == status
+        assert std.sys.Stdio.Capture.stdin_left() == 10
+        assert std.sys.Stdio.Capture.stdout_text()? == out
+        assert std.sys.Stdio.Capture.stderr_text()? == err
+    }
+}
+
+test "pending inspection checks every review field and the payload limit without changing the file or following a final link" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("inspect-pending")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.join("pending")?
+        let args: Vec<str> = ["picker-01", "desk", "laptop", PENDING_DIGEST, "4", path.clone()]
+        expect_pending(args, 3, "", PENDING_REFUSAL)?
+        assert !std.sys.Fs.exists(path)?
+        let header = r#"{"run":"picker-01","sender":"desk","receiver":"laptop","digest":"aa95faeede7041e63c6056bdcf10e6fbf709a355e539259da51a067e5dd27802"}"#
+        let staged = "$header\nabc\n"
+        std.sys.write_text(path, staged)?
+        let before = std.sys.Fs.stat(path)?.file_id()
+        expect_pending(args, 0, "Verified payload bytes: 4\n", "")?
+        let unavailable = args.clone()
+        unavailable[5] = "$path/child"
+        expect_pending(unavailable, 1, "", "Pending file unavailable. Stop and check access.\n")?
+        let link = tmp.join("alias")?
+        std.sys.Fs.symlink(path, link)?
+        let changes: Vec<str> = ["picker-02", "ridge", "vale", payload_digest("abd\n"), "3", link.clone()]
+        for i in 0..changes.len() {
+            let wrong = args.clone()
+            wrong[i] = changes[i].clone()
+            expect_pending(wrong, 3, "", PENDING_REFUSAL)?
+        }
+        assert std.sys.Fs.stat(link)?.kind == .Symlink
+        assert std.sys.Fs.stat(path)?.file_id() == before
+        assert std.sys.Fs.read_text(path)? == staged
+        for changed in ["$header\nabd\n", "$header\r\nabc\n", " $staged"] {
+            std.sys.write_text(path, changed)?
+            let changed_id = std.sys.Fs.stat(path)?.file_id()
+            expect_pending(args, 3, "", PENDING_REFUSAL)?
+            assert std.sys.Fs.stat(path)?.file_id() == changed_id
+            assert std.sys.Fs.read_text(path)? == changed
+        }
+        assert std.sys.Fs.list(tmp.path())?.len() == 2
+    }
+}
+
+test "pending inspection requires an explicit positive offline limit and one absolute path" {
+    provide { std.sys.MemFs } {
+        let usage = "$PENDING_USAGE\n"
+        expect_pending(["--help"], 2, "", usage)?
+        expect_pending(["picker-01", "desk", "laptop", PENDING_DIGEST, "/pending"], 2, "", usage)?
+        expect_pending(["picker-01", "desk", "laptop", PENDING_DIGEST, "4", "pending"], 2, "", usage)?
+        expect_pending(["picker-01", "desk", "laptop", PENDING_DIGEST, "4", "/pending", "/output"], 2, "", usage)?
+        for limit in ["", "0", "-1", "4x", "4194305", "18446744073709551616"] {
+            expect_pending(["picker-01", "desk", "laptop", PENDING_DIGEST, limit.clone(), "/pending"], 2, "", usage)?
+        }
+        assert !std.sys.Fs.exists("/pending")?
+        assert !std.sys.Fs.exists("/output")?
+        let malformed: Vec<u8> = [255]
+        for bytes in [malformed, std.bytes.of_str(std.text.repeat("x", ENVELOPE_LIMIT + 1))] {
+            std.sys.Fs.write("/pending", bytes)?
+            expect_pending(["picker-01", "desk", "laptop", PENDING_DIGEST, "4194304", "/pending"], 3, "", PENDING_REFUSAL)?
+            assert std.sys.Fs.read("/pending")? == bytes
+        }
+    }
+}
+
+test "pending inspection counts UTF-8 payload bytes at the picker ceiling independently of envelope overhead" {
+    provide { std.sys.MemFs } {
+        let body = std.text.repeat("é", 524288)
+        for extra in ["", "x"] {
+            let payload = "$body$extra"
+            let review = Decision { run: "picker-01", sender: "desk", receiver: "laptop", digest: payload_digest(payload) }
+            let .Some(staged) = stage_offline(review, payload) else { assert false; return }
+            std.sys.write_text("/pending", staged)?
+            let args: Vec<str> = ["picker-01", "desk", "laptop", review.digest.clone(), "1048576", "/pending"]
+            if extra.is_empty() {
+                expect_pending(args, 0, "Verified payload bytes: 1048576\n", "")?
+            } else {
+                expect_pending(args, 3, "", PENDING_REFUSAL)?
+                args[4] = "4194304"
+                expect_pending(args, 0, "Verified payload bytes: 1048577\n", "")?
+            }
+            assert std.sys.Fs.read_text("/pending")? == staged
+        }
+    }
+}
