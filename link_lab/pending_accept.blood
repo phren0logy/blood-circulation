@@ -1,0 +1,32 @@
+namespace link_lab
+
+priv const PENDING_ACCEPT_USAGE: str = "usage: pending_accept RUN FROM TO DIGEST MAX_PAYLOAD_BYTES ABSOLUTE_PENDING ABSOLUTE_OUTPUT\nInvoke only with fresh receiver approval of these values. Supply an independent review and a limit of 1 to 4194304 bytes.\nExit 0 released or confirmed, 1 I/O failure, 2 usage or help, 3 refused."
+
+priv fn accept_pending() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let .Some((args, limit)) = pending_arguments(7) else { std.sys.Stdio.eprintln(PENDING_ACCEPT_USAGE); return 2 }
+    if args[5] == args[6] {
+        std.sys.Stdio.eprintln("Choose a separate destination and review both paths.")
+        return REFUSED
+    }
+    let result = verified_pending(args, limit)
+    let data = match move result {
+        .Ok(body) => move body,
+        .Err(code) => { return code },
+    }
+    // Use the bytes checked in this invocation, even on an exact retry.
+    let confirmed = publish_reviewed(args[6], data, .ConfirmExact, "") ?? {
+        std.sys.Stdio.eprintln("Release unconfirmed. Inspect the destination before retrying with fresh approval.")
+        return 1
+    }
+    if !confirmed {
+        std.sys.Stdio.eprintln("Destination differs. Preserve both copies for review.")
+        return REFUSED
+    }
+    0
+}
+
+namespace link_lab.pending_accept
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } { link_lab.accept_pending() }
+}
