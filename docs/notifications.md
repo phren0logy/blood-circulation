@@ -130,7 +130,9 @@ when the later snapshot includes those records.
 ## Choices and limits
 
 - Use case-sensitive topic names of 1–64 ASCII letters, digits, hyphens
-  or underscores. Messages are single-line text of 1–2,048 UTF-8 bytes.
+  or underscores. Publish 1–2,048 UTF-8 bytes on one line. Publication
+  rejects control characters and the Unicode line and paragraph separators
+  (U+2028 and U+2029) before allocating an ID.
   Priority is `low`, `normal` (default) or `high`. It affects presentation,
   never record order. `--ttl` accepts 1–31,536,000 seconds. Omit it for
   no deadline. Visibility depends on the receiving clock.
@@ -161,3 +163,14 @@ reviewed digest to `export_one` or `import_one`. Save a private
 storage, authorization, clocks and transport. See the
 [relay and replay examples](../notifications_tests.blood) and
 [bounded claims](../CLAIMS.md#notification-replay).
+
+Older stores and incoming records can contain either separator.
+`restore` and import accept those canonical records unchanged. Both
+`unread` and `review_one` return the original message. Escape separators
+only for display so the stored bytes, ID and reviewed digest stay intact.
+
+The inbox, `follow` and popup body show `\u2028` and `\u2029` for these
+characters. Literal backslash text can look the same there. For an exact
+review, decode the JSON on the `Notice` line from `review-one`. It uses
+`\u2028` for the separator and `\\u2028` for the literal text, with the
+same distinction for U+2029.
