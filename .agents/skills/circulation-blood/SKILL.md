@@ -53,3 +53,10 @@ Keep durable formats and regression fixtures under Circulation’s control.
 
 When an operation fails, say which step failed, what changed or remains
 unknown and what the caller can safely do next. Keep private values out.
+
+## Choose a useful example
+
+Keep the operator's restart decision and its explanation together.
+Use an existing interrupted transfer to distinguish a missing piece
+from a lost reply. A check of final bytes can miss an unnecessary resend.
+Keep evidence of what crossed the boundary and what remained on disk.
