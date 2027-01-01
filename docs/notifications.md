@@ -53,7 +53,9 @@ each time so it cannot take over someone else's feed.
 ```
 
 In the second, follow the feed. You can start the follower before the file
-exists. It continues to show local alerts while waiting.
+exists. With `--from`, both terminal and desktop alerts are limited to the
+selected topic, including locally queued alerts while the feed is offline.
+Other subscriptions stay unread.
 
 ```sh
 ./circulation --store tablet follow --from builds channel/feed

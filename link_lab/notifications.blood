@@ -11,7 +11,7 @@ Usage: circulation --store DIR COMMAND
   export TOPIC                     Write one selected topic snapshot to stdout
   import TOPIC                     Merge a trusted topic snapshot from stdin
   follow [--from TOPIC FILE] [--desktop]
-                                   Watch unread notices and optionally ingest a trusted feed
+                                   Watch all subscriptions, or only TOPIC with --from
   serve TOPIC NEW_DIR              Mirror one topic to NEW_DIR/feed until interrupted
 
 Topics are case-sensitive ASCII letters, digits, - or _. Use trusted private directories.
@@ -97,9 +97,10 @@ priv fn popup(alert: circulation.Alert) -> std.sys.Command {
     move cmd
 }
 
-priv fn display(dir: str, now: i64, desktop: bool, mut seen: Set<str>)
+priv fn display(dir: str, now: i64, desktop: bool, mut seen: Set<str>, topic: Option<str> = .None)
     needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { std.sys.IoError, circulation.InvalidNotice } {
     for alert in load(dir)?.unread(now)? {
+        if topic is .Some(selected) && alert.topic != selected { continue }
         if seen.contains(alert.id) { continue }
         let n = alert.notice
         std.sys.Stdio.write_out("${alert.id} [${alert.topic}] ${n.priority}  ${n.message}\n")?
@@ -164,6 +165,7 @@ priv fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio,
         let seen: Set<str> = Set.new()
         let previous = ""
         if from && !load(dir)?.subscriptions().contains(args[4]) { return 3 }
+        let topic: Option<str> = if from { .Some(args[4].clone()) } else { .None }
         while true {
             if from {
                 // A disconnected feed must not hide locally queued notices.
@@ -179,7 +181,7 @@ priv fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio,
                     }
                 }
             }
-            display(dir, std.sys.Clock.wall().ns / 1000000000, desktop, mut seen)?
+            display(dir, std.sys.Clock.wall().ns / 1000000000, desktop, mut seen, topic)?
             std.sys.Clock.sleep(std.time.millis(500))
         }
     } else if op == "publish" || op == "subscribe" || op == "unsubscribe" || op == "acknowledge" {
