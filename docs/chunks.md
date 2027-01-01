@@ -27,7 +27,9 @@ blood test --engine native link_lab/parts_closure_tests.blood link_lab/parts_clo
 
 The [host example](../link_lab/chunks_tests.blood) splits more than 3 MiB
 into 50 pieces. An `ø` crosses the first boundary. Piece 1 arrives before
-piece 0. On reopening, the receiver requests only 2 through 49. A duplicate
+piece 0. On reopening, the receiver lists only 2 through 49. If the
+sender approves those 48 indices, one [send-many command](#prepare-several-pieces-together)
+can prepare them after checking the whole source once. A duplicate
 leaves the original file in place. A test barrier stops release after the
 temporary file flush and before the link. A retry without acceptance fails,
 then a fresh decision releases the exact bytes. This is a controlled stop.
@@ -90,8 +92,10 @@ to import it.
    transfer, use `parts start PLAN_DIGEST NEW_DIR < PLAN` once with the
    same pin. It rechecks the plan and refuses to reuse an existing directory.
 3. Run `parts missing PLAN_DIGEST DIR` after interruption. Its JSON array
-   gives zero-based indices. For each authorized missing index, the sender
-   uses `parts send RUN FROM TO DIGEST PLAN_DIGEST INDEX < EXPORT`. It rechecks the plan digest before emitting bytes. Carry the resulting
+   gives zero-based indices for the sender to review. For one approved
+   index, use `parts send RUN FROM TO DIGEST PLAN_DIGEST INDEX < EXPORT`.
+   To [prepare several pieces together](#prepare-several-pieces-together),
+   use `parts send-many`. Both recheck the plan digest. Carry the resulting
    raw bytes unchanged to `parts put PLAN_DIGEST DIR INDEX < PART` at the
    receiver. A piece can contain an incomplete UTF-8 character. Never
    transcode it or store it in a shell variable.
@@ -101,6 +105,45 @@ to import it.
    them in index order and verifies the whole export before using the
    [offline publisher](../link_lab/offline.blood). Confirm the result
    against the frozen original. The application decides what to do next.
+
+### Prepare several pieces together
+
+The missing list is advice only. Never pass it straight to the sender
+command. Review the run, parties, export and route again. Supply only
+the indices independently approved for this transfer, in strictly
+increasing order. Use 1 to 64 separate decimal arguments without signs
+or leading zeros. Each must name a piece in the reviewed plan.
+
+In the [three-piece example](../link_lab/parts_tests.blood), the export
+is 65,535 ASCII `a` bytes, then `ø`, then 65,535 ASCII `b` bytes and
+`elm`. The receiver already has piece 1 and reports `[0,2]`. With both
+indices approved, the sender runs this in a trusted private parent with
+one writer and a fresh name for the output directory.
+
+```sh
+"$LINK" parts send-many grove-01 east west "$DIGEST" "$PLAN_DIGEST" carry 0 2 < "$EXPORT"
+```
+
+Exit 0 leaves only `carry/0` and `carry/2` and writes nothing to stdout.
+The first file ends with the first byte of `ø`. The second contains the
+three bytes of `elm`. Preparation confirms no delivery or release.
+After carrying the files unchanged over the agreed route, the receiver
+uses the original checkpoint and independently retained pin.
+
+```sh
+"$LINK" parts put "$PLAN_DIGEST" "$DIR" 0 < carry/0 &&
+  "$LINK" parts put "$PLAN_DIGEST" "$DIR" 2 < carry/2 &&
+  "$LINK" parts missing "$PLAN_DIGEST" "$DIR"
+```
+
+Expect `[]`. The middle piece stays in place. No file is released.
+
+Incorrect usage exits 2. An out-of-range or repeated index, reversed
+order, changed export, wrong pin or occupied directory causes refusal
+(exit 3) before any piece is written. On I/O failure (exit 1) or
+interruption, withhold the entire directory, even if it looks complete.
+Cleanup can fail. Inspect privately and retry with a fresh directory
+and renewed approval. There is no crash durability guarantee.
 
 ### Resume an interrupted local transfer
 

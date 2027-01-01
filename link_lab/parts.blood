@@ -2,13 +2,21 @@ namespace link_lab
 
 // The manifest digest is supplied independently on each invocation.
 // Only accept may publish. Inspection never requests a decision.
-priv const PARTS_HELP: str = "usage: circulation-link parts plan RUN FROM TO DIGEST < EXPORT\n       circulation-link parts send RUN FROM TO DIGEST PLAN_DIGEST INDEX < EXPORT\n       circulation-link parts review RUN FROM TO DIGEST PLAN_DIGEST < PLAN\n       circulation-link parts start PLAN_DIGEST NEW_DIR < PLAN\n       circulation-link parts missing PLAN_DIGEST DIR\n       circulation-link parts close PLAN_DIGEST DIR\n       circulation-link parts put PLAN_DIGEST DIR INDEX < PART\n       circulation-link parts inspect PLAN_DIGEST DIR OUTPUT\n       circulation-link parts accept PLAN_DIGEST DIR OUTPUT\nClose only a stopped private checkpoint. Exit 0 seals it permanently and retains all files, 1 for I/O failure, 2 for usage, 3 for refusal.\nReview exits 0 for matching metadata only, 1 for I/O failure, 2 for usage, 3 for refusal.\nInspect exits 0 for an exact match, 1 for I/O failure, 2 for usage, 3 for refusal (unverified checkpoint, absent or different destination).\n"
+priv const PARTS_HELP: str = "usage: circulation-link parts plan RUN FROM TO DIGEST < EXPORT\n       circulation-link parts send RUN FROM TO DIGEST PLAN_DIGEST INDEX < EXPORT\n       circulation-link parts send-many RUN FROM TO DIGEST PLAN_DIGEST NEW_DIR INDEX [INDEX ...] < EXPORT\n       circulation-link parts review RUN FROM TO DIGEST PLAN_DIGEST < PLAN\n       circulation-link parts start PLAN_DIGEST NEW_DIR < PLAN\n       circulation-link parts missing PLAN_DIGEST DIR\n       circulation-link parts close PLAN_DIGEST DIR\n       circulation-link parts put PLAN_DIGEST DIR INDEX < PART\n       circulation-link parts inspect PLAN_DIGEST DIR OUTPUT\n       circulation-link parts accept PLAN_DIGEST DIR OUTPUT\nSend-many requires 1 to 64 independently approved decimal indices in increasing order. Missing indices are advice only.\nExit 0 prepares local files only. Withhold all files on failure (1 I/O, 2 usage, 3 refusal).\nClose only a stopped private checkpoint. Exit 0 seals it permanently and retains all files, 1 for I/O failure, 2 for usage, 3 for refusal.\nReview exits 0 for matching metadata only, 1 for I/O failure, 2 for usage, 3 for refusal.\nInspect exits 0 for an exact match, 1 for I/O failure, 2 for usage, 3 for refusal (unverified checkpoint, absent or different destination).\n"
 
 priv fn parts_command(args: Vec<str>, cut: str = "") -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
     if args == ["parts","--help"] { std.sys.Stdio.write_out(PARTS_HELP)?; return 0 }
     if args.len() < 4 { return 2 }
     let code = match (args[1], args.len()) {
         ("plan", 6) | ("send", 8) => export_parts(args)?,
+        ("send-many", n) if n > 8 && n <= 8 + OFFLINE_LIMIT / CHUNK_BYTES && !args[7].is_empty() => {
+            export_parts(args) catch {
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("Could not prepare all pieces. Withhold the entire directory. Check local I/O and retry in a new directory.")
+                    return 1
+                }
+            }
+        },
         ("review", 7) => review_parts(args)?,
         ("inspect", 5) => { return inspect_parts(args[2], args[3], args[4])? },
         ("close", 4) | ("start", 4) | ("missing", 4) | ("put", 5) | ("accept", 5) => { return receive_parts(args, cut, true)? },
@@ -26,6 +34,7 @@ priv fn parts_refusal(op: str, state: CheckpointState = .Open) -> u8 needs { std
     } else {
         match op {
             "plan" | "send" => "Check the reviewed export, labels and digest.",
+            "send-many" => "Check the reviewed export, labels, both digests and approved indices. Use a new private directory.",
             "review" => "Check the independent labels and digests.",
             "start" => "Check the reviewed plan and use a new directory.",
             "accept" => "Check the plan, run parts missing and inspect the destination before retrying.",
@@ -37,7 +46,7 @@ priv fn parts_refusal(op: str, state: CheckpointState = .Open) -> u8 needs { std
     REFUSED
 }
 
-priv fn export_parts(args: Vec<str>) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+priv fn export_parts(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
     let decision = Decision { run: args[2].clone(), sender: args[3].clone(), receiver: args[4].clone(), digest: args[5].clone() }
     let data = read_export(OFFLINE_LIMIT)? ?? { return REFUSED }
     let plan = freeze_chunks(decision, data) ?? { return REFUSED }
@@ -46,12 +55,48 @@ priv fn export_parts(args: Vec<str>) -> u8 needs { std.sys.Stdio } fails { std.s
         return if std.sys.Stdio.write_out_or_broken_pipe(encoded.view_of())? { 0 } else { 1 }
     }
     if chunk_hash(encoded.view_of()) != args[6] { return REFUSED }
+    if args[1] == "send-many" {
+        let indices: Vec<u64> = []
+        let minimum: u64 = 0
+        for i in 8..args.len() {
+            let index = std.num.parse_u64(args[i]) ?? { return 2 }
+            if args[i] != "$index" { return 2 }
+            if index >= plan.hashes.len() || index < minimum { return REFUSED }
+            indices.push(index)
+            minimum = index + 1
+        }
+        return prepare_parts(args[7], indices, data)?
+    }
     let index = std.num.parse_u64(args[7]) ?? { return 2 }
     if index >= plan.hashes.len() { return REFUSED }
+    if std.sys.Stdio.write_out_or_broken_pipe(export_piece(data, index))? { 0 } else { 1 }
+}
+
+// The reviewed index is in range. A boundary may split a UTF-8 scalar.
+priv fn export_piece(bytes: [u8], index: u64) -> [u8] from { bytes } {
     let start = index * CHUNK_BYTES
-    let end = chunk_end(start, plan.length)
-    let bytes = std.bytes.of_str(data)
-    if std.sys.Stdio.write_out_or_broken_pipe(bytes[start..end])? { 0 } else { 1 }
+    bytes[start..chunk_end(start, bytes.len())]
+}
+
+// One owner under a trusted parent. On failure remove only names we created.
+priv fn prepare_parts(dir: str, indices: Vec<u64>, bytes: [u8]) -> u8 needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.create_dir_mode(dir, 448) catch {
+        std.sys.IoError { kind: .Exists, .. } => { return REFUSED },
+        _ => ?
+    }
+    let created: u64 = 0
+    errdefer {
+        for i in 0..created { std.sys.Fs.remove("$dir/${indices[i]}") ?? () }
+        std.sys.Fs.remove_os(std.path.OsPath.from_str(dir)) ?? ()
+    }
+    for index in indices {
+        let path = std.path.OsPath.from_str("$dir/$index")
+        let fd = std.sys.Fs.open_mode_os(path, .ReadWriteCreateNew, 384)?
+        defer std.sys.Fs.close(move fd)?
+        created += 1
+        std.sys.Fs.write_all(fd, export_piece(bytes, index))?
+    }
+    0
 }
 
 priv fn chunk_end(start: u64, length: u64) -> u64 {
