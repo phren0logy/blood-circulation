@@ -352,6 +352,25 @@ priv layer TrialBridge(listener: std.os.Fd, replies: str): std.sys.Net
     ..
 }
 
+priv layer RoleGuard(only_port: u16, max_calls: u64, expect_session: str): std.sys.Net
+    needs { std.sys.Net } {
+    let calls: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+
+    fn connect(addr: std.sys.SocketAddr, timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } {
+        assert addr == std.sys.SocketAddr.localhost(only_port)
+        assert calls.fetch_add(1, .Relaxed) < max_calls
+        std.sys.Net.connect(addr, timeout)?
+    }
+
+    fn send(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        if bytes.len() >= 15 && bytes[0..15] == std.bytes.of_str("SESSION CREATE ").view_of() {
+            assert (std.text.from_utf8_slice(bytes) ?? "").ends_with("$expect_session\n")
+        }
+        std.sys.Net.send(fd, bytes)?
+    }
+    ..
+}
+
 test "SAM caller stops on refusal or lost reply and never reports an unconfirmed transfer" {
     for refused in [false,true] {
         provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv, std.sys.Stdio.Capture } {
@@ -376,5 +395,167 @@ test "SAM caller stops on refusal or lost reply and never reports an unconfirmed
             }
             assert !errors.contains("private")
         }
+    }
+}
+
+test "split SAM role consent validates local ports, help and distinct peer approval" {
+    provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv, std.sys.Stdio.Capture } {
+        std.sim.Env.seed(0)
+        for flag in ["--help", "-h"] {
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Stdio.Capture.clear_stderr()
+            assert run_role([flag.clone()]) == 0
+            assert std.sys.Stdio.Capture.stdout_text()?.contains("approve <PEER_PUBLIC_DESTINATION>")
+            assert std.sys.Stdio.Capture.stderr_text()?.is_empty()
+        }
+        for bad in [
+            "receive", "send 17613", "receive 0 --publish-in-isolated-lab",
+            "send 65536 --isolated-lab", "send 127.0.0.1:17613 --isolated-lab",
+            "receive 17614 --isolated-lab", "send 17613 --publish-in-isolated-lab",
+            "receive 17614 --publish-on-public-i2p", "send 17613 --public-i2p",
+            "receive 17614 --publish-in-isolated-lab --other",
+            "send 17613 --isolated-lab --two-hop-recovery extra",
+        ] {
+            assert role_args(bad.split(" ")).is_none()
+            assert run_role(bad.split(" ")) == 2
+            assert std.sim.NetCtrl.open_socket_count() == 0
+        }
+        for rejected in [
+            "", "peer\n", "destination=peer\n", "SESSION STATUS RESULT=OK DESTINATION=private\n",
+            "approve peer\r\n", "approve peer extra\n", "approve peer\nextra\n",
+        ] {
+            std.sys.Stdio.Capture.feed_text(rejected)
+            assert read_peer_approval("ownDest")? == .Err(.InvalidFormat)
+        }
+        std.sys.Stdio.Capture.feed_text("approve ownDest\n")
+        assert read_peer_approval("ownDest")? == .Err(.DuplicateDestination)
+        std.sys.Stdio.Capture.feed_text("approve peer-~01==\n")
+        assert read_peer_approval("ownDest")? == .Ok("peer-~01==")
+    }
+    assert role_args(["receive", "17614", "--publish-on-public-i2p", "--two-hop-recovery"]) ==
+        .Some(RoleTrial { role: .Receive, port: 17614, recovery: true })
+    assert role_args(["send", "17613", "--public-i2p", "--two-hop-recovery"]) ==
+        .Some(RoleTrial { role: .Send, port: 17613, recovery: true })
+}
+
+test "split SAM endpoints stay on their local port and stop on refusal or lost reply" {
+    let hello = "HELLO REPLY RESULT=OK VERSION=3.1\n"
+    let session = "${hello}SESSION STATUS RESULT=OK DESTINATION=private\nNAMING REPLY RESULT=OK NAME=ME VALUE="
+    let ok = "STREAM STATUS RESULT=OK\n"
+    let rx_create = "ID=circulationB DESTINATION=TRANSIENT SIGNATURE_TYPE=7 i2cp.dontPublishLeaseSet=false inbound.length=2 outbound.length=2"
+    let tx_create = "ID=circulationA DESTINATION=TRANSIENT SIGNATURE_TYPE=7 i2cp.dontPublishLeaseSet=true inbound.length=2 outbound.length=2"
+
+    provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv, std.sys.Stdio.Capture } {
+        std.sim.Env.seed(0)
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Stdio.Capture.feed_text("approve receiver\n")
+        provide { TrialBridge(listener, "${session}receiver\n$hello$ok"), RoleGuard(17614, 2, rx_create) } {
+            assert run_role(["receive", "17614", "--publish-in-isolated-lab", "--two-hop-recovery"]) == 3
+        }
+        assert std.sim.NetCtrl.open_socket_count() == 1
+        assert std.sys.Stdio.Capture.stdout_text()? == "requested_hops=2 session_ms=0\ndestination=receiver\n"
+        assert std.sys.Stdio.Capture.stderr_text()? == "SAM peer approval refused (duplicate destination)\n"
+    }
+
+    provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv, std.sys.Stdio.Capture } {
+        std.sim.Env.seed(0)
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Stdio.Capture.feed_text("SESSION STATUS RESULT=OK DESTINATION=private\n")
+        provide { TrialBridge(listener, "${session}sender\n"), RoleGuard(17613, 1, tx_create) } {
+            assert run_role(["send", "17613", "--isolated-lab", "--two-hop-recovery"]) == 3
+        }
+        // The single unaccepted session dial leaves one queued listener half; close listener cleans it.
+        assert !std.sys.Stdio.Capture.stderr_text()?.contains("private")
+    }
+
+    for refused in [true, false] {
+        provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv, std.sys.Stdio.Capture } {
+            std.sim.Env.seed(0)
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+            defer std.sys.Net.close_quiet(move listener)
+            std.sys.Stdio.Capture.feed_text("approve receiver\n")
+            let tail = if refused { "STREAM STATUS RESULT=CANT_REACH_PEER MESSAGE=private\n" } else { "${ok}invented pear\n" }
+            let timer = std.time.Timer.start()
+            provide { TrialBridge(listener, "${session}sender\n$hello$tail"), RoleGuard(17613, 2, tx_create) } {
+                assert run_role(["send", "17613", "--isolated-lab", "--two-hop-recovery"]) == 1
+            }
+            assert std.sim.NetCtrl.open_socket_count() == 1
+            assert timer.elapsed_ms() >= 15000
+            assert std.sys.Stdio.Capture.stdout_text()? == "requested_hops=2 session_ms=0\ndestination=sender\n"
+            let errors = std.sys.Stdio.Capture.stderr_text()?
+            if refused { assert errors.starts_with("SAM connect CANT_REACH_PEER (no payload sent on this stream)") }
+            else { assert errors.starts_with("SAM $UNKNOWN_BODY") }
+            assert !errors.contains("private")
+        }
+    }
+}
+
+test "split SAM stream helpers enforce cut silence, clean EOF and fresh recovery" {
+    let fig = link_lab.fig_fixture()
+    provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv } {
+        std.sim.Env.seed(0)
+        // A trailing byte after a valid 64 KiB frame must fail the close EOF check.
+        {
+            let (outgoing, incoming) = std.sim.SimNet.pair()?
+            defer std.sys.Net.close_quiet(move outgoing)
+            defer std.sys.Net.close_quiet(move incoming)
+            std.sys.Net.send(outgoing, fig.view_of())?
+            std.sys.Net.send(outgoing, "!")?
+            std.sys.Net.shutdown_write(outgoing)?
+            assert (try receive_checked_frame(incoming)) is .Err(e) && e.path == "close"
+        }
+        // Neither a short prefix nor a full 64 KiB frame may earn a reply on the cut stream.
+        for bad_len in [4095u64, 65536] {
+            let (outgoing, incoming) = std.sim.SimNet.pair()?
+            defer std.sys.Net.close_quiet(move outgoing)
+            defer std.sys.Net.close_quiet(move incoming)
+            std.sys.Net.send(outgoing, fig.view_of()[0..bad_len])?
+            std.sys.Net.shutdown_write(outgoing)?
+            assert (try receive_cut_body(incoming)) is .Err(_)
+            assert std.sys.Net.readable(outgoing)? == 0
+        }
+        // Any reply byte on the cut stream makes the sender fail with unknown body outcome.
+        {
+            let (outgoing, incoming) = std.sim.SimNet.pair()?
+            defer std.sys.Net.close_quiet(move outgoing)
+            defer std.sys.Net.close_quiet(move incoming)
+            sam_write(incoming, "checked fig sum=1199835")?
+            std.sys.Net.shutdown_write(incoming)?
+            assert (try send_cut(outgoing)) is .Err(e) && e.path == UNKNOWN_BODY
+        }
+        // Valid 4 KiB cut with clean EOF in both directions, followed by fresh 64 KiB recovery.
+        {
+            let (outgoing, incoming) = std.sim.SimNet.pair()?
+            defer std.sys.Net.close_quiet(move outgoing)
+            defer std.sys.Net.close_quiet(move incoming)
+            std.sys.Net.shutdown_write(incoming)?
+            assert send_cut(outgoing)? == "cut_sent_bytes=4096 eof=true"
+            assert receive_cut_body(incoming)? == "interrupted_bytes=4096 eof=true"
+            assert std.sys.Net.readable(outgoing)? == 0
+        }
+        {
+            let (outgoing, incoming) = std.sim.SimNet.pair()?
+            defer std.sys.Net.close_quiet(move outgoing)
+            defer std.sys.Net.close_quiet(move incoming)
+            let altered = fig.view_of().to_vec()
+            altered[65535] = altered[65535] ^ 1
+            std.sys.Net.send(outgoing, altered.view_of())?
+            std.sys.Net.shutdown_write(outgoing)?
+            assert (try receive_checked_frame(incoming)) is .Err(e) && e.path == "wrong body"
+            assert std.sys.Net.readable(outgoing)? == 0
+        }
+        {
+            let (outgoing, incoming) = std.sim.SimNet.pair()?
+            defer std.sys.Net.close_quiet(move outgoing)
+            defer std.sys.Net.close_quiet(move incoming)
+            sam_write(incoming, "checked fig sum=1199835")?
+            assert send_frame(outgoing)?.ends_with("checked_sum=1199835")
+            std.sys.Net.shutdown_write(outgoing)?
+            assert receive_checked_frame(incoming)?.ends_with("checked_sum=1199835")
+            assert sam_line(outgoing, "reply")? == "checked fig sum=1199835"
+        }
+        assert std.sim.NetCtrl.open_socket_count() == 0
     }
 }

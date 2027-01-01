@@ -183,18 +183,24 @@ priv fn receive_first_transfer(incoming: std.os.Fd, port: u16, sender: str) -> (
 }
 
 // Never emit a reply on the cut stream, even if a faulty peer sends 64 KiB.
-priv fn receive_cut_stream(incoming: std.os.Fd, port: u16, sender: str) -> (str, std.os.Fd)
+priv fn receive_cut_body(incoming: std.os.Fd) -> str
     needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
-    sam_expect(incoming, "peer", sender)?
     let expected = link_lab.fig_fixture()
     let buf = std.bytes.Bytes.with_capacity(4096)
     let timer = std.time.Timer.start()
     let n = receive_rest(incoming, mut buf, expected.view_of(), timer, { _ => .None })?
     if n != 4096 { fail std.sys.io_of(std.os.EIO, "unexpected length") }
+    "interrupted_bytes=$n eof=true"
+}
+
+priv fn receive_cut_stream(incoming: std.os.Fd, port: u16, sender: str) -> (str, std.os.Fd)
+    needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    sam_expect(incoming, "peer", sender)?
+    let report = receive_cut_body(incoming)?
     let next = sam_accept_open(port)?
     errdefer std.sys.Net.close_quiet(move next)
     std.sys.Net.shutdown_write(incoming)?
-    ("interrupted_bytes=$n eof=true", move next)
+    (move report, move next)
 }
 
 priv fn receive_final_transfer(incoming: std.os.Fd, sender: str) -> str
@@ -313,7 +319,7 @@ priv fn send_cut_stream(port: u16, receiver: str) -> str
     send_cut(outgoing)?
 }
 
-priv fn send_endpoint(port: u16, recovery: bool, wait_ms: i64) -> u8
+priv fn send_endpoint(port: u16, recovery: bool) -> u8
     needs { std.sys.Net, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
     let timer = std.time.Timer.start()
     let hops: u8 = if recovery { 2 } else { 0 }
@@ -331,9 +337,7 @@ priv fn send_endpoint(port: u16, recovery: bool, wait_ms: i64) -> u8
         std.sys.Stdio.write_out("$result\n")?
         return 0
     }
-    if wait_ms > 0 {
-        std.time.sleep(std.time.millis(wait_ms))
-    }
+    std.time.sleep(std.time.millis(15000))
     let before = send_transfer_stream(port, receiver)?
     std.sys.Stdio.write_out("before $before\n")?
     let cut = send_cut_stream(port, receiver)?
@@ -343,7 +347,7 @@ priv fn send_endpoint(port: u16, recovery: bool, wait_ms: i64) -> u8
     0
 }
 
-priv fn run_role_with_wait(args: Vec<str>, wait_ms: i64) -> u8
+priv fn run_role(args: Vec<str>) -> u8
     needs { std.sys.Net, std.sys.Clock, std.sys.Stdio } {
     if args == ["--help"] || args == ["-h"] {
         std.sys.Stdio.write_out(SAM_HELP) catch {
@@ -357,7 +361,7 @@ priv fn run_role_with_wait(args: Vec<str>, wait_ms: i64) -> u8
     }
     let result = match trial.role {
         .Receive => try receive_endpoint(trial.port, trial.recovery)
-        .Send => try send_endpoint(trial.port, trial.recovery, wait_ms)
+        .Send => try send_endpoint(trial.port, trial.recovery)
     }
     match result {
         .Ok(code) => code
@@ -366,9 +370,4 @@ priv fn run_role_with_wait(args: Vec<str>, wait_ms: i64) -> u8
             1
         }
     }
-}
-
-priv fn run_role(args: Vec<str>) -> u8
-    needs { std.sys.Net, std.sys.Clock, std.sys.Stdio } {
-    run_role_with_wait(args, 15000)
 }

@@ -148,14 +148,12 @@ If a reply is lost, keep the outcome unknown even if the receiver saw the
 body. Check with the receiver before retrying. There is no release or import
 step in the SAM program. A later success confirms only that later stream.
 
-Run the [SAM tests](../link_lab/i2p_tests.blood) and
-[endpoint role tests](../link_lab/i2p_roles_tests.blood) locally with
-`blood test link_lab/i2p_tests.blood link_lab/i2p_outage_tests.blood link_lab/i2p_roles_tests.blood --engine native`.
-Fresh loopback sockets exercise a full 64 KiB transfer, a 4 KiB cut and a
-full retry, including separate `receive` and `send` processes bound to two
-distinct `127.0.0.1` SAM ports. SimNet separately resets the connection after
-the reply is queued. These checks require no router and give no new public
-routing evidence.
+Run the [SAM tests](../link_lab/i2p_tests.blood) locally with
+`blood test link_lab/i2p_tests.blood --engine native`. Fresh loopback
+sockets exercise a full 64 KiB transfer, a 4 KiB cut and a full retry.
+SimNet separately resets the connection after the reply is queued and checks
+the split `receive` and `send` endpoint roles. These checks require no router
+and give no new public routing evidence.
 
 ### Run separate endpoints on two hosts
 
@@ -456,19 +454,19 @@ blood test link_lab/i2p_tests.blood --engine native -k 'SAM reset' -k 'SAM fresh
 ```
 
 The proof covers the frame check. Real routing and recovery are observations.
-In the single-process probe one process controls both endpoints; the
-[split endpoint proof](../link_lab/i2p_roles_tests.blood) separately exhausts
-16 SimNet states and 64 edges across the independent `send` and `receive`
-commands (eight malformed or duplicate stdin approvals that must exit 3 before
-any stream exchange, and eight stream cases covering connect refusal,
-pre-body handshake mismatch, premature cut, corruption or wrong sum, reply
-reset or trailing byte, a faulty reply or 64 KiB body on the cut stream, a
-fresh-stream fault after a valid cut, and complete three-stream recovery).
-Two spawned Linux processes also exercise both zero-hop and two-hop recovery
-roles across distinct `127.0.0.1` loopback bridges without live i2pd routers.
-Live two-host router execution remains untested here. This drill says nothing
-about bytes beyond a full frame, router crashes, resuming from an offset,
-application delivery, authorization, reviewed exports, persistence or
+In the single-process probe one process controls both endpoints. For the split
+`receive` and `send` roles, permanent [SimNet checks](../link_lab/i2p_tests.blood)
+reuse `TrialBridge` and simulated socket pairs to verify role-specific consent
+and distinct stdin peer approval (exit 3), single-port `127.0.0.1` confinement,
+receiver-only LeaseSet publication, immediate stop without a second dial on
+`CANT_REACH_PEER` or a lost reply, trailing-byte close refusal, silent 4 KiB
+cut EOF and fresh 64 KiB stream recovery. At `61dbf5b` on Blood 0.0.29
+(`60aab0c7`), a disposable two-process Linux run also observed `receive` and
+`send` completing both the zero-hop line check and the three-stream recovery
+drill across two separate `127.0.0.1` loopback bridges without live i2pd
+routers. Live two-host router execution remains untested here. This drill says
+nothing about bytes beyond a full frame, router crashes, resuming from an
+offset, application delivery, authorization, reviewed exports, persistence or
 anonymity.
 
 ## Router restart and long outages
