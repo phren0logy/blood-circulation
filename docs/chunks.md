@@ -49,8 +49,9 @@ nonzero exit, keep diagnostics private and withhold partial output. See
 exercises the full sequence with an independently pinned example.
 
 If a step exits 3, read its refusal guidance on stderr. Keep stdout for
-the manifest, review summary, raw piece or missing indices. Check the trusted plan before
-retrying. A piece forwarded to a pipe can still be missing on disk.
+the manifest, review summary, raw piece, inspection report or missing
+indices. Check the trusted plan before retrying. A piece forwarded to a
+pipe can still be missing on disk.
 `parts missing` reports what the receiver verified on reopening.
 
 - A list such as `[1]` means piece 1 is absent. Stderr reports the exact
@@ -130,14 +131,15 @@ The first file ends with the first byte of `ø`. The second contains the
 three bytes of `elm`. Preparation confirms no delivery or release.
 The sender refuses a changed export or occupied directory (exit 3).
 If preparation fails or stops, withhold the entire directory, even if
-it looks complete. Cleanup can fail. Inspect privately and retry with a
-fresh directory and renewed approval.
+it looks complete. Cleanup can fail.
+[Inspect the stopped directory](#inspect-interrupted-preparation) privately.
+Any new preparation needs a fresh directory and renewed approval.
 
-After carrying the files unchanged over the agreed route, the receiver
-independently approves indices 0 and 2 for the original checkpoint and
-uses the separately retained plan digest. Keep `carry` and the checkpoint
-in separate private directories with stable, trusted parents and one
-owner. Stop other writers for the entire operation.
+After successful preparation, carry the files unchanged over the agreed
+route. The receiver independently approves indices 0 and 2 for the original
+checkpoint and uses the separately retained plan digest. Keep `carry` and
+the checkpoint in separate private directories with stable, trusted parents
+and one owner. Stop other writers for the entire operation.
 
 ```sh
 "$LINK" parts put-many "$PLAN_DIGEST" "$DIR" carry 0 2 &&
@@ -162,6 +164,42 @@ pieces may already be present. Preserve both directories and reopen with
 `parts missing PLAN_DIGEST DIR`. Stop if it refuses. Otherwise review the
 remaining indices and retry only those still approved. There is no batch
 rollback or crash durability guarantee.
+
+### Inspect interrupted preparation
+
+If `send-many` stopped and left `carry` behind, stop all writers and keep
+one owner with stable, trusted parents. On the sender, use the original
+export, reviewed labels, independent digests and the same explicit indices.
+No receiver or checkpoint is needed.
+
+```sh
+"$LINK" parts inspect-many grove-01 east west "$DIGEST" "$PLAN_DIGEST" carry 0 2 < "$EXPORT"
+```
+
+The sender checks the whole export, plan and selection before looking at
+the directory. It compares only the named files as raw bytes. If the first
+piece survived with the split `ø` and the last was never created, stdout
+shows the following and the command exits 3.
+
+```text
+0 exact
+2 absent
+```
+
+If the tail contains only `el`, the second line reads `2 different` and the
+exit is still 3. If the full `elm` survived, it reads `2 exact` and the
+exit is 0. That means both selected files match now. It establishes
+nothing about other files, cleanup, durability, prior success or delivery.
+
+Invalid usage exits 2. A failed review, a linked directory or a selected
+entry other than a regular file with one link stops inspection without a
+report (exit 3). An I/O error, including a missing directory, exits 1.
+Disregard any partial output on an I/O error.
+
+**Withhold the entire interrupted directory on every exit.** Preserve
+the evidence. Inspection never authorizes reuse, transfer, deletion or
+repair. With renewed approval, prepare a new directory from the original
+export.
 
 ### Resume an interrupted local transfer
 

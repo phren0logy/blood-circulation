@@ -60,6 +60,129 @@ test "parts send-many and put-many preserve the split prefix, retained middle an
     }
 }
 
+// A rejected review must stop before even looking up the sender directory.
+priv layer SelectedOutputs(dir: str, reviewed: bool, unreadable: bool): std.sys.Fs needs { std.sys.Fs } {
+    fn list(_dir: str) -> Vec<std.sys.DirEntry> fails { std.sys.IoError } {
+        assert false
+        []
+    }
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        assert reviewed && (path == dir || path == "$dir/0" || path == "$dir/2")
+        std.sys.Fs.stat(path)?
+    }
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        assert reviewed && (path == "$dir/0" || path == "$dir/2")
+        assert how == .ReadNonBlockNoFollow
+        if unreadable && path == "$dir/2" { fail std.sys.IoError { kind: .TimedOut, path: path.clone() } }
+        std.sys.Fs.open(path, how)?
+    }
+    ..
+}
+
+priv fn expect_sender_inspection(args: Vec<str>, source: str, code: u8, report: str, reviewed: bool = true, unreadable: bool = false)
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    provide { std.sys.Stdio.Capture, SelectedOutputs(args[7], reviewed, unreadable) } {
+        std.sys.Stdio.Capture.feed_text(source)
+        assert parts_command(args)? == code
+        assert std.sys.Stdio.Capture.stdout_text()? == report
+        let warning = std.sys.Stdio.Capture.stderr_text()?
+        assert warning.starts_with("Withhold the entire directory.")
+        assert !warning.contains(args[7]) && !warning.contains("elm")
+    }
+}
+
+test "parts inspect-many withholds even exact sender files and preserves the split prefix and short tail" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("grove")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.join("carry")?
+        let source = "${std.text.repeat("a", 65535)}ø${std.text.repeat("b", 65535)}elm"
+        let digest = payload_digest(source)
+        let review = Decision { run: "grove-01", sender: "east", receiver: "west", digest: digest.clone() }
+        let plan = freeze_chunks(review, source) ?? { assert false; return }
+        let pin = payload_digest(std.json.encode(plan))
+        let args: Vec<str> = ["parts","inspect-many","grove-01","east","west",digest.clone(),pin,dir.clone(),"0","2"]
+        expect_sender_inspection(args, source, 1, "")?
+        assert !std.sys.Fs.exists(dir)?
+        std.sys.Fs.create_dir(dir)?
+        std.sys.write_text("$dir/2","elm")?
+        expect_sender_inspection(args, source, REFUSED, "0 absent\n2 exact\n")?
+        std.sys.Fs.remove("$dir/2")?
+        let sibling = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$dir/1"), .ReadWriteCreateNew, 0)?
+        std.sys.Fs.close(move sibling)?
+        let first = Vec.filled<u8>(65536, 97)
+        first[65535] = 195
+        std.sys.Fs.write("$dir/0", first)?
+        let prefix = std.sys.Fs.stat("$dir/0")?.file_id()
+        expect_sender_inspection(args, source, REFUSED, "0 exact\n2 absent\n")?
+        assert !std.sys.Fs.exists("$dir/2")?
+
+        for (tail, code, report) in [
+            ("el", REFUSED, "0 exact\n2 different\n"),
+            ("ash", REFUSED, "0 exact\n2 different\n"),
+            ("elm", 0, "0 exact\n2 exact\n")
+        ] {
+            std.sys.write_text("$dir/2",tail)?
+            let saved = std.sys.Fs.stat("$dir/2")?.file_id()
+            expect_sender_inspection(args, source, code, report)?
+            assert saved.is_some() && std.sys.Fs.stat("$dir/2")?.file_id() == saved
+            assert std.sys.Fs.read_text("$dir/2")? == tail
+        }
+        let original = std.sys.Fs.stat("$dir/2")?.file_id()
+        expect_sender_inspection(args, source, 1, "", true, true)?
+        // Only the unselected middle piece changes.
+        expect_sender_inspection(args, source.replace("b","c"), REFUSED, "", false)?
+        expect_sender_inspection(args.slice(0,8), source, 2, "", false)?
+        let cases: Vec<(u64,str,u8)> = [(4,"north",REFUSED),(6,digest,REFUSED),(9,"3",REFUSED),(9,"0",REFUSED),(9,"02",2)]
+        for (i, value, code) in cases {
+            let changed = args.clone()
+            changed[i] = value.clone()
+            expect_sender_inspection(changed, source, code, "", false)?
+        }
+        assert std.sys.Fs.stat("$dir/2")?.file_id() == original
+        assert std.sys.Fs.read_text("$dir/2")? == "elm"
+        assert prefix.is_some() && std.sys.Fs.stat("$dir/0")?.file_id() == prefix
+        assert std.sys.Fs.read("$dir/0")? == first
+        assert std.sys.Fs.list(dir)?.len() == 3 && std.sys.Fs.list(tmp.path())?.len() == 1
+    }
+}
+
+test "parts inspect-many refuses linked evidence without reporting an earlier match" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("grove-links")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.join("carry")?
+        let target = tmp.join("target")?
+        let source = "${std.text.repeat("a", 131072)}elm"
+        let digest = payload_digest(source)
+        let review = Decision { run: "grove-01", sender: "east", receiver: "west", digest: digest.clone() }
+        let plan = freeze_chunks(review, source) ?? { assert false; return }
+        let pin = payload_digest(std.json.encode(plan))
+        let args: Vec<str> = ["parts","inspect-many","grove-01","east","west",digest,pin,dir.clone(),"0","2"]
+        std.sys.Fs.create_dir(dir)?
+        std.sys.write_text("$dir/0",std.text.repeat("a",65536))?
+        std.sys.write_text(target,"elm")?
+        let saved = std.sys.Fs.stat(target)?.file_id()
+        std.sys.Fs.symlink(target,"$dir/2")?
+        expect_sender_inspection(args, source, REFUSED, "")?
+        assert std.sys.Fs.lstat("$dir/2")?.kind == .Symlink
+        std.sys.Fs.remove("$dir/2")?
+        std.sys.Fs.link_os(std.path.OsPath.from_str(target),std.path.OsPath.from_str("$dir/2"))?
+        expect_sender_inspection(args, source, REFUSED, "")?
+        assert saved.is_some() && std.sys.Fs.stat("$dir/2")?.file_id() == saved
+        assert std.sys.Fs.read_text(target)? == "elm"
+        let alias = tmp.join("alias")?
+        std.sys.Fs.symlink(dir, alias)?
+        args[7] = "$alias/"
+        provide { std.sys.Stdio.Capture } {
+            std.sys.Stdio.Capture.feed_text(source)
+            assert parts_command(args.slice(0,9))? == REFUSED
+            assert std.sys.Stdio.Capture.stdout_text()? == ""
+        }
+        assert std.sys.Fs.lstat(alias)?.kind == .Symlink
+    }
+}
+
 test "parts put-many refuses a bad final file, selection or checkpoint before saving the first piece" {
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Stdio.Capture } {
         let tmp = std.r#test.TempDir.with_prefix("grove")?
@@ -358,6 +481,8 @@ test "help names the link executable in every command list" {
     assert HELP.starts_with("usage: circulation-link iroh-help\n       circulation-link parts --help\n")
     assert PARTS_HELP.starts_with("usage: circulation-link parts ")
     assert PARTS_HELP.contains("parts send-many RUN FROM TO DIGEST PLAN_DIGEST NEW_DIR INDEX [INDEX ...] < EXPORT")
+    assert PARTS_HELP.contains("parts inspect-many RUN FROM TO DIGEST PLAN_DIGEST DIR INDEX [INDEX ...] < EXPORT")
+    assert PARTS_HELP.contains("Withhold the entire directory even on 0.")
     assert PARTS_HELP.contains("parts put-many PLAN_DIGEST DIR CARRY INDEX [INDEX ...]")
     assert IROH_HELP.starts_with("usage: circulation-link iroh-plan ")
     for help in [HELP, PARTS_HELP, IROH_HELP] {

@@ -2,16 +2,23 @@ namespace link_lab
 
 // The manifest digest is supplied independently on each invocation.
 // Only accept may publish. Inspection never requests a decision.
-priv const PARTS_HELP: str = "usage: circulation-link parts plan RUN FROM TO DIGEST < EXPORT\n       circulation-link parts send RUN FROM TO DIGEST PLAN_DIGEST INDEX < EXPORT\n       circulation-link parts send-many RUN FROM TO DIGEST PLAN_DIGEST NEW_DIR INDEX [INDEX ...] < EXPORT\n       circulation-link parts review RUN FROM TO DIGEST PLAN_DIGEST < PLAN\n       circulation-link parts start PLAN_DIGEST NEW_DIR < PLAN\n       circulation-link parts missing PLAN_DIGEST DIR\n       circulation-link parts close PLAN_DIGEST DIR\n       circulation-link parts put PLAN_DIGEST DIR INDEX < PART\n       circulation-link parts put-many PLAN_DIGEST DIR CARRY INDEX [INDEX ...]\n       circulation-link parts inspect PLAN_DIGEST DIR OUTPUT\n       circulation-link parts accept PLAN_DIGEST DIR OUTPUT\nSend-many and put-many require 1 to 64 independently approved decimal indices in increasing order. Missing indices are advice only.\nSend-many prepares local files only. Withhold all files on failure (1 I/O, 2 usage, 3 refusal).\nPut-many checks the selected files (e.g. carry 0 2) before saving to an open checkpoint. Use private directories with one owner.\nExit 0 saves pieces silently without release or receipt. Writes can be partial on I/O failure (1). Reopen with parts missing before retrying. Usage 2, refusal 3.\nClose only a stopped private checkpoint. Exit 0 seals it permanently and retains all files, 1 for I/O failure, 2 for usage, 3 for refusal.\nReview exits 0 for matching metadata only, 1 for I/O failure, 2 for usage, 3 for refusal.\nInspect exits 0 for an exact match, 1 for I/O failure, 2 for usage, 3 for refusal (unverified checkpoint, absent or different destination).\n"
+priv const PARTS_HELP: str = "usage: circulation-link parts plan RUN FROM TO DIGEST < EXPORT\n       circulation-link parts send RUN FROM TO DIGEST PLAN_DIGEST INDEX < EXPORT\n       circulation-link parts send-many RUN FROM TO DIGEST PLAN_DIGEST NEW_DIR INDEX [INDEX ...] < EXPORT\n       circulation-link parts inspect-many RUN FROM TO DIGEST PLAN_DIGEST DIR INDEX [INDEX ...] < EXPORT\n       circulation-link parts review RUN FROM TO DIGEST PLAN_DIGEST < PLAN\n       circulation-link parts start PLAN_DIGEST NEW_DIR < PLAN\n       circulation-link parts missing PLAN_DIGEST DIR\n       circulation-link parts close PLAN_DIGEST DIR\n       circulation-link parts put PLAN_DIGEST DIR INDEX < PART\n       circulation-link parts put-many PLAN_DIGEST DIR CARRY INDEX [INDEX ...]\n       circulation-link parts inspect PLAN_DIGEST DIR OUTPUT\n       circulation-link parts accept PLAN_DIGEST DIR OUTPUT\nSend-many, inspect-many and put-many require 1 to 64 independently approved decimal indices in increasing order. Missing indices are advice only.\nSend-many prepares local files only. Withhold all files on failure (1 I/O, 2 usage, 3 refusal).\nInspect-many rechecks the original export and reads only selected files (e.g. carry 0 2) in a stopped private sender directory. Keep one owner and stable trusted parents. Links are refused.\nIt prints INDEX exact, absent or different per line. Exit 0 means all selected bytes match now, 1 I/O, 2 usage, 3 incomplete or refused. Withhold the entire directory even on 0. No reuse, delivery, deletion or repair.\nPut-many checks the selected files (e.g. carry 0 2) before saving to an open checkpoint. Use private directories with one owner.\nExit 0 saves pieces silently without release or receipt. Writes can be partial on I/O failure (1). Reopen with parts missing before retrying. Usage 2, refusal 3.\nClose only a stopped private checkpoint. Exit 0 seals it permanently and retains all files, 1 for I/O failure, 2 for usage, 3 for refusal.\nReview exits 0 for matching metadata only, 1 for I/O failure, 2 for usage, 3 for refusal.\nInspect exits 0 for an exact match, 1 for I/O failure, 2 for usage, 3 for refusal (unverified checkpoint, absent or different destination).\n"
 
 priv fn parts_command(args: Vec<str>, cut: str = "") -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
     if args == ["parts","--help"] { std.sys.Stdio.write_out(PARTS_HELP)?; return 0 }
+    if args.len() > 1 && args[1] == "inspect-many" {
+        std.sys.Stdio.eprintln("Withhold the entire directory. Even exact files do not confirm prior success, cleanup or durability.")
+    }
     if args.len() < 4 { return 2 }
     let code = match (args[1], args.len()) {
         ("plan", 6) | ("send", 8) => export_parts(args)?,
-        ("send-many", n) if n > 8 && n <= 8 + OFFLINE_LIMIT / CHUNK_BYTES && !args[7].is_empty() => {
+        ("send-many", n) | ("inspect-many", n) if n > 8 && n <= 8 + OFFLINE_LIMIT / CHUNK_BYTES && !args[7].is_empty() => {
             export_parts(args) catch {
                 std.sys.IoError { .. } => {
+                    if args[1] == "inspect-many" {
+                        std.sys.Stdio.eprintln("Could not finish inspection. Preserve the evidence and check local I/O.")
+                        return 1
+                    }
                     std.sys.Stdio.eprintln("Could not prepare all pieces. Withhold the entire directory. Check local I/O and retry in a new directory.")
                     return 1
                 }
@@ -29,6 +36,10 @@ priv fn parts_command(args: Vec<str>, cut: str = "") -> u8 needs { std.sys.Stdio
         ("inspect", 5) => { return inspect_parts(args[2], args[3], args[4])? },
         ("close", 4) | ("start", 4) | ("missing", 4) | ("put", 5) | ("accept", 5) => { return receive_parts(args, cut, true)? },
         _ => 2
+    }
+    if args[1] == "inspect-many" && code == REFUSED {
+        std.sys.Stdio.eprintln("Could not verify every selected file. Preserve the evidence and check the original export, labels, digests, directory and indices.")
+        return REFUSED
     }
     if code == REFUSED { return parts_refusal(args[1]) }
     code
@@ -77,8 +88,9 @@ priv fn export_parts(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } f
         return if std.sys.Stdio.write_out_or_broken_pipe(encoded.view_of())? { 0 } else { 1 }
     }
     if chunk_hash(encoded.view_of()) != args[6] { return REFUSED }
-    if args[1] == "send-many" {
+    if args[1] == "send-many" || args[1] == "inspect-many" {
         return match selected_indices(args, 8, plan.hashes.len()) {
+            .Ok(indices) if args[1] == "inspect-many" => inspect_prepared(args[7], indices, data)?,
             .Ok(indices) => prepare_parts(args[7], indices, data)?,
             .Err(code) => code,
         }
@@ -113,6 +125,40 @@ priv fn prepare_parts(dir: str, indices: Vec<u64>, bytes: [u8]) -> u8 needs { st
         std.sys.Fs.write_all(fd, export_piece(bytes, index))?
     }
     0
+}
+
+// A stopped sender owns this directory under stable, trusted parents.
+// Report nothing until every selected name has a known outcome.
+priv fn inspect_prepared(path: str, indices: Vec<u64>, bytes: [u8]) -> u8
+    needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    // A trailing separator would make lstat follow a directory link.
+    let flavor = std.path.host_flavor()
+    let dir = std.path.trim_dir_in(flavor, path)
+    let _ = std.path.file_name_in(flavor, dir) ?? { return REFUSED }
+    if std.sys.Fs.lstat(dir)?.kind != .Dir { return REFUSED }
+    let report = ""
+    let code: u8 = 0
+    for index in indices {
+        let file = "$dir/$index"
+        let entry = std.sys.Fs.lstat(file) catch {
+            std.sys.IoError { kind: .NotFound, .. } => {
+                report.push("$index absent\n")
+                code = REFUSED
+                continue
+            },
+            _ => ?
+        }
+        if entry.kind != .File || entry.nlink != 1 { return REFUSED }
+        let expected = export_piece(bytes, index)
+        if entry.len <= CHUNK_BYTES && std.sys.Fs.read_regular_bounded_nofollow(file, CHUNK_BYTES)?.view_of() == expected {
+            report.push("$index exact\n")
+        } else {
+            report.push("$index different\n")
+            code = REFUSED
+        }
+    }
+    std.sys.Stdio.write_out(report)?
+    code
 }
 
 priv fn chunk_end(start: u64, length: u64) -> u64 {
