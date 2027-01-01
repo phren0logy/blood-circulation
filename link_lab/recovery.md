@@ -8,8 +8,10 @@ reset a counter or infer approval from saved files.
 
 Inspection reads local evidence. `recovery confirm` asks for status
 through a fresh private mailbox and sends no file bytes. It stops even
-if pieces are missing. Only a separately approved [`recovery finish`](#finish-a-partial-transfer)
-can send those pieces and stage the file through this command.
+if pieces are missing. With separate approval, [`recovery finish`](#finish-a-partial-transfer)
+can send missing pieces and stage the file. When all pieces are already
+saved, [`recovery stage`](#stage-from-saved-pieces) can complete staging
+with zero payload bytes.
 None of these steps authorizes import, release or job acceptance.
 
 ## Inspect without spending an attempt
@@ -81,11 +83,53 @@ For the original attempt 1 examples, compare these outcomes.
   `remaining_bytes` 0, `destination` `"absent"` or `"unmarked"`): saved
   pieces alone cannot confirm staging, and status-only `recovery confirm`
   or `query`/`answer` refuses without writing `DESTINATION` or
-  `STORE/staged`. Review the receiver store and destination, then obtain
-  fresh approval to complete staging on `next_attempt` (zero missing
-  piece bytes) via mailbox `resume receive` and `resume send`, stream
+  `STORE/staged`. Both `confirm` and `finish` refuse this state. Review
+  the receiver store and destination, then obtain fresh approval for
+  [`recovery stage`](#stage-from-saved-pieces) on `next_attempt`.
+  Other options include mailbox `resume receive` and `resume send`, stream
   `resume stream send` and `resume stream receive`, or an eligible
   `stage-file` envelope with `resume receive-file`.
+
+## Stage from saved pieces
+
+Use `stage` only if an interruption left every piece intact but no
+staging marker. Stop both peers and keep exclusive control of the stores,
+source and destination throughout. The command cannot exclude other
+writers. If you cannot ensure this, stop and preserve the evidence.
+
+For example, suppose attempt 1 stopped after the last piece. Save and
+review the exact `inspect-pair` line as shown above. If the receiver
+had already published the file, the line might read
+
+```json
+{"version":1,"sender_counter":1,"receiver_counter":1,"next_attempt":2,"missing":[],"remaining_bytes":0,"destination":"unmarked"}
+```
+
+An `absent` destination also qualifies. Never edit the report, remove a
+marker or pipe inspection into `stage`. Independently verify the selected
+file, original paths, ID, peers and pin. Obtain approval from both sides
+to stage on attempt 2 through a fresh private local mailbox. The mailbox
+exposes the pin in plaintext and cannot authenticate a peer. Choose an
+absent path under a private directory with mode `0700`. Use trusted
+executables built from the same revision.
+
+```sh
+./recovery stage "$PWD/cli" pad/tx pad/item desk/rx desk/out mail-2 cedar724 pad desk "$pin" 2 <review.json
+```
+
+The command repeats inspection and checks the report, attempt and stores
+before creating the mailbox. It runs `resume receive` and `resume send`
+once. The receiver publishes an absent file or keeps an exact copy in
+place, then records staging. Exit 0 requires both roles to report zero
+pieces and zero payload bytes, both counters at the approved attempt,
+an empty mailbox, unchanged saved file identities, a verified whole
+file and its marker. Compare `cmp pad/item desk/out` and stop.
+
+Exit 3 means refusal before exchange. Preserve the evidence and inspect
+again. Exit 2 means invalid arguments. On exit 1, the attempt may be
+spent and the file may already be staged. Stop both peers, keep the
+mailbox, stores and destination, and run `inspect-pair` again before any
+separately approved action. Never retry automatically.
 
 ## Confirm only with fresh approval
 

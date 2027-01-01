@@ -21,7 +21,7 @@ priv const MODE_GROUP_OTHER_MASK: u16 = 63
 priv const MODE_EXEC_ANY: u16 = 73
 priv const PRIVATE_DIR_MODE: u32 = 448
 
-priv const RECOVERY_USAGE: str = "usage: recovery --help\n       recovery confirm|finish CLI_ABSOLUTE TX SOURCE RX DEST NEW_MAIL ID FROM TO PIN APPROVED_ATTEMPT < reviewed.json\nExit codes: 0 staged (no acceptance/release/import), 4 verified partial (confirm only), 3 pre-exchange refusal, 2 usage, 1 unknown."
+priv const RECOVERY_USAGE: str = "usage: recovery --help\n       recovery confirm|finish|stage CLI_ABSOLUTE TX SOURCE RX DEST NEW_MAIL ID FROM TO PIN APPROVED_ATTEMPT < reviewed.json\nExit codes: 0 staged (no acceptance/release/import), 4 verified partial (confirm only), 3 pre-exchange refusal, 2 usage, 1 unknown."
 
 priv const RECOVERY_HELP: str = """
 Check status or finish an interrupted binary transfer through a fresh private local mailbox.
@@ -30,6 +30,7 @@ Syntax:
   recovery --help | -h
   recovery confirm CLI_ABSOLUTE TX SOURCE RX DEST NEW_MAIL ID FROM TO PIN APPROVED_ATTEMPT < reviewed.json
   recovery finish CLI_ABSOLUTE TX SOURCE RX DEST NEW_MAIL ID FROM TO PIN APPROVED_ATTEMPT < reviewed.json
+  recovery stage CLI_ABSOLUTE TX SOURCE RX DEST NEW_MAIL ID FROM TO PIN APPROVED_ATTEMPT < reviewed.json
 
 Arguments (in order):
   CLI_ABSOLUTE      Absolute path to the trusted executable binary_cli regular file.
@@ -54,17 +55,19 @@ Behavior and boundaries:
     compares its exit-0 canonical JSON line byte-for-byte with reviewed.json and APPROVED_ATTEMPT
     before creating NEW_MAIL or spending any counter.
   - Refuses conflicts, stale or mismatched attempts, exhausted counters, malformed reports,
-    non-private mailbox parents, existing or overlapping mailbox paths, and empty missing lists
-    whose destination is not 'staged' before creating NEW_MAIL or reserving counters.
+    non-private mailbox parents and existing or overlapping mailbox paths.
   - Stop both peers and keep exclusive control of both stores. Independently review the selection,
     paths, labels, pin, route and next attempt with both peers. The report identifies progress only.
   - After inspection, confirm runs only 'resume answer' and 'resume query'. It never sends file bytes
-    or starts finish.
+    or starts finish or stage. With all pieces present it requires a staged destination.
   - finish requires separate approval to send the reviewed missing pieces and stage the destination.
-    It requires retained pieces, a nonempty missing list and an absent destination. It runs
-    'resume receive' and 'resume send' once. The mailbox exposes the pin, indices and payload in
-    plaintext and does not authenticate either peer. Never reuse a mailbox or reset counters.
-  - Both commands use bounded waits and check both reports and the saved state. Failures leave
+    It requires retained pieces, a nonempty missing list and an absent destination.
+  - stage requires separate approval to publish an absent destination or mark an exact unmarked
+    copy in place. It requires all pieces present and 0 payload bytes transferred.
+  - finish and stage run 'resume receive' and 'resume send' once. The mailbox exposes the pin,
+    indices and any payload in plaintext and does not authenticate either peer. Never reuse a
+    mailbox or reset counters.
+  - All commands use bounded waits and check both reports and the saved state. Failures leave
     evidence in place. These commands grant no acceptance, release, collection, or import.
 
 Exit codes:
@@ -75,8 +78,7 @@ Exit codes:
                           approval to finish on a higher attempt via mailbox, stream, or an
                           eligible stage-file UTF-8 envelope with receive-file).
   3 pre-exchange refusal: validation or inspect-pair refused before creating NEW_MAIL or spending
-                          counters (including all-pieces-present absent/unmarked checkpoints,
-                          which require a transfer attempt rather than status-only confirmation).
+                          counters. Inspect again and review the operation before any retry.
   2 usage:                invalid CLI invocation; stdin unread and nothing created or spent.
   1 unknown:              I/O error, timeout, child fault, or ambiguous post-spawn outcome;
                           preserve NEW_MAIL, both stores and destination. File bytes may have been
@@ -97,7 +99,7 @@ pub struct PairInspectionReport {
 }
 
 @derive(Copy, Eq)
-priv enum Action { Confirm, Finish }
+priv enum Action { Confirm, Finish, Stage }
 
 priv struct Request {
     action: Action
@@ -131,7 +133,7 @@ priv enum ReportRefusal {
 
 priv enum Outcome {
     Staged
-    Finished { pieces: u64, payload_bytes: u64 }
+    Transferred { pieces: u64, payload_bytes: u64 }
     Partial { missing_count: u64, remaining_bytes: u64, offline_envelope: bool }
     UnstagedComplete { unmarked: bool, offline_envelope: Option<bool> }
     Refused { reason: str }
@@ -401,6 +403,7 @@ priv fn parse_request(args: [str]) -> Option<Request> {
     let action: Action = match args[0] {
         "confirm" => .Confirm,
         "finish" => .Finish,
+        "stage" => .Stage,
         _ => { return .None },
     }
     for arg in args {
@@ -489,6 +492,12 @@ priv fn validate_pair_report(
     if report.destination != "absent" && report.destination != "unmarked" &&
         report.destination != "staged" {
         return .Err(.Invalid { reason: "inspection report destination state is malformed" })
+    }
+    if req.action == .Stage {
+        if !report.missing.is_empty() || report.remaining_bytes != 0 || report.destination == "staged" {
+            return .Err(.Invalid { reason: "stage requires all pieces, zero remaining bytes and an absent or exact unmarked destination" })
+        }
+        return .Ok(())
     }
     if report.missing.is_empty() {
         if req.action == .Finish {
@@ -759,7 +768,7 @@ priv fn inspect_pair_args(req: Request) -> Vec<str> {
 priv fn endpoint_args(receiver: bool, req: Request) -> Vec<str> {
     let op = match req.action {
         .Confirm => if receiver { "answer" } else { "query" },
-        .Finish => if receiver { "receive" } else { "send" },
+        .Finish | .Stage => if receiver { "receive" } else { "send" },
     }
     let store = if receiver { req.rx_store.clone() } else { req.tx_store.clone() }
     let file_path = if receiver { req.dest_path.clone() } else { req.source_path.clone() }
@@ -809,7 +818,7 @@ priv fn expected_partial_query_stderr(
     )
 }
 
-priv fn finish_reports_match(
+priv fn transfer_reports_match(
     rx: ChildCapture,
     tx: ChildCapture,
     report: PairInspectionReport,
@@ -825,7 +834,7 @@ priv fn finish_reports_match(
 
 // At the last representable attempt there is no higher scope for preflight.
 // Compare the files and every piece directly against the pinned plan instead.
-priv fn verify_last_finish(req: Request, plan: [u8], counts: link_lab.SenderCounts) -> bool
+priv fn verify_last_transfer(req: Request, plan: [u8], counts: link_lab.SenderCounts) -> bool
     needs { std.sys.Fs } fails { std.sys.IoError } {
     let digest = try {
         std.json.Cursor.new(plan).field("review")?.field("digest")?.as_str()?
@@ -848,10 +857,27 @@ priv fn verify_last_finish(req: Request, plan: [u8], counts: link_lab.SenderCoun
     true
 }
 
+// Staging may add a destination and marker. Even byte-identical replacements
+// of a retained piece or an unmarked copy would violate the reviewed operation.
+priv fn retained_stage_files(req: Request, pieces: u64, unmarked: bool) -> Option<Vec<std.sys.FileId>>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let ids: Vec<std.sys.FileId> = []
+    for i in 0..pieces {
+        let .Some(id) = std.sys.Fs.lstat("${req.rx_store}/$i")?.file_id() else { return .None }
+        ids.push(id)
+    }
+    if unmarked {
+        let .Some(id) = std.sys.Fs.lstat(req.dest_path)?.file_id() else { return .None }
+        ids.push(id)
+    }
+    .Some(move ids)
+}
+
 priv fn verify_post_exchange_evidence(
     req: Request,
     pre_report: PairInspectionReport,
     pre_counts: link_lab.SenderCounts,
+    retained: Vec<std.sys.FileId>,
 ) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
     let .Ok(.Some(mail_info)) = lstat_optional(req.new_mail)? else { return false }
     if !private_dir_stat(mail_info) { return false }
@@ -863,6 +889,12 @@ priv fn verify_post_exchange_evidence(
         return false
     }
 
+    if req.action == .Stage {
+        let .Some(current) = retained_stage_files(req, pre_counts.pieces, pre_report.destination == "unmarked")? else {
+            return false
+        }
+        if current != retained { return false }
+    }
     if attempt < std.u64.MAX {
         let next_scope = link_lab.ResumeScope {
             binding: req.scope.binding.clone(),
@@ -876,7 +908,7 @@ priv fn verify_post_exchange_evidence(
         let .Ok(post_rx) = link_lab.preflight_receiver(req.rx_store, req.dest_path, next_scope)? else {
             return false
         }
-        if req.action == .Finish {
+        if req.action != .Confirm {
             return post_rx.destination == .Staged && post_rx.missing.is_empty() &&
                 post_rx.remaining_bytes == 0
         }
@@ -913,8 +945,8 @@ priv fn verify_post_exchange_evidence(
     if tx_plan.view_of() != rx_plan.view_of() || plan_pin != req.scope.pin {
         return false
     }
-    if req.action == .Finish {
-        return verify_last_finish(req, tx_plan.view_of(), pre_counts)?
+    if req.action != .Confirm {
+        return verify_last_transfer(req, tx_plan.view_of(), pre_counts)?
     }
     if pre_report.missing.is_empty() {
         let .Ok(.Some(dest_info)) = lstat_optional(req.dest_path)? else { return false }
@@ -988,7 +1020,7 @@ priv fn evaluate_recovery(req: Request, budget_ns: u64) -> Outcome
     let .Some(live_report) = decode_canonical_pair_report(inspect_capture.stdout.view_of()) else {
         return .Refused { reason: "live inspect-pair output was malformed or non-canonical" }
     }
-    if req.action == .Finish && !inspect_capture.stderr.is_empty() {
+    if req.action != .Confirm && !inspect_capture.stderr.is_empty() {
         return .Refused { reason: "live inspect-pair produced unexpected diagnostics" }
     }
     if validate_pair_report(live_report, req) is .Err(refusal) {
@@ -1016,6 +1048,17 @@ priv fn evaluate_recovery(req: Request, budget_ns: u64) -> Outcome
     if req.action == .Finish && live_report.missing.len() == pre_counts.pieces {
         return .Refused { reason: "finish requires at least one verified piece already saved" }
     }
+    let retained: Vec<std.sys.FileId> = if req.action == .Stage {
+        let ids = retained_stage_files(req, pre_counts.pieces, live_report.destination == "unmarked") catch {
+            std.sys.IoError { .. } => {
+                return .UnknownBeforeMail { reason: "reading retained file identities failed" }
+            },
+        }
+        let .Some(files) = ids else {
+            return .Refused { reason: "retained file identities are unavailable" }
+        }
+        files
+    } else { [] }
 
     std.sys.Fs.create_dir_mode(req.new_mail, PRIVATE_DIR_MODE) catch {
         std.sys.IoError { kind: .Exists, .. } |
@@ -1051,12 +1094,12 @@ priv fn evaluate_recovery(req: Request, budget_ns: u64) -> Outcome
     ) {
         .Ok(pair) => move pair,
         .Err(fault) => {
-            let phase = if req.action == .Finish { "local transfer" } else { "concurrent status recovery" }
+            let phase = if req.action == .Confirm { "concurrent status recovery" } else { "local transfer" }
             return .UnknownAfterMail { reason: fault_reason(phase, fault) }
         },
     }
 
-    let post_evidence_ok = verify_post_exchange_evidence(req, live_report, pre_counts) catch {
+    let post_evidence_ok = verify_post_exchange_evidence(req, live_report, pre_counts, retained) catch {
         std.sys.IoError { .. } => {
             return .UnknownAfterMail { reason: "post-exchange evidence check failed with an I/O error" }
         },
@@ -1067,11 +1110,11 @@ priv fn evaluate_recovery(req: Request, budget_ns: u64) -> Outcome
         }
     }
 
-    if req.action == .Finish {
-        if !finish_reports_match(rx_cap, tx_cap, live_report) {
+    if req.action != .Confirm {
+        if !transfer_reports_match(rx_cap, tx_cap, live_report) {
             return .UnknownAfterMail { reason: "transfer reports did not both confirm the reviewed pieces and bytes" }
         }
-        return .Finished { pieces: live_report.missing.len(), payload_bytes: live_report.remaining_bytes }
+        return .Transferred { pieces: live_report.missing.len(), payload_bytes: live_report.remaining_bytes }
     }
 
     let attempt = req.scope.attempt
@@ -1120,7 +1163,7 @@ priv fn evaluate_recovery(req: Request, budget_ns: u64) -> Outcome
 priv fn run_recovery(args: [str], budget_ns: u64 = DEFAULT_BUDGET_NS) -> u8
     needs { std.sys.Fs, std.sys.Stdio, RecoveryRunner } {
     if (args.len() == 1 && (args[0] == "--help" || args[0] == "-h")) ||
-        (args.len() == 2 && (args[0] == "confirm" || args[0] == "finish") &&
+        (args.len() == 2 && (args[0] == "confirm" || args[0] == "finish" || args[0] == "stage") &&
             (args[1] == "--help" || args[1] == "-h")) {
         if (try std.sys.Stdio.write_out(RECOVERY_HELP)).is_err() {
             return EXIT_UNKNOWN
@@ -1131,7 +1174,11 @@ priv fn run_recovery(args: [str], budget_ns: u64 = DEFAULT_BUDGET_NS) -> u8
         std.sys.Stdio.eprintln(RECOVERY_USAGE)
         return EXIT_USAGE
     }
-    let operation = if req.action == .Finish { "finish" } else { "confirmation" }
+    let operation = match req.action {
+        .Confirm => "confirmation",
+        .Finish => "finish",
+        .Stage => "stage",
+    }
     match evaluate_recovery(req, budget_ns) {
         .UnstagedComplete { unmarked, offline_envelope } => {
             let copy_state = if unmarked { "unmarked" } else { "absent" }
@@ -1141,7 +1188,7 @@ priv fn run_recovery(args: [str], budget_ns: u64 = DEFAULT_BUDGET_NS) -> u8
                 .None => "resume receive and resume send in a new empty mailbox, resume stream send and resume stream receive on a fresh stream, or resume receive-file when the payload is UTF-8 up to 4 MiB with an 8-48 character ID",
             }
             std.sys.Stdio.eprintln(
-                "Recovery confirmation refused before exchange: all pieces are present without a verified staged destination ($copy_state). Delivery staging is unfinished, not a lost reply, and status-only confirmation never writes the destination or staged marker. Mailbox was not created, no counter was spent, and checkpoints are unchanged. Preserve both stores and destination, re-run inspect-pair, and obtain fresh explicit approval to finish staging on the reviewed next_attempt via $route_hint; no acceptance, release, collection, or import performed."
+                "Recovery confirmation refused before exchange: all pieces are present without a verified staged destination ($copy_state). Delivery staging is unfinished, not a lost reply, and status-only confirmation never writes the destination or staged marker. Mailbox was not created, no counter was spent, and checkpoints are unchanged. Preserve both stores and destination, re-run inspect-pair, and obtain fresh explicit approval to finish staging on the reviewed next_attempt via recovery stage or $route_hint. No acceptance, release, collection, or import performed."
             )
             EXIT_REFUSED
         },
@@ -1163,9 +1210,9 @@ priv fn run_recovery(args: [str], budget_ns: u64 = DEFAULT_BUDGET_NS) -> u8
             EXIT_PARTIAL
         },
         .UnknownBeforeMail { reason } => {
-            if req.action == .Finish {
+            if req.action != .Confirm {
                 std.sys.Stdio.eprintln(
-                    "Recovery finish outcome unknown before mailbox creation: $reason. No transfer ran. Preserve both stores and destination. Inspect locally before retrying."
+                    "Recovery $operation outcome unknown before mailbox creation: $reason. No transfer ran. Preserve both stores and destination. Inspect locally before retrying."
                 )
                 return EXIT_UNKNOWN
             }
@@ -1175,6 +1222,12 @@ priv fn run_recovery(args: [str], budget_ns: u64 = DEFAULT_BUDGET_NS) -> u8
             EXIT_UNKNOWN
         },
         .UnknownAfterMail { reason } => {
+            if req.action == .Stage {
+                std.sys.Stdio.eprintln(
+                    "Recovery stage outcome unknown: $reason. The attempt may be spent and the file may be staged. Stop both peers. Preserve the mailbox, both stores and destination. Re-run inspect-pair before any separately approved action. Assume no acceptance, release, collection, or import."
+                )
+                return EXIT_UNKNOWN
+            }
             if req.action == .Finish {
                 std.sys.Stdio.eprintln(
                     "Recovery finish outcome unknown: $reason. The attempt may be spent and bytes may have been sent or staged. Preserve the mailbox, both stores and destination. Stop both peers, re-run inspect-pair and check status before any separately approved retry. Assume no acceptance, release, collection, or import."
@@ -1186,9 +1239,10 @@ priv fn run_recovery(args: [str], budget_ns: u64 = DEFAULT_BUDGET_NS) -> u8
             )
             EXIT_UNKNOWN
         },
-        .Finished { pieces, payload_bytes } => {
+        .Transferred { pieces, payload_bytes } => {
             let unit = if pieces == 1 { "piece" } else { "pieces" }
-            let line = "Recovery finish staged on attempt ${req.scope.attempt}. Transferred $pieces missing $unit ($payload_bytes payload bytes). No acceptance, release, collection, or import performed.\n"
+            let result = if req.action == .Stage { "staged from saved pieces" } else { "finish staged" }
+            let line = "Recovery $result on attempt ${req.scope.attempt}. Transferred $pieces missing $unit ($payload_bytes payload bytes). No acceptance, release, collection, or import performed.\n"
             if (try std.sys.Stdio.write_out(line)).is_err() { return EXIT_UNKNOWN }
             EXIT_STAGED
         },

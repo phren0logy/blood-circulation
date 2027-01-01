@@ -416,12 +416,16 @@ test "recovery help usage and pre-exchange refusals spend no counter create no m
             ["confirm", "-h"],
             ["finish", "--help"],
             ["finish", "-h"],
+            ["stage", "--help"],
+            ["stage", "-h"],
         ]
         for help_args in help_cases {
             let (h_code, h_out, h_err, _) = capture_sim_recovery(ctrl, help_args)?
             assert h_code == 0 && h_err == ""
             assert h_out.contains("recovery confirm CLI_ABSOLUTE TX SOURCE RX DEST NEW_MAIL ID FROM TO PIN APPROVED_ATTEMPT < reviewed.json")
             assert h_out.contains("recovery finish CLI_ABSOLUTE TX SOURCE RX DEST NEW_MAIL ID FROM TO PIN APPROVED_ATTEMPT < reviewed.json")
+            assert h_out.contains("recovery stage CLI_ABSOLUTE TX SOURCE RX DEST NEW_MAIL ID FROM TO PIN APPROVED_ATTEMPT < reviewed.json")
+            assert h_out.contains("stage requires separate approval") && h_out.contains("0 payload bytes transferred")
             assert h_out.contains("separate approval") && h_out.contains("never sends file bytes")
             assert h_out.contains("4 verified partial") && h_out.contains("3 pre-exchange refusal")
             assert h_out.contains("no acceptance, release, collection, or import")
@@ -1127,6 +1131,12 @@ priv fn recovery_child_entry() -> bool
         args.push(std.sys.Env.var("CIRCULATION_RECOVERY_ARG_$i") ?? "")
     }
     let op = args.get_cloned(1) ?? ""
+    if (op == "receive" && fault == "wrong_received") || (op == "send" && fault == "wrong_sent") {
+        let (code, out, _) = capture_drill(args)?
+        std.sys.Stdio.write_out(out.replace("(0 payload bytes)", "(1 payload bytes)"))?
+        std.sys.Process.exit(code)
+        return true
+    }
     if op == "send" && fault == "wrong_index" {
         let (code, out, _) = capture_drill(args)?
         std.sys.Stdio.write_out(out.replace("sent [1]", "sent [0]"))?
@@ -1161,6 +1171,10 @@ priv fn recovery_child_entry() -> bool
     let code = link_lab.binary_drill(args)
     if op == "receive" && code == 0 && fault == "bad_marker" {
         std.sys.Fs.write("${args[2]}/staged", Vec.filled(64, '0'))?
+    }
+    if op == "receive" && code == 0 && (fault == "replace_piece" || fault == "replace_copy") {
+        let path = if fault == "replace_piece" { "${args[2]}/1" } else { args[3].clone() }
+        std.sys.Fs.write_atomic(path, std.sys.Fs.read(path)?)?
     }
     std.sys.Process.exit(code)
     true
@@ -1211,7 +1225,7 @@ priv fn reviewed_pair(paths: RecoveryPaths, pin: str) -> str
     out
 }
 
-priv fn assert_finish_refused(args: [str], review: str, paths: RecoveryPaths, pin: str)
+priv fn assert_transfer_refused(args: [str], review: str, paths: RecoveryPaths, pin: str)
     needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.r#test.Asserts }
     fails { std.Malformed, std.sys.IoError } {
     let pids = std.sync.Mutex.new(Vec.new<u32>())
@@ -1219,10 +1233,35 @@ priv fn assert_finish_refused(args: [str], review: str, paths: RecoveryPaths, pi
     let (code, out, err, _) = run_live_case(
         std.os.args(), "none", pids, "", args, std.bytes.of_str(review),
     )?
-    assert code == 3 && out.is_empty() && err.contains("finish refused before exchange")
+    assert code == 3 && out.is_empty() && err.contains("${args[0]} refused before exchange")
     assert_redacted_output(err, pin, paths)
     assert !std.sys.Fs.exists(paths.new_mail)?
     assert pids.with { list => list.len() <= 1 }
+}
+
+priv fn prepare_transfer(root: std.r#test.TempDir, data: Vec<u8>) -> (RecoveryPaths, str, Vec<u8>)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.r#test.Asserts }
+    fails { std.Malformed, std.sys.IoError } {
+    let paths = RecoveryPaths {
+        cli: std.sys.Process.self_path()?,
+        tx_store: root.join("tx")?,
+        source_path: root.join("frozen")?,
+        rx_store: root.join("rx")?,
+        dest_path: root.join("staging")?,
+        new_mail: root.join("transfer")?,
+    }
+    std.sys.Fs.write(paths.source_path, data)?
+    let (prepared, pin_line, _) = capture_drill([
+        "resume", "prepare", paths.tx_store.clone(), paths.source_path.clone(), TEST_ID, TEST_FROM, TEST_TO,
+    ])?
+    assert prepared == 0
+    let pin = pin_line.trim()
+    let plan = std.sys.Fs.read("${paths.tx_store}/plan")?
+    let (initialized, _, _) = capture_drill([
+        "resume", "init", paths.rx_store.clone(), paths.dest_path.clone(), TEST_ID, TEST_FROM, TEST_TO, pin.clone(),
+    ], plan.view_of())?
+    assert initialized == 0
+    (paths, pin, plan)
 }
 
 @target(os: "linux")
@@ -1234,31 +1273,13 @@ test "recovery finish requires a fresh partial review and verifies the exact mis
         for fault in ["none", "stop_marker", "wrong_index", "bad_marker", "last_attempt"] {
             let root = std.r#test.TempDir.with_prefix("finish-local")?
             defer std.r#test.TempDir.close_quiet(move root)
-            let paths = RecoveryPaths {
-                cli: std.sys.Process.self_path()?,
-                tx_store: root.join("tx")?,
-                source_path: root.join("frozen")?,
-                rx_store: root.join("rx")?,
-                dest_path: root.join("staging")?,
-                new_mail: root.join("transfer")?,
-            }
+            let (paths, pin, plan) = prepare_transfer(root, data)?
             let tx = paths.tx_store
             let rx = paths.rx_store
-            std.sys.Fs.write(paths.source_path, data)?
-            let (prepared, pin_line, _) = capture_drill([
-                "resume", "prepare", tx.clone(), paths.source_path.clone(), TEST_ID, TEST_FROM, TEST_TO,
-            ])?
-            assert prepared == 0
-            let pin = pin_line.trim()
-            let plan = std.sys.Fs.read("$tx/plan")?
-            let (initialized, _, _) = capture_drill([
-                "resume", "init", rx.clone(), paths.dest_path.clone(), TEST_ID, TEST_FROM, TEST_TO, pin.clone(),
-            ], plan.view_of())?
-            assert initialized == 0
             let args = build_confirm_args(paths, test_binding(), pin, "1")
             args[0] = "finish"
             if fault == "none" {
-                assert_finish_refused(args, reviewed_pair(paths, pin)?, paths, pin)?
+                assert_transfer_refused(args, reviewed_pair(paths, pin)?, paths, pin)?
                 assert read_store_counter(tx)? == .Some(0) && read_store_counter(rx)? == .Some(0)
             }
 
@@ -1274,7 +1295,7 @@ test "recovery finish requires a fresh partial review and verifies the exact mis
             args[11] = "${spent + 1}"
             if fault == "stop_marker" {
                 std.sys.Fs.write("$rx/expired", [8u8])?
-                assert_finish_refused(args, review, paths, pin)?
+                assert_transfer_refused(args, review, paths, pin)?
                 assert std.sys.Fs.read("$rx/expired")? == [8u8]
                 assert read_store_counter(tx)? == .Some(1) && read_store_counter(rx)? == .Some(1)
                 assert std.sys.Fs.stat("$rx/0")?.file_id() == first_id
@@ -1289,12 +1310,12 @@ test "recovery finish requires a fresh partial review and verifies the exact mis
                 for (index, value) in conflicts {
                     let changed = args.clone()
                     changed[index] = value.clone()
-                    assert_finish_refused(changed, review, paths, pin)?
+                    assert_transfer_refused(changed, review, paths, pin)?
                 }
-                assert_finish_refused(args, review.replace("\"receiver_counter\":1", "\"receiver_counter\":0"), paths, pin)?
-                assert_finish_refused(args, review.replace("[1]", "[0]"), paths, pin)?
+                assert_transfer_refused(args, review.replace("\"receiver_counter\":1", "\"receiver_counter\":0"), paths, pin)?
+                assert_transfer_refused(args, review.replace("[1]", "[0]"), paths, pin)?
                 std.sys.Fs.write(paths.dest_path, [77u8])?
-                assert_finish_refused(args, review, paths, pin)?
+                assert_transfer_refused(args, review, paths, pin)?
                 assert std.sys.Fs.read(paths.dest_path)? == [77u8]
                 std.sys.Fs.remove(paths.dest_path)?
                 assert reviewed_pair(paths, pin)? == review
@@ -1328,19 +1349,119 @@ test "recovery finish requires a fresh partial review and verifies the exact mis
                 let retry = paths.clone()
                 retry.new_mail = root.join("unused")?
                 args[6] = retry.new_mail.clone()
-                assert_finish_refused(args, review, retry, pin)?
+                assert_transfer_refused(args, review, retry, pin)?
                 args[11] = "3"
                 let staged = reviewed_pair(retry, pin)?
                 let marker_id = std.sys.Fs.stat("$rx/staged")?.file_id()
                 let dest_id = std.sys.Fs.stat(paths.dest_path)?.file_id()
-                assert_finish_refused(args, staged, retry, pin)?
+                assert_transfer_refused(args, staged, retry, pin)?
                 assert std.sys.Fs.stat("$rx/staged")?.file_id() == marker_id
                 std.sys.Fs.remove("$rx/staged")?
                 let unmarked = reviewed_pair(retry, pin)?
                 assert unmarked.contains("unmarked")
-                assert_finish_refused(args, unmarked, retry, pin)?
+                assert_transfer_refused(args, unmarked, retry, pin)?
                 assert std.sys.Fs.stat(paths.dest_path)?.file_id() == dest_id
                 assert reviewed_pair(retry, pin)? == unmarked
+            }
+        }
+    }
+}
+
+@target(os: "linux")
+@timeout(ms: 30000)
+test "recovery stage requires a fresh complete review and preserves saved files with zero payload" {
+    provide { std.sys.Host } {
+        if recovery_child_entry()? { return }
+        let data = two_piece_65539_fixture()
+        for fault in ["absent", "unmarked", "last_attempt", "wrong_sent", "wrong_received",
+                      "replace_piece", "replace_copy", "bad_marker"] {
+            let root = std.r#test.TempDir.with_prefix("stage-local")?
+            defer std.r#test.TempDir.close_quiet(move root)
+            let (paths, pin, plan) = prepare_transfer(root, data)?
+            let tx = paths.tx_store
+            let rx = paths.rx_store
+            let spent = if fault == "last_attempt" { std.u64.MAX - 1 } else { 1 }
+            std.sys.Fs.write_durable("$tx/counter", counter_u64_bytes(spent), .Stable)?
+            std.sys.Fs.write_durable("$rx/counter", counter_u64_bytes(1), .Stable)?
+            std.sys.Fs.write_durable("$rx/0", data.view_of()[..PIECE_MAX_BYTES], .Stable)?
+            let first = std.sys.Fs.lstat("$rx/0")?
+            let args = build_confirm_args(paths, test_binding(), pin, "${spent + 1}")
+            args[0] = "stage"
+            if fault == "absent" {
+                assert_transfer_refused(args, reviewed_pair(paths, pin)?, paths, pin)?
+                assert !std.sys.Fs.exists("$rx/1")? && !std.sys.Fs.exists(paths.dest_path)?
+            }
+            std.sys.Fs.write_durable("$rx/1", data.view_of()[PIECE_MAX_BYTES..], .Stable)?
+            let tail = std.sys.Fs.lstat("$rx/1")?
+            let absent = reviewed_pair(paths, pin)?
+            assert absent.contains("\"missing\":[],\"remaining_bytes\":0,\"destination\":\"absent\"")
+            let unmarked = fault == "unmarked" || fault == "replace_copy"
+            if unmarked { std.sys.Fs.write_durable(paths.dest_path, data, .Stable)? }
+            let original: Option<std.sys.FileId> = if unmarked { std.sys.Fs.lstat(paths.dest_path)?.file_id() } else { .None }
+            let review = reviewed_pair(paths, pin)?
+            if unmarked {
+                assert original.is_some() && review.contains("\"destination\":\"unmarked\"")
+                assert_transfer_refused(args, absent, paths, pin)?
+            }
+            if fault == "absent" {
+                args[11] = "1"
+                assert_transfer_refused(args, review, paths, pin)?
+                args[11] = "2"
+                assert_transfer_refused(args, review.replace("\"receiver_counter\":1", "\"receiver_counter\":0"), paths, pin)?
+                assert_transfer_refused(args, review.replace("\"remaining_bytes\":0", "\"remaining_bytes\":1"), paths, pin)?
+                std.sys.Fs.write(paths.dest_path, [98u8])?
+                assert_transfer_refused(args, review, paths, pin)?
+                assert std.sys.Fs.read(paths.dest_path)? == [98u8]
+                std.sys.Fs.remove(paths.dest_path)?
+            }
+            args[0] = "finish"
+            assert_transfer_refused(args, review, paths, pin)?
+            args[0] = "stage"
+            assert !std.sys.Fs.exists("$rx/staged")? && reviewed_pair(paths, pin)? == review
+            assert read_store_counter(tx)? == .Some(spent) && read_store_counter(rx)? == .Some(1)
+            assert std.sys.Fs.lstat("$rx/0")? == first && std.sys.Fs.lstat("$rx/1")? == tail
+
+            let pids = std.sync.Mutex.new(Vec.new<u32>())
+            defer { let _ = std.sync.Mutex.into_inner(move pids) }
+            let (code, out, err, _) = run_live_case(
+                std.os.args(), fault, pids, "", args, std.bytes.of_str(review),
+            )?
+            assert_pids_reaped(pids, 3)
+            assert_redacted_output("$out$err", pin, paths)
+            assert std.sys.Fs.list(paths.new_mail)?.is_empty()
+            assert (std.sys.Fs.lstat(paths.new_mail)?.mode & 511) == 448
+            assert read_store_counter(tx)? == .Some(spent + 1) && read_store_counter(rx)? == .Some(spent + 1)
+            assert std.sys.Fs.read("$tx/plan")? == plan && std.sys.Fs.read("$rx/plan")? == plan
+            assert std.sys.Fs.read(paths.source_path)? == data && std.sys.Fs.read(paths.dest_path)? == data
+            assert std.sys.Fs.read("$rx/0")?.view_of() == data.view_of()[..PIECE_MAX_BYTES]
+            assert std.sys.Fs.read("$rx/1")? == [200u8, 0, 254]
+            assert std.sys.Fs.lstat("$rx/0")? == first
+            assert (std.sys.Fs.lstat("$rx/1")?.file_id() != tail.file_id()) == (fault == "replace_piece")
+            if unmarked {
+                assert (std.sys.Fs.lstat(paths.dest_path)?.file_id() != original) == (fault == "replace_copy")
+            }
+            let marker = std.sys.Fs.read_text("$rx/staged")?
+            let digest = std.enc.hex_32(std.hash.blake3(data.view_of()))
+            assert marker == (if fault == "bad_marker" { std.text.repeat("0", 64) } else { digest })
+            if fault != "absent" && fault != "unmarked" && fault != "last_attempt" {
+                assert code == 1 && out.is_empty() && err.contains("stage outcome unknown")
+                assert err.contains("Preserve the mailbox") && err.contains("inspect-pair")
+                continue
+            }
+            assert code == 0 && err.is_empty() && out.contains("staged from saved pieces on attempt ${spent + 1}")
+            assert out.contains("0 missing pieces (0 payload bytes)") && out.contains("No acceptance, release, collection, or import")
+            if fault == "absent" {
+                let retry = paths.clone()
+                retry.new_mail = root.join("unused")?
+                args[6] = retry.new_mail.clone()
+                args[11] = "3"
+                let staged = reviewed_pair(retry, pin)?
+                let saved = std.sys.Fs.lstat("$rx/staged")?
+                let dest = std.sys.Fs.lstat(paths.dest_path)?
+                assert_transfer_refused(args, staged, retry, pin)?
+                assert_transfer_refused(args, staged.replace("staged", "unmarked"), retry, pin)?
+                assert reviewed_pair(retry, pin)? == staged
+                assert std.sys.Fs.lstat("$rx/staged")? == saved && std.sys.Fs.lstat(paths.dest_path)? == dest
             }
         }
     }
