@@ -1,0 +1,248 @@
+namespace link_lab
+
+priv fn capture_carry(args: Vec<str>) -> (u8, str, str)
+    needs { std.sys.Fs } fails { std.Malformed } {
+    provide { std.sys.Stdio.Capture } {
+        let code = carry_command(args.view_of())
+        (code, std.sys.Stdio.Capture.stdout_text()?, std.sys.Stdio.Capture.stderr_text()?)
+    }
+}
+
+priv fn expect_carry_refusal(args: Vec<str>) needs { std.sys.Fs, std.r#test.Asserts } fails { std.Malformed } {
+    let (code, out, err) = capture_carry(args)?
+    assert code == 3 && out == "" && !err.is_empty()
+    assert !err.contains(args[1]) && !err.contains(args[8]) && !err.contains(args[9])
+}
+
+@target(os: "linux")
+test "offline carry repairs only the opaque tail after a cut and requires separate status" {
+    provide { std.sys.Host } {
+        let root = std.r#test.TempDir.with_prefix("reed")?
+        defer std.r#test.TempDir.close_quiet(move root)
+        let tx = root.join("tx")?
+        let rx = root.join("rx")?
+        let source = root.join("seed.bin")?
+        let destination = root.join("copy.bin")?
+        let medium = root.join("carry")?
+        let bytes = stream_fixture_bytes()
+        let tail: Vec<u8> = [0,128,255]
+        assert bytes.len() == 65539 && bytes[65536..] == tail.view_of()
+        std.sys.Fs.write(source, bytes)?
+        let source_id = std.sys.Fs.stat(source)?.file_id()
+        let digest = chunk_hash(bytes)
+        let (prep, output, _) = drill_capture(["resume", "prepare", tx.clone(), source.clone(), "reed", "pad", "desk", digest.clone()])?
+        assert prep == 0
+        let pin = output.trim()
+        let plan = std.sys.Fs.read("$tx/plan")?
+        let (init, _, _) = drill_capture(["resume", "init", rx.clone(), destination.clone(), "reed", "pad", "desk", pin.clone(), digest.clone()], plan)?
+        assert init == 0
+
+        // Drop the stream after the first put. Withhold its reply from TX.
+        let q = BinaryQuery { pin: pin.clone(), number: 1 }
+        let first = wire_piece(q, 0, bytes[..65536]).get()?
+        let cut = stream_framed_packet(bound_packet(pin, wire_header(q, WIRE_OPEN)))
+        let opening = cut.len()
+        for byte in stream_framed_packet(bound_packet(pin, first)) { cut.push(byte) }
+        let (rc, replies, _, _) = capture_stream(
+            ["resume", "stream", "receive", rx.clone(), destination.clone(), "reed", "pad", "desk", "1", pin.clone()], cut)?
+        assert rc == 1 && replies.len() > opening + 16
+        let (sc, sent, _, _) = capture_stream(
+            ["resume", "stream", "send", tx.clone(), source.clone(), "reed", "pad", "desk", "1", pin.clone()], replies[..opening + 16])?
+        assert sc == 1 && sent == cut
+        let head = std.sys.Fs.stat("$rx/0")?.file_id()
+        assert head.is_some() && std.sys.Fs.read("$rx/0")?.view_of() == bytes[..65536]
+
+        let send_args: Vec<str> = ["send", tx.clone(), source.clone(), medium.clone(), "reed", "pad", "desk",
+            "2", pin.clone(), digest.clone(), "1", "65539", "3", "approve-offline"]
+        let receive_args = send_args.clone()
+        receive_args[0] = "receive"
+        receive_args[1] = rx.clone()
+        receive_args[2] = destination.clone()
+        let sibling = binary_plan("rush", bytes, "pad", "desk")
+        let other_pin = binary_pin(sibling)
+        for args in [send_args.clone(), receive_args.clone()] {
+            let sending = args[0] == "send"
+            for (position, value) in [(4u64, "rush"), (6, "plaza"), (7, "1"), (8, other_pin.clone()),
+                (9, pin.clone()), (10, "2"), (10, "0"), (11, "65538"), (12, "2"), (13, "require-online")] {
+                let bad = args.clone()
+                bad[position] = value.clone()
+                expect_carry_refusal(bad)?
+            }
+            let wrong = args.clone()
+            wrong[2] = root.join("different.bin")?
+            expect_carry_refusal(wrong)?
+            let nested = args.clone()
+            nested[3] = "${args[1]}/inside"
+            expect_carry_refusal(nested)?
+            assert !std.sys.Fs.exists(nested[3])?
+            assert std.sys.Fs.read("${args[1]}/counter")? == counter_bytes(1)
+            if sending {
+                assert !std.sys.Fs.exists(medium)?
+                let (code, out, err) = capture_carry(send_args)?
+                assert code == 4 && out == "" && err.contains("3 payload bytes") && err.contains("unknown")
+                assert std.sys.Fs.list(medium)?.len() == 2 && !std.sys.Fs.exists("$medium/0")?
+                assert std.sys.Fs.read("$medium/plan")? == plan
+                assert std.sys.Fs.read("$medium/1")? == [0u8,128,255]
+                assert std.sys.Fs.list(tx)?.len() == 2 && std.sys.Fs.read("$tx/counter")? == counter_bytes(2)
+                let occupied = args.clone()
+                occupied[7] = "3"
+                expect_carry_refusal(occupied)?
+            }
+        }
+        std.sys.Fs.write("$medium/1", [0u8,128,254])?
+        expect_carry_refusal(receive_args)?
+        std.sys.Fs.write("$medium/1", [0u8,128,255])?
+        std.sys.Fs.write("$medium/plan", std.bytes.of_str(std.json.encode(sibling)))?
+        expect_carry_refusal(receive_args)?
+        std.sys.Fs.write("$medium/plan", plan)?
+        std.sys.write_text("$medium/request", "0")?
+        expect_carry_refusal(receive_args)?
+        std.sys.Fs.remove("$medium/request")?
+        assert std.sys.Fs.read("$rx/counter")? == counter_bytes(1)
+        assert !std.sys.Fs.exists("$rx/1")? && !std.sys.Fs.exists("$rx/staged")? && !std.sys.Fs.exists(destination)?
+        let (received, report, error) = capture_carry(receive_args)?
+        assert received == 0 && error == "" && report.contains("Sender status remains unknown")
+        assert std.sys.Fs.read(destination)? == bytes && std.sys.Fs.read_text("$rx/staged")? == digest
+        assert std.sys.Fs.read("$rx/1")? == [0u8,128,255]
+        assert std.sys.Fs.stat("$rx/0")?.file_id() == head && std.sys.Fs.read("$rx/0")?.view_of() == bytes[..65536]
+        let staged = std.sys.Fs.stat(destination)?.file_id()
+        let repeated = receive_args.clone()
+        repeated[7] = "3"
+        expect_carry_refusal(repeated)?
+        for path in [tx.clone(), rx.clone()] { assert std.sys.Fs.read("$path/counter")? == counter_bytes(2) }
+        let (verified, _, _) = drill_capture(["resume", "verify-staged", rx.clone(), destination.clone(),
+            "reed", "pad", "desk", pin.clone(), digest.clone()])?
+        assert verified == 0
+        let query = BinaryQuery { pin: pin.clone(), number: 3 }
+        let exchange = run_status_exchange(
+            ["resume", "stream", "query", tx.clone(), source.clone(), "reed", "pad", "desk", "3", pin.clone()],
+            ["resume", "stream", "answer", rx.clone(), destination.clone(), "reed", "pad", "desk", "3", pin.clone()],
+            stream_framed_packet(bound_packet(pin, wire_header(query, WIRE_OPEN))))?
+        assert exchange.tx_code == 0 && exchange.rx_code == 0 && exchange.tx_err.contains("0 payload bytes sent")
+        assert exchange.rx_wire == stream_framed_packet(bound_packet(pin, wire_header(query, WIRE_PARTS)))
+        assert std.sys.Fs.stat(destination)?.file_id() == staged && std.sys.Fs.read(destination)? == bytes
+        assert source_id.is_some() && std.sys.Fs.stat(source)?.file_id() == source_id && std.sys.Fs.read(source)? == bytes
+    }
+}
+
+// With an intact, one-owner store, only the current independent review may
+// spend a counter or publish bytes. Each node runs the real command from a
+// fresh one-piece checkpoint. Edges flip one input, not a filesystem event.
+@derive(Copy)
+priv struct CarryReviewModel {}
+
+priv fn carry_review_case(bits: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let receiving = bits & 1 != 0
+    let data: Vec<u8> = [255,0,19]
+    let plan = binary_plan("reed", data, "pad", "desk")
+    let store = "/yard/store"
+    let file = "/yard/file"
+    let dir = "/yard/medium"
+    std.sys.Fs.make_dir_all("/yard")?
+    prepare_binary_store(store, plan)?
+    if !reserve_lookup("$store/counter", 1)? { return false }
+    if receiving {
+        std.sys.write_text("$store/destination", file)?
+        std.sys.Fs.create_dir(dir)?
+        std.sys.write_text("$dir/plan", std.json.encode(plan))?
+        std.sys.Fs.write("$dir/0", data)?
+    } else {
+        std.sys.Fs.write(file, data)?
+    }
+    let args: Vec<str> = [
+        if receiving { "receive" } else { "send" }, store.clone(), file.clone(), dir.clone(), "reed", "pad", "desk",
+        if bits & 2 != 0 { "1" } else { "2" },
+        binary_pin(plan),
+        if bits & 4 != 0 { chunk_hash("other") } else { plan.review.digest.clone() },
+        "0", if bits & 8 != 0 { "2" } else { "3" },
+        if bits & 16 != 0 { "2" } else { "3" },
+        if bits & 32 != 0 { "require-online" } else { "approve-offline" },
+    ]
+    let (code, out, err) = capture_carry(args)?
+    let allowed = bits < 2
+    if std.sys.Fs.read("$store/counter")? != counter_bytes(if allowed { 2 } else { 1 }) ||
+        std.sys.Fs.read_text("$store/plan")? != std.json.encode(plan) ||
+        (allowed && receiving && (code != 0 || !out.contains("unknown"))) ||
+        (allowed && !receiving && (code != 4 || !err.contains("unknown"))) ||
+        (!allowed && (code != 3 || out != "")) { return false }
+    if receiving || allowed {
+        if std.sys.Fs.list(dir)?.len() != 2 || std.sys.Fs.read_text("$dir/plan")? != std.json.encode(plan) ||
+            std.sys.Fs.read("$dir/0")? != data { return false }
+    } else if std.sys.Fs.exists(dir)? { return false }
+    if !receiving { return std.sys.Fs.read(file)? == data && std.sys.Fs.list(store)?.len() == 2 }
+    if !allowed { return !std.sys.Fs.exists(file)? && std.sys.Fs.list(store)?.len() == 3 }
+    std.sys.Fs.read("$store/0")? == data && std.sys.Fs.read(file)? == data &&
+        std.sys.Fs.read_text("$store/staged")? == plan.review.digest
+}
+
+impl verify.Model<u64, u64> for CarryReviewModel {
+    fn init(_m: CarryReviewModel, mut out: Vec<u64>) { out.push(0) }
+    fn actions(_m: CarryReviewModel, _s: u64, mut out: Vec<u64>) {
+        for bit in 0..6 { out.push(bit) }
+    }
+    fn step(_m: CarryReviewModel, s: u64, bit: u64) -> Option<u64> { .Some(s ^ (1 << bit)) }
+    fn check(_m: CarryReviewModel, s: u64, mut broken: Vec<verify.FailureId>) {
+        provide { std.sys.MemFs } {
+            if !(carry_review_case(s) ?? false) {
+                broken.push(verify.FailureId.invariant("offline approval and counter", .Custom("case $s")))
+            }
+        }
+    }
+}
+
+test "offline carry requires independent consent and fresh local counters" {
+    let result = verify.spec<CarryReviewModel, u64, u64>(CarryReviewModel {}).try_explore(verify.ExploreOptions {})
+    result.verdict.assert_proved()
+    assert result.space.is_exhausted()
+    assert result.space.states_len() == 64 && result.space.generated_edges() == 384
+}
+
+
+test "offline carry spends before exposure and cannot silently continue a partial attempt" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let data = stream_fixture_bytes()
+        let digest = chunk_hash(data)
+        std.sys.Fs.make_dir_all("/yard")?
+        std.sys.Fs.write("/yard/source", data)?
+        let (prepared, output, _) = drill_capture(["resume", "prepare", "/yard/tx", "/yard/source", "reed", "pad", "desk"])?
+        let pin = output.trim()
+        let plan = std.sys.Fs.read("/yard/tx/plan")?
+        let (initialized, _, _) = drill_capture(["resume", "init", "/yard/rx", "/yard/copy", "reed", "pad", "desk", pin.clone()], plan)?
+        assert prepared == 0 && initialized == 0
+        let send_args: Vec<str> = ["send", "/yard/tx", "/yard/source", "/yard/cut", "reed", "pad", "desk",
+            "1", pin.clone(), digest.clone(), "0", "65539", "65536", "approve-offline"]
+        let receive_args: Vec<str> = ["receive", "/yard/rx", "/yard/copy", "/yard/full", "reed", "pad", "desk",
+            "1", pin.clone(), digest.clone(), "0", "65539", "65536", "approve-offline"]
+        std.sys.write_text("/yard/tx/expired", "")?
+        expect_carry_refusal(send_args)?
+        std.sys.Fs.remove("/yard/tx/expired")?
+        let changed = data.clone()
+        changed[65538] = 9
+        std.sys.Fs.write("/yard/source", changed)?
+        expect_carry_refusal(send_args)?
+        std.sys.Fs.write("/yard/source", data)?
+        assert std.sys.Fs.read("/yard/tx/counter")? == counter_bytes(0) && !std.sys.Fs.exists("/yard/cut")?
+        // Fail after the plan rename, before the first piece. No automatic retry.
+        provide { FailDestinationDirSync("/yard/cut") } {
+            let (code, out, err) = capture_carry(send_args)?
+            assert code == 1 && out == "" && err.contains("may be spent")
+        }
+        assert std.sys.Fs.read("/yard/tx/counter")? == counter_bytes(1)
+        assert std.sys.Fs.read("/yard/cut/plan")? == plan && !std.sys.Fs.exists("/yard/cut/0")?
+        send_args[3] = "/yard/full"
+        expect_carry_refusal(send_args)?
+        assert !std.sys.Fs.exists("/yard/full")?
+        send_args[7] = "2"
+        let (sent, _, _) = capture_carry(send_args)?
+        assert sent == 4 && std.sys.Fs.read("/yard/full/0")?.view_of() == data[..65536]
+        std.sys.write_text("/yard/rx/closed", "")?
+        expect_carry_refusal(receive_args)?
+        std.sys.Fs.remove("/yard/rx/closed")?
+        assert std.sys.Fs.read("/yard/rx/counter")? == counter_bytes(0) && !std.sys.Fs.exists("/yard/rx/0")?
+        let (received, out, err) = capture_carry(receive_args)?
+        assert received == 4 && out == "" && err.contains("incomplete")
+        assert std.sys.Fs.read("/yard/rx/counter")? == counter_bytes(1)
+        assert std.sys.Fs.read("/yard/rx/0")?.view_of() == data[..65536]
+        assert !std.sys.Fs.exists("/yard/copy")? && !std.sys.Fs.exists("/yard/rx/staged")?
+    }
+}
