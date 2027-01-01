@@ -11,7 +11,7 @@ offers three exercises. Start with the offline one, which needs no network.
 
 | Exercise | What success establishes |
 | --- | --- |
-| [Offline handoff](#offline-handoff) | `stage-file` creates a new local envelope. `stage` streams the same envelope to stdout. With independent receiver approval, `accept` reads stdin or [`pending_accept`](#release-directly-to-a-picker) checks a file against an application limit. Both create or confirm one exact file. None opens a socket. |
+| [Offline handoff](#offline-handoff) | [`pending_stage`](#stage-from-an-application) stages a selected file within the application's byte limit. `stage-file` creates a new local envelope from stdin. `stage` streams the same envelope to stdout. With independent receiver approval, `accept` reads stdin or [`pending_accept`](#release-directly-to-a-picker) checks a file against an application limit. Both create or confirm one exact file. None opens a socket. |
 | [Reviewed UDP export](#send-a-reviewed-export) | Two paired processes exercise replay on one approved route. Check both exits and compare the recovered bytes with the frozen review. |
 | [Synthetic UDP run](#run-locally) | Two or three processes exchange fixed test entries. Never use this mode for application data. |
 
@@ -178,30 +178,41 @@ own fresh review, even after a successful transport retry.
 
 #### Stage from an application
 
-Keep the verified absolute path from the picker. Read only that file,
-without following a final symlink. Run the trusted link binary directly
-with arguments and piped stdin. No shell or path re-entry is needed.
+Keep the verified absolute source path from the picker. Choose a fresh
+absolute pending path in a private directory supporting hard links. Keep
+both parents trusted and stable and stop other writers. Build the
+[sender helper](../link_lab/pending_stage.blood) in the private
+[lab directory](#build-and-check-locally).
 
-1. Pass the selected bytes to `offline-digest RUN`. Require exit 0 and
-   exactly 64 lowercase hex digits on stdout. Retain this digest with the
-   run, sender, receiver and proposed private destination. Show the user
-   what will be staged and wait for explicit approval.
-2. Read the same file again. Pass its current bytes to
-   `stage-file RUN FROM TO DIGEST NEW_ABSOLUTE_OUTPUT` with the **original**
-   digest. Recomputing the approval here would silently accept changes.
-   Keep the application's smaller size limit. Circulation allows 1 byte
-   through 4 MiB of UTF-8, including line endings.
-3. Require exit 0 and empty stdout. The new file contains exactly what
-   `stage` would emit, including its header. Keep it private. Nothing has
-   been sent. File movement, receiver release and app import are separate
-   decisions.
+```sh
+blood --frozen build link_lab.pending_stage.main --opt 1 -o "${LAB:?}/pending_stage"
+```
 
-Use a stable private directory supporting hard links. The helper flushes a
-mode 0600 sibling, links it without replacement and syncs the directory.
-Exit 3 covers a changed payload or a taken name, even for identical bytes.
-An invalid output path such as a relative name returns 2. After exit 1,
-timeout or a lost result, stop writers. A draft may already be visible.
-Repeating `stage-file` cannot tell you whether it matches.
+Invoke the trusted binary directly with arguments. Each call reads one
+nonempty UTF-8 regular file without following a final symlink or reading
+stdin. Supply the application's byte limit from 1 through 4,194,304.
+Line endings count toward the limit. The envelope header is extra.
+
+1. Run `pending_stage RUN FROM TO --digest MAX_PAYLOAD_BYTES ABSOLUTE_SOURCE`.
+   Require exit 0 and exactly 64 lowercase hex digits on stdout. Show
+   the selected export, digest, run, labels, limit and both paths to the
+   sender. Wait for explicit approval of that exact selection.
+2. Run `pending_stage RUN FROM TO DIGEST MAX_PAYLOAD_BYTES ABSOLUTE_SOURCE NEW_ABSOLUTE_PENDING`
+   with the **original** approved values. The helper reopens the source
+   and checks its bytes against the supplied digest. Never substitute a
+   newly computed digest. The digest covers only the payload. The caller
+   must retain the approved labels, paths and limit across both calls.
+3. Require exit 0 and empty stdout. The new private file contains the same
+   envelope as `stage-file`. Nothing has been sent. File movement, receiver
+   release and application import each require a separate decision.
+
+The helper flushes a mode 0600 sibling, links it without replacement and
+syncs the directory. Exit 3 covers a refused source, a review mismatch
+or a taken name, even for identical bytes. Exit 2 prints usage, including
+for `--help`, relative paths and invalid limits. Discard partial output.
+After an I/O failure (exit 1), timeout or lost staging result, stop writers.
+A draft may already be visible. Repeating staging cannot tell you whether
+it matches.
 
 For a read-only sender check, build the local helper with
 `blood --frozen build link_lab.draft_inspect.main -o draft_inspect`.
@@ -304,28 +315,27 @@ The tag export may contain up to 1,048,576 bytes. The general envelope
 reader allows 4,194,561 bytes including the header and LF. A successful
 release says nothing about whether Fibril can import the contents.
 
-From the Circulation checkout, use the [lab binary](#build-and-check-locally)
-to check the selected bytes against the sender's review.
+Build the [sender helper](#stage-from-an-application). Keep the same
+verified `SOURCE` and the picker's limit for both invocations.
 
 ```sh
-"$LINK" offline-digest picker-01 < "${SOURCE:?}"
+"${LAB:?}/pending_stage" picker-01 desk laptop --digest 1048576 "${SOURCE:?}"
 ```
 
-After confirming the digest, set `SENDER_REVIEW` to its 64 hex digits.
-The optional [handoff check](../workflow/handoff.blood) tests refusals,
-exact retry and preservation of a local edit in its own temporary folder.
-It discards the test copy. It never invokes Fibril.
-
-```sh
-blood run workflow.main -- handoff-check "$SOURCE" "${SENDER_REVIEW:?}"
-```
-
-To stage the file after approval, run the following once. Stop on any
+After the sender approves the export, digest, run, labels, limit and both
+paths, set `SENDER_REVIEW` to the original 64 hex digits. Never pipe the
+digest directly into staging. Run the following once. Stop on any
 failure. The envelope is plaintext.
 
 ```sh
-"$LINK" stage-file picker-01 desk laptop "${SENDER_REVIEW:?}" "${PENDING:?}" < "${SOURCE:?}"
+"${LAB:?}/pending_stage" picker-01 desk laptop "${SENDER_REVIEW:?}" 1048576 "${SOURCE:?}" "${PENDING:?}"
 ```
+
+The separate [handoff check](../workflow/handoff.blood),
+`blood run workflow.main -- handoff-check "$SOURCE" "${SENDER_REVIEW:?}"`,
+exercises refusals, exact retry and preservation of a local edit. It uses
+the general 4 MiB limit and discards its test copy. It cannot stage a file
+for this handoff.
 
 On the receiving side, independently confirm the run and both labels.
 Set `RECEIVER_REVIEW` to the reviewed whole payload digest. Then
