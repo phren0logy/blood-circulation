@@ -507,36 +507,45 @@ power-loss durability.
 
 **Proved within bounds on Blood 0.0.30.** The [staging proofs](link_lab/binary_carry_tests.blood)
 run the actual `authorize` and `finish` commands on one-piece MemFs pairs
-with both counters at 2. They assume one owner per intact store, an
-approved medium that only the sender wrote, and collision-free digests.
+with both counters at 2. They assume one owner per intact store,
+collision-free digests and a record digest that the receiving operator got
+directly from the verified sender. Random bytes are fixed in the proofs.
 
-- **Both sides must approve.** Each role has seven requirements that can
+- **Both sides must approve.** Each role has eight requirements that can
   be broken independently. Only a role with none broken spends its attempt
-  or writes. The receiver's seven include a spent counter, absent offline
-  approval, a missing sender approval, one for another attempt, a missing
-  piece and another destination. The proof exhausts 256 states and 2,048 edges.
+  or writes. The receiver's eight include a spent counter, absent offline
+  approval, a missing note, one for another attempt, a digest that does not
+  match, a missing piece and another destination. The proof exhausts 512
+  states and 4,608 edges.
 - **The sender records first.** A run is stopped before or after each
-  filesystem change, from no copy and from an unmarked copy. The approval
-  never exists, and the receiver never spends an attempt or stages, before
-  the sender's counter holds that attempt. A recorded attempt is never
-  issued again. A separately approved attempt 4 then stages the file, or
-  refuses without spending it if the file was already staged. The proof
-  exhausts 72 states and 70 edges.
+  filesystem change, from no copy and from an unmarked copy. The note
+  never exists before the sender's counter holds that attempt. The receiver
+  never spends an attempt or stages unless authorize completed and printed
+  its digest. A recorded attempt is never issued again. A separately
+  approved attempt 4 then stages the file, or refuses without spending it
+  if the file was already staged. The proof exhausts 72 states and 70 edges.
+
+**Observed in MemFs.** With the sender's digest unchanged, finish refused a
+note rebuilt from receiver state alone and a well-formed note with another
+nonce. It also waited when no digest was supplied. Each refusal left the
+counter and destination unchanged. After a lost report, a repeat spent nothing.
+With the system's random source, two attempts drew different nonces.
 
 **Observed on Linux.** Two cut streams left both pieces of a 65,539-byte
-file saved and unstaged. The receiver waited until the sender authorized
-attempt 3, then staged an exact copy. Both pieces kept their file
-identities. A repeat spent nothing. A zero-payload status exchange on
-attempt 4 told the sender.
+file saved and unstaged. The receiver held the note but waited for the
+sender's digest, then staged an exact copy on attempt 3. Both pieces kept
+their file identities. A zero-payload status exchange on attempt 4 told
+the sender.
 
-**Negative controls.** Writing the approval before the counter failed the
-interruption proof. Skipping the approval check, or comparing only its
-length, failed the approval proof. Letting a receiver store authorize, and
-letting a staged file be finished again, each failed a proof and the Linux test.
+**Negative controls.** Ignoring the supplied digest, ignoring the note's
+scope, printing the digest before the note was saved and taking a missing
+digest from the medium each failed a proof. A constant nonce failed the
+nonce test. At `bbb66ad`, saving the note before the counter, letting a receiver
+store authorize and finishing a staged file again were also caught.
 
-The approval is unsigned. These checks do not detect a forged approval from
-someone who can write the medium and knows the pin. They establish no peer
-identity, live transport, power-loss durability, release or import.
+The command cannot tell where a digest came from. The checks give no
+signature, peer identity or protection from a dishonest operator, and
+establish no live transport, power-loss durability, release or import.
 
 ### Single-store binary trial
 

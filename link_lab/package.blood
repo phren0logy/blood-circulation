@@ -6,5 +6,5 @@ Package {
         Dep { name: "discovery" }
         Dep { name: "verify", source: .Blood }
     ]
-    caps: [.Fs, .Env, .Stdio, .Net, .Clock, .Process]
+    caps: [.Fs, .Env, .Stdio, .Net, .Clock, .Process, .Random]
 }
