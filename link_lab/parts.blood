@@ -2,7 +2,7 @@ namespace link_lab
 
 // The manifest digest is supplied independently on each invocation.
 // Only accept may publish. Inspection never requests a decision.
-priv const PARTS_HELP: str = "usage: circulation-link parts plan RUN FROM TO DIGEST < EXPORT\n       circulation-link parts send RUN FROM TO DIGEST PLAN_DIGEST INDEX < EXPORT\n       circulation-link parts send-many RUN FROM TO DIGEST PLAN_DIGEST NEW_DIR INDEX [INDEX ...] < EXPORT\n       circulation-link parts review RUN FROM TO DIGEST PLAN_DIGEST < PLAN\n       circulation-link parts start PLAN_DIGEST NEW_DIR < PLAN\n       circulation-link parts missing PLAN_DIGEST DIR\n       circulation-link parts close PLAN_DIGEST DIR\n       circulation-link parts put PLAN_DIGEST DIR INDEX < PART\n       circulation-link parts inspect PLAN_DIGEST DIR OUTPUT\n       circulation-link parts accept PLAN_DIGEST DIR OUTPUT\nSend-many requires 1 to 64 independently approved decimal indices in increasing order. Missing indices are advice only.\nExit 0 prepares local files only. Withhold all files on failure (1 I/O, 2 usage, 3 refusal).\nClose only a stopped private checkpoint. Exit 0 seals it permanently and retains all files, 1 for I/O failure, 2 for usage, 3 for refusal.\nReview exits 0 for matching metadata only, 1 for I/O failure, 2 for usage, 3 for refusal.\nInspect exits 0 for an exact match, 1 for I/O failure, 2 for usage, 3 for refusal (unverified checkpoint, absent or different destination).\n"
+priv const PARTS_HELP: str = "usage: circulation-link parts plan RUN FROM TO DIGEST < EXPORT\n       circulation-link parts send RUN FROM TO DIGEST PLAN_DIGEST INDEX < EXPORT\n       circulation-link parts send-many RUN FROM TO DIGEST PLAN_DIGEST NEW_DIR INDEX [INDEX ...] < EXPORT\n       circulation-link parts review RUN FROM TO DIGEST PLAN_DIGEST < PLAN\n       circulation-link parts start PLAN_DIGEST NEW_DIR < PLAN\n       circulation-link parts missing PLAN_DIGEST DIR\n       circulation-link parts close PLAN_DIGEST DIR\n       circulation-link parts put PLAN_DIGEST DIR INDEX < PART\n       circulation-link parts put-many PLAN_DIGEST DIR CARRY INDEX [INDEX ...]\n       circulation-link parts inspect PLAN_DIGEST DIR OUTPUT\n       circulation-link parts accept PLAN_DIGEST DIR OUTPUT\nSend-many and put-many require 1 to 64 independently approved decimal indices in increasing order. Missing indices are advice only.\nSend-many prepares local files only. Withhold all files on failure (1 I/O, 2 usage, 3 refusal).\nPut-many checks the selected files (e.g. carry 0 2) before saving to an open checkpoint. Use private directories with one owner.\nExit 0 saves pieces silently without release or receipt. Writes can be partial on I/O failure (1). Reopen with parts missing before retrying. Usage 2, refusal 3.\nClose only a stopped private checkpoint. Exit 0 seals it permanently and retains all files, 1 for I/O failure, 2 for usage, 3 for refusal.\nReview exits 0 for matching metadata only, 1 for I/O failure, 2 for usage, 3 for refusal.\nInspect exits 0 for an exact match, 1 for I/O failure, 2 for usage, 3 for refusal (unverified checkpoint, absent or different destination).\n"
 
 priv fn parts_command(args: Vec<str>, cut: str = "") -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
     if args == ["parts","--help"] { std.sys.Stdio.write_out(PARTS_HELP)?; return 0 }
@@ -18,6 +18,14 @@ priv fn parts_command(args: Vec<str>, cut: str = "") -> u8 needs { std.sys.Stdio
             }
         },
         ("review", 7) => review_parts(args)?,
+        ("put-many", n) if n > 5 && n <= 5 + OFFLINE_LIMIT / CHUNK_BYTES && !args[4].is_empty() => {
+            return receive_parts(args, cut, true) catch {
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("Could not finish put-many. Some pieces may be saved. Check local I/O and run parts missing before retrying.")
+                    1
+                }
+            }
+        },
         ("inspect", 5) => { return inspect_parts(args[2], args[3], args[4])? },
         ("close", 4) | ("start", 4) | ("missing", 4) | ("put", 5) | ("accept", 5) => { return receive_parts(args, cut, true)? },
         _ => 2
@@ -39,11 +47,25 @@ priv fn parts_refusal(op: str, state: CheckpointState = .Open) -> u8 needs { std
             "start" => "Check the reviewed plan and use a new directory.",
             "accept" => "Check the plan, run parts missing and inspect the destination before retrying.",
             "put" => "Check the plan, piece index and exact bytes. Run parts missing before retrying.",
+            "put-many" => "Check the plan, approved indices and carried files. Preserve the checkpoint and run parts missing before retrying.",
             _ => "Preserve the checkpoint. Verify the reviewed plan and source before starting in a new directory.",
         }
     }
     std.sys.Stdio.eprintln("parts $op refused. $hint")
     REFUSED
+}
+
+priv fn selected_indices(args: Vec<str>, start: u64, count: u64) -> Result<Vec<u64>, u8> {
+    let indices: Vec<u64> = []
+    let minimum: u64 = 0
+    for i in start..args.len() {
+        let index = std.num.parse_u64(args[i]) ?? { return .Err(2) }
+        if args[i] != "$index" { return .Err(2) }
+        if index >= count || index < minimum { return .Err(REFUSED) }
+        indices.push(index)
+        minimum = index + 1
+    }
+    .Ok(move indices)
 }
 
 priv fn export_parts(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
@@ -56,16 +78,10 @@ priv fn export_parts(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } f
     }
     if chunk_hash(encoded.view_of()) != args[6] { return REFUSED }
     if args[1] == "send-many" {
-        let indices: Vec<u64> = []
-        let minimum: u64 = 0
-        for i in 8..args.len() {
-            let index = std.num.parse_u64(args[i]) ?? { return 2 }
-            if args[i] != "$index" { return 2 }
-            if index >= plan.hashes.len() || index < minimum { return REFUSED }
-            indices.push(index)
-            minimum = index + 1
+        return match selected_indices(args, 8, plan.hashes.len()) {
+            .Ok(indices) => prepare_parts(args[7], indices, data)?,
+            .Err(code) => code,
         }
-        return prepare_parts(args[7], indices, data)?
     }
     let index = std.num.parse_u64(args[7]) ?? { return 2 }
     if index >= plan.hashes.len() { return REFUSED }
@@ -196,6 +212,28 @@ priv fn checkpoint_refusal(op: str, store: str, plan: ChunkManifest) -> u8 needs
     parts_refusal(op, checkpoint_state(store, plan) ?? .Conflict)
 }
 
+// Check all saved slots, but read only the receiver's selection from carry.
+// Keep the verified bytes across the write boundary. Each save can fail independently.
+priv fn put_many(store: str, plan: ChunkManifest, carry: str, indices: Vec<u64>) -> bool
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    if missing_chunks(store, plan)?.is_none() { return false }
+    let pieces: Vec<std.bytes.Bytes> = []
+    for index in indices {
+        // Classify a final link as a refusal even where a no-follow open reports ELOOP.
+        let entry = std.sys.Fs.lstat("$carry/$index") catch {
+            std.sys.IoError { kind: .NotFound, .. } => { return false },
+            _ => ?
+        }
+        if entry.kind != .File { return false }
+        let .Intact { data } = read_chunk(carry, plan, index)? else { return false }
+        pieces.push(move data)
+    }
+    for i in 0..indices.len() {
+        if !save_chunk(store, plan, indices[i], pieces[i].view_of())? { return false }
+    }
+    true
+}
+
 priv fn receive_parts(args: Vec<str>, cut: str, cli: bool = false) -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
     let op = args[1]
     let store = args[3]
@@ -232,6 +270,16 @@ priv fn receive_parts(args: Vec<str>, cut: str, cli: bool = false) -> u8 needs {
             std.sys.Stdio.eprintln("$remaining payload bytes remaining. Reuse this checkpoint. For listed indices still authorized for delivery, run parts send and parts put, then recheck with parts missing.")
         }
         return 0
+    }
+    if op == "put-many" {
+        match selected_indices(args, 5, plan.hashes.len()) {
+            .Err(2) => { return 2 },
+            .Err(_) => { return parts_refusal(op) },
+            .Ok(indices) => {
+                if put_many(store, plan, args[4], indices)? { return 0 }
+                return checkpoint_refusal(op, store, plan)
+            },
+        }
     }
     if op == "put" {
         let index = std.num.parse_u64(args[4]) ?? { return 2 }

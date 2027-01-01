@@ -95,10 +95,11 @@ to import it.
    gives zero-based indices for the sender to review. For one approved
    index, use `parts send RUN FROM TO DIGEST PLAN_DIGEST INDEX < EXPORT`.
    To [prepare several pieces together](#prepare-several-pieces-together),
-   use `parts send-many`. Both recheck the plan digest. Carry the resulting
-   raw bytes unchanged to `parts put PLAN_DIGEST DIR INDEX < PART` at the
-   receiver. A piece can contain an incomplete UTF-8 character. Never
-   transcode it or store it in a shell variable.
+   use `parts send-many`. Both recheck the plan digest. Carry the raw bytes
+   unchanged. The receiver independently selects what to save with
+   `parts put PLAN_DIGEST DIR INDEX < PART` or `parts put-many`. A piece
+   can contain an incomplete UTF-8 character. Never transcode it or store
+   it in a shell variable.
 4. An empty list means every slot checked out. Only after a new receiver
    decision for that plan and destination, run
    `parts accept PLAN_DIGEST DIR OUTPUT`. This rechecks every piece, joins
@@ -127,23 +128,40 @@ one writer and a fresh name for the output directory.
 Exit 0 leaves only `carry/0` and `carry/2` and writes nothing to stdout.
 The first file ends with the first byte of `ø`. The second contains the
 three bytes of `elm`. Preparation confirms no delivery or release.
+The sender refuses a changed export or occupied directory (exit 3).
+If preparation fails or stops, withhold the entire directory, even if
+it looks complete. Cleanup can fail. Inspect privately and retry with a
+fresh directory and renewed approval.
+
 After carrying the files unchanged over the agreed route, the receiver
-uses the original checkpoint and independently retained pin.
+independently approves indices 0 and 2 for the original checkpoint and
+uses the separately retained plan digest. Keep `carry` and the checkpoint
+in separate private directories with stable, trusted parents and one
+owner. Stop other writers for the entire operation.
 
 ```sh
-"$LINK" parts put "$PLAN_DIGEST" "$DIR" 0 < carry/0 &&
-  "$LINK" parts put "$PLAN_DIGEST" "$DIR" 2 < carry/2 &&
+"$LINK" parts put-many "$PLAN_DIGEST" "$DIR" carry 0 2 &&
   "$LINK" parts missing "$PLAN_DIGEST" "$DIR"
 ```
 
-Expect `[]`. The middle piece stays in place. No file is released.
+Expect silent success from `put-many` and `[]` from `missing`. The middle
+piece stays in place. Exact duplicates keep their original files. Saving
+pieces neither releases the export nor issues a receipt.
 
-Incorrect usage exits 2. An out-of-range or repeated index, reversed
-order, changed export, wrong pin or occupied directory causes refusal
-(exit 3) before any piece is written. On I/O failure (exit 1) or
-interruption, withhold the entire directory, even if it looks complete.
-Cleanup can fail. Inspect privately and retry with a fresh directory
-and renewed approval. There is no crash durability guarantee.
+`parts put-many PLAN_DIGEST DIR CARRY INDEX [INDEX ...]` takes the same
+index format as `send-many`. It checks the open checkpoint and its saved
+pieces, then reads only the named decimal files in `CARRY`. It never scans
+that directory. It checks and holds all selected bytes before the first
+save. A missing, changed or symlinked piece, a conflicting saved piece or
+a sealed checkpoint causes refusal (exit 3). Both commands refuse a
+wrong pin, repeated or out-of-range index or reversed order. Incorrect
+usage exits 2.
+
+Saves are separate. After an I/O error (exit 1) or interruption, some
+pieces may already be present. Preserve both directories and reopen with
+`parts missing PLAN_DIGEST DIR`. Stop if it refuses. Otherwise review the
+remaining indices and retry only those still approved. There is no batch
+rollback or crash durability guarantee.
 
 ### Resume an interrupted local transfer
 

@@ -1,6 +1,6 @@
 namespace link_lab
 
-test "parts send-many prepares only the approved split prefix and short tail for put" {
+test "parts send-many and put-many preserve the split prefix, retained middle and short tail on replay" {
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Stdio.Capture } {
         let tmp = std.r#test.TempDir.with_prefix("pieces")?
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -34,16 +34,84 @@ test "parts send-many prepares only the approved split prefix and short tail for
         assert std.sys.Fs.list(dir)?.len() == 2
         assert std.sys.Fs.read("$dir/0")? == first
         assert std.sys.Fs.read("$dir/2")? == std.bytes.of_str("elm")
-        for index in ["0","2"] {
-            std.sys.Stdio.Capture.feed(std.sys.Fs.read("$dir/$index")?)
-            assert parts_command(["parts","put",pin.clone(),store.clone(),index.clone()])? == 0
-        }
+        std.sys.write_text("$dir/1", "unselected")?
+        let put: Vec<str> = ["parts","put-many",pin.clone(),store.clone(),dir.clone(),"0","2"]
+        std.sys.Stdio.Capture.feed_text("unused")
+        assert parts_command(put)? == 0
+        assert std.sys.Fs.exists("$store/0")? && std.sys.Fs.exists("$store/2")?
+        let prefix = std.sys.Fs.stat("$store/0")?.file_id()
+        let tail = std.sys.Fs.stat("$store/2")?.file_id()
+        assert parts_command(put)? == 0
+        assert std.sys.Stdio.Capture.stdin_left() == 6
+        assert std.sys.Stdio.Capture.stdout_text()? == "" && std.sys.Stdio.Capture.stderr_text()? == ""
+        assert prefix.is_some() && std.sys.Fs.stat("$store/0")?.file_id() == prefix
+        assert tail.is_some() && std.sys.Fs.stat("$store/2")?.file_id() == tail
+        assert std.sys.Fs.read("$store/0")? == first
+        assert std.sys.Fs.read_text("$store/2")? == "elm"
+        assert std.sys.Fs.read("$dir/0")? == first
+        assert std.sys.Fs.read_text("$dir/1")? == "unselected"
+        assert std.sys.Fs.read_text("$dir/2")? == "elm"
         assert parts_command(missing)? == 0
         assert std.sys.Stdio.Capture.stdout_text()? == "[]"
         assert saved.is_some() && std.sys.Fs.stat("$store/1")?.file_id() == saved
         assert std.sys.Fs.read("$store/1")? == middle
         assert std.sys.Fs.list(tmp.path())?.len() == 2
         assert std.sys.Fs.list(store)?.len() == 4
+    }
+}
+
+test "parts put-many refuses a bad final file, selection or checkpoint before saving the first piece" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Stdio.Capture } {
+        let tmp = std.r#test.TempDir.with_prefix("grove")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let store = tmp.join("checkpoint")?
+        let dir = tmp.join("carry")?
+        let first = std.text.repeat("a", 65536)
+        let source = "${first}elm"
+        let plan = freeze_chunks(exact_decision(payload_digest(source)), source) ?? { assert false; return }
+        let manifest = std.json.encode(plan)
+        let pin = payload_digest(manifest)
+        let put: Vec<str> = ["parts","put-many",pin.clone(),store.clone(),dir.clone(),"0","1"]
+        assert start_chunks(store, plan)?
+        std.sys.Fs.create_dir(dir)?
+        std.sys.write_text("$dir/0", first)?
+        assert parts_command(put)? == REFUSED
+        assert !std.sys.Fs.exists("$store/0")? && !std.sys.Fs.exists("$dir/1")?
+        std.sys.write_text("$dir/1","oak")?
+        assert parts_command(put)? == REFUSED
+        assert !std.sys.Fs.exists("$store/0")? && std.sys.Fs.read_text("$dir/1")? == "oak"
+        std.sys.Fs.remove("$dir/1")?
+        std.sys.write_text("$dir/other","elm")?
+        std.sys.Fs.symlink("$dir/other","$dir/1")?
+        assert parts_command(put)? == REFUSED
+        assert !std.sys.Fs.exists("$store/0")? && std.sys.Fs.lstat("$dir/1")?.kind == .Symlink
+        assert std.sys.Fs.read_text("$dir/other")? == "elm"
+        std.sys.Fs.remove("$dir/1")?
+        std.sys.write_text("$dir/1","elm")?
+        assert parts_command(put.slice(0,5))? == 2
+        let cases: Vec<(u64,str,u8)> = [
+            (2,payload_digest("other"),REFUSED), (4,"",2), (6,"0",REFUSED),
+            (6,"2",REFUSED), (6,"01",2), (6,"+1",2), (6,"[1]",2)
+        ]
+        for (i, value, code) in cases {
+            let changed = put.clone()
+            changed[i] = value.clone()
+            assert parts_command(changed)? == code
+            assert std.sys.Fs.list(store)?.len() == 1
+        }
+        std.sys.write_text("$store/1","ash")?
+        assert parts_command(put)? == REFUSED
+        assert !std.sys.Fs.exists("$store/0")? && std.sys.Fs.read_text("$store/1")? == "ash"
+        std.sys.Fs.remove("$store/1")?
+        assert close_chunks(store, plan)?
+        std.sys.Stdio.Capture.clear_stderr()
+        assert parts_command(put)? == REFUSED
+        assert std.sys.Stdio.Capture.stderr_text()? == "parts put-many refused. Checkpoint closed. No further transfer or release.\n"
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        assert std.sys.Fs.list(store)?.len() == 2
+        assert std.sys.Fs.read_text("$store/closed")? == "closed $pin\n"
+        assert std.sys.Fs.read_text("$store/manifest")? == manifest
+        assert std.sys.Fs.read_text("$dir/0")? == first && std.sys.Fs.read_text("$dir/1")? == "elm"
     }
 }
 
@@ -56,6 +124,31 @@ priv layer FailTailWrite: std.sys.Fs needs { std.sys.Fs } {
         std.sys.Fs.write_all(fd, bytes)?
     }
     ..
+}
+
+test "parts put-many leaves progress for missing after a late write failure" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let first = std.text.repeat("a", 65536)
+        let source = "${first}elm"
+        let plan = freeze_chunks(exact_decision(payload_digest(source)), source) ?? { assert false; return }
+        let pin = payload_digest(std.json.encode(plan))
+        assert start_chunks("checkpoint", plan)?
+        std.sys.Fs.create_dir("carry")?
+        std.sys.write_text("carry/0",first)?
+        std.sys.write_text("carry/1","elm")?
+        provide { FailTailWrite } {
+            assert parts_command(["parts","put-many",pin.clone(),"checkpoint","carry","0","1"])? == 1
+        }
+        assert std.sys.Stdio.Capture.stderr_text()? == "Could not finish put-many. Some pieces may be saved. Check local I/O and run parts missing before retrying.\n"
+        let missing: Vec<str> = ["parts","missing",pin.clone(),"checkpoint"]
+        assert parts_command(missing)? == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "[1]"
+        std.sys.Stdio.Capture.clear_stdout()
+        assert parts_command(["parts","put-many",pin,"checkpoint","carry","1"])? == 0
+        assert parts_command(missing)? == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "[]"
+        assert std.sys.Fs.read_text("carry/0")? == first && std.sys.Fs.read_text("carry/1")? == "elm"
+    }
 }
 
 test "parts send-many checks the entire selection and preserves other files on failure" {
@@ -265,6 +358,7 @@ test "help names the link executable in every command list" {
     assert HELP.starts_with("usage: circulation-link iroh-help\n       circulation-link parts --help\n")
     assert PARTS_HELP.starts_with("usage: circulation-link parts ")
     assert PARTS_HELP.contains("parts send-many RUN FROM TO DIGEST PLAN_DIGEST NEW_DIR INDEX [INDEX ...] < EXPORT")
+    assert PARTS_HELP.contains("parts put-many PLAN_DIGEST DIR CARRY INDEX [INDEX ...]")
     assert IROH_HELP.starts_with("usage: circulation-link iroh-plan ")
     for help in [HELP, PARTS_HELP, IROH_HELP] {
         for line in help.split("\n") {
