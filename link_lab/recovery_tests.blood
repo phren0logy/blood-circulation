@@ -271,7 +271,7 @@ priv layer SimRecoveryRunner(ctrl: std.sync.Mutex<SimControl>):
         .Ok(ChildCapture { status: .Code { code }, stdout: move out, stderr: move err })
     }
 
-    fn run_status_pair(
+    fn run_pair(
         cli: str,
         move answer_args: Vec<str>,
         move query_args: Vec<str>,
@@ -414,11 +414,15 @@ test "recovery help usage and pre-exchange refusals spend no counter create no m
             ["-h"],
             ["confirm", "--help"],
             ["confirm", "-h"],
+            ["finish", "--help"],
+            ["finish", "-h"],
         ]
         for help_args in help_cases {
             let (h_code, h_out, h_err, _) = capture_sim_recovery(ctrl, help_args)?
             assert h_code == 0 && h_err == ""
             assert h_out.contains("recovery confirm CLI_ABSOLUTE TX SOURCE RX DEST NEW_MAIL ID FROM TO PIN APPROVED_ATTEMPT < reviewed.json")
+            assert h_out.contains("recovery finish CLI_ABSOLUTE TX SOURCE RX DEST NEW_MAIL ID FROM TO PIN APPROVED_ATTEMPT < reviewed.json")
+            assert h_out.contains("separate approval") && h_out.contains("never sends file bytes")
             assert h_out.contains("4 verified partial") && h_out.contains("3 pre-exchange refusal")
             assert h_out.contains("no acceptance, release, collection, or import")
         }
@@ -1123,15 +1127,14 @@ priv fn recovery_child_entry() -> bool
         args.push(std.sys.Env.var("CIRCULATION_RECOVERY_ARG_$i") ?? "")
     }
     let op = args.get_cloned(1) ?? ""
-    if op == "inspect-pair" {
-        let (code, out, err) = simulate_inspect_pair_on_fs(args.view_of())
-        if !out.is_empty() { std.sys.Stdio.write_out(out.view_of())? }
-        if !err.is_empty() { std.sys.Stdio.write_err_bytes_no_sigpipe(err.view_of())? }
+    if op == "send" && fault == "wrong_index" {
+        let (code, out, _) = capture_drill(args)?
+        std.sys.Stdio.write_out(out.replace("sent [1]", "sent [0]"))?
         std.sys.Process.exit(code)
         return true
     }
 
-    assert op == "answer" || op == "query"
+    assert op == "inspect-pair" || op == "answer" || op == "query" || op == "receive" || op == "send"
     if !order_file.is_empty() && op == "answer" && !std.sys.Fs.exists(order_file)? {
         std.sys.write_text(order_file, "answer")?
     }
@@ -1156,6 +1159,9 @@ priv fn recovery_child_entry() -> bool
     }
 
     let code = link_lab.binary_drill(args)
+    if op == "receive" && code == 0 && fault == "bad_marker" {
+        std.sys.Fs.write("${args[2]}/staged", Vec.filled(64, '0'))?
+    }
     std.sys.Process.exit(code)
     true
 }
@@ -1192,6 +1198,151 @@ priv fn run_live_case(
         LiveRecoveryRunner,
     } {
         capture_recovery(args, stdin, budget_ns)?
+    }
+}
+
+priv fn reviewed_pair(paths: RecoveryPaths, pin: str) -> str
+    needs { std.sys.Fs, std.sys.Clock, std.r#test.Asserts } fails { std.Malformed } {
+    let (code, out, err) = capture_drill([
+        "resume", "inspect-pair", paths.tx_store.clone(), paths.source_path.clone(),
+        paths.rx_store.clone(), paths.dest_path.clone(), TEST_ID, TEST_FROM, TEST_TO, pin.clone(),
+    ])?
+    assert code == 0 && err.is_empty()
+    out
+}
+
+priv fn assert_finish_refused(args: [str], review: str, paths: RecoveryPaths, pin: str)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.r#test.Asserts }
+    fails { std.Malformed, std.sys.IoError } {
+    let pids = std.sync.Mutex.new(Vec.new<u32>())
+    defer { let _ = std.sync.Mutex.into_inner(move pids) }
+    let (code, out, err, _) = run_live_case(
+        std.os.args(), "none", pids, "", args, std.bytes.of_str(review),
+    )?
+    assert code == 3 && out.is_empty() && err.contains("finish refused before exchange")
+    assert_redacted_output(err, pin, paths)
+    assert !std.sys.Fs.exists(paths.new_mail)?
+    assert pids.with { list => list.len() <= 1 }
+}
+
+@target(os: "linux")
+@timeout(ms: 30000)
+test "recovery finish requires a fresh partial review and verifies the exact missing tail after both roles exit" {
+    provide { std.sys.Host } {
+        if recovery_child_entry()? { return }
+        let data = two_piece_65539_fixture()
+        for fault in ["none", "stop_marker", "wrong_index", "bad_marker", "last_attempt"] {
+            let root = std.r#test.TempDir.with_prefix("finish-local")?
+            defer std.r#test.TempDir.close_quiet(move root)
+            let paths = RecoveryPaths {
+                cli: std.sys.Process.self_path()?,
+                tx_store: root.join("tx")?,
+                source_path: root.join("frozen")?,
+                rx_store: root.join("rx")?,
+                dest_path: root.join("staging")?,
+                new_mail: root.join("transfer")?,
+            }
+            let tx = paths.tx_store
+            let rx = paths.rx_store
+            std.sys.Fs.write(paths.source_path, data)?
+            let (prepared, pin_line, _) = capture_drill([
+                "resume", "prepare", tx.clone(), paths.source_path.clone(), TEST_ID, TEST_FROM, TEST_TO,
+            ])?
+            assert prepared == 0
+            let pin = pin_line.trim()
+            let plan = std.sys.Fs.read("$tx/plan")?
+            let (initialized, _, _) = capture_drill([
+                "resume", "init", rx.clone(), paths.dest_path.clone(), TEST_ID, TEST_FROM, TEST_TO, pin.clone(),
+            ], plan.view_of())?
+            assert initialized == 0
+            let args = build_confirm_args(paths, test_binding(), pin, "1")
+            args[0] = "finish"
+            if fault == "none" {
+                assert_finish_refused(args, reviewed_pair(paths, pin)?, paths, pin)?
+                assert read_store_counter(tx)? == .Some(0) && read_store_counter(rx)? == .Some(0)
+            }
+
+            // An interruption saved the first piece. Only the three-byte tail may cross.
+            let spent = if fault == "last_attempt" { std.u64.MAX - 1 } else { 1 }
+            std.sys.Fs.write_durable("$tx/counter", counter_u64_bytes(spent), .Stable)?
+            std.sys.Fs.write_durable("$rx/counter", counter_u64_bytes(1), .Stable)?
+            std.sys.Fs.write_durable("$rx/0", data.view_of()[..PIECE_MAX_BYTES], .Stable)?
+            let first_id = std.sys.Fs.stat("$rx/0")?.file_id()
+            assert first_id.is_some()
+            let review = reviewed_pair(paths, pin)?
+            assert review.contains("\"missing\":[1],\"remaining_bytes\":3,\"destination\":\"absent\"")
+            args[11] = "${spent + 1}"
+            if fault == "stop_marker" {
+                std.sys.Fs.write("$rx/expired", [8u8])?
+                assert_finish_refused(args, review, paths, pin)?
+                assert std.sys.Fs.read("$rx/expired")? == [8u8]
+                assert read_store_counter(tx)? == .Some(1) && read_store_counter(rx)? == .Some(1)
+                assert std.sys.Fs.stat("$rx/0")?.file_id() == first_id
+                assert !std.sys.Fs.exists(paths.dest_path)? && !std.sys.Fs.exists("$rx/1")?
+                continue
+            }
+            if fault == "none" {
+                let conflicts: Vec<(u64, str)> = [
+                    (11, "1"), (11, "3"), (7, TEST_ID_B), (9, "desk-other"),
+                    (10, std.text.repeat("b", 64)), (5, root.join("other")?),
+                ]
+                for (index, value) in conflicts {
+                    let changed = args.clone()
+                    changed[index] = value.clone()
+                    assert_finish_refused(changed, review, paths, pin)?
+                }
+                assert_finish_refused(args, review.replace("\"receiver_counter\":1", "\"receiver_counter\":0"), paths, pin)?
+                assert_finish_refused(args, review.replace("[1]", "[0]"), paths, pin)?
+                std.sys.Fs.write(paths.dest_path, [77u8])?
+                assert_finish_refused(args, review, paths, pin)?
+                assert std.sys.Fs.read(paths.dest_path)? == [77u8]
+                std.sys.Fs.remove(paths.dest_path)?
+                assert reviewed_pair(paths, pin)? == review
+                assert !std.sys.Fs.exists("$rx/1")? && !std.sys.Fs.exists("$rx/staged")?
+                assert std.sys.Fs.read("$tx/plan")? == plan && std.sys.Fs.read("$rx/plan")? == plan
+            }
+
+            let pids = std.sync.Mutex.new(Vec.new<u32>())
+            defer { let _ = std.sync.Mutex.into_inner(move pids) }
+            let (code, out, err, _) = run_live_case(
+                std.os.args(), fault, pids, "", args, std.bytes.of_str(review),
+            )?
+            assert_pids_reaped(pids, 3)
+            assert std.sys.Fs.list(paths.new_mail)?.is_empty()
+            assert (std.sys.Fs.lstat(paths.new_mail)?.mode & 511) == 448
+            assert read_store_counter(tx)? == .Some(spent + 1) && read_store_counter(rx)? == .Some(spent + 1)
+            assert std.sys.Fs.stat("$rx/0")?.file_id() == first_id
+            assert std.sys.Fs.read("$rx/0")?.view_of() == data.view_of()[..PIECE_MAX_BYTES]
+            assert std.sys.Fs.read("$rx/1")? == [200u8, 0, 254]
+            assert std.sys.Fs.read(paths.dest_path)? == data && std.sys.Fs.read(paths.source_path)? == data
+            assert_redacted_output("$out$err", pin, paths)
+            if fault == "wrong_index" || fault == "bad_marker" {
+                assert code == 1 && out.is_empty() && err.contains("outcome unknown")
+                assert err.contains("inspect-pair")
+                continue
+            }
+            assert code == 0 && err.is_empty()
+            assert out.contains("1 missing piece (3 payload bytes)") && out.contains("attempt ${spent + 1}")
+            assert std.sys.Fs.read_text("$rx/staged")? == std.enc.hex_32(std.hash.blake3(data.view_of()))
+            if fault == "none" {
+                let retry = paths.clone()
+                retry.new_mail = root.join("unused")?
+                args[6] = retry.new_mail.clone()
+                assert_finish_refused(args, review, retry, pin)?
+                args[11] = "3"
+                let staged = reviewed_pair(retry, pin)?
+                let marker_id = std.sys.Fs.stat("$rx/staged")?.file_id()
+                let dest_id = std.sys.Fs.stat(paths.dest_path)?.file_id()
+                assert_finish_refused(args, staged, retry, pin)?
+                assert std.sys.Fs.stat("$rx/staged")?.file_id() == marker_id
+                std.sys.Fs.remove("$rx/staged")?
+                let unmarked = reviewed_pair(retry, pin)?
+                assert unmarked.contains("unmarked")
+                assert_finish_refused(args, unmarked, retry, pin)?
+                assert std.sys.Fs.stat(paths.dest_path)?.file_id() == dest_id
+                assert reviewed_pair(retry, pin)? == unmarked
+            }
+        }
     }
 }
 

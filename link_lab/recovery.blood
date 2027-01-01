@@ -21,14 +21,15 @@ priv const MODE_GROUP_OTHER_MASK: u16 = 63
 priv const MODE_EXEC_ANY: u16 = 73
 priv const PRIVATE_DIR_MODE: u32 = 448
 
-priv const RECOVERY_USAGE: str = "usage: recovery --help\n       recovery confirm CLI_ABSOLUTE TX SOURCE RX DEST NEW_MAIL ID FROM TO PIN APPROVED_ATTEMPT < reviewed.json\nExit codes: 0 staged (no acceptance/release/import), 4 verified partial, 3 pre-exchange refusal, 2 usage, 1 unknown."
+priv const RECOVERY_USAGE: str = "usage: recovery --help\n       recovery confirm|finish CLI_ABSOLUTE TX SOURCE RX DEST NEW_MAIL ID FROM TO PIN APPROVED_ATTEMPT < reviewed.json\nExit codes: 0 staged (no acceptance/release/import), 4 verified partial (confirm only), 3 pre-exchange refusal, 2 usage, 1 unknown."
 
 priv const RECOVERY_HELP: str = """
-Confirm a reviewed interrupted binary transfer across a fresh private local mailbox.
+Check status or finish an interrupted binary transfer through a fresh private local mailbox.
 
 Syntax:
   recovery --help | -h
   recovery confirm CLI_ABSOLUTE TX SOURCE RX DEST NEW_MAIL ID FROM TO PIN APPROVED_ATTEMPT < reviewed.json
+  recovery finish CLI_ABSOLUTE TX SOURCE RX DEST NEW_MAIL ID FROM TO PIN APPROVED_ATTEMPT < reviewed.json
 
 Arguments (in order):
   CLI_ABSOLUTE      Absolute path to the trusted executable binary_cli regular file.
@@ -55,16 +56,21 @@ Behavior and boundaries:
   - Refuses conflicts, stale or mismatched attempts, exhausted counters, malformed reports,
     non-private mailbox parents, existing or overlapping mailbox paths, and empty missing lists
     whose destination is not 'staged' before creating NEW_MAIL or reserving counters.
-  - Never edits checkpoints directly and never runs transfer ('send' or 'receive'). Launches
-    'resume answer' first and concurrent 'resume query' across NEW_MAIL with bounded waits, pipe
-    draining, and process-group reaping.
-  - Preserves NEW_MAIL, TX, RX, SOURCE, and DEST after failures. Emits redacted actionable messages
-    with no private child output and grants no acceptance, release, collection, or import.
+  - Stop both peers and keep exclusive control of both stores. Independently review the selection,
+    paths, labels, pin, route and next attempt with both peers. The report identifies progress only.
+  - After inspection, confirm runs only 'resume answer' and 'resume query'. It never sends file bytes
+    or starts finish.
+  - finish requires separate approval to send the reviewed missing pieces and stage the destination.
+    It requires retained pieces, a nonempty missing list and an absent destination. It runs
+    'resume receive' and 'resume send' once. The mailbox exposes the pin, indices and payload in
+    plaintext and does not authenticate either peer. Never reuse a mailbox or reset counters.
+  - Both commands use bounded waits and check both reports and the saved state. Failures leave
+    evidence in place. These commands grant no acceptance, release, collection, or import.
 
 Exit codes:
-  0 staged:               lost or unconfirmed reply recovered; both peers succeeded and local
-                          evidence confirms a durably staged copy (stop without resending).
-  4 verified partial:     unfinished delivery; both peers reported identical missing pieces with
+  0 staged:               both peers succeeded and local evidence confirms a durably staged copy.
+                          Stop without resending. No acceptance, release, collection, or import.
+  4 verified partial:     confirm only. Both peers reported identical missing pieces with
                           0 payload bytes transferred (re-run inspect-pair and obtain fresh
                           approval to finish on a higher attempt via mailbox, stream, or an
                           eligible stage-file UTF-8 envelope with receive-file).
@@ -73,8 +79,8 @@ Exit codes:
                           which require a transfer attempt rather than status-only confirmation).
   2 usage:                invalid CLI invocation; stdin unread and nothing created or spent.
   1 unknown:              I/O error, timeout, child fault, or ambiguous post-spawn outcome;
-                          preserve NEW_MAIL and both stores, and re-run inspect-pair before
-                          retrying status confirmation on a higher approved attempt.
+                          preserve NEW_MAIL, both stores and destination. File bytes may have been
+                          sent by finish. Re-run inspect-pair and check status before any resend.
 """
 
 /// Canonical compact report emitted by `binary_cli resume inspect-pair`.
@@ -90,7 +96,11 @@ pub struct PairInspectionReport {
     pub destination: str
 }
 
+@derive(Copy, Eq)
+priv enum Action { Confirm, Finish }
+
 priv struct Request {
+    action: Action
     cli: str
     tx_store: str
     source_path: str
@@ -121,12 +131,12 @@ priv enum ReportRefusal {
 
 priv enum Outcome {
     Staged
+    Finished { pieces: u64, payload_bytes: u64 }
     Partial { missing_count: u64, remaining_bytes: u64, offline_envelope: bool }
     UnstagedComplete { unmarked: bool, offline_envelope: Option<bool> }
     Refused { reason: str }
     UnknownBeforeMail { reason: str }
     UnknownAfterMail { reason: str }
-    Usage
 }
 
 priv struct ChildDrainState {
@@ -166,10 +176,10 @@ priv service RecoveryRunner {
         budget_ns: u64,
     ) -> Result<ChildCapture, ExecFault>
 
-    fn run_status_pair(
+    fn run_pair(
         cli: str,
-        move answer_args: Vec<str>,
-        move query_args: Vec<str>,
+        move rx_args: Vec<str>,
+        move tx_args: Vec<str>,
         budget_ns: u64,
     ) -> Result<(ChildCapture, ChildCapture), ExecFault>
 }
@@ -267,8 +277,8 @@ priv fn drain_single_bounded(
 }
 
 priv fn drain_pair_bounded(
-    mut answer_child: std.sys.IoChild,
-    mut query_child: std.sys.IoChild,
+    mut rx_child: std.sys.IoChild,
+    mut tx_child: std.sys.IoChild,
     budget_ns: u64,
 ) -> Result<(ChildCapture, ChildCapture), ExecFault> needs { std.sys.Clock } {
     let timer = std.time.Timer.start()
@@ -288,12 +298,12 @@ priv fn drain_pair_bounded(
         let rx_prog = if child_done(rx_state) {
             false
         } else {
-            poll_child_step(mut answer_child, mut rx_state, CHILD_OUTPUT_CAP)?
+            poll_child_step(mut rx_child, mut rx_state, CHILD_OUTPUT_CAP)?
         }
         let tx_prog = if child_done(tx_state) {
             false
         } else {
-            poll_child_step(mut query_child, mut tx_state, CHILD_OUTPUT_CAP)?
+            poll_child_step(mut tx_child, mut tx_state, CHILD_OUTPUT_CAP)?
         }
         if !rx_prog && !tx_prog {
             std.sys.Clock.sleep(std.time.nanos(std.num.min(rem_ns, POLL_SLEEP_NS)))
@@ -328,21 +338,21 @@ priv layer LiveRecoveryRunner: RecoveryRunner needs { ChildSpawn, std.sys.Proces
         drain_single_bounded(mut child, budget_ns)
     }
 
-    fn run_status_pair(
+    fn run_pair(
         cli: str,
-        move answer_args: Vec<str>,
-        move query_args: Vec<str>,
+        move rx_args: Vec<str>,
+        move tx_args: Vec<str>,
         budget_ns: u64,
     ) -> Result<(ChildCapture, ChildCapture), ExecFault> {
-        let answer_child = ChildSpawn.spawn(cli, move answer_args, budget_ns) catch {
+        let rx = ChildSpawn.spawn(cli, move rx_args, budget_ns) catch {
             std.sys.IoError { .. } => { return .Err(.Spawn) },
         }
-        defer std.sys.IoChild.abort(move answer_child)
-        let query_child = ChildSpawn.spawn(cli, move query_args, budget_ns) catch {
+        defer std.sys.IoChild.abort(move rx)
+        let tx = ChildSpawn.spawn(cli, move tx_args, budget_ns) catch {
             std.sys.IoError { .. } => { return .Err(.Spawn) },
         }
-        defer std.sys.IoChild.abort(move query_child)
-        drain_pair_bounded(mut answer_child, mut query_child, budget_ns)
+        defer std.sys.IoChild.abort(move tx)
+        drain_pair_bounded(mut rx, mut tx, budget_ns)
     }
 }
 
@@ -387,7 +397,12 @@ priv fn valid_pin(pin: str) -> bool {
 }
 
 priv fn parse_request(args: [str]) -> Option<Request> {
-    if args.len() != 12 || args[0] != "confirm" { return .None }
+    if args.len() != 12 { return .None }
+    let action: Action = match args[0] {
+        "confirm" => .Confirm,
+        "finish" => .Finish,
+        _ => { return .None },
+    }
     for arg in args {
         if has_nul(arg) { return .None }
     }
@@ -402,6 +417,7 @@ priv fn parse_request(args: [str]) -> Option<Request> {
     }
     let .Some(attempt) = parse_positive_u64(args[11]) else { return .None }
     .Some(Request {
+        action,
         cli: args[1].clone(),
         tx_store: args[2].clone(),
         source_path: args[3].clone(),
@@ -442,8 +458,9 @@ priv fn decode_canonical_pair_report(raw: [u8]) -> Option<PairInspectionReport> 
 
 priv fn validate_pair_report(
     report: PairInspectionReport,
-    approved_attempt: u64,
+    req: Request,
 ) -> Result<(), ReportRefusal> {
+    let approved_attempt = req.scope.attempt
     if report.version != 1 {
         return .Err(.Invalid { reason: "inspection report version is unsupported" })
     }
@@ -474,6 +491,9 @@ priv fn validate_pair_report(
         return .Err(.Invalid { reason: "inspection report destination state is malformed" })
     }
     if report.missing.is_empty() {
+        if req.action == .Finish {
+            return .Err(.Invalid { reason: "finish requires missing pieces and an absent destination" })
+        }
         if report.remaining_bytes != 0 {
             return .Err(.Invalid { reason: "inspection report has zero missing pieces with nonzero remaining bytes" })
         }
@@ -695,9 +715,13 @@ priv fn verify_local_stores_match_report(
         .Ok(ready) => ready,
         .Err(_) => { return .Err("local sender checkpoint readiness check refused") },
     }
-    let offline_envelope = match link_lab.supports_offline_envelope(req.tx_store, req.source_path, req.scope)? {
-        .Ok(supported) => supported,
-        .Err(_) => { return .Err("local sender checkpoint readiness check refused") },
+    let offline_envelope = if req.action == .Confirm {
+        match link_lab.supports_offline_envelope(req.tx_store, req.source_path, req.scope)? {
+            .Ok(supported) => supported,
+            .Err(_) => { return .Err("local sender checkpoint readiness check refused") },
+        }
+    } else {
+        false
     }
     let rx_progress = match link_lab.preflight_receiver(req.rx_store, req.dest_path, req.scope)? {
         .Ok(ready) => ready,
@@ -732,10 +756,13 @@ priv fn inspect_pair_args(req: Request) -> Vec<str> {
     ]
 }
 
-priv fn status_endpoint_args(answer: bool, req: Request) -> Vec<str> {
-    let op = if answer { "answer" } else { "query" }
-    let store = if answer { req.rx_store.clone() } else { req.tx_store.clone() }
-    let file_path = if answer { req.dest_path.clone() } else { req.source_path.clone() }
+priv fn endpoint_args(receiver: bool, req: Request) -> Vec<str> {
+    let op = match req.action {
+        .Confirm => if receiver { "answer" } else { "query" },
+        .Finish => if receiver { "receive" } else { "send" },
+    }
+    let store = if receiver { req.rx_store.clone() } else { req.tx_store.clone() }
+    let file_path = if receiver { req.dest_path.clone() } else { req.source_path.clone() }
     [
         "resume",
         op,
@@ -782,6 +809,45 @@ priv fn expected_partial_query_stderr(
     )
 }
 
+priv fn finish_reports_match(
+    rx: ChildCapture,
+    tx: ChildCapture,
+    report: PairInspectionReport,
+) -> bool {
+    let attempt = report.next_attempt
+    let bytes = report.remaining_bytes
+    let received = "Confirmed staged destination for attempt $attempt: received ${report.missing.len()} pieces ($bytes payload bytes). No application import performed.\n"
+    let sent = "Confirmed staging for attempt $attempt: sent ${std.json.encode(report.missing)} ($bytes payload bytes). No release or import performed.\n"
+    rx.status == (.Code { code: 0 }) && tx.status == (.Code { code: 0 }) &&
+        rx.stderr.is_empty() && tx.stderr.is_empty() &&
+        rx.stdout == std.bytes.of_str(received) && tx.stdout == std.bytes.of_str(sent)
+}
+
+// At the last representable attempt there is no higher scope for preflight.
+// Compare the files and every piece directly against the pinned plan instead.
+priv fn verify_last_finish(req: Request, plan: [u8], counts: link_lab.SenderCounts) -> bool
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let digest = try {
+        std.json.Cursor.new(plan).field("review")?.field("digest")?.as_str()?
+    } catch {
+        std.json.Bad { .. } => { return false },
+    }
+    let source = std.sys.Fs.read_regular_bounded_nofollow(req.source_path, counts.length)?
+    let dest = std.sys.Fs.read_regular_bounded_nofollow(req.dest_path, counts.length)?
+    let marker = std.sys.Fs.read_regular_bounded_nofollow("${req.rx_store}/staged", PIN_BYTES)?
+    if source.len() != counts.length || std.enc.hex_32(std.hash.blake3(source.view_of())) != digest ||
+        dest.view_of() != source.view_of() || marker.view_of() != std.bytes.of_str(digest).view_of() {
+        return false
+    }
+    for i in 0..counts.pieces {
+        let start = i * PIECE_MAX_BYTES
+        let end = std.num.min(start + PIECE_MAX_BYTES, counts.length)
+        let piece = std.sys.Fs.read_regular_bounded_nofollow("${req.rx_store}/$i", end - start)?
+        if piece.view_of() != source.view_of()[start..end] { return false }
+    }
+    true
+}
+
 priv fn verify_post_exchange_evidence(
     req: Request,
     pre_report: PairInspectionReport,
@@ -809,6 +875,10 @@ priv fn verify_post_exchange_evidence(
         if post_counts != pre_counts { return false }
         let .Ok(post_rx) = link_lab.preflight_receiver(req.rx_store, req.dest_path, next_scope)? else {
             return false
+        }
+        if req.action == .Finish {
+            return post_rx.destination == .Staged && post_rx.missing.is_empty() &&
+                post_rx.remaining_bytes == 0
         }
         if post_rx.missing != pre_report.missing ||
             post_rx.remaining_bytes != pre_report.remaining_bytes ||
@@ -843,6 +913,9 @@ priv fn verify_post_exchange_evidence(
     if tx_plan.view_of() != rx_plan.view_of() || plan_pin != req.scope.pin {
         return false
     }
+    if req.action == .Finish {
+        return verify_last_finish(req, tx_plan.view_of(), pre_counts)?
+    }
     if pre_report.missing.is_empty() {
         let .Ok(.Some(dest_info)) = lstat_optional(req.dest_path)? else { return false }
         let .Ok(.Some(marker_info)) = lstat_optional("${req.rx_store}/staged")? else { return false }
@@ -862,9 +935,8 @@ priv fn fault_reason(phase: str, fault: ExecFault) -> str {
     }
 }
 
-priv fn evaluate_recovery(args: [str], budget_ns: u64) -> Outcome
+priv fn evaluate_recovery(req: Request, budget_ns: u64) -> Outcome
     needs { std.sys.Fs, std.sys.Stdio, RecoveryRunner } {
-    let .Some(req) = parse_request(args) else { return .Usage }
     if req.scope.binding.sender == req.scope.binding.receiver || !valid_pin(req.scope.pin) {
         return .Refused { reason: "peer labels or plan pin are invalid" }
     }
@@ -880,7 +952,7 @@ priv fn evaluate_recovery(args: [str], budget_ns: u64) -> Outcome
     let .Some(reviewed_report) = decode_canonical_pair_report(reviewed_raw.view_of()) else {
         return .Refused { reason: "reviewed inspection JSON is malformed or non-canonical" }
     }
-    if validate_pair_report(reviewed_report, req.scope.attempt) is .Err(refusal) {
+    if validate_pair_report(reviewed_report, req) is .Err(refusal) {
         return match refusal {
             .Invalid { reason } => .Refused { reason },
             .UnstagedComplete { unmarked } => .UnstagedComplete {
@@ -916,7 +988,10 @@ priv fn evaluate_recovery(args: [str], budget_ns: u64) -> Outcome
     let .Some(live_report) = decode_canonical_pair_report(inspect_capture.stdout.view_of()) else {
         return .Refused { reason: "live inspect-pair output was malformed or non-canonical" }
     }
-    if validate_pair_report(live_report, req.scope.attempt) is .Err(refusal) {
+    if req.action == .Finish && !inspect_capture.stderr.is_empty() {
+        return .Refused { reason: "live inspect-pair produced unexpected diagnostics" }
+    }
+    if validate_pair_report(live_report, req) is .Err(refusal) {
         return match refusal {
             .Invalid { reason } => .Refused { reason },
             .UnstagedComplete { unmarked } => .UnstagedComplete {
@@ -937,6 +1012,9 @@ priv fn evaluate_recovery(args: [str], budget_ns: u64) -> Outcome
     let (pre_counts, offline_envelope) = match checked_stores {
         .Ok(verified) => verified,
         .Err(reason) => { return .Refused { reason } },
+    }
+    if req.action == .Finish && live_report.missing.len() == pre_counts.pieces {
+        return .Refused { reason: "finish requires at least one verified piece already saved" }
     }
 
     std.sys.Fs.create_dir_mode(req.new_mail, PRIVATE_DIR_MODE) catch {
@@ -965,17 +1043,16 @@ priv fn evaluate_recovery(args: [str], budget_ns: u64) -> Outcome
         return .UnknownAfterMail { reason: "syncing or verifying created mailbox directory failed" }
     }
 
-    let answer_args = status_endpoint_args(true, req)
-    let query_args = status_endpoint_args(false, req)
-    let (rx_cap, tx_cap) = match RecoveryRunner.run_status_pair(
+    let (rx_cap, tx_cap) = match RecoveryRunner.run_pair(
         req.cli,
-        move answer_args,
-        move query_args,
+        endpoint_args(true, req),
+        endpoint_args(false, req),
         budget_ns,
     ) {
         .Ok(pair) => move pair,
         .Err(fault) => {
-            return .UnknownAfterMail { reason: fault_reason("concurrent status recovery", fault) }
+            let phase = if req.action == .Finish { "local transfer" } else { "concurrent status recovery" }
+            return .UnknownAfterMail { reason: fault_reason(phase, fault) }
         },
     }
 
@@ -988,6 +1065,13 @@ priv fn evaluate_recovery(args: [str], budget_ns: u64) -> Outcome
         return .UnknownAfterMail {
             reason: "post-exchange mailbox, counter, or checkpoint evidence was incomplete or inconsistent",
         }
+    }
+
+    if req.action == .Finish {
+        if !finish_reports_match(rx_cap, tx_cap, live_report) {
+            return .UnknownAfterMail { reason: "transfer reports did not both confirm the reviewed pieces and bytes" }
+        }
+        return .Finished { pieces: live_report.missing.len(), payload_bytes: live_report.remaining_bytes }
     }
 
     let attempt = req.scope.attempt
@@ -1036,17 +1120,19 @@ priv fn evaluate_recovery(args: [str], budget_ns: u64) -> Outcome
 priv fn run_recovery(args: [str], budget_ns: u64 = DEFAULT_BUDGET_NS) -> u8
     needs { std.sys.Fs, std.sys.Stdio, RecoveryRunner } {
     if (args.len() == 1 && (args[0] == "--help" || args[0] == "-h")) ||
-        (args.len() == 2 && args[0] == "confirm" && (args[1] == "--help" || args[1] == "-h")) {
+        (args.len() == 2 && (args[0] == "confirm" || args[0] == "finish") &&
+            (args[1] == "--help" || args[1] == "-h")) {
         if (try std.sys.Stdio.write_out(RECOVERY_HELP)).is_err() {
             return EXIT_UNKNOWN
         }
         return EXIT_STAGED
     }
-    match evaluate_recovery(args, budget_ns) {
-        .Usage => {
-            std.sys.Stdio.eprintln(RECOVERY_USAGE)
-            EXIT_USAGE
-        },
+    let .Some(req) = parse_request(args) else {
+        std.sys.Stdio.eprintln(RECOVERY_USAGE)
+        return EXIT_USAGE
+    }
+    let operation = if req.action == .Finish { "finish" } else { "confirmation" }
+    match evaluate_recovery(req, budget_ns) {
         .UnstagedComplete { unmarked, offline_envelope } => {
             let copy_state = if unmarked { "unmarked" } else { "absent" }
             let route_hint = match offline_envelope {
@@ -1061,7 +1147,7 @@ priv fn run_recovery(args: [str], budget_ns: u64 = DEFAULT_BUDGET_NS) -> u8
         },
         .Refused { reason } => {
             std.sys.Stdio.eprintln(
-                "Recovery confirmation refused before exchange: $reason. Mailbox was not created, no counter was spent, and checkpoints are unchanged. Preserve both stores and destination, re-run inspect-pair, and obtain fresh explicit approval before retrying; no acceptance, release, collection, or import performed."
+                "Recovery $operation refused before exchange: $reason. Mailbox was not created, no counter was spent, and checkpoints are unchanged. Preserve both stores and destination, re-run inspect-pair, and obtain fresh explicit approval before retrying; no acceptance, release, collection, or import performed."
             )
             EXIT_REFUSED
         },
@@ -1077,16 +1163,34 @@ priv fn run_recovery(args: [str], budget_ns: u64 = DEFAULT_BUDGET_NS) -> u8
             EXIT_PARTIAL
         },
         .UnknownBeforeMail { reason } => {
+            if req.action == .Finish {
+                std.sys.Stdio.eprintln(
+                    "Recovery finish outcome unknown before mailbox creation: $reason. No transfer ran. Preserve both stores and destination. Inspect locally before retrying."
+                )
+                return EXIT_UNKNOWN
+            }
             std.sys.Stdio.eprintln(
                 "Recovery confirmation outcome unknown before mailbox creation: $reason. Mailbox was not created and no status exchange ran; preserve both stores and destination, inspect locally before retrying, and assume no acceptance, release, collection, or import."
             )
             EXIT_UNKNOWN
         },
         .UnknownAfterMail { reason } => {
+            if req.action == .Finish {
+                std.sys.Stdio.eprintln(
+                    "Recovery finish outcome unknown: $reason. The attempt may be spent and bytes may have been sent or staged. Preserve the mailbox, both stores and destination. Stop both peers, re-run inspect-pair and check status before any separately approved retry. Assume no acceptance, release, collection, or import."
+                )
+                return EXIT_UNKNOWN
+            }
             std.sys.Stdio.eprintln(
                 "Recovery confirmation outcome unknown: $reason. Mailbox and stores were preserved, an attempt may be spent, and staging remains unconfirmed; re-run inspect-pair before any higher approved status check in a new private mailbox or on a fresh stream, do not resend payload while status is unknown, and assume no acceptance, release, collection, or import."
             )
             EXIT_UNKNOWN
+        },
+        .Finished { pieces, payload_bytes } => {
+            let unit = if pieces == 1 { "piece" } else { "pieces" }
+            let line = "Recovery finish staged on attempt ${req.scope.attempt}. Transferred $pieces missing $unit ($payload_bytes payload bytes). No acceptance, release, collection, or import performed.\n"
+            if (try std.sys.Stdio.write_out(line)).is_err() { return EXIT_UNKNOWN }
+            EXIT_STAGED
         },
         .Staged => {
             let line = "Recovery confirmation staged: confirmed 0 missing pieces (0 payload bytes transferred, no staging writes). Staged only; no acceptance, release, collection, or import performed.\n"

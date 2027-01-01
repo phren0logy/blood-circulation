@@ -2,13 +2,15 @@
 
 Use this when you control both private stores and need to know what
 survived an interruption. Stop both peers and keep one exclusive owner
-per store throughout inspection and confirmation. Preserve the frozen
+per store throughout inspection, confirmation and transfer. Preserve the frozen
 source, original destination, stores and any earlier mailbox. Never
 reset a counter or infer approval from saved files.
 
-The first step reads local evidence. The optional second step asks for
-status through a fresh private mailbox. Neither step resends file bytes
-or authorizes import, release or job acceptance.
+Inspection reads local evidence. `recovery confirm` asks for status
+through a fresh private mailbox and sends no file bytes. It stops even
+if pieces are missing. Only a separately approved [`recovery finish`](#finish-a-partial-transfer)
+can send those pieces and stage the file through this command.
+None of these steps authorizes import, release or job acceptance.
 
 ## Inspect without spending an attempt
 
@@ -68,8 +70,9 @@ For the original attempt 1 examples, compare these outcomes.
 - **Unfinished pieces** (non-empty `missing`, `destination` `"absent"`):
   after the [piece interruption](../docs/i2p.md#restart-after-a-piece-is-cut-short),
   expect `[1]` missing, three bytes remaining and an absent destination
-  while piece 0 stays saved. Obtain fresh approval to transfer missing
-  pieces on `next_attempt` via `resume receive` and `resume send` in a
+  while piece 0 stays saved. With fresh approval, use
+  [`recovery finish`](#finish-a-partial-transfer) on `next_attempt`.
+  Other options include `resume receive` and `resume send` in a
   new empty private mailbox, `resume stream send` and `resume stream
   receive` on a fresh stream, or [`resume receive-file`](parcel_receive.md)
   from an approved `circulation-link stage-file` envelope when the source
@@ -115,3 +118,51 @@ and failures go to stderr. Check the exit code before using the result.
 | 3 | Confirmation refused before exchange. Review the inputs and checkpoint evidence; if all pieces are present with an `absent` or `unmarked` destination, finish staging on an approved transfer attempt rather than retrying `recovery confirm`. |
 | 2 | Check the command arguments. |
 | 1 | Outcome unknown. Preserve the mailbox and both stores, stop both peers, and re-run `inspect-pair` before any higher approved status check; do not resend payload while status is unknown. |
+
+## Finish a partial transfer
+
+Use `finish` only when some verified pieces are saved, others are
+missing and the bound destination is absent. If every piece is missing,
+review the full transfer separately. If every piece is present, follow
+the [inspection guidance](#inspect-without-spending-an-attempt) for
+staged or unfinished copies. Never remove a marker to force a retry.
+
+For example, suppose attempt 1 stopped during the second piece of the
+65,539-byte example. After reviewing the partial report, you approved
+`confirm` on attempt 2 and it exited 4. That check spent attempt 2.
+Keep its mailbox and take a new report with both peers stopped.
+
+```sh
+(set -C; ./cli resume inspect-pair pad/tx pad/item desk/rx desk/out cedar724 pad desk "$pin" >review-3.json) || exit 1
+cat review-3.json
+```
+
+```json
+{"version":1,"sender_counter":2,"receiver_counter":2,"next_attempt":3,"missing":[1],"remaining_bytes":3,"destination":"absent"}
+```
+
+Stop if the report differs. Verify the original selection, frozen source,
+destination, stores, ID, peers and plan pin independently. Obtain explicit
+approval from both sides to transfer piece 1 and stage this file on
+attempt 3. The local mailbox exposes the missing bytes, indices and pin
+in plaintext. Use a new, absent path under a private directory with mode
+`0700`, with both executables trusted and built from the same revision.
+Do not pipe inspection directly into `finish`.
+
+```sh
+./recovery finish "$PWD/cli" pad/tx pad/item desk/rx desk/out mail-3 cedar724 pad desk "$pin" 3 <review-3.json
+```
+
+The command compares a new inspection with the exact reviewed line and
+checks both stores before creating the mailbox. It runs `resume receive`
+and `resume send` once. Exit 0 requires both reports to agree with the
+reviewed transfer, both counters to match the attempt, an empty mailbox
+and verified staging. Expect one piece and three payload bytes. Piece 0
+stays in place. After success, compare the complete file with
+`cmp pad/item desk/out` and stop.
+
+Exit 3 means refusal before exchange. Keep the evidence and inspect
+again. Exit 2 means invalid arguments. On exit 1, bytes may already
+have crossed and the destination may be staged. Keep both stores, the
+mailbox and destination, stop both peers and inspect again. Check status
+before considering another transfer. Never retry automatically.
