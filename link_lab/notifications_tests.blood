@@ -30,10 +30,53 @@ test "notification store survives reopen and replay without redisplaying a dismi
 test "desktop presentation keeps remote text in one escaped literal argument" {
     let cmd = popup(circulation.Alert {
         id: "1-1", topic: "builds",
-        notice: circulation.Notice { message: "--option <b> &", priority: "high" },
+        notice: circulation.Notice { message: "--option <b>\u{2028}&\u{2029}", priority: "high" },
     })
     assert cmd.program == "/usr/bin/notify-send"
-    assert cmd.args == ["--urgency", "critical", "--", "Circulation · builds", "--option &lt;b&gt; &amp;"]
+    assert cmd.args == ["--urgency", "critical", "--", "Circulation · builds", "--option &lt;b&gt;\\u2028&amp;\\u2029"]
+}
+
+@timeout(ms: 5000)
+test "retained separators stay on one line and review JSON preserves literal escapes" {
+    provide { std.sys.Host } {
+        let root = std.r#test.TempDir.with_prefix("birds")?
+        defer std.r#test.TempDir.close_quiet(move root)
+        let dir = root.join("nest")?
+        std.sys.Fs.create_dir_mode(dir, 448)?
+        let box = circulation.Notifications.new(17)?
+        box.subscribe("birds")?
+        let id = box.publish("birds", circulation.Notice { message: "marker", priority: "low" })?
+        let raw = box.snapshot().replace("marker", "a\u{2028}b\u{2029}c")
+        let old = circulation.Notifications.restore(raw)?
+        let _ = old.publish("birds", circulation.Notice { message: "a\\u2028b\\u2029c", priority: "low" })?
+        save(dir, old)?
+        let line = "[birds] low  a\\u2028b\\u2029c\n"
+        provide { std.sys.Stdio.Capture, std.sys.Process.Test } {
+            assert run(["--store", dir.clone(), "notifications"])? == 0
+            assert std.sys.Stdio.Capture.stdout_text()? == "17-1 ${line}17-2 $line"
+        }
+        provide { std.sys.Stdio.Capture, std.sys.Process.Test, std.sys.Clock.Test } {
+            let stopped = provide { OnePass } {
+                run(["--store", dir.clone(), "follow"]) catch {
+                    std.sys.IoError { kind: .TimedOut, .. } => 9,
+                    _ => ?
+                }
+            }
+            assert stopped == 9
+            assert std.sys.Stdio.Capture.stdout_text()? == "17-1 ${line}17-2 $line"
+        }
+        for key in [id, "17-2"] {
+            let (notice, digest) = old.review_one("birds", key)?
+            provide { std.sys.Stdio.Capture } {
+                assert run(["--store", dir.clone(), "review-one", "birds", key.clone()])? == 0
+                let out = std.sys.Stdio.Capture.stdout_text()?
+                assert !out.contains("\u{2028}") && !out.contains("\u{2029}")
+                let json = out.lines()[2][8..]
+                assert out == "Topic: birds\nID: $key\nNotice: $json\nDigest: $digest\n"
+                assert std.json.decode<circulation.Notice>(json)?.message == notice.message
+            }
+        }
+    }
 }
 
 priv layer InterruptNotice(after: bool): std.sys.Fs needs { std.sys.Fs } {

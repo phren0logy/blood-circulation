@@ -52,6 +52,54 @@ test "notifications refuse topic substitution, spoofed local IDs, collisions and
     assert target.snapshot() == before
 }
 
+test "publication refuses line and paragraph separators without consuming a tick" {
+    let box = Notifications.new(17)?
+    let before = box.snapshot()
+    for separator in ["\u{2028}", "\u{2029}", "\r", "\n", "\u{85}"] {
+        assert (try box.publish("birds", example_notice("lark$separator finch"))).is_err()
+        assert box.snapshot() == before
+    }
+    assert box.publish("birds", example_notice("\u{2027}\\u2028\\u2029\u{202a}"))? == "17-1"
+}
+
+test "historical separators survive review, selected transfer and topic replay" {
+    let log = Replica.new(17)
+    for message in ["lark\u{2028}finch", "lark\u{2029}finch", "swift"] {
+        log.append("birds", std.json.encode(example_notice(message)))?
+    }
+    let raw = std.json.encode(NoticeState { log: log.snapshot(), topics: ["birds"], read: [] })
+    let box = Notifications.restore(raw)?
+    assert box.snapshot() == raw
+    let feed = box.export_topic("birds")?
+    let relay = Notifications.new(19)?
+    relay.subscribe("birds")?
+    assert relay.import_topic("birds", feed)? == 3
+    assert relay.export_topic("birds")? == feed
+    let target = Notifications.new(18)?
+    target.subscribe("birds")?
+    for i in 0..2 {
+        let id = "17-${i + 1}"
+        let (notice, digest) = box.review_one("birds", id)?
+        assert notice.message == box.unread(0)?[i].notice.message
+        assert std.json.encode(notice) == log.entries[i].text
+        assert digest == notice_digest(log.entries[i])
+        assert relay.review_one("birds", id)?.1 == digest
+        let key = NoticeKey { id: id.clone(), digest }
+        let one = box.export_one("birds", key)?
+        assert target.import_one("birds", key, one)? == 1
+        assert target.export_one("birds", key)? == one
+        target.acknowledge(id)?
+        assert target.import_one("birds", key, one)? == 0
+    }
+    assert target.import_topic("birds", feed)? == 1
+    let reopened = Notifications.restore(target.snapshot())?
+    let before = reopened.snapshot()
+    assert reopened.import_topic("birds", feed)? == 0
+    assert reopened.snapshot() == before && reopened.export_topic("birds")? == feed
+    assert reopened.unread(0)?.len() == 1 && reopened.unread(0)?[0].id == "17-3"
+    assert box.unread(0)?.len() == 3
+}
+
 // Two independent writers, one selected notice each. Reverse arrival order,
 // acknowledge the first or leave it unread, then cross the expiry boundary.
 // Restart and replay must preserve exactly the modeled visible IDs.

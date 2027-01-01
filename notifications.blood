@@ -77,7 +77,11 @@ pub fn Notifications.unsubscribe(mut box: Notifications, topic: str) fails { Inv
 pub fn Notifications.subscriptions(box: Notifications) -> Vec<str> { box.topics.clone() }
 
 pub fn Notifications.publish(mut box: Notifications, topic: str, notice: Notice) -> str fails { InvalidNotice } {
-    if !valid_topic(topic) || !valid_notice(notice) { fail InvalidNotice {} }
+    // Older records can contain these separators. Keep their canonical bytes readable.
+    if !valid_topic(topic) || !valid_notice(notice) ||
+        notice.message.contains("\u{2028}") || notice.message.contains("\u{2029}") {
+        fail InvalidNotice {}
+    }
     box.log.append(topic, std.json.encode(notice)) ?? { fail InvalidNotice {} }
     "${box.log.id}-${box.log.clock}"
 }

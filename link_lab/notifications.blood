@@ -20,6 +20,7 @@ Usage: circulation --store DIR COMMAND
   serve TOPIC NEW_DIR              Mirror one topic to NEW_DIR/feed until interrupted
 
 Topics are case-sensitive ASCII letters, digits, - or _. Use trusted private directories.
+Publish single-line messages. Displays escape stored U+2028 and U+2029 as visible text.
 Use distinct writer IDs. Snapshots contain plaintext history, including expired notices.
 Authenticate the source separately. Never expose the store. Follow prints unread notices
 once per run. For one notice, independently approve the topic, ID and digest at both ends.
@@ -98,11 +99,15 @@ priv fn change(dir: str, args: [str], now: i64) -> u8 needs { std.sys.Fs, std.sy
     0
 }
 
+priv fn single_line(text: str) -> str {
+    text.replace("\u{2028}", "\\u2028").replace("\u{2029}", "\\u2029")
+}
+
 // Use a fixed executable and literal arguments. Never treat message text as markup.
 priv fn popup(alert: circulation.Alert) -> std.sys.Command {
     let cmd = std.sys.command("/usr/bin/notify-send")
     let urgency = if alert.notice.priority == "high" { "critical" } else { alert.notice.priority.clone() }
-    let body = alert.notice.message.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    let body = single_line(alert.notice.message).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
     cmd.args = ["--urgency", urgency, "--", "Circulation · ${alert.topic}", body]
     cmd.timeout_ns = 5000000000
     move cmd
@@ -114,7 +119,7 @@ priv fn display(dir: str, now: i64, desktop: bool, mut seen: Set<str>, topic: Op
         if topic is .Some(selected) && alert.topic != selected { continue }
         if seen.contains(alert.id) { continue }
         let n = alert.notice
-        std.sys.Stdio.write_out("${alert.id} [${alert.topic}] ${n.priority}  ${n.message}\n")?
+        std.sys.Stdio.write_out("${alert.id} [${alert.topic}] ${n.priority}  ${single_line(n.message)}\n")?
         let _ = seen.insert(alert.id.clone())
         if desktop {
             let shown = try std.sys.Process.run_status(popup(alert))
@@ -147,7 +152,9 @@ priv fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio,
     let now = std.sys.Clock.wall().ns / 1000000000
     if op == "review-one" && count == 5 {
         let (notice, digest) = load(dir)?.review_one(args[3], args[4])?
-        std.sys.Stdio.write_out("Topic: ${args[3]}\nID: ${args[4]}\nNotice: ${std.json.encode(notice)}\nDigest: $digest\n")?
+        // Encode first so literal backslashes stay distinct from JSON escapes.
+        let json = single_line(std.json.encode(notice))
+        std.sys.Stdio.write_out("Topic: ${args[3]}\nID: ${args[4]}\nNotice: $json\nDigest: $digest\n")?
     } else if op == "export-one" && count == 6 {
         std.sys.Stdio.write_out(load(dir)?.export_one(args[3], circulation.NoticeKey { id: args[4].clone(), digest: args[5].clone() })?)?
     } else if op == "export" && count == 4 {
