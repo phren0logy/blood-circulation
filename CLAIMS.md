@@ -271,6 +271,16 @@ associativity violation and a trace showing distinct outer operands.
   assumes no rollback or external removal. Concurrent owners, hardware
   power loss, cross-directory reuse, expiry and reclamation remain outside
   the claim.
+* **Observed** in the [batch preparation tests](link_lab/parts_tests.blood).
+  For indices 0 and 2, `parts send-many` preserved the first byte of a
+  split UTF-8 character and the three-byte tail. After both puts, the
+  receiver reported no missing pieces, kept the middle file's identity
+  and released nothing. A separate CLI run prepared indices 2 through
+  49 together and reassembled the 3,211,267-byte source exactly. An
+  injected partial write failed and cleanup removed the incomplete batch
+  in MemFs. Cleanup is best effort under a trusted, single-owner parent.
+  Withhold the entire directory after interruption or failure. Preparation
+  establishes neither delivery nor crash durability.
 * [Partial transfers](docs/chunks.md) exercised a 50-piece host example,
   a 34-piece command-line transfer and SimFs crash seeds 17 and 42.
   The [command regression](link_lab/parts_tests.blood) reopens a complete

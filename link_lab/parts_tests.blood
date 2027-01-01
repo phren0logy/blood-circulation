@@ -1,5 +1,110 @@
 namespace link_lab
 
+test "parts send-many prepares only the approved split prefix and short tail for put" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Stdio.Capture } {
+        let tmp = std.r#test.TempDir.with_prefix("pieces")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let store = tmp.join("checkpoint")?
+        let dir = tmp.join("carry")?
+        let source = "${std.text.repeat("a", 65535)}ø${std.text.repeat("b", 65535)}elm"
+        let digest = payload_digest(source)
+        std.sys.Stdio.Capture.feed_text(source)
+        assert parts_command(["parts","plan","grove-01","east","west",digest.clone()])? == 0
+        let manifest = std.sys.Stdio.Capture.stdout_text()?
+        let pin = payload_digest(manifest)
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.feed_text(manifest)
+        assert parts_command(["parts","start",pin.clone(),store.clone()])? == 0
+        let middle = Vec.filled<u8>(65536, 98)
+        middle[0] = 184
+        std.sys.Stdio.Capture.feed(middle)
+        assert parts_command(["parts","put",pin.clone(),store.clone(),"1"])? == 0
+        let saved = std.sys.Fs.stat("$store/1")?.file_id()
+        let missing: Vec<str> = ["parts","missing",pin.clone(),store.clone()]
+        assert parts_command(missing)? == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "[0,2]"
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+
+        std.sys.Stdio.Capture.feed_text(source)
+        assert parts_command(["parts","send-many","grove-01","east","west",digest,pin.clone(),dir.clone(),"0","2"])? == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "" && std.sys.Stdio.Capture.stderr_text()? == ""
+        let first = Vec.filled<u8>(65536, 97)
+        first[65535] = 195
+        assert std.sys.Fs.list(dir)?.len() == 2
+        assert std.sys.Fs.read("$dir/0")? == first
+        assert std.sys.Fs.read("$dir/2")? == std.bytes.of_str("elm")
+        for index in ["0","2"] {
+            std.sys.Stdio.Capture.feed(std.sys.Fs.read("$dir/$index")?)
+            assert parts_command(["parts","put",pin.clone(),store.clone(),index.clone()])? == 0
+        }
+        assert parts_command(missing)? == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "[]"
+        assert saved.is_some() && std.sys.Fs.stat("$store/1")?.file_id() == saved
+        assert std.sys.Fs.read("$store/1")? == middle
+        assert std.sys.Fs.list(tmp.path())?.len() == 2
+        assert std.sys.Fs.list(store)?.len() == 4
+    }
+}
+
+priv layer FailTailWrite: std.sys.Fs needs { std.sys.Fs } {
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        if bytes.len() == 3 {
+            std.sys.Fs.write_all(fd, bytes[..1])?
+            fail std.sys.IoError { kind: .TimedOut, path: "private" }
+        }
+        std.sys.Fs.write_all(fd, bytes)?
+    }
+    ..
+}
+
+test "parts send-many checks the entire selection and preserves other files on failure" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let source = "${std.text.repeat("a", 65536)}elm"
+        let digest = payload_digest(source)
+        let review = Decision { run: "grove-01", sender: "east", receiver: "west", digest: digest.clone() }
+        let plan = freeze_chunks(review, source) ?? { assert false; return }
+        let pin = payload_digest(std.json.encode(plan))
+        let args: Vec<str> = ["parts","send-many","grove-01","east","west",digest.clone(),pin,"carry","0","1"]
+        assert parts_command(args.slice(0,8))? == 2
+        let too_many = args.slice(0,8)
+        for i in 0..65 { too_many.push("$i") }
+        assert parts_command(too_many)? == 2
+        std.sys.Fs.create_dir("occupied")?
+        std.sys.write_text("occupied/0","kept")?
+        let cases: Vec<(u64,str,u8)> = [
+            (9,"2",REFUSED), (9,"0",REFUSED), (9,"01",2), (9,"+1",2), (9,"[1]",2),
+            (6,digest,REFUSED), (4,"north",REFUSED), (7,"occupied",REFUSED)
+        ]
+        for (i, value, code) in cases {
+            let changed = args.clone()
+            changed[i] = value.clone()
+            std.sys.Stdio.Capture.feed_text(source)
+            assert parts_command(changed)? == code
+            assert !std.sys.Fs.exists("carry")?
+            assert std.sys.Fs.list("occupied")?.len() == 1
+            assert std.sys.Fs.read_text("occupied/0")? == "kept"
+        }
+        let descending = args.clone()
+        descending[8] = "1"
+        descending[9] = "0"
+        std.sys.Stdio.Capture.feed_text(source)
+        assert parts_command(descending)? == REFUSED
+        std.sys.Stdio.Capture.feed_text("${source}!")
+        assert parts_command(args)? == REFUSED
+        assert std.sys.Fs.list(".")?.len() == 1
+        std.sys.Stdio.Capture.clear_stderr()
+        std.sys.Stdio.Capture.feed_text(source)
+        provide { FailTailWrite } {
+            assert parts_command(args)? == 1
+        }
+        assert std.sys.Stdio.Capture.stderr_text()? == "Could not prepare all pieces. Withhold the entire directory. Check local I/O and retry in a new directory.\n"
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        assert !std.sys.Fs.exists("carry")?
+        assert std.sys.Fs.read_text("occupied/0")? == "kept"
+    }
+}
+
 test "parts review compares independent expectations before creating a checkpoint" {
     provide { std.sys.MemFs, std.sys.Stdio.Capture } {
         let digest = "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85"
@@ -159,6 +264,7 @@ test "parts missing counts the short tail after retaining an earlier piece" {
 test "help names the link executable in every command list" {
     assert HELP.starts_with("usage: circulation-link iroh-help\n       circulation-link parts --help\n")
     assert PARTS_HELP.starts_with("usage: circulation-link parts ")
+    assert PARTS_HELP.contains("parts send-many RUN FROM TO DIGEST PLAN_DIGEST NEW_DIR INDEX [INDEX ...] < EXPORT")
     assert IROH_HELP.starts_with("usage: circulation-link iroh-plan ")
     for help in [HELP, PARTS_HELP, IROH_HELP] {
         for line in help.split("\n") {
