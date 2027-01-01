@@ -157,12 +157,11 @@ and give no new public routing evidence.
 
 ### Run separate endpoints on two hosts
 
-**Tested offline only; live two-host routers untested.** Permanent
-[SimNet checks](#proved-for-bounded-frames) cover the split `receive`
-and `send` roles, and an earlier disposable two-process Linux run at
-`61dbf5b` exercised them across two separate `127.0.0.1` loopback
-bridges without live i2pd routers. Live two-host router execution has
-not been run, and live I2P remains unavailable for caller parcels.
+**The unmodified split probe failed recovery on one isolated host.** In the
+[live router trial](#split-roles-on-one-isolated-host), the receiver
+checked the fresh frame but the sender timed out waiting for the reply.
+The split roles remain untested across two hosts or on public I2P.
+Live I2P remains unavailable for caller parcels.
 
 When two hosts each run their own disposable router, keep `--sam.address=127.0.0.1`
 on both machines and never expose or forward a SAM port over a network.
@@ -220,6 +219,38 @@ or post-write failure (`body outcome unknown`) exits 1 immediately and opens
 no further stream. Reconcile both hosts' outputs before starting a new trial.
 This probe accepts no caller files or parcels and performs no durable save,
 release or import.
+
+### Split roles on one isolated host
+
+Separate `receive` and `send` processes used 14 i2pd 3.0.0 routers in a
+loopback-only network on one Linux host. The unmodified probe at
+`8235363` used Blood 0.0.29 (`60aab0c7`). Both sides checked the first
+65,536 bytes and the silent 4,096-byte cut. On the fresh stream the
+receiver checked all 65,536 bytes, wrote the sum 1,199,835 to its local
+SAM bridge and exited 0. The sender timed out and exited 1 with
+`body outcome unknown`. There was no retry. During cleanup, the lab
+reported a nonzero status while waiting for a router to stop.
+
+A temporary instrumented build of `8235363` compared two closing policies.
+The two trials shared an isolated 14-router cluster and used fresh sessions.
+Both passed the first transfer and silent cut. Both kept the 90-second
+reply deadline. Times below start when the receiver finished writing the
+final reply locally.
+
+| Receiver control session | Local stream EOF | Sender verified final sum | Control socket closed | Sender / receiver exits |
+| --- | ---: | ---: | ---: | ---: |
+| Normal close | 2.062 ms | Timed out | 2.091 ms | 1 / 0 |
+| Supervisor held session until sender exit | 2.074 ms | 6.925 ms | 7.628 ms | 0 / 0 |
+
+Local EOF preceded sender verification even in the successful trial.
+The [sender](../link_lab/i2p_roles.blood) checks the sum but sends no
+confirmation back. Keep the sender's result unknown if it times out.
+One comparison cannot establish the cause of the timeout or whether
+holding the session reliably prevents it. During cleanup after both trials,
+one router returned status 139. These observations apply only to the fixed
+fixture and establish no production delivery guarantee.
+
+### Earlier single-process trials
 
 **Observed on public I2P.** One of two attempts completed the two-hop
 drill. The first failed during destination lookup. The reverse run checked
@@ -601,10 +632,11 @@ differs only by inlining a wrapper around the same receive loop.
 This is a manual, opt-in network experiment. It contacts public reseed
 servers and routers and publishes a transient receiver LeaseSet. Use only
 with explicit approval for that exposure. The [probe](../link_lab/i2p.blood)
-accepts no application data. In its single-process mode, it requires two
-distinct loopback SAM ports and `--two-hop-recovery` for public use; the
-split `receive` and `send` roles above have not been run against live
-routers. It cannot check which network a
+accepts no application data. The public trial used the single-process
+mode, which requires two distinct loopback SAM ports and
+`--two-hop-recovery` for public use. The
+[split roles](#split-roles-on-one-isolated-host) have used live routers
+only on an isolated network. The probe cannot check which network a
 router uses. Never point it at a personal router.
 
 ### Observed on 2026-12-29
