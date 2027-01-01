@@ -79,6 +79,62 @@ test "retained separators stay on one line and review JSON preserves literal esc
     }
 }
 
+priv layer LostPublishReply: std.sys.Stdio needs { std.sys.Stdio } {
+    fn write_out(bytes: [u8]) fails { std.sys.IoError } {
+        assert bytes == std.bytes.of_str("11-2\n").view_of()
+        fail std.sys.IoError { kind: .TimedOut, path: "reply" }
+    }
+    ..
+}
+
+test "notice-ids finds both publications after a lost reply without changing the store" {
+    provide { std.sys.Host } {
+        let root = std.r#test.TempDir.with_prefix("orchard")?
+        defer std.r#test.TempDir.close_quiet(move root)
+        let dir = root.join("desk")?
+        let publish: Vec<str> = ["--store", dir.clone(), "publish", "builds", "Ready"]
+        assert run(["--store", dir.clone(), "init", "11"])? == 0
+        provide { std.sys.Stdio.Capture } {
+            assert run(publish.view_of())? == 0
+            assert std.sys.Stdio.Capture.stdout_text()? == "11-1\n"
+        }
+        provide { LostPublishReply } {
+            let code = run(publish.view_of()) catch {
+                std.sys.IoError { kind: .TimedOut, .. } => 1,
+                _ => ?
+            }
+            assert code == 1
+        }
+        let before = load(dir)?.snapshot()
+        let file = std.sys.Fs.lstat("$dir/state")?
+        provide { std.sys.Stdio.Capture } {
+            assert run(["--store", dir.clone(), "notifications"])? == 0
+            assert std.sys.Stdio.Capture.stdout_text()?.is_empty()
+            assert run(["--store", dir.clone(), "notice-ids", "builds"])? == 0
+            assert std.sys.Stdio.Capture.stdout_text()? == "11-1\n11-2\n"
+        }
+        provide { std.sys.Stdio.Capture } {
+            assert run(["--store", dir.clone(), "review-one", "builds", "11-2"])? == 0
+            let reply = std.sys.Stdio.Capture.stdout_text()?
+            assert reply.starts_with("Topic: builds\nID: 11-2\nNotice: ") && reply.contains("Ready")
+        }
+        provide { std.sys.Stdio.Capture } {
+            assert run(["--store", dir.clone(), "notice-ids", "empty"])? == 0
+            assert run(["--store", dir.clone(), "notice-ids"])? == 2
+            let refused = run(["--store", dir.clone(), "notice-ids", "bad topic"]) catch {
+                circulation.InvalidNotice {} => 3,
+                _ => ?
+            }
+            assert refused == 3 && std.sys.Stdio.Capture.stdout_text()?.is_empty()
+        }
+        let after = load(dir)?
+        assert after.snapshot() == before
+        assert after.subscriptions().is_empty() && after.unread(0)?.is_empty()
+        let current = std.sys.Fs.lstat("$dir/state")?
+        assert current.dev == file.dev && current.inode == file.inode
+    }
+}
+
 priv layer InterruptNotice(after: bool): std.sys.Fs needs { std.sys.Fs } {
     fn rename_os(r#from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
         if !after { fail std.sys.IoError { kind: .TimedOut, path: "rename" } }

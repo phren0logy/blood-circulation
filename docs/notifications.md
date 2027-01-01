@@ -42,6 +42,30 @@ or attention. Use `subscriptions` to list topics and `unsubscribe builds`
 to stop future imports and hide that topic. Resubscribing shows retained
 unread notices again.
 
+## Inspect a missing publish reply
+
+If a publish reply is lost, keep the store and check it before publishing
+again. For example, suppose writer 11 published `Ready` twice to `builds`
+in a fresh store and missed the second reply. The writer can list IDs
+without subscribing or displaying messages.
+
+```sh
+./circulation --store desk notice-ids builds
+```
+
+In this example the output is `11-1` and `11-2`, one per line. To inspect
+the second record, choose its ID explicitly.
+
+```sh
+./circulation --store desk review-one builds 11-2
+```
+
+The list includes dismissed and expired records, ordered by tick and
+then writer. A valid topic with no retained records prints nothing.
+Neither command changes the store. Matching text or position alone cannot
+tell you which attempt created a record. If the result is unclear, stop.
+Publishing again creates another record.
+
 ## Carry just one alert
 
 Use this when the recipient may see one alert but not the rest of the
@@ -157,7 +181,8 @@ when the later snapshot includes those records.
 [Notifications](../notifications.blood) wraps the in-memory Replica.
 Use `Notifications.new`, `subscribe`, `publish`, `export_topic`,
 `import_topic`, `unread` (UTC seconds), and `acknowledge`. For a single
-record, use `review_one`, then pass a `NoticeKey` containing the ID and
+record, list retained IDs with `notice_ids(topic)`, choose one for
+`review_one`, then pass a `NoticeKey` containing the ID and
 reviewed digest to `export_one` or `import_one`. Save a private
 `snapshot` and reopen with `Notifications.restore`. The caller owns
 storage, authorization, clocks and transport. See the
