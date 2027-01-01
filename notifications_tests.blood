@@ -2,6 +2,25 @@ namespace circulation
 
 priv fn example_notice(text: str) -> Notice { Notice { message: text.clone(), priority: "high" } }
 
+test "retained IDs include dismissed and expired notices in replica order" {
+    let box = Notifications.new(11)?
+    box.subscribe("builds")?
+    let first = box.publish("builds", example_notice("Ready"))?
+    box.acknowledge(first)?
+    let _ = box.publish("Builds", example_notice("Other"))?
+    let _ = box.publish("builds", Notice { message: "Old", priority: "low", expires: 5 })?
+    let peer = Notifications.new(2)?
+    let _ = peer.publish("builds", example_notice("Current"))?
+    assert box.import_topic("builds", peer.export_topic("builds")?)? == 1
+    let before = box.snapshot()
+    assert box.unread(5)?.len() == 1
+    assert box.notice_ids("builds")? == ["2-1", "11-1", "11-3"]
+    assert box.notice_ids("empty")?.is_empty()
+    assert (try box.notice_ids("")).is_err()
+    assert box.snapshot() == before
+    assert box.unread(5)?[0].id == "2-1"
+}
+
 test "notifications forward only the selected history and keep acknowledgments local" {
     let source = Notifications.new(1)?
     let relay = Notifications.new(2)?

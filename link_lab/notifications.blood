@@ -10,6 +10,7 @@ Usage: circulation --store DIR COMMAND
   acknowledge WRITER-TICK          Dismiss locally, including after replay
   export TOPIC                     Write one selected topic snapshot to stdout
   import TOPIC                     Merge a trusted topic snapshot from stdin
+  notice-ids TOPIC                 List retained IDs locally, even without a subscription
   review-one TOPIC WRITER-TICK     Show one stored notice and its record digest locally
   export-one TOPIC WRITER-TICK DIGEST
                                    Write just that reviewed record to stdout
@@ -145,12 +146,14 @@ priv fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio,
         return 0
     }
     let commands: Vec<str> = ["subscribe","unsubscribe","acknowledge","publish","import","export",
-        "review-one","export-one","import-one","subscriptions","notifications","follow","serve"]
+        "notice-ids","review-one","export-one","import-one","subscriptions","notifications","follow","serve"]
     if !commands.contains(op) { return 2 }
     let info = std.sys.Fs.lstat(dir)?
     if info.kind != .Dir || (info.mode & 63) != 0 { return 3 }
     let now = std.sys.Clock.wall().ns / 1000000000
-    if op == "review-one" && count == 5 {
+    if op == "notice-ids" && count == 4 {
+        for id in load(dir)?.notice_ids(args[3])? { std.sys.Stdio.write_out("$id\n")? }
+    } else if op == "review-one" && count == 5 {
         let (notice, digest) = load(dir)?.review_one(args[3], args[4])?
         // Encode first so literal backslashes stay distinct from JSON escapes.
         let json = single_line(std.json.encode(notice))

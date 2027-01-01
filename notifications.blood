@@ -86,6 +86,16 @@ pub fn Notifications.publish(mut box: Notifications, topic: str, notice: Notice)
     "${box.log.id}-${box.log.clock}"
 }
 
+/// Retained IDs in replica order, independent of subscription, dismissal and expiry.
+pub fn Notifications.notice_ids(box: Notifications, topic: str) -> Vec<str> fails { InvalidNotice } {
+    if !valid_topic(topic) { fail InvalidNotice {} }
+    let ids: Vec<str> = []
+    for entry in box.log.entries {
+        if entry.document == topic { ids.push(alert_id(entry)) }
+    }
+    ids
+}
+
 /// Only selected records travel. Writer zero denotes a projection, never a writer.
 pub fn Notifications.export_topic(box: Notifications, topic: str) -> str fails { InvalidNotice } {
     if !valid_topic(topic) { fail InvalidNotice {} }
