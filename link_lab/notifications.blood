@@ -1,0 +1,202 @@
+namespace link_lab.notifications
+
+priv const LIMIT: u64 = 4194304
+priv const HELP: str = """
+Usage: circulation --store DIR COMMAND
+  init WRITER                      Create a new private directory, unique positive writer ID
+  subscribe TOPIC | unsubscribe TOPIC | subscriptions
+  publish TOPIC MESSAGE [--priority low|normal|high] [--ttl SECONDS]
+  notifications                    List unread, unexpired notices on subscribed topics
+  acknowledge WRITER-TICK          Dismiss locally, including after replay
+  export TOPIC                     Write one selected topic snapshot to stdout
+  import TOPIC                     Merge a trusted topic snapshot from stdin
+  follow [--from TOPIC FILE] [--desktop]
+                                   Watch unread notices and optionally ingest a trusted feed
+  serve TOPIC NEW_DIR              Mirror one topic to NEW_DIR/feed until interrupted
+
+Topics are case-sensitive ASCII letters, digits, - or _. Use trusted private directories.
+Use distinct writer IDs. Snapshots contain plaintext history, including expired notices.
+Authenticate the source separately. Never expose the store. Follow prints unread notices
+once per run. --desktop also requests Linux notifications via /usr/bin/notify-send.
+Stop follow or serve with Ctrl-C. No network listener, automatic access or remote dismissal.
+Exit 0 success, 1 I/O failure (check state before retry), 2 usage, 3 invalid data or refusal.
+"""
+
+priv fn load(dir: str) -> circulation.Notifications needs { std.sys.Fs }
+    fails { std.sys.IoError, circulation.InvalidNotice } {
+    let raw = std.sys.Fs.read_regular_bounded_nofollow("$dir/state", LIMIT)?
+    circulation.Notifications.restore(raw.to_str() ?? { fail circulation.InvalidNotice {} })?
+}
+
+priv fn save(dir: str, box: circulation.Notifications) needs { std.sys.Fs }
+    fails { std.sys.IoError, circulation.InvalidNotice } {
+    let data = box.snapshot()
+    if data.len() > LIMIT { fail circulation.InvalidNotice {} }
+    std.sys.Fs.write_durable("$dir/state", std.bytes.of_str(data), .Stable)?
+}
+
+priv fn ingest(dir: str, topic: str, raw: str) -> u64 needs { std.sys.Fs }
+    fails { std.sys.IoError, circulation.InvalidNotice } {
+    let owner = std.sys.Fs.lock_path("$dir/state")?
+    defer std.sys.Fs.Lock.release(move owner)
+    let box = load(dir)?
+    let added = box.import_topic(topic, raw)?
+    if added > 0 { save(dir, box)? } else {
+        // A previous import may have renamed state before its directory flush failed.
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?
+    }
+    added
+}
+
+priv fn change(dir: str, args: [str], now: i64) -> u8 needs { std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError, circulation.InvalidNotice } {
+    let owner = std.sys.Fs.lock_path("$dir/state")?
+    defer std.sys.Fs.Lock.release(move owner)
+    let box = load(dir)?
+    let reply = ""
+    if args[0] == "publish" {
+        if args.len() < 3 || args.len() % 2 == 0 { return 2 }
+        let priority = "normal"
+        let set_priority = false
+        let expires: i64 = 0
+        let i: u64 = 3
+        while i < args.len() {
+            if args[i] == "--priority" && !set_priority {
+                priority = args[i + 1].clone()
+                set_priority = true
+            } else if args[i] == "--ttl" && expires == 0 {
+                let ttl = std.num.parse_u64(args[i + 1]) ?? { return 2 }
+                if ttl == 0 || ttl > 31536000 { return 2 }
+                expires = now + ttl.to_i64()
+            } else { return 2 }
+            i += 2
+        }
+        let id = box.publish(args[1], circulation.Notice { message: args[2].clone(), priority, expires })?
+        reply = "$id\n"
+    } else {
+        if args.len() != 2 { return 2 }
+        match args[0] {
+            "subscribe" => box.subscribe(args[1])?,
+            "unsubscribe" => box.unsubscribe(args[1])?,
+            "acknowledge" => box.acknowledge(args[1])?,
+            _ => { return 2 },
+        }
+    }
+    save(dir, box)?
+    if !reply.is_empty() { std.sys.Stdio.write_out(reply)? }
+    0
+}
+
+// Use a fixed executable and literal arguments. Never treat message text as markup.
+priv fn popup(alert: circulation.Alert) -> std.sys.Command {
+    let cmd = std.sys.command("/usr/bin/notify-send")
+    let urgency = if alert.notice.priority == "high" { "critical" } else { alert.notice.priority.clone() }
+    let body = alert.notice.message.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    cmd.args = ["--urgency", urgency, "--", "Circulation · ${alert.topic}", body]
+    cmd.timeout_ns = 5000000000
+    move cmd
+}
+
+priv fn display(dir: str, now: i64, desktop: bool, mut seen: Set<str>)
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { std.sys.IoError, circulation.InvalidNotice } {
+    for alert in load(dir)?.unread(now)? {
+        if seen.contains(alert.id) { continue }
+        let n = alert.notice
+        std.sys.Stdio.write_out("${alert.id} [${alert.topic}] ${n.priority}  ${n.message}\n")?
+        let _ = seen.insert(alert.id.clone())
+        if desktop {
+            let shown = try std.sys.Process.run_status(popup(alert))
+            if !(shown is .Ok(result) && result.status == .Code(0)) {
+                std.sys.Stdio.eprintln("Desktop alert unavailable. Notice remains unread.")
+            }
+        }
+    }
+}
+
+priv fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process }
+    fails { std.sys.IoError, circulation.InvalidNotice } {
+    if args == ["--help"] || args == ["-h"] { std.sys.Stdio.write_out("$HELP\n")?; return 0 }
+    if args.len() < 3 || args[0] != "--store" || args[1].is_empty() { return 2 }
+    let dir = args[1]
+    let op = args[2]
+    let count = args.len()
+    if op == "init" && count == 4 {
+        let id = std.num.parse_u64(args[3]) ?? { return 2 }
+        let box = circulation.Notifications.new(id)?
+        std.sys.Fs.create_dir_mode(dir, 448)?
+        save(dir, box)?
+        return 0
+    }
+    let commands: Vec<str> = ["subscribe","unsubscribe","acknowledge","publish","import","export","subscriptions","notifications","follow","serve"]
+    if !commands.contains(op) { return 2 }
+    let info = std.sys.Fs.lstat(dir)?
+    if info.kind != .Dir || (info.mode & 63) != 0 { return 3 }
+    let now = std.sys.Clock.wall().ns / 1000000000
+    if op == "export" && count == 4 {
+        std.sys.Stdio.write_out(load(dir)?.export_topic(args[3])?)?
+    } else if op == "import" && count == 4 {
+        let raw = std.sys.Stdio.read_all_bytes(LIMIT)?
+        let added = ingest(dir, args[3], raw.to_str() ?? { return 3 })?
+        std.sys.Stdio.write_out("Added $added\n")?
+    } else if op == "subscriptions" && count == 3 {
+        for t in load(dir)?.subscriptions() { std.sys.Stdio.write_out("$t\n")? }
+    } else if op == "notifications" && count == 3 {
+        let seen: Set<str> = Set.new()
+        display(dir, now, false, mut seen)?
+    } else if op == "serve" && count == 5 {
+        let folder = args[4]
+        let previous = ""
+        while true {
+            let feed = load(dir)?.export_topic(args[3])?
+            if feed != previous {
+                if previous.is_empty() { std.sys.Fs.create_dir_mode(folder, 448)? }
+                std.sys.Fs.write_durable("$folder/feed", std.bytes.of_str(feed), .Stable)?
+                previous = move feed
+            }
+            std.sys.Clock.sleep(std.time.millis(500))
+        }
+    } else if op == "follow" {
+        let desktop = (count == 4 || count == 7) && args[count - 1] == "--desktop"
+        let from = count == 6 || (count == 7 && desktop)
+        if from {
+            if args[3] != "--from" { return 2 }
+        } else if count != 3 && !desktop { return 2 }
+        let seen: Set<str> = Set.new()
+        let previous = ""
+        if from && !load(dir)?.subscriptions().contains(args[4]) { return 3 }
+        while true {
+            if from {
+                // A disconnected feed must not hide locally queued notices.
+                let feed: Option<std.bytes.Bytes> = try { .Some(std.sys.Fs.read_regular_bounded_nofollow(args[5], LIMIT)?) } catch {
+                    std.sys.IoError { kind: .NotFound, .. } => .None,
+                    _ => ?
+                }
+                if feed is .Some(bytes) {
+                    let raw = bytes.to_str() ?? { return 3 }
+                    if raw != previous || previous.is_empty() {
+                        let _ = ingest(dir, args[4], raw)?
+                        previous = move raw
+                    }
+                }
+            }
+            display(dir, std.sys.Clock.wall().ns / 1000000000, desktop, mut seen)?
+            std.sys.Clock.sleep(std.time.millis(500))
+        }
+    } else if op == "publish" || op == "subscribe" || op == "unsubscribe" || op == "acknowledge" {
+        return change(dir, args[2..count], now)?
+    } else { return 2 }
+    0
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let code = run(std.os.args()) catch {
+            circulation.InvalidNotice {} => 3,
+            std.sys.IoError { .. } => 1,
+        }
+        if code == 1 { std.sys.Stdio.eprintln("Notification I/O failed. Inspect the store before retrying. A write may have completed.") }
+        if code == 2 { std.sys.Stdio.eprintln(HELP) }
+        if code == 3 { std.sys.Stdio.eprintln("Refused. Check the private store, topic subscription, writer IDs, size and input.") }
+        code
+    }
+}

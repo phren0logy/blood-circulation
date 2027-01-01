@@ -186,6 +186,12 @@ authorizes release. Keep conflicting files intact for review.
 A local save, a confirmed delivery and acceptance by the receiving application
 are three separate events. Report only those you have checked.
 
+## Send notifications
+
+[Publish and follow a topic](docs/notifications.md) across private stores.
+Catch up after a disconnect, dismiss an alert locally, or watch new messages
+with optional Linux desktop popups. No central service is required.
+
 ## Optional delivery experiments
 
 The library does not send anything. These labs show ways to do it. You need none

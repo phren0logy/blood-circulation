@@ -1,0 +1,97 @@
+namespace link_lab.notifications
+
+test "notification store survives reopen and replay without redisplaying a dismissed event" {
+    provide { std.sys.Host } {
+        let root = std.r#test.TempDir.with_prefix("notices")?
+        defer std.r#test.TempDir.close_quiet(move root)
+        let dir = root.join("receiver")?
+        let source = circulation.Notifications.new(7)?
+        let id = source.publish("builds", circulation.Notice { message: "ready", priority: "high" })?
+        let feed = source.export_topic("builds")?
+        provide { std.sys.Stdio.Capture, std.sys.Process.Test } {
+            assert run(["--store", dir.clone(), "init", "8"])? == 0
+            let refused = ingest(dir, "builds", feed) catch { circulation.InvalidNotice {} => 99, _ => ? }
+            assert refused == 99
+            assert run(["--store", dir.clone(), "subscribe", "builds"])? == 0
+            assert ingest(dir, "builds", feed)? == 1
+            let seen: Set<str> = Set.new()
+            display(dir, 0, false, mut seen)?
+            display(dir, 0, false, mut seen)?
+            assert std.sys.Stdio.Capture.stdout_text()? == "7-1 [builds] high  ready\n"
+            assert run(["--store", dir.clone(), "acknowledge", id])? == 0
+            let before = std.sys.Fs.read("$dir/state")?
+            assert ingest(dir, "builds", feed)? == 0
+            assert load(dir)?.unread(0)?.is_empty()
+            assert std.sys.Fs.read("$dir/state")? == before
+        }
+    }
+}
+
+test "desktop presentation keeps remote text in one escaped literal argument" {
+    let cmd = popup(circulation.Alert {
+        id: "1-1", topic: "builds",
+        notice: circulation.Notice { message: "--option <b> &", priority: "high" },
+    })
+    assert cmd.program == "/usr/bin/notify-send"
+    assert cmd.args == ["--urgency", "critical", "--", "Circulation · builds", "--option &lt;b&gt; &amp;"]
+}
+
+priv layer InterruptNotice(after: bool): std.sys.Fs needs { std.sys.Fs } {
+    fn rename_os(r#from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        if !after { fail std.sys.IoError { kind: .TimedOut, path: "rename" } }
+        std.sys.Fs.rename_os(r#from, to)?
+    }
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } {
+        fail std.sys.IoError { kind: .TimedOut, path: "directory" }
+    }
+    ..
+}
+
+test "interrupted notice imports reopen before or after rename and retry once without duplicates" {
+    provide { std.sys.Host } {
+        let source = circulation.Notifications.new(1)?
+        let _ = source.publish("status", circulation.Notice { message: "ready", priority: "normal" })?
+        let feed = source.export_topic("status")?
+        for after in [false, true] {
+            let root = std.r#test.TempDir.with_prefix("interrupted-notice")?
+            defer std.r#test.TempDir.close_quiet(move root)
+            let dir = root.path()
+            let target = circulation.Notifications.new(2)?
+            target.subscribe("status")?
+            save(dir, target)?
+            provide { InterruptNotice(after) } {
+                let failed = ingest(dir, "status", feed) catch {
+                    std.sys.IoError { kind: .TimedOut, .. } => 9,
+                    _ => ?
+                }
+                assert failed == 9
+            }
+            assert load(dir)?.unread(0)?.len() == (if after { 1 } else { 0 })
+            assert ingest(dir, "status", feed)? == (if after { 0 } else { 1 })
+            assert load(dir)?.unread(0)?.len() == 1
+        }
+    }
+}
+
+test "notification commands keep rejected input out of the store and surface only subscribed topics" {
+    provide { std.sys.Host } {
+        let root = std.r#test.TempDir.with_prefix("notice-cli")?
+        defer std.r#test.TempDir.close_quiet(move root)
+        let dir = root.join("desk")?
+        provide { std.sys.Stdio.Capture, std.sys.Clock.Fixed, std.sys.Process.Test } {
+            assert run(["--store", dir.clone(), "init", "41"])? == 0
+            assert run(["--store", dir.clone(), "publish", "builds", "ready", "--priority", "high", "--ttl", "10"])? == 0
+            assert run(["--store", dir.clone(), "notifications"])? == 0
+            assert std.sys.Stdio.Capture.stdout_text()? == "41-1\n"
+            assert run(["--store", dir.clone(), "subscribe", "builds"])? == 0
+            assert load(dir)?.unread(9)?.len() == 1 && load(dir)?.unread(10)?.is_empty()
+            let before = std.sys.Fs.read("$dir/state")?
+            assert run(["--store", dir.clone(), "publish", "builds", "bad", "--ttl", "0"])? == 2
+            assert run(["--store", dir.clone(), "publish", "builds", "bad", "--ttl", "1", "--ttl", "2"])? == 2
+            assert run(["--store", dir.clone(), "follow", "--from", "unselected", "unused"])? == 3
+            assert std.sys.Fs.read("$dir/state")? == before
+            assert run(["--store", dir.clone(), "unsubscribe", "builds"])? == 0
+            assert load(dir)?.unread(0)?.is_empty()
+        }
+    }
+}

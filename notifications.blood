@@ -1,0 +1,164 @@
+namespace circulation
+
+/// One writer per device. Subscriptions and acknowledgments never leave it.
+pub struct Notifications {
+    priv log: Replica
+    priv topics: Vec<str> = []
+    priv read: Vec<str> = []
+}
+
+@derive(std.Json)
+priv struct NoticeState {
+    log: str
+    topics: Vec<str>
+    read: Vec<str>
+}
+
+@derive(std.Json)
+pub struct Notice {
+    pub message: str
+    pub priority: str
+    // UTC seconds. Zero means no deadline. Expiry suppresses presentation only.
+    pub expires: i64 = 0
+}
+
+pub struct Alert {
+    pub id: str
+    pub topic: str
+    pub notice: Notice
+}
+
+@derive(Copy)
+pub struct InvalidNotice {}
+
+priv fn valid_topic(topic: str) -> bool {
+    if topic.is_empty() || topic.len() > 64 { return false }
+    for i in 0..topic.len() {
+        let b = topic.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '-' && b != '_' { return false }
+    }
+    true
+}
+
+priv fn valid_notice(n: Notice) -> bool {
+    if n.expires < 0 || n.message.is_empty() || n.message.len() > 2048 ||
+        (n.priority != "normal" && n.priority != "high" && n.priority != "low") { return false }
+    for i in 0..n.message.len() {
+        let b = n.message.byte(i)
+        if b < 32 || b == 127 || (b == 194 && i + 1 < n.message.len() && n.message.byte(i + 1) < 160) { return false }
+    }
+    true
+}
+
+priv fn checked_notice(entry: Entry) -> Notice fails { InvalidNotice } {
+    let n = std.json.decode<Notice>(entry.text) ?? { fail InvalidNotice {} }
+    if entry.writer == 0 || !valid_topic(entry.document) || !valid_notice(n) ||
+        std.json.encode(n) != entry.text { fail InvalidNotice {} }
+    n
+}
+
+priv fn alert_id(entry: Entry) -> str { "${entry.writer}-${entry.tick}" }
+
+pub fn Notifications.new(writer: u64) -> Notifications fails { InvalidNotice } {
+    if writer == 0 { fail InvalidNotice {} }
+    Notifications { log: Replica.new(writer) }
+}
+
+pub fn Notifications.subscribe(mut box: Notifications, topic: str) fails { InvalidNotice } {
+    if !valid_topic(topic) { fail InvalidNotice {} }
+    if !box.topics.contains(topic) { box.topics.push(topic.clone()) }
+}
+
+pub fn Notifications.unsubscribe(mut box: Notifications, topic: str) fails { InvalidNotice } {
+    if !valid_topic(topic) { fail InvalidNotice {} }
+    box.topics.retain() { t => t != topic }
+}
+
+pub fn Notifications.subscriptions(box: Notifications) -> Vec<str> { box.topics.clone() }
+
+pub fn Notifications.publish(mut box: Notifications, topic: str, notice: Notice) -> str fails { InvalidNotice } {
+    if !valid_topic(topic) || !valid_notice(notice) { fail InvalidNotice {} }
+    box.log.append(topic, std.json.encode(notice)) ?? { fail InvalidNotice {} }
+    "${box.log.id}-${box.log.clock}"
+}
+
+/// Only selected records travel. Writer zero denotes a projection, never a writer.
+pub fn Notifications.export_topic(box: Notifications, topic: str) -> str fails { InvalidNotice } {
+    if !valid_topic(topic) { fail InvalidNotice {} }
+    let selected = Replica.new(0)
+    for entry in box.log.entries {
+        if entry.document == topic {
+            selected.entries.push(entry.clone())
+            selected.clock = entry.tick
+        }
+    }
+    selected.snapshot()
+}
+
+/// Authenticate the source and approve the topic independently before calling.
+/// A relay may return our own known records, never allocate our next tick.
+pub fn Notifications.import_topic(mut box: Notifications, topic: str, raw: str) -> u64 fails { InvalidNotice } {
+    if !box.topics.contains(topic) { fail InvalidNotice {} }
+    let incoming = Replica.restore(raw) ?? { fail InvalidNotice {} }
+    if incoming.id != 0 || incoming.snapshot() != raw { fail InvalidNotice {} }
+    let cursor: u64 = 0
+    for entry in incoming.entries {
+        if entry.document != topic { fail InvalidNotice {} }
+        let _ = checked_notice(entry)?
+        if entry.writer == box.log.id {
+            let known = contains_entry(box.log, entry, mut cursor) ?? { fail InvalidNotice {} }
+            if !known { fail InvalidNotice {} }
+        }
+    }
+    box.log.receive(incoming) ?? { fail InvalidNotice {} }
+}
+
+pub fn Notifications.unread(box: Notifications, now: i64) -> Vec<Alert> fails { InvalidNotice } {
+    let alerts: Vec<Alert> = []
+    let topics: Set<str> = Set.new()
+    let dismissed: Set<str> = Set.new()
+    for topic in box.topics { let _ = topics.insert(topic.clone()) }
+    for key in box.read { let _ = dismissed.insert(key.clone()) }
+    for entry in box.log.entries {
+        if !topics.contains(entry.document) { continue }
+        let id = alert_id(entry)
+        if dismissed.contains(id) { continue }
+        let n = checked_notice(entry)?
+        if n.expires == 0 || n.expires > now {
+            alerts.push(Alert { id, topic: entry.document.clone(), notice: n })
+        }
+    }
+    alerts
+}
+
+pub fn Notifications.acknowledge(mut box: Notifications, id: str) fails { InvalidNotice } {
+    if !box.log.entries.any({ e => alert_id(e) == id && box.topics.contains(e.document) }) {
+        fail InvalidNotice {}
+    }
+    if !box.read.contains(id) { box.read.push(id.clone()) }
+}
+
+pub fn Notifications.snapshot(box: Notifications) -> str {
+    std.json.encode(NoticeState { log: box.log.snapshot(), topics: box.topics.clone(), read: box.read.clone() })
+}
+
+pub fn Notifications.restore(raw: str) -> Notifications fails { InvalidNotice } {
+    let state = std.json.decode<NoticeState>(raw) ?? { fail InvalidNotice {} }
+    let log = Replica.restore(state.log) ?? { fail InvalidNotice {} }
+    if log.id == 0 { fail InvalidNotice {} }
+    let available: Set<str> = Set.new()
+    let unique: Set<str> = Set.new()
+    for entry in log.entries {
+        let _ = checked_notice(entry)?
+        let _ = available.insert(alert_id(entry))
+    }
+    for topic in state.topics {
+        if !valid_topic(topic) || !unique.insert(topic.clone()) { fail InvalidNotice {} }
+    }
+    for id in state.read {
+        if !available.remove(id) { fail InvalidNotice {} }
+    }
+    let box = Notifications { log: move log, topics: move state.topics, read: move state.read }
+    if box.snapshot() != raw { fail InvalidNotice {} }
+    box
+}

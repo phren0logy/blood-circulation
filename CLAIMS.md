@@ -2,7 +2,7 @@
 
 Run `blood run workflow.main -- verify` from the workspace root with the pinned
 Blood release. To run just the in-workspace proofs, use
-`blood test link_lab/binary_resume_tests.blood clock_boundary_tests.blood link_lab/stage_file_tests.blood link_lab/iroh_send_tests.blood link_lab/iroh_parts_tests.blood workflow/exchange_progress_proof_tests.blood reconcile/frontier_tests.blood workflow/audit_group_tests.blood workflow/exchange_tests.blood workflow/exchange_proof_tests.blood link_lab/discovery_write_tests.blood link_lab/i2p_tests.blood reconcile/slow_link_delivery_proof_tests.blood reconcile/slow_link_proof_tests.blood link_lab/discovery_restart_tests.blood link_lab/parts_closure_proof_tests.blood link_lab/chunk_proof_tests.blood link_lab/mesh_proof_tests.blood discovery/lookup_tests.blood pair_protocol/offer_tests.blood link_lab/pair_session_tests.blood link_lab/iroh_job_tests.blood link_lab/publication_race_proof_tests.blood link_lab/publication_crash_tests.blood link_lab/offline_proof_tests.blood link_lab/protocol_tests.blood link_lab/inbox_proof_tests.blood workflow/reservation_tests.blood workflow/session_tests.blood sender_retry_tests.blood selected_exchange_tests.blood recovery_install_tests.blood writer_recovery_tests.blood durable_review_tests.blood revision_tests.blood selection_replay_tests.blood merge_laws_tests.blood conformance_tests.blood reconcile/split_proof_tests.blood storage/ownership_proof_tests.blood storage/recovery_proof_tests.blood workflow/interleaved_proof_tests.blood workflow/ack_proof_tests.blood workflow/recovery_model_tests.blood lease_lab/lease_proof_tests.blood --engine native`.
+`blood test notifications_tests.blood link_lab/binary_resume_tests.blood clock_boundary_tests.blood link_lab/stage_file_tests.blood link_lab/iroh_send_tests.blood link_lab/iroh_parts_tests.blood workflow/exchange_progress_proof_tests.blood reconcile/frontier_tests.blood workflow/audit_group_tests.blood workflow/exchange_tests.blood workflow/exchange_proof_tests.blood link_lab/discovery_write_tests.blood link_lab/i2p_tests.blood reconcile/slow_link_delivery_proof_tests.blood reconcile/slow_link_proof_tests.blood link_lab/discovery_restart_tests.blood link_lab/parts_closure_proof_tests.blood link_lab/chunk_proof_tests.blood link_lab/mesh_proof_tests.blood discovery/lookup_tests.blood pair_protocol/offer_tests.blood link_lab/pair_session_tests.blood link_lab/iroh_job_tests.blood link_lab/publication_race_proof_tests.blood link_lab/publication_crash_tests.blood link_lab/offline_proof_tests.blood link_lab/protocol_tests.blood link_lab/inbox_proof_tests.blood workflow/reservation_tests.blood workflow/session_tests.blood sender_retry_tests.blood selected_exchange_tests.blood recovery_install_tests.blood writer_recovery_tests.blood durable_review_tests.blood revision_tests.blood selection_replay_tests.blood merge_laws_tests.blood conformance_tests.blood reconcile/split_proof_tests.blood storage/ownership_proof_tests.blood storage/recovery_proof_tests.blood workflow/interleaved_proof_tests.blood workflow/ack_proof_tests.blood workflow/recovery_model_tests.blood lease_lab/lease_proof_tests.blood --engine native`.
 A change to the model, its bounds or its observation function requires
 reviewing the associated claim. A partial exploration fails the proof tests.
 
@@ -540,3 +540,20 @@ file without a successful reply. Use a fresh directory for another run.
 The interruption is a planned stop. The routes and lost reply are
 simulated. This establishes no process-kill or power-loss guarantee,
 live authentication, retention, release or application action.
+
+## Notification replay
+
+The [notification proof](notifications_tests.blood) runs the actual library
+on two distinct writers with one notice each and a third subscribed
+receiver. Both arrival orders, optional local acknowledgment of the first
+arrival and visibility immediately before or at the first writer's expiry
+give eight states and 24 generated edges. Each case restores the saved
+snapshot and replays both deliveries. No replay adds an entry or changes
+the snapshot. The visible IDs must match the independent expected list.
+The test requires an exhausted space and a proved verdict.
+
+Assume a trusted selected feed, unique writers and a supplied clock.
+[Store tests](link_lab/notifications_tests.blood) exercise file reopening
+and local dismissal, including injected failures before rename and during
+the directory flush. The proof covers serialized state, not power loss,
+availability, remote delivery, clock correctness or popup delivery.
