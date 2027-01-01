@@ -2,7 +2,7 @@
 
 Run `blood run workflow.main -- verify` from the workspace root with the pinned
 Blood release. To run just the in-workspace proofs, use
-`blood test notifications_tests.blood link_lab/binary_resume_tests.blood clock_boundary_tests.blood link_lab/stage_file_tests.blood link_lab/iroh_send_tests.blood link_lab/iroh_parts_tests.blood workflow/exchange_progress_proof_tests.blood reconcile/frontier_tests.blood workflow/audit_group_tests.blood workflow/exchange_tests.blood workflow/exchange_proof_tests.blood link_lab/discovery_write_tests.blood link_lab/i2p_tests.blood reconcile/slow_link_delivery_proof_tests.blood reconcile/slow_link_proof_tests.blood link_lab/discovery_restart_tests.blood link_lab/parts_closure_proof_tests.blood link_lab/chunk_proof_tests.blood link_lab/mesh_proof_tests.blood discovery/lookup_tests.blood pair_protocol/offer_tests.blood link_lab/pair_session_tests.blood link_lab/iroh_job_tests.blood link_lab/publication_race_proof_tests.blood link_lab/publication_crash_tests.blood link_lab/offline_proof_tests.blood link_lab/protocol_tests.blood link_lab/inbox_proof_tests.blood workflow/reservation_tests.blood workflow/session_tests.blood sender_retry_tests.blood selected_exchange_tests.blood recovery_install_tests.blood writer_recovery_tests.blood durable_review_tests.blood revision_tests.blood selection_replay_tests.blood merge_laws_tests.blood conformance_tests.blood reconcile/split_proof_tests.blood storage/ownership_proof_tests.blood storage/recovery_proof_tests.blood workflow/interleaved_proof_tests.blood workflow/ack_proof_tests.blood workflow/recovery_model_tests.blood lease_lab/lease_proof_tests.blood --engine native`.
+`blood test notifications_tests.blood link_lab/binary_carry_tests.blood link_lab/binary_resume_tests.blood clock_boundary_tests.blood link_lab/stage_file_tests.blood link_lab/iroh_send_tests.blood link_lab/iroh_parts_tests.blood workflow/exchange_progress_proof_tests.blood reconcile/frontier_tests.blood workflow/audit_group_tests.blood workflow/exchange_tests.blood workflow/exchange_proof_tests.blood link_lab/discovery_write_tests.blood link_lab/i2p_tests.blood reconcile/slow_link_delivery_proof_tests.blood reconcile/slow_link_proof_tests.blood link_lab/discovery_restart_tests.blood link_lab/parts_closure_proof_tests.blood link_lab/chunk_proof_tests.blood link_lab/mesh_proof_tests.blood discovery/lookup_tests.blood pair_protocol/offer_tests.blood link_lab/pair_session_tests.blood link_lab/iroh_job_tests.blood link_lab/publication_race_proof_tests.blood link_lab/publication_crash_tests.blood link_lab/offline_proof_tests.blood link_lab/protocol_tests.blood link_lab/inbox_proof_tests.blood workflow/reservation_tests.blood workflow/session_tests.blood sender_retry_tests.blood selected_exchange_tests.blood recovery_install_tests.blood writer_recovery_tests.blood durable_review_tests.blood revision_tests.blood selection_replay_tests.blood merge_laws_tests.blood conformance_tests.blood reconcile/split_proof_tests.blood storage/ownership_proof_tests.blood storage/recovery_proof_tests.blood workflow/interleaved_proof_tests.blood workflow/ack_proof_tests.blood workflow/recovery_model_tests.blood lease_lab/lease_proof_tests.blood --engine native`.
 A change to the model, its bounds or its observation function requires
 reviewing the associated claim. A partial exploration fails the proof tests.
 
@@ -459,6 +459,26 @@ state. The [two-machine design](docs/binary-endpoints.md) remains a
 proposal. These typed calls exercise no wire encoding, network identity,
 process isolation, mid-attempt permission changes or physical power loss.
 The 5 MiB bound remains in force. Staging never releases or imports data.
+
+### Carry one binary piece offline
+
+**Proved within bounds.** With one owner per intact checkpoint, trusted
+paths and successful filesystem operations, the [carry proof](link_lab/binary_carry_tests.blood)
+checks when each endpoint may spend an attempt and write the selected
+piece. Each case runs the command on a fresh one-piece MemFs fixture.
+Only a fresh attempt with a matching digest, sufficient whole-file and
+piece limits, and explicit offline approval succeeds in writing the piece.
+All other cases leave the counter unchanged and produce no new output
+files. The proof exhausts 64 states and 384 edges. Each edge flips one
+of those five inputs or the endpoint role.
+
+**Observed on Linux.** After a simulated stream cut, the sender wrote
+only the plan and the three-byte tail of a 65,539-byte file. The receiver
+kept the first piece's file identity and staged an exact copy. The sender
+learned of staging only through a separate status exchange with no payload.
+The tests assume independent approval of the recipient and medium. They
+do not establish peer identity, medium protection, live revocation or
+power-loss durability.
 
 ### Single-store binary trial
 

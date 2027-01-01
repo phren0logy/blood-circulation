@@ -1,0 +1,159 @@
+namespace link_lab
+
+priv const CARRY_HELP: str = """
+Carry one opaque piece between stopped binary_cli resume stores.
+  send TX SOURCE NEW_DIR ID FROM TO ATTEMPT PIN DIGEST INDEX FILE_LIMIT PIECE_LIMIT approve-offline
+  receive RX DEST DIR ID FROM TO ATTEMPT PIN DIGEST INDEX FILE_LIMIT PIECE_LIMIT approve-offline
+
+Each operator independently approves this exact transfer, verified recipient,
+protected medium and zero-based index. Use the reviewed plan pin and whole-file
+digest, decimal raw byte limits (excluding plan), and a fresh local attempt.
+Use require-online instead to refuse offline work. Never copy instructions from DIR.
+Keep one owner and disjoint private paths. Send creates NEW_DIR with plan and
+one decimal piece. Receive requires an initialized RX and a missing piece.
+Exit 0 means staged locally, 1 I/O failure, 2 usage, 3 refused or stopped,
+4 written but unconfirmed (send) or still incomplete (receive).
+Sender status stays unknown. Only a separately approved higher status query
+and answer can confirm staging. No network, automatic retry, release or import.
+"""
+
+priv struct CarrySelection {
+    scope: ResumeScope
+    digest: str
+    index: u64
+    file_limit: u64
+    piece_limit: u64
+}
+
+// Only local arguments select bytes. The checked plan bounds the multiplication.
+priv fn carry_size(plan: ChunkManifest, selection: CarrySelection) -> Option<u64> {
+    if plan.review.digest != selection.digest || plan.length > selection.file_limit ||
+        selection.index >= plan.hashes.len() { return .None }
+    let size = remaining_piece_bytes(plan.length, [selection.index])
+    if size > selection.piece_limit { return .None }
+    .Some(size)
+}
+
+priv fn refuse_carry(reason: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("Offline carry refused. $reason No files changed or attempt reserved. Preserve the paths and recheck local approval.")
+    REFUSED
+}
+
+priv fn carry_send(store: str, source: str, dir: str, selection: CarrySelection) -> u8
+    needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let ready = match check_sender_ready(store, source, selection.scope)? {
+        .Ok(checked) => move checked,
+        .Err(failure) => { return report_resume_failure("send", true, failure) },
+    }
+    let .Some(size) = carry_size(ready.plan, selection) else {
+        return refuse_carry("Check the digest, piece index and both byte limits.")
+    }
+    let entries = std.sys.Fs.list_lossless(store)?
+    if !entries.invalid.is_empty() || entries.entries.len() != 2 {
+        return refuse_carry("Use a prepared sender store containing only plan and counter.")
+    }
+    if std.sys.Fs.exists(dir)? || !file_outside_dir(dir, store)? {
+        return refuse_carry("Choose a fresh directory outside the sender store under a private parent.")
+    }
+    // No receipt or sender outcome file. Even a failed first write can spend the attempt.
+    if !reserve_lookup("$store/counter", selection.scope.attempt)? {
+        return report_resume_failure("send", true, .Counter)
+    }
+    let index = selection.index
+    let start = index * CHUNK_BYTES
+    create_binary_root(dir)?
+    std.sys.Fs.write_durable("$dir/plan", std.bytes.of_str(std.json.encode(ready.plan)), .Stable)?
+    std.sys.Fs.write_durable("$dir/$index", ready.source.view_of()[start..start + size], .Stable)?
+    std.sys.Stdio.eprintln("Wrote plan and one piece ($size payload bytes). Receiver staging is unknown. Preserve the source and store. Confirm only by separately approved status exchange.")
+    4
+}
+
+priv fn carry_receive(store: str, destination: str, dir: str, selection: CarrySelection) -> u8
+    needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let ready = match check_receiver_ready(store, destination, selection.scope)? {
+        .Ok(checked) => move checked,
+        .Err(failure) => { return report_resume_failure("receive", true, failure) },
+    }
+    let index = selection.index
+    if carry_size(ready.plan, selection).is_none() || !ready.progress.missing.contains(index) {
+        return refuse_carry("Check the digest, both byte limits and the locally missing index.")
+    }
+    if !store_directory(dir)? || !disjoint_subpath(store, dir)? || !file_outside_dir(destination, dir)? {
+        return refuse_carry("Keep the medium separate from the receiver and destination.")
+    }
+    let entries = std.sys.Fs.list_lossless(dir)?
+    if !entries.invalid.is_empty() || entries.entries.len() != 2 ||
+        regular_file_stat("$dir/plan")?.is_none() || regular_file_stat("$dir/$index")?.is_none() ||
+        !binary_matches(dir, ready.plan)? {
+        return refuse_carry("Expected only the approved plan and selected piece.")
+    }
+    let .Intact { data } = read_chunk(dir, ready.plan, index)? else {
+        return refuse_carry("The carried piece disagrees with the approved plan.")
+    }
+
+    // The ordinary local opening reserves before the put. Closing stages only
+    // when every piece and the whole digest verify against the bound plan.
+    let q = BinaryQuery { pin: selection.scope.pin.clone(), number: selection.scope.attempt }
+    provide { DestinationBinary(store, ready.plan, destination) } {
+        let .Some(open) = BinaryLink.status(q)? else { return carry_stopped() }
+        if !accepts_status(q, open, ready.plan.hashes.len()) || open.missing != ready.progress.missing ||
+            BinaryLink.put(q, index, data.view_of())? != .Some(piece_ack(q, index, ready.plan.hashes[index])) {
+            return carry_stopped()
+        }
+        q.closing = true
+        let .Some(close) = BinaryLink.status(q)? else { return carry_stopped() }
+        if !accepts_status(q, close, ready.plan.hashes.len()) || close.missing.contains(index) {
+            return carry_stopped()
+        }
+        if !close.missing.is_empty() {
+            std.sys.Stdio.eprintln("Piece retained. Staging is incomplete. Keep the checkpoint and review missing pieces with resume preflight receive. Sender status remains unknown.")
+            return 4
+        }
+    }
+    std.sys.Stdio.write_out("Staged locally. Sender status remains unknown. No release or import.\n")?
+    0
+}
+
+priv fn carry_stopped() -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("Receiver stopped during staging. The attempt may be spent. Preserve the checkpoint and destination and run resume preflight receive before further work.")
+    REFUSED
+}
+
+priv fn carry_dispatch(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if args.len() == 1 && (args[0] == "--help" || args[0] == "-h") {
+        std.sys.Stdio.write_out("$CARRY_HELP\n")?
+        return 0
+    }
+    if args.len() != 14 || (args[0] != "send" && args[0] != "receive") ||
+        !valid_recovery_operand(args[1]) || !valid_recovery_operand(args[2]) ||
+        !valid_recovery_operand(args[3]) || !valid_hex_digest(args[9]) { return 2 }
+    let .Some(scope) = parse_resume_scope(args, 4) else { return 2 }
+    let index = if args[10] == "0" { 0u64 } else { positive_attempt(args[10]) ?? { return 2 } }
+    let .Some(file_limit) = positive_attempt(args[11]) else { return 2 }
+    let .Some(piece_limit) = positive_attempt(args[12]) else { return 2 }
+    if args[13] != "approve-offline" {
+        return refuse_carry("Offline approval is absent. Leave the file unsent if live checks are required.")
+    }
+    let selection = CarrySelection { scope, digest: args[9].clone(), index, file_limit, piece_limit }
+    if args[0] == "send" { return carry_send(args[1], args[2], args[3], selection)? }
+    carry_receive(args[1], args[2], args[3], selection)?
+}
+
+priv fn carry_command(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let code = carry_dispatch(args) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("Offline I/O failed. The attempt may be spent and output partial. Withhold the medium, preserve all paths and check local state with resume preflight. Sender status is unknown.")
+            return 1
+        }
+    }
+    if code == 2 { std.sys.Stdio.eprintln(CARRY_HELP) }
+    code
+}
+
+pub fn link_lab.binary_carry.main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let args: Vec<str> = []
+    for raw in std.os.args_bytes() {
+        args.push(raw.to_str() catch { std.Malformed { .. } => { std.sys.Stdio.eprintln(CARRY_HELP); return 2 } })
+    }
+    carry_command(args.view_of())
+}

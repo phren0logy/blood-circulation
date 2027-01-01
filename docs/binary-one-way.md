@@ -1,9 +1,83 @@
 # One-way binary handoff
 
 A complete outgoing directory leaves the sender's outcome **unknown**.
-In this [offline delivery](architecture.md#who-checks-before-disclosure)
-rehearsal the receiver privately stages the file. The sender learns that
-only through a separately approved status exchange.
+Only a separately approved status exchange can tell the sender that the
+receiver staged the file. Neither operation grants access, releases the
+file or imports it.
+
+## Carry one missing piece offline
+
+Use the [standalone command](../link_lab/binary_carry.blood) with invented
+data and stopped [binary resume stores](../link_lab/stream.md). Build it
+from the workspace root after [package setup](../README.md#package-setup).
+These examples assume an existing private `/tmp/reed` on each machine.
+
+```sh
+BLOOD_CPU=generic blood --frozen build link_lab.binary_carry.main -o /tmp/reed/binary_carry
+/tmp/reed/binary_carry --help
+```
+
+Keep a single owner and trusted, separate private directories for each
+store and the medium. Use an existing sender prepared with `resume prepare`
+and a receiver initialized with `resume init` for the same delivery. Keep
+the original source frozen and the receiver destination bound. Stop both
+endpoints. Use `resume preflight receive` locally to check which indices
+are missing. A missing index alone grants no permission to send it.
+
+Each operator must independently verify the recipient and approve the
+protected medium, plan disclosure, transfer ID, peers, plan pin, whole-file
+digest, zero-based index and byte limits. Supply these locally. Never take
+instructions or approval from the medium. The plan includes the labels,
+length, whole digest and **all** piece hashes. The files are plaintext.
+If the grant [requires live checks](architecture.md#who-checks-before-disclosure),
+stop. Substituting `require-online` for `approve-offline` refuses the operation.
+The command cannot check identity, protect the medium or recall copies.
+
+For example, an interrupted 65,539-byte transfer left piece 0 intact.
+Each operator has independently set `PIN` and `DIGEST` to the reviewed
+64-digit lowercase hex values. Both local counters are 1. The last three
+numbers select index 1, a whole-file limit of 65,539 bytes and a piece
+limit of 3 bytes. Limits exclude plan and filesystem overhead.
+
+On the sender, choose a fresh name under a private parent on the approved
+medium. The sender rechecks the entire source and reserves its local
+attempt before creating the directory.
+
+```sh
+/tmp/reed/binary_carry send tx seed.bin carry reed pad desk 2 "$PIN" "$DIGEST" 1 65539 3 approve-offline
+```
+
+**Exit 4** with the written-piece diagnostic means only `plan` and `1`
+were written. The sender has no receipt. Carry just that directory privately.
+On the receiver, use its own fresh local attempt and approval.
+
+```sh
+/tmp/reed/binary_carry receive rx copy.bin carry reed pad desk 2 "$PIN" "$DIGEST" 1 65539 3 approve-offline
+```
+
+The receiver checks its checkpoint and the exact plan and piece before
+reserving. It refuses extra entries and pieces already held. Exit 0 reports
+local staging after whole-file verification. Exit 4 on receive means the
+piece was retained but gaps remain. Stop and inspect before further work.
+For sender confirmation, use a separately approved [status query and
+answer](../link_lab/stream_status.md) above both counters, here attempt 3.
+There is no network operation, automatic retry or MCP tool in this command.
+
+On I/O failure (1), usage error (2) or refusal or stopped operation (3),
+withhold output. Preserve both checkpoints and the medium. A write failure
+may leave partial output and a spent counter. Check local state with
+`resume preflight` and never reset counters or reuse an outgoing directory.
+Respect stop markers. Do not retry a closed or expired transfer.
+
+The [native checks and bounded proof](../link_lab/binary_carry_tests.blood)
+cover the three-byte repair, refusal cases and a failed plan directory
+flush. Run them with the pinned release.
+
+```sh
+BLOOD_JOBS=1 BLOOD_NO_VERDICT_CACHE=1 blood --frozen test --engine native link_lab/binary_carry_tests.blood
+```
+
+## Fixed full-file rehearsal
 
 Run the [native tests](../link_lab/binary_one_way_trial_tests.blood)
 from the workspace root on Linux with the pinned Blood 0.0.29 release
@@ -13,7 +87,7 @@ after [package setup](../README.md#package-setup).
 BLOOD_JOBS=1 BLOOD_NO_VERDICT_CACHE=1 blood --frozen test --engine native link_lab/binary_one_way_trial_tests.blood
 ```
 
-## What each side can see
+### What each side can see
 
 The tests create and remove fresh private temporary directories. The
 [caller](../link_lab/binary_one_way_trial.blood) has no command or path
@@ -35,7 +109,7 @@ It uses the [binary staging helpers](../link_lab/binary_resume.blood)
 to check the whole file and record the private copy. The test compares
 that file byte for byte with a separately generated fixture.
 
-## Observed in the native tests
+### Observed in the native tests
 
 | Step for A | What crossed | Result |
 | --- | --- | --- |
@@ -58,7 +132,7 @@ As a negative control, recording staged immediately after the last
 outgoing write failed the fresh process's unknown-outcome assertion.
 The planted write was removed.
 
-### Partial status and separate repair
+#### Partial status and separate repair
 
 An independent test starts from fresh stores with the same invented
 selection. Attempt 1 leaves only piece 0 on the outgoing medium. The
@@ -80,7 +154,7 @@ with an empty list before it reached the confirmation caller. The
 assertion that confirmation must return false failed. After restoring the
 real reply, all three native tests passed.
 
-## Limits
+### Rehearsal limits
 
 These are observations for one serialized owner, intact local records and
 trusted private directories. The raw file limit excludes metadata and
