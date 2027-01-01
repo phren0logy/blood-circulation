@@ -1,0 +1,117 @@
+namespace link_lab
+
+priv fn expect_staging(args: Vec<str>, code: u8, out: str = "") needs { std.sys.Fs } fails { std.Malformed } {
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+        for arg in args { std.sys.Env.Test.push_arg(arg) }
+        std.sys.Stdio.Capture.feed_text("unused")
+        assert stage_pending() == code
+        assert std.sys.Stdio.Capture.stdin_left() == 6
+        assert std.sys.Stdio.Capture.stdout_text()? == out
+        let error = std.sys.Stdio.Capture.stderr_text()?
+        assert error.is_empty() == (code == 0)
+        if code == 2 { assert error == "$PENDING_STAGE_USAGE\n" }
+    }
+}
+
+test "sender staging reopens the selected source and never renews approval after an edit or link swap" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("stage-source")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let source = tmp.join("chosen")?
+        let saved = tmp.join("saved")?
+        let pending = tmp.join("draft")?
+        let digest: Vec<str> = ["picker-01", "desk", "laptop", "--digest", "4", source.clone()]
+        let stage: Vec<str> = ["picker-01", "desk", "laptop", PENDING_DIGEST, "4", source.clone(), pending.clone()]
+        std.sys.write_text(source, "abc\n")?
+        expect_staging(digest, 0, PENDING_DIGEST)?
+        assert std.sys.Fs.list(tmp.path())?.len() == 1
+        std.sys.Fs.rename(source, saved)?
+        std.sys.write_text(source, "abd\n")?
+        expect_staging(stage, 3)?
+        assert !std.sys.Fs.exists(pending)? && std.sys.Fs.read_text(source)? == "abd\n"
+        std.sys.Fs.remove(source)?
+        std.sys.Fs.symlink(saved, source)?
+        expect_staging(stage, 3)?
+        expect_staging(digest, 3)?
+        assert !std.sys.Fs.exists(pending)? && std.sys.Fs.lstat(source)?.kind == .Symlink
+        assert std.sys.Fs.read_text(saved)? == "abc\n" && std.sys.Fs.list(tmp.path())?.len() == 2
+    }
+}
+
+test "sender staging preserves the reviewed labels and refuses even an identical occupied draft" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("stage-draft")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let source = tmp.join("chosen")?
+        let pending = tmp.join("draft")?
+        std.sys.write_text(source, "abc\n")?
+        let original = std.sys.Fs.stat(source)?.file_id()
+        let stage: Vec<str> = ["picker-01", "desk", "laptop", PENDING_DIGEST, "4", source.clone(), pending.clone()]
+        expect_staging(stage, 0)?
+        let created = std.sys.Fs.stat(pending)?.file_id()
+        assert created.is_some() && std.sys.Fs.read_text(pending)? == "$ACCEPT_HEADER\nabc\n"
+        expect_staging(stage, 3)?
+        assert std.sys.Fs.stat(pending)?.file_id() == created && std.sys.Fs.read_text(pending)? == "$ACCEPT_HEADER\nabc\n"
+        assert std.sys.Fs.stat(source)?.file_id() == original && std.sys.Fs.read_text(source)? == "abc\n"
+        assert std.sys.Fs.list(tmp.path())?.len() == 2
+    }
+}
+
+test "sender staging requires separate review and explicit bounded paths before publication" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/chosen", "abc\n")?
+        let stage: Vec<str> = ["picker-01", "desk", "laptop", PENDING_DIGEST, "4", "/chosen", "/draft"]
+        expect_staging(["--help"], 2)?
+        expect_staging(stage.slice(0, 6), 2)?
+        for (index, value) in [(3u64, "--digest"), (4, "0"), (4, "4194305"), (5, "chosen"), (6, "draft")] {
+            let wrong = stage.clone()
+            wrong[index] = value.clone()
+            expect_staging(wrong, 2)?
+        }
+        for (index, value) in [(0u64, "short"), (2, "desk"), (3, ""), (4, "3"), (6, "/chosen")] {
+            let wrong = stage.clone()
+            wrong[index] = value.clone()
+            expect_staging(wrong, 3)?
+        }
+        expect_staging(["picker-01", "desk", "laptop", "--digest", "3", "/chosen"], 3)?
+        assert !std.sys.Fs.exists("/draft")? && std.sys.Fs.read_text("/chosen")? == "abc\n"
+        provide { ReleaseFault(true, false) } {
+            expect_staging(stage, 1)?
+        }
+        assert std.sys.Fs.read_text("/draft")? == "$ACCEPT_HEADER\nabc\n"
+        expect_staging(stage, 3)?
+    }
+}
+
+priv fn expect_source_read(args: Vec<str>, opens: std.sync.Atomic<u64>, code: u8, out: str = "")
+    needs { std.sys.Fs } fails { std.Malformed } {
+    provide { CountPendingOpens(opens) } {
+        expect_staging(args, code, out)?
+    }
+    assert opens.load(.Relaxed) == 1
+}
+
+test "sender digest and staging enforce the picker limit in payload bytes before adding the header" {
+    provide { std.sys.MemFs } {
+        // CountPendingOpens checks the no-follow open mode on /pending.
+        // Here that path holds the raw source, separate from the draft.
+        let body = std.text.repeat("é", 524288)
+        for extra in ["x", ""] {
+            let data = "$body$extra"
+            std.sys.write_text("/pending", data)?
+            let review = payload_digest(data)
+            let digest: Vec<str> = ["picker-01", "desk", "laptop", "--digest", "1048576", "/pending"]
+            let stage: Vec<str> = ["picker-01", "desk", "laptop", review.clone(), "1048576", "/pending", "/draft"]
+            let code = if extra.is_empty() { 0u8 } else { 3 }
+            expect_source_read(digest, std.sync.Atomic.new(0u64), code, if code == 0 { review.clone() } else { "" })?
+            expect_source_read(stage, std.sync.Atomic.new(0u64), code)?
+            if extra.is_empty() {
+                expect_pending(["picker-01", "desk", "laptop", review.clone(), "1048576", "/draft"],
+                    0, "Verified payload bytes: 1048576\n", "")?
+            } else {
+                assert !std.sys.Fs.exists("/draft")?
+            }
+            assert std.sys.Fs.read_text("/pending")? == data
+        }
+    }
+}
