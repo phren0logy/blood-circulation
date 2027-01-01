@@ -188,9 +188,9 @@ both parents trusted and stable and stop other writers. Build the
 blood --frozen build link_lab.pending_stage.main --opt 1 -o "${LAB:?}/pending_stage"
 ```
 
-Invoke the trusted binary directly with arguments. Each call reads one
-nonempty UTF-8 regular file without following a final symlink or reading
-stdin. Supply the application's byte limit from 1 through 4,194,304.
+Invoke the trusted binary directly with arguments. Each call checks the
+selected nonempty UTF-8 regular file without following a final symlink
+or reading stdin. Supply the application's byte limit from 1 through 4,194,304.
 Line endings count toward the limit. The envelope header is extra.
 
 1. Run `pending_stage RUN FROM TO --digest MAX_PAYLOAD_BYTES ABSOLUTE_SOURCE`.
@@ -214,22 +214,32 @@ After an I/O failure (exit 1), timeout or lost staging result, stop writers.
 A draft may already be visible. Repeating staging cannot tell you whether
 it matches.
 
-For a read-only sender check, build the local helper with
+#### Inspect an interrupted draft
+
+Run `pending_stage RUN FROM TO --compare=DIGEST MAX_PAYLOAD_BYTES ABSOLUTE_SOURCE ABSOLUTE_PENDING`.
+Keep the original approved values and both absolute paths. Never take the
+decision from the draft. The helper reopens the source under the same byte
+limit and checks the review before looking up the draft. Changed bytes,
+an oversized source or a final symlink stop the check there.
+
+For the stdin workflow, build
 `blood --frozen build link_lab.draft_inspect.main -o draft_inspect`.
 Invoke `draft_inspect RUN FROM TO DIGEST ABSOLUTE_PENDING` with the
-original review and the exact absolute output path chosen for staging.
-Pipe the selected original bytes on stdin after rechecking the source
-without following a final link. Never take the decision from the draft.
+original review and chosen pending path. Recheck the source without
+following a final link and enforce the application's limit before piping
+the selected bytes. This reader accepts up to 4 MiB on stdin.
 
-The helper reconstructs the expected envelope in memory and reads one
+Both checks reconstruct the expected envelope in memory and read one
 regular draft without following a final symlink. Keep parent directories
-trusted and stable. It writes no files and prints no payload. Exit 0
-reports only a byte match, including the header and line endings. It
-establishes no ownership, successful flush, approval or transfer.
+trusted and stable. Neither check writes or syncs files, retries staging
+or prints the payload. Exit 0 reports only a byte match, including the
+header and line endings. It establishes no ownership, successful flush,
+approval or transfer.
 Exit 3 means the original or review failed verification, the draft is
-absent or its bytes differ. Exit 2 means incorrect usage. Exit 1 means
-unavailable evidence or an I/O failure, including a symlink or oversized
-draft. Discard partial output, preserve both files and review any failure
+absent or its bytes differ. Check stderr to distinguish these cases.
+Exit 2 means incorrect usage. Exit 1 means unavailable evidence or an I/O
+failure, including a symlink or oversized draft. Discard partial output,
+preserve both files and review any failure
 before deciding what to do next.
 
 In the [README illustration](../README.md), the sender stages `tags.txt`
@@ -329,6 +339,13 @@ failure. The envelope is plaintext.
 
 ```sh
 "${LAB:?}/pending_stage" picker-01 desk laptop "${SENDER_REVIEW:?}" 1048576 "${SOURCE:?}" "${PENDING:?}"
+```
+
+If staging was interrupted, stop writers and [compare the draft](#inspect-an-interrupted-draft)
+with the original selection. Keep the sender's review and limit unchanged.
+
+```sh
+"${LAB:?}/pending_stage" picker-01 desk laptop "--compare=${SENDER_REVIEW:?}" 1048576 "${SOURCE:?}" "${PENDING:?}"
 ```
 
 The separate [handoff check](../workflow/handoff.blood),

@@ -1,6 +1,7 @@
 namespace link_lab
 
-priv fn expect_staging(args: Vec<str>, code: u8, out: str = "") needs { std.sys.Fs } fails { std.Malformed } {
+priv fn expect_staging(args: Vec<str>, code: u8, out: str = "", diagnostic: str = "")
+    needs { std.sys.Fs } fails { std.Malformed } {
     provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
         for arg in args { std.sys.Env.Test.push_arg(arg) }
         std.sys.Stdio.Capture.feed_text("unused")
@@ -9,7 +10,87 @@ priv fn expect_staging(args: Vec<str>, code: u8, out: str = "") needs { std.sys.
         assert std.sys.Stdio.Capture.stdout_text()? == out
         let error = std.sys.Stdio.Capture.stderr_text()?
         assert error.is_empty() == (code == 0)
+        if !diagnostic.is_empty() { assert error == diagnostic }
         if code == 2 { assert error == "$PENDING_STAGE_USAGE\n" }
+    }
+}
+
+test "sender compares the whole draft after an interrupted sync without staging again" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("compare-draft")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let source = tmp.join("chosen")?
+        let draft = tmp.join("draft")?
+        std.sys.write_text(source, "abc\n")?
+        let original = std.sys.Fs.stat(source)?.file_id()
+        let stage: Vec<str> = ["picker-01", "desk", "laptop", PENDING_DIGEST, "4", source.clone(), draft.clone()]
+        let check = stage.clone()
+        check[3] = "--compare=$PENDING_DIGEST"
+        provide { ComparisonOnly(source, true) } {
+            expect_staging(check, 3, "", "Draft absent.\n")?
+        }
+        assert !std.sys.Fs.exists(draft)?
+        provide { ReleaseFault(true, false) } {
+            expect_staging(stage, 1)?
+        }
+        let visible = std.sys.Fs.stat(draft)?.file_id()
+        let link = tmp.join("alias")?
+        std.sys.Fs.symlink(draft, link)?
+        provide { ComparisonOnly(source, true) } {
+            expect_staging(check, 0, "Draft bytes match. Prior staging outcome unknown.\n")?
+            let wrong = check.clone()
+            wrong[2] = "ridge"
+            expect_staging(wrong, 3, "", "Draft differs. Preserve both copies for review.\n")?
+            let linked = check.clone()
+            linked[6] = link.clone()
+            expect_staging(linked, 1, "", "Draft unavailable.\n")?
+        }
+        assert std.sys.Fs.lstat(link)?.kind == .Symlink
+        assert visible.is_some() && std.sys.Fs.stat(draft)?.file_id() == visible
+        assert std.sys.Fs.read_text(draft)? == "$ACCEPT_HEADER\nabc\n"
+        assert original.is_some() && std.sys.Fs.stat(source)?.file_id() == original
+        assert std.sys.Fs.read_text(source)? == "abc\n" && std.sys.Fs.list(tmp.path())?.len() == 3
+    }
+}
+
+test "sender refuses an unverified original before even looking up an unavailable draft" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("verify-original")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let source = tmp.join("chosen")?
+        let draft = tmp.join("linked-draft")?
+        let saved = tmp.join("original")?
+        std.sys.write_text(source, "abc\n")?
+        std.sys.Fs.symlink(source, draft)?
+        let check: Vec<str> = ["picker-01", "desk", "laptop", "--compare=$PENDING_DIGEST", "4", source.clone(), draft.clone()]
+        let refused = "Source refused. Check the selected file, UTF-8 and byte limit.\n"
+        let mismatch = "Review mismatch. Check the original decision and source.\n"
+        provide { ComparisonOnly(source, false) } {
+            for (index, value) in [(4u64, "0"), (4, "4194305"), (5, "chosen"), (6, "draft")] {
+                let wrong = check.clone()
+                wrong[index] = value.clone()
+                expect_staging(wrong, 2)?
+            }
+            let limited = check.clone()
+            limited[4] = "3"
+            expect_staging(limited, 3, "", refused)?
+            let wrong = check.clone()
+            wrong[3] = "--compare=${payload_digest("abd\n")}"
+            expect_staging(wrong, 3, "", mismatch)?
+        }
+        std.sys.Fs.rename(source, saved)?
+        std.sys.write_text(source, "abd\n")?
+        provide { ComparisonOnly(source, false) } {
+            expect_staging(check, 3, "", mismatch)?
+        }
+        assert std.sys.Fs.read_text(source)? == "abd\n"
+        std.sys.Fs.remove(source)?
+        std.sys.Fs.symlink(saved, source)?
+        provide { ComparisonOnly(source, false) } {
+            expect_staging(check, 3, "", refused)?
+        }
+        assert std.sys.Fs.lstat(source)?.kind == .Symlink && std.sys.Fs.lstat(draft)?.kind == .Symlink
+        assert std.sys.Fs.read_text(saved)? == "abc\n" && std.sys.Fs.list(tmp.path())?.len() == 3
     }
 }
 
