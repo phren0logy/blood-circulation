@@ -1,0 +1,374 @@
+namespace link_lab.i2p
+
+priv const ROLE_REFUSED: u8 = 3
+
+priv const SAM_ROLE_USAGE: str = "usage: --help\n       receive LOCAL_SAM_PORT --publish-in-isolated-lab [--two-hop-recovery]\n       receive LOCAL_SAM_PORT --publish-on-public-i2p --two-hop-recovery\n       send LOCAL_SAM_PORT --isolated-lab [--two-hop-recovery]\n       send LOCAL_SAM_PORT --public-i2p --two-hop-recovery\nExit codes: 0 probe passed, 1 SAM/I/O failure or unknown body outcome, 2 usage, 3 peer approval refused."
+
+priv const SAM_HELP: str = """
+Fixed-frame SAM 3.1 stream probe using built-in synthetic fixtures only.
+
+Syntax:
+  i2p --help | -h
+  i2p receive LOCAL_SAM_PORT --publish-in-isolated-lab [--two-hop-recovery]
+  i2p receive LOCAL_SAM_PORT --publish-on-public-i2p --two-hop-recovery
+  i2p send LOCAL_SAM_PORT --isolated-lab [--two-hop-recovery]
+  i2p send LOCAL_SAM_PORT --public-i2p --two-hop-recovery
+  i2p LOCAL_SAM_PORT [--publish-in-isolated-lab RECEIVER_PORT [--two-hop-recovery]]
+  i2p LOCAL_SAM_PORT --publish-on-public-i2p RECEIVER_PORT --two-hop-recovery
+  i2p --isolated-outage-drill PREFIX EMPTY_DIR SENDER RECEIVER SECONDS CASE
+
+Two-host endpoint roles (receive and send):
+  - LOCAL_SAM_PORT (1..=65535) dials 127.0.0.1 only. Keep each host's SAM
+    bridge bound to 127.0.0.1 and never expose a SAM port across a network.
+  - Only receive publishes a transient LeaseSet. send always requests
+    i2cp.dontPublishLeaseSet=true. Public flags require --two-hop-recovery.
+  - Each endpoint opens its local transient SAM session, prints
+      requested_hops=<0|2> session_ms=<ms>
+      destination=<PUBLIC_DESTINATION>
+    and reads one stdin line:
+      approve <PEER_PUBLIC_DESTINATION>
+    before accepting peer bytes or dialing STREAM CONNECT.
+  - Without --two-hop-recovery, the roles exchange only the synthetic lines
+    'invented plum' and 'invented pear' with zero-hop settings.
+  - With --two-hop-recovery, the roles keep their transient two-hop sessions
+    open across three ordered streams:
+      1. before: 65,536-byte fixed 'invented fig' frame and checked sum 1199835
+      2. cut:    4,096-byte prefix followed by clean EOF and zero reply bytes
+      3. after:  fresh 65,536-byte stream from byte zero and checked sum 1199835
+  - No caller files, records or general parcels are accepted. No durable
+    checkpoint, release or import runs. Stop on any failure or lost reply and
+    reconcile with the receiver before starting a new trial. Require exit 0 on
+    both hosts.
+
+Exit codes:
+  0  Selected probe passed on this endpoint.
+  1  SAM/I/O failure, connect refusal or unknown body outcome after write began.
+  2  Invalid CLI arguments; no SAM socket opened.
+  3  Peer approval on stdin was missing, malformed or matched this endpoint.
+"""
+
+@derive(Copy, Eq)
+priv enum EndpointRole {
+    Receive
+    Send
+}
+
+@derive(Copy, Eq)
+priv struct RoleTrial {
+    role: EndpointRole
+    port: u16
+    recovery: bool
+}
+
+priv fn role_args(args: Vec<str>) -> Option<RoleTrial> {
+    if args.len() != 3 && args.len() != 4 { return .None }
+    let role = match args[0] {
+        "receive" => EndpointRole.Receive
+        "send" => EndpointRole.Send
+        _ => return .None
+    }
+    let port = std.num.parse_u16(args[1]) ?? { return .None }
+    if port == 0 { return .None }
+    let recovery = args.len() == 4 && args[3] == "--two-hop-recovery"
+    if args.len() == 4 && !recovery { return .None }
+    let consented = match role {
+        .Receive => args[2] == "--publish-in-isolated-lab" || (recovery && args[2] == "--publish-on-public-i2p")
+        .Send => args[2] == "--isolated-lab" || (recovery && args[2] == "--public-i2p")
+    }
+    if !consented { return .None }
+    .Some(RoleTrial { role, port, recovery })
+}
+
+@derive(Copy, Eq)
+priv enum ApprovalError {
+    InvalidFormat
+    DuplicateDestination
+}
+
+// Read one newline-terminated 'approve PUBLIC_DESTINATION' line from stdin.
+// Never echo rejected input, which could contain pasted private material.
+priv fn read_peer_approval(own: str) -> Result<str, ApprovalError>
+    needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let buf = std.bytes.Bytes.with_capacity(1024)
+    while buf.len() <= 4096 {
+        let before = buf.len()
+        let n = std.sys.Stdio.read_in(mut buf)?
+        if n == 0 { return .Err(.InvalidFormat) }
+        if buf.len() > 4096 { return .Err(.InvalidFormat) }
+        for i in before..buf.len() {
+            if buf.view_of()[i] == 10 {
+                if i + 1 != buf.len() { return .Err(.InvalidFormat) }
+                buf.truncate(i)
+                let line = buf.to_str() ?? { return .Err(.InvalidFormat) }
+                let .Some(peer) = sam_token(line, "approve ") else { return .Err(.InvalidFormat) }
+                if peer == own { return .Err(.DuplicateDestination) }
+                return .Ok(move peer)
+            }
+        }
+    }
+    .Err(.InvalidFormat)
+}
+
+priv fn refuse_approval(err: ApprovalError) -> u8 needs { std.sys.Stdio } {
+    match err {
+        .InvalidFormat => std.sys.Stdio.eprintln("SAM peer approval refused (expected: approve PUBLIC_DESTINATION)")
+        .DuplicateDestination => std.sys.Stdio.eprintln("SAM peer approval refused (duplicate destination)")
+    }
+    ROLE_REFUSED
+}
+
+priv fn sam_accept_open(port: u16) -> std.os.Fd
+    needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let incoming = sam_open(port)?
+    errdefer std.sys.Net.close_quiet(move incoming)
+    sam_write(incoming, "STREAM ACCEPT ID=circulationB SILENT=false")?
+    sam_expect(incoming, "accept", "STREAM STATUS RESULT=OK")?
+    move incoming
+}
+
+priv fn sam_connect_open(port: u16, receiver: str) -> std.os.Fd
+    needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let outgoing = sam_open(port)?
+    errdefer std.sys.Net.close_quiet(move outgoing)
+    sam_write(outgoing, "STREAM CONNECT ID=circulationA DESTINATION=$receiver SILENT=false")?
+    check_connect(sam_line(outgoing, "connect")?)?
+    move outgoing
+}
+
+priv fn await_eof(fd: std.os.Fd, timer: std.time.Timer, stage: str)
+    needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let extra = std.bytes.Bytes.with_capacity(1)
+    if sam_read(fd, mut extra, 1, timer, stage)? != 0 {
+        fail std.sys.io_of(std.os.EINVAL, stage)
+    }
+}
+
+priv fn receive_handshake(incoming: std.os.Fd, sender: str)
+    needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    sam_expect(incoming, "peer", sender)?
+    sam_expect(incoming, "request", "invented plum")?
+    sam_write(incoming, "invented pear")?
+}
+
+priv fn receive_lines(incoming: std.os.Fd, sender: str) -> str
+    needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    receive_handshake(incoming, sender)?
+    std.sys.Net.shutdown_write(incoming)?
+    await_eof(incoming, std.time.Timer.start(), "close")?
+    "SAM transient stream round trip passed"
+}
+
+priv fn receive_checked_frame(incoming: std.os.Fd) -> str
+    needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let expected = link_lab.fig_fixture()
+    let buf = std.bytes.Bytes.with_capacity(expected.len())
+    let timer = std.time.Timer.start()
+    let n = receive_rest(incoming, mut buf, expected.view_of(), timer, fig_reply)?
+    if n != expected.len() { fail std.sys.io_of(std.os.EIO, "unexpected length") }
+    let transfer_us = timer.elapsed_ns() / 1000
+    std.sys.Net.shutdown_write(incoming)?
+    await_eof(incoming, timer, "close")?
+    "bytes=$n transfer_us=$transfer_us checked_sum=$EXPECTED_SUM"
+}
+
+// Register the next STREAM ACCEPT before sending this stream's final reply so
+// the sender cannot race ahead of the local SAM bridge on the next dial.
+priv fn receive_first_transfer(incoming: std.os.Fd, port: u16, sender: str) -> (str, std.os.Fd)
+    needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    receive_handshake(incoming, sender)?
+    let next = sam_accept_open(port)?
+    errdefer std.sys.Net.close_quiet(move next)
+    let report = receive_checked_frame(incoming)?
+    (move report, move next)
+}
+
+// Never emit a reply on the cut stream, even if a faulty peer sends 64 KiB.
+priv fn receive_cut_stream(incoming: std.os.Fd, port: u16, sender: str) -> (str, std.os.Fd)
+    needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    sam_expect(incoming, "peer", sender)?
+    let expected = link_lab.fig_fixture()
+    let buf = std.bytes.Bytes.with_capacity(4096)
+    let timer = std.time.Timer.start()
+    let n = receive_rest(incoming, mut buf, expected.view_of(), timer, { _ => .None })?
+    if n != 4096 { fail std.sys.io_of(std.os.EIO, "unexpected length") }
+    let next = sam_accept_open(port)?
+    errdefer std.sys.Net.close_quiet(move next)
+    std.sys.Net.shutdown_write(incoming)?
+    ("interrupted_bytes=$n eof=true", move next)
+}
+
+priv fn receive_final_transfer(incoming: std.os.Fd, sender: str) -> str
+    needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    receive_handshake(incoming, sender)?
+    receive_checked_frame(incoming)?
+}
+
+priv fn receive_endpoint(port: u16, recovery: bool) -> u8
+    needs { std.sys.Net, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let timer = std.time.Timer.start()
+    let hops: u8 = if recovery { 2 } else { 0 }
+    let session = sam_open(port)?
+    defer std.sys.Net.close_quiet(move session)
+    let own = sam_session(session, "circulationB", true, hops)?
+    let sender = ""
+    let second = {
+        let first = sam_accept_open(port)?
+        defer std.sys.Net.close_quiet(move first)
+        let session_ms = timer.elapsed_ms()
+        std.sys.Stdio.write_out("requested_hops=$hops session_ms=$session_ms\ndestination=$own\n")?
+        match read_peer_approval(own)? {
+            .Ok(peer) => { sender = move peer }
+            .Err(err) => { return refuse_approval(err) }
+        }
+        if !recovery {
+            let result = receive_lines(first, sender)?
+            std.sys.Stdio.write_out("$result\n")?
+            return 0
+        }
+        let (before, next) = receive_first_transfer(first, port, sender)?
+        errdefer std.sys.Net.close_quiet(move next)
+        std.sys.Stdio.write_out("before $before\n")?
+        move next
+    }
+    let third = {
+        defer std.sys.Net.close_quiet(move second)
+        let (cut, next) = receive_cut_stream(second, port, sender)?
+        errdefer std.sys.Net.close_quiet(move next)
+        std.sys.Stdio.write_out("$cut\n")?
+        move next
+    }
+    {
+        defer std.sys.Net.close_quiet(move third)
+        let after = receive_final_transfer(third, sender)?
+        std.sys.Stdio.write_out("after $after\n")?
+    }
+    0
+}
+
+priv fn send_frame(outgoing: std.os.Fd) -> str
+    needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    send_frame_body(outgoing) catch {
+        std.sys.IoError { kind, .. } => fail std.sys.IoError { kind, path: UNKNOWN_BODY.clone() }
+    }
+}
+
+priv fn send_frame_body(outgoing: std.os.Fd) -> str
+    needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let body = link_lab.fig_fixture()
+    let n = body.len()
+    let timer = std.time.Timer.start()
+    send_body(outgoing, body, timer)?
+    sam_expect(outgoing, "checked", "checked fig sum=$EXPECTED_SUM")?
+    "bytes=$n transfer_us=${timer.elapsed_ns() / 1000} checked_sum=$EXPECTED_SUM"
+}
+
+priv fn send_cut(outgoing: std.os.Fd) -> str
+    needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    send_cut_body(outgoing) catch {
+        std.sys.IoError { kind, .. } => fail std.sys.IoError { kind, path: UNKNOWN_BODY.clone() }
+    }
+}
+
+// Report only what the sender observed locally: 4,096 bytes written and clean
+// EOF with zero reply bytes. Confirming what landed requires checking receive.
+priv fn send_cut_body(outgoing: std.os.Fd) -> str
+    needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let body = link_lab.fig_fixture()
+    body.truncate(4096)
+    let n = body.len()
+    let timer = std.time.Timer.start()
+    send_body(outgoing, body, timer)?
+    std.sys.Net.shutdown_write(outgoing)?
+    await_eof(outgoing, timer, "cut")?
+    "cut_sent_bytes=$n eof=true"
+}
+
+priv fn send_lines(port: u16, receiver: str) -> str
+    needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let outgoing = sam_connect_open(port, receiver)?
+    defer std.sys.Net.close_quiet(move outgoing)
+    sam_write(outgoing, "invented plum")?
+    sam_expect(outgoing, "reply", "invented pear")?
+    "SAM transient stream round trip passed"
+}
+
+priv fn send_transfer_stream(port: u16, receiver: str) -> str
+    needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let timer = std.time.Timer.start()
+    let outgoing = sam_connect_open(port, receiver)?
+    defer std.sys.Net.close_quiet(move outgoing)
+    let open_ms = timer.elapsed_ms()
+    let round = std.time.Timer.start()
+    sam_write(outgoing, "invented plum")?
+    sam_expect(outgoing, "reply", "invented pear")?
+    let rtt_us = round.elapsed_ns() / 1000
+    let bulk = send_frame(outgoing)?
+    "open_ms=$open_ms rtt_us=$rtt_us $bulk"
+}
+
+priv fn send_cut_stream(port: u16, receiver: str) -> str
+    needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let outgoing = sam_connect_open(port, receiver)?
+    defer std.sys.Net.close_quiet(move outgoing)
+    send_cut(outgoing)?
+}
+
+priv fn send_endpoint(port: u16, recovery: bool, wait_ms: i64) -> u8
+    needs { std.sys.Net, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let timer = std.time.Timer.start()
+    let hops: u8 = if recovery { 2 } else { 0 }
+    let session = sam_open(port)?
+    defer std.sys.Net.close_quiet(move session)
+    let own = sam_session(session, "circulationA", false, hops)?
+    let session_ms = timer.elapsed_ms()
+    std.sys.Stdio.write_out("requested_hops=$hops session_ms=$session_ms\ndestination=$own\n")?
+    let receiver = match read_peer_approval(own)? {
+        .Ok(peer) => move peer
+        .Err(err) => { return refuse_approval(err) }
+    }
+    if !recovery {
+        let result = send_lines(port, receiver)?
+        std.sys.Stdio.write_out("$result\n")?
+        return 0
+    }
+    if wait_ms > 0 {
+        std.time.sleep(std.time.millis(wait_ms))
+    }
+    let before = send_transfer_stream(port, receiver)?
+    std.sys.Stdio.write_out("before $before\n")?
+    let cut = send_cut_stream(port, receiver)?
+    std.sys.Stdio.write_out("$cut\n")?
+    let after = send_transfer_stream(port, receiver)?
+    std.sys.Stdio.write_out("after $after\n")?
+    0
+}
+
+priv fn run_role_with_wait(args: Vec<str>, wait_ms: i64) -> u8
+    needs { std.sys.Net, std.sys.Clock, std.sys.Stdio } {
+    if args == ["--help"] || args == ["-h"] {
+        std.sys.Stdio.write_out(SAM_HELP) catch {
+            std.sys.IoError { .. } => return 1
+        }
+        return 0
+    }
+    let .Some(trial) = role_args(args) else {
+        std.sys.Stdio.eprintln(SAM_ROLE_USAGE)
+        return 2
+    }
+    let result = match trial.role {
+        .Receive => try receive_endpoint(trial.port, trial.recovery)
+        .Send => try send_endpoint(trial.port, trial.recovery, wait_ms)
+    }
+    match result {
+        .Ok(code) => code
+        .Err(std.sys.IoError { path, kind }) => {
+            std.sys.Stdio.eprintln("SAM $path (${kind.message()})")
+            1
+        }
+    }
+}
+
+priv fn run_role(args: Vec<str>) -> u8
+    needs { std.sys.Net, std.sys.Clock, std.sys.Stdio } {
+    run_role_with_wait(args, 15000)
+}

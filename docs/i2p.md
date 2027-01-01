@@ -148,11 +148,73 @@ If a reply is lost, keep the outcome unknown even if the receiver saw the
 body. Check with the receiver before retrying. There is no release or import
 step in the SAM program. A later success confirms only that later stream.
 
-Run the [SAM tests](../link_lab/i2p_tests.blood) locally with
-`blood test link_lab/i2p_tests.blood --engine native`. Fresh loopback
-sockets exercise a full 64 KiB transfer, a 4 KiB cut and a full retry.
-SimNet separately resets the connection after the reply is queued.
-These checks require no router and give no new public routing evidence.
+Run the [SAM tests](../link_lab/i2p_tests.blood) and
+[endpoint role tests](../link_lab/i2p_roles_tests.blood) locally with
+`blood test link_lab/i2p_tests.blood link_lab/i2p_outage_tests.blood link_lab/i2p_roles_tests.blood --engine native`.
+Fresh loopback sockets exercise a full 64 KiB transfer, a 4 KiB cut and a
+full retry, including separate `receive` and `send` processes bound to two
+distinct `127.0.0.1` SAM ports. SimNet separately resets the connection after
+the reply is queued. These checks require no router and give no new public
+routing evidence.
+
+### Run separate endpoints on two hosts
+
+When two hosts each run their own disposable router, keep `--sam.address=127.0.0.1`
+on both machines and never expose or forward a SAM port over a network.
+Build the same revision on each host after package setup (`"$CLIENT" --help`
+prints the role syntax and exit codes).
+
+```sh
+blood --frozen build link_lab.i2p.main -o "$CLIENT"
+```
+
+Start [receive](../link_lab/i2p_roles.blood) on the receiving host and
+`send` on the sending host against each machine's own local `127.0.0.1` SAM
+port. Only `receive` publishes a transient LeaseSet; `send` keeps
+`i2cp.dontPublishLeaseSet=true`. For an opt-in public two-hop drill with
+explicit approval for public exposure, replace `--publish-in-isolated-lab`
+with `--publish-on-public-i2p` on `receive` and `--isolated-lab` with
+`--public-i2p` on `send`. Omit `--two-hop-recovery` with the isolated-lab
+flags to run only the zero-hop `invented plum` and `invented pear` check.
+
+```sh
+"$CLIENT" receive 17614 --publish-in-isolated-lab --two-hop-recovery
+```
+
+```sh
+"$CLIENT" send 17613 --isolated-lab --two-hop-recovery
+```
+
+Each process opens its local transient SAM session and prints two setup lines
+to stdout (`requested_hops=2 session_ms=...` and `destination=PUBLIC_DEST`;
+`receive` registers its first `STREAM ACCEPT` before printing `destination=`).
+Verify both public destinations out of band, then supply one newline-terminated
+approval line on each process's standard input (`approve SENDER_DEST` on
+`receive`, and `approve RECEIVER_DEST` on `send`).
+
+Missing, malformed, multi-line or self-matching stdin exits 3 without echoing
+the rejected line or exchanging stream bytes. Exit 2 means invalid CLI
+arguments before opening SAM. Once approved in `--two-hop-recovery`, `send`
+waits 15 seconds for LeaseSet publication, then runs the same three ordered
+streams on the held transient sessions:
+
+1. `before`: exchanges `invented plum` and `invented pear`, sends all 65,536
+   bytes of `invented fig` and verifies `checked fig sum=1199835`.
+2. Middle cut stream: `send` writes the 4,096-byte prefix, shuts down its
+   write half and waits for clean EOF with zero reply bytes
+   (`cut_sent_bytes=4096 eof=true`). `receive` verifies the 4,096-byte prefix
+   and EOF, emits no reply and prints `interrupted_bytes=4096 eof=true`.
+3. `after`: opens a fresh stream from byte zero on the same sessions and
+   verifies all 65,536 bytes and `checked fig sum=1199835` again.
+
+`receive` pre-registers the next `STREAM ACCEPT` before answering the first
+stream or closing the cut stream, and drains each completed frame stream to
+EOF before tearing down its transient session. Require exit 0 on **both**
+hosts. Any refused connect (`CANT_REACH_PEER`, no payload sent on that stream)
+or post-write failure (`body outcome unknown`) exits 1 immediately and opens
+no further stream. Reconcile both hosts' outputs before starting a new trial.
+This probe accepts no caller files or parcels and performs no durable save,
+release or import.
 
 **Observed on public I2P.** One of two attempts completed the two-hop
 drill. The first failed during destination lookup. The reverse run checked
@@ -394,10 +456,20 @@ blood test link_lab/i2p_tests.blood --engine native -k 'SAM reset' -k 'SAM fresh
 ```
 
 The proof covers the frame check. Real routing and recovery are observations.
-One process controls both endpoints and checks one frame per stream.
-This drill says nothing about bytes beyond a full frame, router crashes,
-resuming from an offset, application delivery, authorization, reviewed
-exports, persistence or anonymity.
+In the single-process probe one process controls both endpoints; the
+[split endpoint proof](../link_lab/i2p_roles_tests.blood) separately exhausts
+16 SimNet states and 64 edges across the independent `send` and `receive`
+commands (eight malformed or duplicate stdin approvals that must exit 3 before
+any stream exchange, and eight stream cases covering connect refusal,
+pre-body handshake mismatch, premature cut, corruption or wrong sum, reply
+reset or trailing byte, a faulty reply or 64 KiB body on the cut stream, a
+fresh-stream fault after a valid cut, and complete three-stream recovery).
+Two spawned Linux processes also exercise both zero-hop and two-hop recovery
+roles across distinct `127.0.0.1` loopback bridges without live i2pd routers.
+Live two-host router execution remains untested here. This drill says nothing
+about bytes beyond a full frame, router crashes, resuming from an offset,
+application delivery, authorization, reviewed exports, persistence or
+anonymity.
 
 ## Router restart and long outages
 
