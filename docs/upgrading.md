@@ -103,8 +103,8 @@ With 0.0.28 as the host default, the first nested `blood check` expected
 path to each workflow invocation after package setup.
 
 ```sh
-PATH="$HOME/.blood/toolchains/v0.0.29:$PATH" BLOOD_OFFLINE=1 blood run workflow.main -- verify
-PATH="$HOME/.blood/toolchains/v0.0.29:$PATH" blood run workflow.main -- recovery
+PATH="$HOME/.blood/toolchains/v0.0.30:$PATH" BLOOD_OFFLINE=1 blood run workflow.main -- verify
+PATH="$HOME/.blood/toolchains/v0.0.30:$PATH" blood run workflow.main -- recovery
 ```
 
 ## Blood 0.0.28 review

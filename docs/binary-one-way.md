@@ -80,7 +80,7 @@ BLOOD_JOBS=1 BLOOD_NO_VERDICT_CACHE=1 blood --frozen test --engine native link_l
 ## Fixed full-file rehearsal
 
 Run the [native tests](../link_lab/binary_one_way_trial_tests.blood)
-from the workspace root on Linux with the pinned Blood 0.0.29 release
+from the workspace root on Linux with the pinned Blood 0.0.30 release
 after [package setup](../README.md#package-setup).
 
 ```sh

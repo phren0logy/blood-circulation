@@ -1,5 +1,12 @@
 # Circulation handoff
 
+## Blood 0.0.30 · 2027-01-01 Pacific
+
+All four workspaces use `b47e811c`. Both locks track the release. See
+[verification results](CLAIMS.md#blood-0030-upgrade-observations).
+The offline transfer rehearsal sent nothing on a denied route, resent
+no completed file and resumed only the missing piece.
+
 ## Blood 0.0.29 · 2026-12-31 Pacific
 
 Circulation `c1a1bda` upgraded all four pins and two locks from

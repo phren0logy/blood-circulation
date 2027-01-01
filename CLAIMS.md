@@ -6,6 +6,18 @@ Blood release. To run just the in-workspace proofs, use
 A change to the model, its bounds or its observation function requires
 reviewing the associated claim. A partial exploration fails the proof tests.
 
+## Blood 0.0.30 upgrade observations
+
+On Linux, the upgrade from `dceed2c` used build `b47e811c` and store
+vintage `0a10e4f8`. A fresh cache verified six dependencies offline after
+fetch. All 554 native tests passed. The workflow also ran 551 native
+tests and three VM schedule tests at seeds 0–63. It detected all nine
+planted faults and recovered 12 exchange cuts and both publication cuts.
+Recovery sampled 512 trials at seed 42. Model bounds did not change.
+The three optional labs passed seven tests in total. Oath proved and
+replayed three contracts and refuted both negative controls on its own
+Blood 0.0.26 image only. These checks establish no live transport claim.
+
 ## Blood 0.0.29 upgrade observations
 
 On 2026-12-31, a clean checkout of `c1a1bda` used compiler `60aab0c7`

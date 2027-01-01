@@ -7,7 +7,7 @@ copy of Circulation `c1a1bda`. Both negative
 controls were refuted again on proof and replay.
 
 The certificates cover only Oath's embedded Blood 0.0.26 image
-`ab760444` and its bundled standard library. The workspace compiler is
+`ab760444` and its bundled standard library. The workspace compiler at the time was
 Blood 0.0.29 `60aab0c7`, still on BIR 33. No Oath certificate covers
 code built by the workspace compiler. All eight native caller tests
 below passed separately. Repeat the checks when Oath embeds the

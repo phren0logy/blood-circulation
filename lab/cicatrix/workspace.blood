@@ -1,4 +1,4 @@
 Workspace {
     members: ["adapter", "circulation", "cicatrix", "cicatrix/core", "cicatrix/memo", "cicatrix/graph", "cicatrix/engine", "cicatrix/disk", "cicatrix/obs"]
-    toolchain: "0.0.29"
+    toolchain: "0.0.30"
 }
