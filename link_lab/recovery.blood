@@ -21,13 +21,14 @@ priv const MODE_GROUP_OTHER_MASK: u16 = 63
 priv const MODE_EXEC_ANY: u16 = 73
 priv const PRIVATE_DIR_MODE: u32 = 448
 
-priv const RECOVERY_USAGE: str = "usage: recovery --help\n       recovery confirm|finish|stage CLI_ABSOLUTE TX SOURCE RX DEST NEW_MAIL ID FROM TO PIN APPROVED_ATTEMPT < reviewed.json\nExit codes: 0 staged (no acceptance/release/import), 4 verified partial (confirm only), 3 pre-exchange refusal, 2 usage, 1 unknown."
+priv const RECOVERY_USAGE: str = "usage: recovery --help\n       recovery review TX SOURCE RX DEST ID FROM TO PIN < reviewed.json\n       recovery confirm|finish|stage CLI_ABSOLUTE TX SOURCE RX DEST NEW_MAIL ID FROM TO PIN APPROVED_ATTEMPT < reviewed.json\nExit codes: 0 reviewed or staged (no acceptance/release/import), 4 verified partial (confirm only), 3 pre-exchange refusal, 2 usage, 1 unknown."
 
 priv const RECOVERY_HELP: str = """
-Check status or finish an interrupted binary transfer through a fresh private local mailbox.
+Review an interrupted binary transfer locally before requesting approval for any exchange.
 
 Syntax:
   recovery --help | -h
+  recovery review TX SOURCE RX DEST ID FROM TO PIN < reviewed.json
   recovery confirm CLI_ABSOLUTE TX SOURCE RX DEST NEW_MAIL ID FROM TO PIN APPROVED_ATTEMPT < reviewed.json
   recovery finish CLI_ABSOLUTE TX SOURCE RX DEST NEW_MAIL ID FROM TO PIN APPROVED_ATTEMPT < reviewed.json
   recovery stage CLI_ABSOLUTE TX SOURCE RX DEST NEW_MAIL ID FROM TO PIN APPROVED_ATTEMPT < reviewed.json
@@ -51,7 +52,12 @@ Stdin:
                       binary_cli resume inspect-pair TX SOURCE RX DEST ID FROM TO PIN
 
 Behavior and boundaries:
-  - No authority is inferred from checkpoints or mailbox state. Re-runs 'resume inspect-pair' and
+  - review checks the exact report against local inspection and sender counts. It starts no
+    child, creates no mailbox, writes no files and reserves no attempt. Local evidence cannot
+    establish what either peer knows. Review grants no approval.
+  - If every piece is missing, review the full transfer separately. If some are saved and
+    the outcome is uncertain, request approval to confirm status first and inspect again.
+  - Only confirm, finish and stage use a fresh private local mailbox. Each re-runs 'resume inspect-pair' and
     compares its exit-0 canonical JSON line byte-for-byte with reviewed.json and APPROVED_ATTEMPT
     before creating NEW_MAIL or spending any counter.
   - Refuses conflicts, stale or mismatched attempts, exhausted counters, malformed reports,
@@ -67,20 +73,21 @@ Behavior and boundaries:
   - finish and stage run 'resume receive' and 'resume send' once. The mailbox exposes the pin,
     indices and any payload in plaintext and does not authenticate either peer. Never reuse a
     mailbox or reset counters.
-  - All commands use bounded waits and check both reports and the saved state. Failures leave
+  - Exchanges use bounded waits and check both reports and the saved state. Failures leave
     evidence in place. These commands grant no acceptance, release, collection, or import.
 
 Exit codes:
+  0 reviewed:             review only. Read the local findings. No exchange ran.
   0 staged:               both peers succeeded and local evidence confirms a durably staged copy.
                           Stop without resending. No acceptance, release, collection, or import.
   4 verified partial:     confirm only. Both peers reported identical missing pieces with
-                          0 payload bytes transferred (re-run inspect-pair and obtain fresh
-                          approval to finish on a higher attempt via mailbox, stream, or an
-                          eligible stage-file UTF-8 envelope with receive-file).
+                          0 payload bytes transferred. Re-run inspect-pair and review before
+                          requesting approval for a higher attempt.
   3 pre-exchange refusal: validation or inspect-pair refused before creating NEW_MAIL or spending
                           counters. Inspect again and review the operation before any retry.
   2 usage:                invalid CLI invocation; stdin unread and nothing created or spent.
-  1 unknown:              I/O error, timeout, child fault, or ambiguous post-spawn outcome;
+  1 unknown:              for review, discard output on I/O failure and preserve the evidence.
+                          For exchanges, I/O error, timeout, child fault, or ambiguous post-spawn outcome;
                           preserve NEW_MAIL, both stores and destination. File bytes may have been
                           sent by finish. Re-run inspect-pair and check status before any resend.
 """
@@ -1160,16 +1167,106 @@ priv fn evaluate_recovery(req: Request, budget_ns: u64) -> Outcome
     }
 }
 
+/// A saved report describes progress only. Two different selections can even have
+/// identical reports, so count saved pieces from the independently supplied sender.
+priv fn review_pair(paths: link_lab.PairPaths, binding: link_lab.PeerBinding, pin: str)
+    -> Result<str, str> needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let raw = std.sys.Stdio.read_all_bytes(REVIEWED_JSON_LIMIT) catch {
+        std.sys.IoError { kind: .Invalid, .. } => { return .Err("report exceeds the input limit") },
+        _ => ?
+    }
+    let .Some(report) = decode_canonical_pair_report(raw.view_of()) else {
+        return .Err("expected the exact saved inspect-pair line")
+    }
+    let inspection = link_lab.inspect_recovery_pair(paths, binding, pin)?
+    let plan = match inspection {
+        .Ok(verified) => verified,
+        .Err(failure) => {
+            let reason = match failure {
+                .Closed => "stop marker found. Closure is unverified. Do not retry",
+                .Counter => "counter unreadable or exhausted. Never reset counters",
+                .Source => "frozen source failed verification",
+                .Destination => "destination or staging evidence conflicts",
+                .Pieces => "saved pieces failed verification",
+                .Binding | .Isolation => "check the stores, paths, binding and pin",
+            }
+            return .Err(reason)
+        },
+    }
+    let progress = plan.progress
+    if report.version != 1 || report.sender_counter != plan.sender_counter ||
+        report.receiver_counter != plan.receiver_counter || report.next_attempt != plan.next_attempt ||
+        report.missing != progress.missing || report.remaining_bytes != progress.remaining_bytes ||
+        report.destination != destination_label(progress.destination) {
+        return .Err("saved report differs from current inspection")
+    }
+    let scope = link_lab.ResumeScope { binding: binding.clone(), pin: pin.clone(), attempt: plan.next_attempt }
+    let .Ok(counts) = link_lab.preflight_sender(paths.tx_store, paths.source_path, scope)? else {
+        return .Err("sender counts unavailable")
+    }
+    let missing = progress.missing.len()
+    if missing > counts.pieces || progress.missing.any({ index => index >= counts.pieces }) ||
+        remaining_bytes_for_pieces(counts.length, progress.missing.view_of()) != progress.remaining_bytes {
+        return .Err("missing pieces disagree with sender counts")
+    }
+    let saved = counts.pieces - missing
+    let advice = match link_lab.classify_delivery_state(progress) {
+        .MissingPieces if saved == 0 => "Every piece is missing. Stop for a separate full transfer review.",
+        .MissingPieces => "If the outcome is uncertain, seek approval to confirm status first, then inspect again. Sending the missing pieces with recovery finish requires separate approval.",
+        .UnstagedComplete if progress.destination == .Unmarked => "The copy matches but lacks a staging marker. Seek separate approval for recovery stage with zero payload bytes.",
+        .UnstagedComplete => "All pieces are saved but staging is incomplete. Seek separate approval for recovery stage with zero payload bytes.",
+        .Staged => "Staged locally. Stop without resending. Status confirmation is optional and requires separate approval.",
+    }
+    let summary = "Local review only. Next attempt ${plan.next_attempt} is unreserved.\n"
+    summary.push("Saved pieces: $saved. Missing pieces: $missing. Remaining bytes: ${progress.remaining_bytes}. Destination: ${report.destination}.\n")
+    summary.push("Local evidence cannot establish what either peer knows. Independently verify the selection, paths, peers, ID and pin. No approval granted.\n")
+    summary.push("$advice\n")
+    .Ok(move summary)
+}
+
+priv fn run_review(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.len() != 9 || !valid_operand_path(args[1]) || !valid_operand_path(args[2]) ||
+        !valid_operand_path(args[3]) || !valid_operand_path(args[4]) ||
+        !valid_label(args[5]) || !valid_label(args[6]) || !valid_label(args[7]) || has_nul(args[8]) {
+        std.sys.Stdio.eprintln(RECOVERY_USAGE)
+        return EXIT_USAGE
+    }
+    let paths = link_lab.PairPaths {
+        tx_store: args[1].clone(), source_path: args[2].clone(),
+        rx_store: args[3].clone(), destination: args[4].clone(),
+    }
+    let binding = link_lab.PeerBinding {
+        id: args[5].clone(), sender: args[6].clone(), receiver: args[7].clone(),
+    }
+    let result = review_pair(paths, binding, args[8]) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("Local review I/O failure. Keep both peers stopped and preserve the evidence.")
+            return EXIT_UNKNOWN
+        },
+    }
+    match result {
+        .Err(reason) => {
+            std.sys.Stdio.eprintln("Local review refused: $reason. Keep both peers stopped and preserve the evidence. Nothing changed.")
+            EXIT_REFUSED
+        },
+        .Ok(summary) => {
+            if (try std.sys.Stdio.write_out(summary)).is_err() { return EXIT_UNKNOWN }
+            0
+        },
+    }
+}
+
 priv fn run_recovery(args: [str], budget_ns: u64 = DEFAULT_BUDGET_NS) -> u8
     needs { std.sys.Fs, std.sys.Stdio, RecoveryRunner } {
     if (args.len() == 1 && (args[0] == "--help" || args[0] == "-h")) ||
-        (args.len() == 2 && (args[0] == "confirm" || args[0] == "finish" || args[0] == "stage") &&
+        (args.len() == 2 && (args[0] == "review" || args[0] == "confirm" || args[0] == "finish" || args[0] == "stage") &&
             (args[1] == "--help" || args[1] == "-h")) {
         if (try std.sys.Stdio.write_out(RECOVERY_HELP)).is_err() {
             return EXIT_UNKNOWN
         }
         return EXIT_STAGED
     }
+    if !args.is_empty() && args[0] == "review" { return run_review(args) }
     let .Some(req) = parse_request(args) else {
         std.sys.Stdio.eprintln(RECOVERY_USAGE)
         return EXIT_USAGE

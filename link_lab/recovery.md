@@ -6,7 +6,8 @@ per store throughout inspection, confirmation and transfer. Preserve the frozen
 source, original destination, stores and any earlier mailbox. Never
 reset a counter or infer approval from saved files.
 
-Inspection reads local evidence. `recovery confirm` asks for status
+Inspection and [review](#review-before-requesting-approval) read local evidence.
+`recovery confirm` asks for status
 through a fresh private mailbox and sends no file bytes. It stops even
 if pieces are missing. With separate approval, [`recovery finish`](#finish-a-partial-transfer)
 can send missing pieces and stage the file. When all pieces are already
@@ -61,18 +62,53 @@ for review. Do not retry a transfer with a stop marker. The separate
 [`parts close` command](../docs/chunks.md#close-a-stopped-checkpoint)
 verifies its own plan-bound seal for a parts checkpoint.
 
-For the original attempt 1 examples, compare these outcomes.
+## Review before requesting approval
 
-- **Lost reply** (`missing` empty, `remaining_bytes` 0, `destination`
+Keep both peers stopped. Independently check the selected record and
+revision, frozen bytes, original paths, ID, peers and plan pin. A report
+describes progress only. For example, `missing` of `[0]` and 65,536 bytes
+remaining can describe a one-piece file or a longer file with its tail
+already saved. Even an exact match cannot identify the selection or
+establish what either peer knows.
+
+Use the saved line unchanged, including its final newline. From the same
+private working directory as the inspection, run
+
+```sh
+./recovery review pad/tx pad/item desk/rx desk/out cedar724 pad desk "$pin" <review.json
+```
+
+Review compares the line with a fresh local inspection and checks the
+sender's piece and byte counts. Exit 0 prints the proposed next attempt
+in exact decimal, saved and missing piece counts, remaining bytes and
+destination state. It starts no child, creates no mailbox, changes no
+files and reserves no attempt. It grants no approval. Never feed its
+text to another command or start an exchange automatically.
+
+On exit 3, stop and preserve the evidence. A stale or malformed report,
+changed source, conflicting evidence, stop marker or exhausted counter
+blocks review. Exit 2 means incorrect usage and exit 1 means an I/O
+failure. Discard output on failure. Never edit the report or reset a
+counter. If only progress changed, inspect again with both peers stopped.
+
+Compare the findings before asking either side for approval.
+
+- **Every piece missing** (zero saved): stop for a separate full transfer
+  review. In the attempt 7 example above, both pieces are missing and
+  65,539 bytes remain. `recovery finish` is inapplicable.
+- **Staged locally** (`missing` empty, `remaining_bytes` 0, `destination`
   `"staged"`): after the lost reply on attempt 1, expect both counters at
   1 and `next_attempt` 2. Staging is already complete; stop without
-  resending, or confirm status on attempt 2 with zero payload bytes via
+  resending, or separately approve status confirmation on attempt 2 with zero payload bytes via
   `recovery confirm` or a fresh paired stream (`resume stream query` and
   `resume stream answer`).
-- **Unfinished pieces** (non-empty `missing`, `destination` `"absent"`):
+- **Some pieces saved** (non-empty `missing`, `destination` `"absent"`):
   after the [piece interruption](../docs/i2p.md#restart-after-a-piece-is-cut-short),
   expect `[1]` missing, three bytes remaining and an absent destination
-  while piece 0 stays saved. With fresh approval, use
+  while piece 0 stays saved. If the outcome is uncertain, seek approval
+  to [confirm status](#confirm-only-with-fresh-approval) first. That
+  check can spend an attempt. Inspect and review again afterward.
+  With separate approval from both sides, use
   [`recovery finish`](#finish-a-partial-transfer) on `next_attempt`.
   Other options include `resume receive` and `resume send` in a
   new empty private mailbox, `resume stream send` and `resume stream
@@ -158,7 +194,7 @@ and failures go to stderr. Check the exit code before using the result.
 | Exit | What to do |
 | --- | --- |
 | 0 | Lost or unconfirmed reply recovered: staging is confirmed with zero payload bytes. Stop without resending. |
-| 4 | Unfinished delivery: pieces are missing and zero payload bytes crossed. Re-run `inspect-pair` and obtain fresh approval to finish on a higher attempt via a new empty mailbox, a fresh paired stream, or an eligible `stage-file` UTF-8 envelope with `resume receive-file`. |
+| 4 | Pieces are missing and zero payload bytes crossed. Re-run `inspect-pair` and [review](#review-before-requesting-approval) before requesting fresh approval on a higher attempt. If nothing was saved, review the full transfer separately. |
 | 3 | Confirmation refused before exchange. Review the inputs and checkpoint evidence; if all pieces are present with an `absent` or `unmarked` destination, finish staging on an approved transfer attempt rather than retrying `recovery confirm`. |
 | 2 | Check the command arguments. |
 | 1 | Outcome unknown. Preserve the mailbox and both stores, stop both peers, and re-run `inspect-pair` before any higher approved status check; do not resend payload while status is unknown. |

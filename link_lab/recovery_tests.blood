@@ -412,6 +412,8 @@ test "recovery help usage and pre-exchange refusals spend no counter create no m
         let help_cases: Vec<Vec<str>> = [
             ["--help"],
             ["-h"],
+            ["review", "--help"],
+            ["review", "-h"],
             ["confirm", "--help"],
             ["confirm", "-h"],
             ["finish", "--help"],
@@ -422,6 +424,8 @@ test "recovery help usage and pre-exchange refusals spend no counter create no m
         for help_args in help_cases {
             let (h_code, h_out, h_err, _) = capture_sim_recovery(ctrl, help_args)?
             assert h_code == 0 && h_err == ""
+            assert h_out.contains("recovery review TX SOURCE RX DEST ID FROM TO PIN < reviewed.json")
+            assert h_out.contains("0 reviewed") && h_out.contains("reserves no attempt")
             assert h_out.contains("recovery confirm CLI_ABSOLUTE TX SOURCE RX DEST NEW_MAIL ID FROM TO PIN APPROVED_ATTEMPT < reviewed.json")
             assert h_out.contains("recovery finish CLI_ABSOLUTE TX SOURCE RX DEST NEW_MAIL ID FROM TO PIN APPROVED_ATTEMPT < reviewed.json")
             assert h_out.contains("recovery stage CLI_ABSOLUTE TX SOURCE RX DEST NEW_MAIL ID FROM TO PIN APPROVED_ATTEMPT < reviewed.json")
@@ -1262,6 +1266,137 @@ priv fn prepare_transfer(root: std.r#test.TempDir, data: Vec<u8>) -> (RecoveryPa
     ], plan.view_of())?
     assert initialized == 0
     (paths, pin, plan)
+}
+
+/// The fixture has only two flat stores, the frozen source and an optional destination.
+priv fn review_evidence(paths: RecoveryPaths) -> Vec<(str, Vec<u8>)>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let files: Vec<(str, Vec<u8>)> = []
+    for store in [paths.tx_store.clone(), paths.rx_store.clone()] {
+        for entry in std.sys.Fs.list(store)? {
+            let path = "$store/${entry.name}"
+            let bytes = std.sys.Fs.read(path)?
+            files.push((path, bytes))
+        }
+    }
+    for path in [paths.source_path.clone(), paths.dest_path.clone()] {
+        if std.sys.Fs.exists(path)? { files.push((path.clone(), std.sys.Fs.read(path)?)) }
+    }
+    files
+}
+
+priv fn checked_review(paths: RecoveryPaths, pin: str, report: str, expected: u8 = 0) -> str
+    needs { std.sys.Fs, std.r#test.Asserts } fails { std.Malformed, std.sys.IoError } {
+    let before = review_evidence(paths)?
+    let ctrl = std.sync.Mutex.new(SimControl {})
+    defer { let _ = std.sync.Mutex.into_inner(move ctrl) }
+    let args = ["review", paths.tx_store.clone(), paths.source_path.clone(),
+                paths.rx_store.clone(), paths.dest_path.clone(), TEST_ID, TEST_FROM, TEST_TO, pin.clone()]
+    let (code, out, err, _) = provide { std.sys.Process.Test } {
+        capture_sim_recovery(ctrl, args, std.bytes.of_str(report))?
+    }
+    assert ctrl.with { c => c.inspect_calls == 0 && c.pair_calls == 0 }
+    assert code == expected
+    assert review_evidence(paths)? == before && !std.sys.Fs.exists(paths.new_mail)?
+    assert_redacted_output("$out$err", pin, paths, ["private-fixture"])
+    if expected == 0 {
+        assert err.is_empty() && out.contains("Independently verify the selection")
+        assert out.contains("cannot establish what either peer knows") && out.contains("No approval granted")
+    } else {
+        assert out.is_empty() && err.contains("Local review refused")
+        assert !err.contains("recovery ") && !err.contains("Next attempt")
+    }
+    out
+}
+
+test "recovery review uses sender totals even when the exact saved reports coincide" {
+    provide { std.sys.Host } {
+        let one = std.r#test.TempDir.with_prefix("review-one")?
+        defer std.r#test.TempDir.close_quiet(move one)
+        let two = std.r#test.TempDir.with_prefix("review-two")?
+        defer std.r#test.TempDir.close_quiet(move two)
+        let data = two_piece_65539_fixture()
+        let (first, first_pin, _) = prepare_transfer(one, data.slice(0, 65536))?
+        let (second, second_pin, _) = prepare_transfer(two, data)?
+        std.sys.Fs.write("${second.rx_store}/1", data.slice(65536, 65539))?
+        let report = reviewed_pair(first, first_pin)?
+        assert report == reviewed_pair(second, second_pin)? && first_pin != second_pin
+        assert report.contains("\"missing\":[0],\"remaining_bytes\":65536")
+        let full = checked_review(first, first_pin, report)?
+        assert full.contains("Saved pieces: 0. Missing pieces: 1. Remaining bytes: 65536.")
+        assert full.contains("separate full transfer review") && !full.contains("recovery finish")
+        let partial = checked_review(second, second_pin, report)?
+        assert partial.contains("Saved pieces: 1. Missing pieces: 1. Remaining bytes: 65536.")
+        assert partial.contains("confirm status first") && partial.contains("inspect again")
+        assert partial.contains("recovery finish requires separate approval")
+        let _ = checked_review(second, first_pin, report, 3)?
+    }
+}
+
+test "recovery review separates saved pieces from verified staging at the last usable attempt" {
+    provide { std.sys.Host } {
+        let root = std.r#test.TempDir.with_prefix("review-complete")?
+        defer std.r#test.TempDir.close_quiet(move root)
+        let data = std.bytes.of_str("private-fixture")
+        let (paths, pin, _) = prepare_transfer(root, data)?
+        let rx = paths.rx_store
+        std.sys.Fs.write("$rx/counter", counter_u64_bytes(std.u64.MAX - 1))?
+        std.sys.Fs.write("$rx/0", data)?
+        for state in ["absent", "unmarked", "staged"] {
+            if state == "unmarked" { std.sys.Fs.write(paths.dest_path, data)? }
+            if state == "staged" {
+                let digest = std.enc.hex_32(std.hash.blake3(data.view_of()))
+                std.sys.Fs.write("$rx/staged", std.bytes.of_str(digest))?
+            }
+            let out = checked_review(paths, pin, reviewed_pair(paths, pin)?)?
+            assert out.contains("Next attempt 18446744073709551615 is unreserved")
+            assert out.contains("Saved pieces: 1. Missing pieces: 0. Remaining bytes: 0.")
+            assert out.contains("Destination: $state.") && !out.contains("recovery finish")
+            if state == "staged" {
+                assert out.contains("Stop without resending") && out.contains("confirmation is optional")
+                assert !out.contains("recovery stage")
+            } else {
+                assert out.contains("separate approval for recovery stage with zero payload bytes")
+                if state == "unmarked" { assert out.contains("copy matches but lacks a staging marker") }
+            }
+        }
+    }
+}
+
+test "recovery review refuses stale malformed and conflicting evidence without advice or effects" {
+    provide { std.sys.Host } {
+        let root = std.r#test.TempDir.with_prefix("review-refuse")?
+        defer std.r#test.TempDir.close_quiet(move root)
+        let data = two_piece_65539_fixture()
+        let (paths, pin, _) = prepare_transfer(root, data)?
+        let rx = paths.rx_store
+        let tx = paths.tx_store
+        let fresh = reviewed_pair(paths, pin)?
+        std.sys.Fs.write("$rx/0", data.slice(0, 65536))?
+        let report = reviewed_pair(paths, pin)?
+        for bad in [fresh, "", "private-fixture\n", report.trim(), "$report\n", " $report",
+                    report.replace("[1]", "[0]"), report.replace("\"remaining_bytes\":3", "\"remaining_bytes\":4"),
+                    report.replace("\"version\":1", "\"version\":2"), std.text.repeat("x", 8193)] {
+            let _ = checked_review(paths, pin, bad, 3)?
+        }
+        for path in [paths.dest_path.clone(), "$tx/closed", "$rx/expired"] {
+            std.sys.Fs.write(path, [33u8])?
+            let _ = checked_review(paths, pin, report, 3)?
+            std.sys.Fs.remove(path)?
+        }
+        std.sys.Fs.write(paths.source_path, std.bytes.of_str("private-fixture"))?
+        let _ = checked_review(paths, pin, report, 3)?
+        std.sys.Fs.write(paths.source_path, data)?
+        std.sys.Fs.write("$tx/counter", counter_u64_bytes(7))?
+        let _ = checked_review(paths, pin, report, 3)?
+        let current = reviewed_pair(paths, pin)?
+        assert checked_review(paths, pin, current)?.contains("Next attempt 8 is unreserved")
+        std.sys.Fs.write("$rx/counter", counter_u64_bytes(1))?
+        let _ = checked_review(paths, pin, current, 3)?
+        let asymmetric = reviewed_pair(paths, pin)?
+        std.sys.Fs.write("$tx/counter", counter_u64_bytes(std.u64.MAX))?
+        let _ = checked_review(paths, pin, asymmetric, 3)?
+    }
 }
 
 @target(os: "linux")
