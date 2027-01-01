@@ -1,6 +1,6 @@
 namespace link_lab
 
-priv const BINARY_CLI_USAGE: str = "usage: --help\n       resume prepare NEW_STORE SOURCE ID FROM TO [DIGEST]\n       resume init NEW_STORE DESTINATION ID FROM TO PIN [DIGEST] < PLAN\n       resume receive-file STORE DESTINATION ID FROM TO ATTEMPT PIN DIGEST < ENVELOPE\n       resume preflight send STORE SOURCE ID FROM TO ATTEMPT PIN\n       resume preflight receive STORE DESTINATION ID FROM TO ATTEMPT PIN\n       resume preflight receive-json STORE DESTINATION ID FROM TO ATTEMPT PIN\n       resume inspect-pair TX SOURCE RX DEST ID FROM TO PIN\n       resume stream send STORE SOURCE ID FROM TO ATTEMPT PIN\n       resume stream receive STORE DESTINATION ID FROM TO ATTEMPT PIN\n       resume stream query STORE SOURCE ID FROM TO ATTEMPT PIN\n       resume stream answer STORE DESTINATION ID FROM TO ATTEMPT PIN\n       resume send STORE SOURCE MAIL ID FROM TO ATTEMPT PIN\n       resume receive STORE DESTINATION MAIL ID FROM TO ATTEMPT PIN\n       resume query STORE SOURCE MAIL ID FROM TO ATTEMPT PIN\n       resume answer STORE DESTINATION MAIL ID FROM TO ATTEMPT PIN\n       fixture | prepare RUN MAIL | send|receive RUN MAIL 1|2 PIN | deny RUN MAIL 2 PIN | inspect RUN PIN | pieces RUN PIN | preflight send|receive RUN PIN\nExit codes: 0 success, 1 I/O failure or timeout, 2 usage error, 3 refused or unconfirmed."
+priv const BINARY_CLI_USAGE: str = "usage: --help\n       resume prepare NEW_STORE SOURCE ID FROM TO [DIGEST]\n       resume init NEW_STORE DESTINATION ID FROM TO PIN [DIGEST] < PLAN\n       resume receive-file STORE DESTINATION ID FROM TO ATTEMPT PIN DIGEST < ENVELOPE\n       resume preflight send STORE SOURCE ID FROM TO ATTEMPT PIN\n       resume preflight receive STORE DESTINATION ID FROM TO ATTEMPT PIN\n       resume preflight receive-json STORE DESTINATION ID FROM TO ATTEMPT PIN\n       resume verify-staged RX DESTINATION ID FROM TO PIN DIGEST\n       resume inspect-pair TX SOURCE RX DEST ID FROM TO PIN\n       resume stream send STORE SOURCE ID FROM TO ATTEMPT PIN\n       resume stream receive STORE DESTINATION ID FROM TO ATTEMPT PIN\n       resume stream query STORE SOURCE ID FROM TO ATTEMPT PIN\n       resume stream answer STORE DESTINATION ID FROM TO ATTEMPT PIN\n       resume send STORE SOURCE MAIL ID FROM TO ATTEMPT PIN\n       resume receive STORE DESTINATION MAIL ID FROM TO ATTEMPT PIN\n       resume query STORE SOURCE MAIL ID FROM TO ATTEMPT PIN\n       resume answer STORE DESTINATION MAIL ID FROM TO ATTEMPT PIN\n       fixture | prepare RUN MAIL | send|receive RUN MAIL 1|2 PIN | deny RUN MAIL 2 PIN | inspect RUN PIN | pieces RUN PIN | preflight send|receive RUN PIN\nExit codes: 0 success, 1 I/O failure or timeout, 2 usage error, 3 refused or unconfirmed."
 
 priv const BINARY_CLI_HELP: str = """
 Binary transfer CLI for mailbox or stream staging (up to 5,242,880 bytes in 65,536-byte pieces).
@@ -43,6 +43,16 @@ Independent single-transfer commands (no fixed directory layout):
       unmarked or staged). Zero remaining bytes alone do not confirm staging.
       Usage errors and failed checks leave stdout empty. Check the exit status
       before reading the result. Diagnostics go to stderr.
+
+  resume verify-staged RX DESTINATION ID FROM TO PIN DIGEST
+      Stop the receiver and keep exclusive access to RX and its bound file.
+      Check the saved plan, counter, all pieces, whole file and staging record
+      against the reviewed PIN and independently supplied whole-file DIGEST.
+      Reads only local receiver evidence. No sender, source or attempt needed.
+      Exit 0 reports current local staging only. An exhausted counter permits
+      observation only. Do not retry. No sender confirmation, release or import.
+      Exit 3 refuses incomplete or conflicting evidence or a stop marker.
+      Preserve RX and the destination for review on failure.
 
   resume inspect-pair TX SOURCE RX DEST ID FROM TO PIN
       Read-only local check of stopped disjoint sender (TX, frozen SOURCE) and
@@ -378,12 +388,17 @@ priv fn bound_destination_matches(store: str, target: str) -> bool
 
 priv fn load_saved_manifest(store: str, scope: ResumeScope) -> Option<ChunkManifest>
     needs { std.sys.Fs } fails { std.sys.IoError } {
+    read_bound_manifest(store, scope.binding, scope.pin)?
+}
+
+priv fn read_bound_manifest(store: str, binding: PeerBinding, pin: str) -> Option<ChunkManifest>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
     let raw = std.sys.Fs.read_regular_bounded_nofollow("$store/plan", PLAN_LIMIT) catch {
         std.sys.IoError { kind: .NotFound, .. } | std.sys.IoError { kind: .Invalid, .. } |
             std.sys.IoError { kind: .IsDir, .. } => { return .None },
         _ => ?
     }
-    decode_bound_manifest(raw.view_of(), scope.binding, scope.pin)
+    decode_bound_manifest(raw.view_of(), binding, pin)
 }
 
 priv fn counter_available(store: str, attempt: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -432,10 +447,18 @@ priv fn check_sender_ready(store: str, source_path: str, scope: ResumeScope) -> 
 
 priv fn check_receiver_ready(store: str, destination: str, scope: ResumeScope) -> Result<ReceiverReady, ResumeFailure>
     needs { std.sys.Fs } fails { std.sys.IoError } {
-    if !valid_operand_path(store) || scope.binding.sender == scope.binding.receiver ||
+    let checked = check_receiver_evidence(store, destination, scope.binding, scope.pin)?
+    if checked.is_ok() && !counter_available(store, scope.attempt)? { return .Err(.Counter) }
+    move checked
+}
+
+// Evidence alone never admits an attempt. All attempt callers use check_receiver_ready.
+priv fn check_receiver_evidence(store: str, destination: str, binding: PeerBinding, pin: str) -> Result<ReceiverReady, ResumeFailure>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !valid_operand_path(store) || binding.sender == binding.receiver ||
         !store_directory(store)? { return .Err(.Binding) }
     if store_has_stop_marker(store)? { return .Err(.Closed) }
-    let .Some(plan) = load_saved_manifest(store, scope)? else { return .Err(.Binding) }
+    let .Some(plan) = read_bound_manifest(store, binding, pin)? else { return .Err(.Binding) }
     let .Some(target) = canonical_target_path(destination)? else { return .Err(.Destination) }
     if !file_outside_dir(destination, store)? || !bound_destination_matches(store, target)? ||
         destination_copy(destination, plan)?.is_none() {
@@ -454,13 +477,38 @@ priv fn check_receiver_ready(store: str, destination: str, scope: ResumeScope) -
         _ => ?
     }
     let .Some(state) = checked else { return .Err(.Pieces) }
-    if !counter_available(store, scope.attempt)? { return .Err(.Counter) }
     let progress = ReceiverProgress {
         remaining_bytes: remaining_piece_bytes(plan.length, state.missing.view_of()),
         missing: state.missing,
         destination: if state.recorded { .Staged } else if state.present { .Unmarked } else { .Absent },
     }
     .Ok(ReceiverReady { plan, progress })
+}
+
+priv fn verify_staged(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if args.len() != 9 || !valid_recovery_operand(args[2]) || !valid_recovery_operand(args[3]) ||
+        !valid_hex_digest(args[7]) || !valid_hex_digest(args[8]) { return 2 }
+    let .Some(binding) = parse_peer_binding(args, 4) else { return 2 }
+    let store = args[2]
+    let checked = match check_receiver_evidence(store, args[3], binding, args[7])? {
+        .Ok(evidence) => move evidence,
+        .Err(failure) => { return report_resume_failure("receiver", true, failure) },
+    }
+    let .Some((counter, _)) = read_saved_counter_be(store)? else {
+        std.sys.Stdio.eprintln("Local staging check refused. The saved counter is missing or invalid. Preserve the receiver files and never reset the counter.")
+        return REFUSED
+    }
+    if checked.plan.review.digest != args[8] {
+        std.sys.Stdio.eprintln("Local staging check refused. The expected whole-file digest disagrees with the plan. Preserve the receiver files and recheck the reviewed digest.")
+        return REFUSED
+    }
+    if classify_delivery_state(checked.progress) != .Staged {
+        std.sys.Stdio.eprintln("Local staging check refused. Staging is incomplete. No files changed. Preserve the checkpoint and destination for review.")
+        return REFUSED
+    }
+    let limit = if counter == std.u64.MAX { " Counter exhausted. Do not retry." } else { "" }
+    std.sys.Stdio.write_out("Verified staged bytes locally. No attempt reserved. No sender confirmation, release or import.$limit\n")?
+    0
 }
 
 /// Experimental local preflight for a stopped, exclusively owned sender.
@@ -702,6 +750,7 @@ priv fn resume_send_exchange(dropped: std.cell.Cell<bool>, store: str, scope: Re
 priv fn resume_dispatch(args: Vec<str>) -> u8
     needs { std.sys.Fs, DrillRoute, std.sys.Stdio } fails { std.sys.IoError } {
     let .Some(op) = args.get_view(1) else { return 2 }
+    if op == "verify-staged" { return verify_staged(args.view_of())? }
     if op == "inspect-pair" { return inspect_pair_dispatch(args)? }
     if op == "stream" { return stream_exchange(args)? }
     if op == "prepare" {
@@ -810,6 +859,8 @@ priv fn resume_command(args: Vec<str>) -> u8 needs { std.sys.Fs, DrillRoute, std
                 "Store setup failed due to I/O error. Check whether the directory was partially created before retrying with a fresh path."
             } else if op == "preflight" {
                 "Local resume preflight unknown after I/O error. No attempt was reserved. Keep both peers stopped and preserve the store."
+            } else if op == "verify-staged" {
+                "Local staging unknown after I/O error. No files changed or attempt reserved. Keep the receiver stopped and preserve the checkpoint and destination."
             } else if op == "inspect-pair" {
                 "Local pair inspection unknown after I/O error. No files changed and no attempt was reserved. Keep both peers stopped and preserve both stores, the frozen source and the destination."
             } else if op == "stream" {

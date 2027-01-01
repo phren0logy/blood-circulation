@@ -1,7 +1,8 @@
 # Resume an opaque file between two machines
 
-This page covers the fixed two-file offline drill (`T1`, `T2`, and its
-public `run` marker) and the separate-machine design notes.
+This page covers a local check of a single staged file, the fixed two-file
+offline drill (`T1`, `T2`, and its public `run` marker) and the
+separate-machine design notes.
 
 If you lost the closing reply for a single file on a [paired stream](../link_lab/stream.md),
 stop both peers, preserve both stores, and
@@ -10,6 +11,38 @@ With fresh approval and a higher attempt number, have the trusted
 launcher [pair `query` with `answer`](../link_lab/stream_status.md#pair-query-with-answer-under-fresh-approval)
 to check remote staging. Confirming staging grants no permission to
 release, collect, or import.
+
+## Verify a staged file with only the receiver
+
+For a single `resume init` transfer, stop the receiver and keep exclusive
+access to its private store and bound destination throughout the check.
+Use the original transfer ID, sender and receiver labels, approved plan
+pin and an independently reviewed BLAKE3 digest of the intended file.
+Both hashes must be 64 lowercase hex digits. Never take the expected
+digest from the checkpoint, staging record or file under inspection.
+
+```text
+binary_cli resume verify-staged RX DESTINATION ID FROM TO PIN DIGEST
+```
+
+Exit 0 reports that the receiver holds the staged bytes at this check.
+The command verifies the pinned plan and labels, exact destination binding,
+eight-byte counter, every retained piece, whole file and matching durable
+`RX/staged` record. It needs no sender store, source, mailbox, network
+or proposed attempt. It writes nothing and spends no attempt. An exhausted
+counter still allows this observation. **Do not retry an exhausted transfer
+or reset its counter.**
+
+Exit 3 with empty stdout means the check refused, including partial pieces,
+an absent or unmarked copy, a damaged counter, a binding or digest mismatch,
+or a `closed` or `expired` entry. Exit 2 means invalid usage and exit 1
+means an I/O failure. Discard any partial output, keep the receiver stopped
+and preserve the store and destination for review. Never remove a stop
+marker to proceed.
+
+This local check says nothing about sender knowledge, peer identity,
+backup or future retention. It grants no release, import, application
+acceptance or permission to delete the original.
 
 ## Run the offline two-process drill
 
