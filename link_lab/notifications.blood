@@ -10,6 +10,11 @@ Usage: circulation --store DIR COMMAND
   acknowledge WRITER-TICK          Dismiss locally, including after replay
   export TOPIC                     Write one selected topic snapshot to stdout
   import TOPIC                     Merge a trusted topic snapshot from stdin
+  review-one TOPIC WRITER-TICK     Show one stored notice and its record digest locally
+  export-one TOPIC WRITER-TICK DIGEST
+                                   Write just that reviewed record to stdout
+  import-one TOPIC WRITER-TICK DIGEST
+                                   Require only that record on stdin and a subscription
   follow [--from TOPIC FILE] [--desktop]
                                    Watch all subscriptions, or only TOPIC with --from
   serve TOPIC NEW_DIR              Mirror one topic to NEW_DIR/feed until interrupted
@@ -17,7 +22,10 @@ Usage: circulation --store DIR COMMAND
 Topics are case-sensitive ASCII letters, digits, - or _. Use trusted private directories.
 Use distinct writer IDs. Snapshots contain plaintext history, including expired notices.
 Authenticate the source separately. Never expose the store. Follow prints unread notices
-once per run. --desktop also requests Linux notifications via /usr/bin/notify-send.
+once per run. For one notice, independently approve the topic, ID and digest at both ends.
+Review and export can include expired or dismissed notices. Never trust a received digest
+without independent review.
+--desktop also requests Linux notifications via /usr/bin/notify-send.
 Stop follow or serve with Ctrl-C. No network listener, automatic access or remote dismissal.
 Exit 0 success, 1 I/O failure (check state before retry), 2 usage, 3 invalid data or refusal.
 """
@@ -35,12 +43,15 @@ priv fn save(dir: str, box: circulation.Notifications) needs { std.sys.Fs }
     std.sys.Fs.write_durable("$dir/state", std.bytes.of_str(data), .Stable)?
 }
 
-priv fn ingest(dir: str, topic: str, raw: str) -> u64 needs { std.sys.Fs }
+priv fn ingest(dir: str, topic: str, raw: str, selection: Option<circulation.NoticeKey> = .None) -> u64 needs { std.sys.Fs }
     fails { std.sys.IoError, circulation.InvalidNotice } {
     let owner = std.sys.Fs.lock_path("$dir/state")?
     defer std.sys.Fs.Lock.release(move owner)
     let box = load(dir)?
-    let added = box.import_topic(topic, raw)?
+    let added = match selection {
+        .Some(key) => box.import_one(topic, key, raw)?,
+        .None => box.import_topic(topic, raw)?,
+    }
     if added > 0 { save(dir, box)? } else {
         // A previous import may have renamed state before its directory flush failed.
         std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?
@@ -128,16 +139,25 @@ priv fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio,
         save(dir, box)?
         return 0
     }
-    let commands: Vec<str> = ["subscribe","unsubscribe","acknowledge","publish","import","export","subscriptions","notifications","follow","serve"]
+    let commands: Vec<str> = ["subscribe","unsubscribe","acknowledge","publish","import","export",
+        "review-one","export-one","import-one","subscriptions","notifications","follow","serve"]
     if !commands.contains(op) { return 2 }
     let info = std.sys.Fs.lstat(dir)?
     if info.kind != .Dir || (info.mode & 63) != 0 { return 3 }
     let now = std.sys.Clock.wall().ns / 1000000000
-    if op == "export" && count == 4 {
+    if op == "review-one" && count == 5 {
+        let (notice, digest) = load(dir)?.review_one(args[3], args[4])?
+        std.sys.Stdio.write_out("Topic: ${args[3]}\nID: ${args[4]}\nNotice: ${std.json.encode(notice)}\nDigest: $digest\n")?
+    } else if op == "export-one" && count == 6 {
+        std.sys.Stdio.write_out(load(dir)?.export_one(args[3], circulation.NoticeKey { id: args[4].clone(), digest: args[5].clone() })?)?
+    } else if op == "export" && count == 4 {
         std.sys.Stdio.write_out(load(dir)?.export_topic(args[3])?)?
-    } else if op == "import" && count == 4 {
+    } else if (op == "import" && count == 4) || (op == "import-one" && count == 6) {
+        let selection: Option<circulation.NoticeKey> = if op == "import-one" {
+            .Some(circulation.NoticeKey { id: args[4].clone(), digest: args[5].clone() })
+        } else { .None }
         let raw = std.sys.Stdio.read_all_bytes(LIMIT)?
-        let added = ingest(dir, args[3], raw.to_str() ?? { return 3 })?
+        let added = ingest(dir, args[3], raw.to_str() ?? { return 3 }, selection)?
         std.sys.Stdio.write_out("Added $added\n")?
     } else if op == "subscriptions" && count == 3 {
         for t in load(dir)?.subscriptions() { std.sys.Stdio.write_out("$t\n")? }

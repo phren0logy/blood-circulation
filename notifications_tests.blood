@@ -106,3 +106,111 @@ test "notification replay preserves local visibility after snapshot restore in b
     assert proof.space.is_exhausted()
     assert proof.space.states_len() == 8 && proof.space.generated_edges() == 24
 }
+
+test "one reviewed notice keeps its original key across later appends and refuses a changed fork" {
+    let sender = Notifications.new(11)?
+    sender.subscribe("builds")?
+    let first = sender.publish("builds", example_notice("ready"))?
+    let _ = sender.publish("builds", example_notice("unrelated"))?
+    let id = sender.publish("builds", example_notice("ready"))?
+    let (notice, digest) = sender.review_one("builds", id)?
+    let key = NoticeKey { id: id.clone(), digest: digest.clone() }
+    assert id == "11-3" && notice.message == "ready"
+    let entry = sender.log.entries[2]
+    assert digest == version_key(entry).digest
+    let one = sender.export_one("builds", key)?
+    sender.acknowledge(id)?
+    let _ = sender.publish("builds", example_notice("later"))?
+    assert sender.export_one("builds", key)? == one
+    assert !one.contains("unrelated") && !one.contains("later")
+    assert (try sender.export_one("builds", NoticeKey { id: first.clone(), digest: digest.clone() })).is_err()
+    assert (try sender.export_one("other", key)).is_err()
+    assert (try sender.review_one("builds", "11-9")).is_err()
+
+    let fork = Notifications.new(11)?
+    for _ in 0..3 { let _ = fork.publish("builds", example_notice("changed"))? }
+    assert (try fork.export_one("builds", key)).is_err()
+    let target = Notifications.new(22)?
+    assert (try target.import_one("builds", key, one)).is_err()
+    target.subscribe("builds")?
+    target.subscribe("other")?
+    let before = target.snapshot()
+    let (_, changed) = fork.review_one("builds", id)?
+    let different = fork.export_one("builds", NoticeKey { id: id.clone(), digest: changed.clone() })?
+    assert (try target.import_one("builds", key, different)).is_err()
+    assert (try target.import_one("builds", NoticeKey { id: first.clone(), digest: digest.clone() }, one)).is_err()
+    assert (try target.import_one("other", key, one)).is_err()
+    assert (try target.import_one("builds", key, sender.export_topic("other")?)).is_err()
+    assert (try target.import_one("builds", key, "$one\n")).is_err()
+    assert target.snapshot() == before
+    assert target.import_one("builds", key, one)? == 1
+    assert target.unread(0)?[0].id == id
+    assert target.export_one("builds", key)? == one
+    let saved = target.snapshot()
+    assert (try target.import_one("builds", NoticeKey { id: id.clone(), digest: changed.clone() }, different)).is_err()
+    assert target.snapshot() == saved
+    assert target.import_topic("builds", sender.export_topic("builds")?)? == 3
+    assert target.unread(0)?.len() == 4
+}
+
+// Two records with equal text. Vary the selected tick and whether each
+// record is already present. Selection must precede duplicate filtering.
+priv fn one_notice_case(bits: u64) -> bool fails { InvalidNotice } {
+    let sender = Notifications.new(11)?
+    let receiver = Notifications.new(22)?
+    receiver.subscribe("builds")?
+    let a = sender.publish("builds", example_notice("ready"))?
+    let b = sender.publish("builds", example_notice("ready"))?
+    let id = if (bits & 1) == 0 { a.clone() } else { b.clone() }
+    let other = if id == a { b.clone() } else { a.clone() }
+    let (_, digest) = sender.review_one("builds", id)?
+    let key = NoticeKey { id: id.clone(), digest: digest.clone() }
+    let one = sender.export_one("builds", key)?
+    let full = sender.export_topic("builds")?
+    let known = (bits & 2) != 0
+    let extra = (bits & 4) != 0
+    if known {
+        let _ = receiver.import_topic("builds", one)?
+        receiver.acknowledge(id)?
+    }
+    if extra {
+        let (_, pin) = sender.review_one("builds", other)?
+        let _ = receiver.import_topic("builds", sender.export_one("builds", NoticeKey { id: other.clone(), digest: pin.clone() })?)?
+    }
+    let before = receiver.snapshot()
+    if !(try receiver.import_one("builds", key, full)).is_err() || receiver.snapshot() != before { return false }
+    if receiver.import_one("builds", key, one)? != (if known { 0 } else { 1 }) { return false }
+    let saved = receiver.snapshot()
+    let reopened = Notifications.restore(saved)?
+    if reopened.import_one("builds", key, one)? != 0 || reopened.snapshot() != saved { return false }
+    let visible = reopened.unread(0)?
+    if visible.any({ alert => alert.id == id }) == known || visible.any({ alert => alert.id == other }) != extra {
+        return false
+    }
+    reopened.import_topic("builds", full)? == (if extra { 0 } else { 1 }) && reopened.export_topic("builds")? == full
+}
+
+@derive(Copy)
+priv struct SelectedNotices {}
+
+impl verify.Model<u64, u64> for SelectedNotices {
+    fn init(_m: SelectedNotices, mut out: Vec<u64>) { out.push(0) }
+    fn actions(_m: SelectedNotices, _s: u64, mut out: Vec<u64>) {
+        out.push(1)
+        out.push(2)
+        out.push(4)
+    }
+    fn step(_m: SelectedNotices, s: u64, mask: u64) -> Option<u64> { .Some(s ^ mask) }
+    fn check(_m: SelectedNotices, s: u64, mut broken: Vec<verify.FailureId>) {
+        if !(one_notice_case(s) ?? false) {
+            broken.push(verify.FailureId.invariant("one notice", .Custom("scope before replay filtering")))
+        }
+    }
+}
+
+test "one notice refuses extra records even when the sibling is already known" {
+    let proof = verify.spec<SelectedNotices, u64, u64>(SelectedNotices {}).try_explore(verify.ExploreOptions {})
+    proof.verdict.assert_proved()
+    assert proof.space.is_exhausted()
+    assert proof.space.states_len() == 8 && proof.space.generated_edges() == 24
+}

@@ -95,11 +95,56 @@ pub fn Notifications.export_topic(box: Notifications, topic: str) -> str fails {
     selected.snapshot()
 }
 
+/// Pin the complete record, including the original writer and tick. A digest
+/// identifies bytes, never the person who authorized their disclosure.
+priv fn notice_digest(entry: Entry) -> str {
+    let bytes = std.bytes.of_str(std.json.encode(entry))
+    std.enc.hex_32(std.hash.blake3(bytes.view_of()))
+}
+
+priv fn selected_notice(box: Notifications, topic: str, id: str) -> Entry fails { InvalidNotice } {
+    for entry in box.log.entries {
+        if entry.document == topic && alert_id(entry) == id { return entry.clone() }
+    }
+    fail InvalidNotice {}
+}
+
+/// Inspect retained history, including expired and dismissed notices.
+pub fn Notifications.review_one(box: Notifications, topic: str, id: str) -> (Notice, str) fails { InvalidNotice } {
+    let entry = selected_notice(box, topic, id)?
+    (checked_notice(entry)?, notice_digest(entry))
+}
+
+pub struct NoticeKey { pub id: str, pub digest: str }
+
+pub fn Notifications.export_one(box: Notifications, topic: str, key: NoticeKey) -> str fails { InvalidNotice } {
+    let entry = selected_notice(box, topic, key.id)?
+    if notice_digest(entry) != key.digest { fail InvalidNotice {} }
+    let selected = Replica { id: 0, clock: entry.tick, entries: [move entry] }
+    selected.snapshot()
+}
+
+/// Compare the entire input before duplicate filtering. Even an already
+/// stored sibling exceeds the receiver's one-record selection.
+pub fn Notifications.import_one(mut box: Notifications, topic: str, key: NoticeKey, raw: str) -> u64
+    fails { InvalidNotice } {
+    if !box.topics.contains(topic) { fail InvalidNotice {} }
+    let incoming = Replica.restore(raw) ?? { fail InvalidNotice {} }
+    if incoming.entries.len() != 1 { fail InvalidNotice {} }
+    let entry = incoming.entries[0]
+    if alert_id(entry) != key.id || notice_digest(entry) != key.digest { fail InvalidNotice {} }
+    merge_notices(mut box, topic, raw, incoming)?
+}
+
 /// Authenticate the source and approve the topic independently before calling.
 /// A relay may return our own known records, never allocate our next tick.
 pub fn Notifications.import_topic(mut box: Notifications, topic: str, raw: str) -> u64 fails { InvalidNotice } {
     if !box.topics.contains(topic) { fail InvalidNotice {} }
     let incoming = Replica.restore(raw) ?? { fail InvalidNotice {} }
+    merge_notices(mut box, topic, raw, incoming)?
+}
+
+priv fn merge_notices(mut box: Notifications, topic: str, raw: str, incoming: Replica) -> u64 fails { InvalidNotice } {
     if incoming.id != 0 || incoming.snapshot() != raw { fail InvalidNotice {} }
     let cursor: u64 = 0
     for entry in incoming.entries {

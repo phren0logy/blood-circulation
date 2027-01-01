@@ -557,3 +557,18 @@ Assume a trusted selected feed, unique writers and a supplied clock.
 and local dismissal, including injected failures before rename and during
 the directory flush. The proof covers serialized state, not power loss,
 availability, remote delivery, clock correctness or popup delivery.
+
+### One reviewed notification
+
+The [selection proof](notifications_tests.blood) exercises two equal-text
+records from one writer. It varies the selected tick, prior receipt and
+dismissal of that record, and prior receipt of its sibling. All eight
+states and 24 generated edges must exhaust with a proved verdict. A
+two-record input must be refused without changing the snapshot, even when
+the sibling is already known. Exact selected import, restart, replay and
+later full-topic catch-up preserve the original IDs and local dismissal.
+Allowing multiple entries when the first matches failed the proof.
+
+This assumes independent review of topic, key and digest, a subscribed
+receiver and trusted input provenance. It establishes no sender identity,
+remote acknowledgment, or permission to share another record.

@@ -166,3 +166,64 @@ test "follow limits both display paths to the selected topic online and offline 
         }
     }
 }
+
+test "one-notice CLI checks the whole feed before merging and keeps dismissals local" {
+    provide { std.sys.Host } {
+        let root = std.r#test.TempDir.with_prefix("selected-alert")?
+        defer std.r#test.TempDir.close_quiet(move root)
+        let desk = root.join("desk")?
+        let tablet = root.join("tablet")?
+        std.sys.Fs.create_dir_mode(desk, 448)?
+        std.sys.Fs.create_dir_mode(tablet, 448)?
+        let sender = circulation.Notifications.new(11)?
+        let receiver = circulation.Notifications.new(22)?
+        receiver.subscribe("status")?
+        let _ = sender.publish("status", circulation.Notice { message: "unrelated", priority: "low" })?
+        let _ = receiver.import_topic("status", sender.export_topic("status")?)?
+        save(tablet, receiver)?
+        let id = sender.publish("status", circulation.Notice { message: "finished", priority: "high" })?
+        save(desk, sender)?
+        let (_, digest) = sender.review_one("status", id)?
+        let full = sender.export_topic("status")?
+        let one = sender.export_one("status", circulation.NoticeKey { id: id.clone(), digest: digest.clone() })?
+        let before = std.sys.Fs.read("$tablet/state")?
+        let args: Vec<str> = ["--store", tablet.clone(), "import-one", "status", id.clone(), digest.clone()]
+        provide { std.sys.Stdio.Capture } {
+            assert run(["--store", desk.clone(), "review-one", "status", id.clone()])? == 0
+            let out = std.sys.Stdio.Capture.stdout_text()?
+            assert out.contains(digest) && out.contains("finished") && !out.contains("unrelated")
+        }
+        provide { std.sys.Stdio.Capture } {
+            assert run(["--store", desk.clone(), "export-one", "status", id.clone(), digest.clone()])? == 0
+            assert std.sys.Stdio.Capture.stdout_text()? == one
+        }
+        provide { std.sys.Stdio.Capture } {
+            let refused = run(["--store", desk.clone(), "export-one", "status", "11-1", digest.clone()]) catch {
+                circulation.InvalidNotice {} => 3,
+                _ => ?
+            }
+            assert refused == 3 && std.sys.Stdio.Capture.stdout_text()?.is_empty()
+            std.sys.Stdio.Capture.feed_text(full)
+            let code = run(args.view_of()) catch {
+                circulation.InvalidNotice {} => 3,
+                _ => ?
+            }
+            assert code == 3 && std.sys.Stdio.Capture.stdout_text()?.is_empty()
+            assert std.sys.Fs.read("$tablet/state")? == before
+        }
+        provide { std.sys.Stdio.Capture } {
+            std.sys.Stdio.Capture.feed_text(one)
+            assert run(args.view_of())? == 0
+            assert std.sys.Stdio.Capture.stdout_text()? == "Added 1\n"
+            assert run(["--store", tablet.clone(), "acknowledge", id.clone()])? == 0
+        }
+        let dismissed = std.sys.Fs.read("$tablet/state")?
+        provide { std.sys.Stdio.Capture } {
+            std.sys.Stdio.Capture.feed_text(one)
+            assert run(args.view_of())? == 0
+            assert std.sys.Stdio.Capture.stdout_text()? == "Added 0\n"
+        }
+        assert std.sys.Fs.read("$tablet/state")? == dismissed
+        assert load(desk)?.snapshot() == sender.snapshot()
+    }
+}

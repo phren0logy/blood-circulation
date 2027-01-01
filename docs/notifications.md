@@ -42,6 +42,49 @@ or attention. Use `subscriptions` to list topics and `unsubscribe builds`
 to stop future imports and hide that topic. Resubscribing shows retained
 unread notices again.
 
+## Carry just one alert
+
+Use this when the recipient may see one alert but not the rest of the
+topic. Use a fresh example directory with the same binary and create
+two new stores. The first and third messages deliberately have equal
+text. The review names the third record only.
+
+```sh
+./circulation --store sender init 11
+./circulation --store reader init 22
+./circulation --store reader subscribe builds
+./circulation --store sender publish builds "Ready"
+./circulation --store sender publish builds "Other"
+./circulation --store sender publish builds "Ready"
+./circulation --store sender review-one builds 11-3
+```
+
+Review the topic, ID, message, priority and expiry locally. Even dismissed
+and expired records remain available for review. The digest covers the
+canonical record, including its original writer and tick. It identifies
+neither a person nor an audience. Approve the recipient and the transfer
+separately. Retain the reviewed digest as `SENDER_DIGEST`. Use a new private
+output path and stop on any failure.
+
+```sh
+(set -C; ./circulation --store sender export-one builds 11-3 "${SENDER_DIGEST:?}" >one.json) || exit 1
+```
+
+Carry only that file. The recipient must independently verify the sender,
+selection and approval, keeping the expected digest as `RECEIVER_DIGEST`.
+Never derive that decision from the incoming file. Use the restricted
+command at both ends. Ordinary `import` accepts a whole topic.
+
+```sh
+./circulation --store reader import-one builds 11-3 "${RECEIVER_DIGEST:?}" <one.json
+./circulation --store reader notifications
+```
+
+Expect `Added 1` and only `11-3`. An exact retry adds zero. An extra
+record, even one already stored, refuses the entire import. A later
+separately approved full import can fill the gaps. Single-record exports
+use the same topic snapshot format and carry no local acknowledgment.
+
 ## Watch for new alerts
 
 Open three terminals in the same private example directory. In the first,
@@ -111,7 +154,9 @@ when the later snapshot includes those records.
 
 [Notifications](../notifications.blood) wraps the in-memory Replica.
 Use `Notifications.new`, `subscribe`, `publish`, `export_topic`,
-`import_topic`, `unread` (UTC seconds), and `acknowledge`. Save a private
+`import_topic`, `unread` (UTC seconds), and `acknowledge`. For a single
+record, use `review_one`, then pass a `NoticeKey` containing the ID and
+reviewed digest to `export_one` or `import_one`. Save a private
 `snapshot` and reopen with `Notifications.restore`. The caller owns
 storage, authorization, clocks and transport. See the
 [relay and replay examples](../notifications_tests.blood) and
