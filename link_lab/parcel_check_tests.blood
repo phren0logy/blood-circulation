@@ -1,0 +1,77 @@
+namespace link_lab
+
+// Only the stopped sender is present. local_result snapshots the store and source.
+priv fn envelope_trial(id: str, bytes: Vec<u8>) -> Vec<str>
+    needs { std.sys.Fs, std.sys.Clock, std.r#test.Asserts } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.create_dir("landing")?
+    std.sys.Fs.write("landing/item", bytes)?
+    let (code, out, _) = drill_capture(["resume", "prepare", "vault", "landing/item", id.clone(), "pad", "desk"])?
+    assert code == 0 && reserve_lookup("vault/counter", 1)?
+    let send: Vec<str> = ["resume", "preflight", "send", "vault", "landing/item", id.clone(), "pad", "desk", "2", out.trim()]
+    assert local_result(send, 0)?.contains("passed for attempt 2")
+    send[2] = "envelope"
+    send.push(chunk_hash(bytes))
+    send.push("${bytes.len()}")
+    move send
+}
+
+test "envelope preflight counts the whole file even when only three bytes remain" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let data = std.bytes.of_str("${std.text.repeat("0", 65536)}xyz")
+        let args = envelope_trial("cedar724", data)?
+        assert args[10] == "7134c61b913ab8e48d26a0bd3d24d7a20191a4feb3f23212f682cb7863b9cc17"
+        for limit in ["3", "65538", "0"] {
+            args[11] = limit.clone()
+            assert local_result(args)?.contains("65539 payload bytes, above the disclosure limit")
+        }
+        args[11] = "65539"
+        let result = local_result(args, 0)?
+        assert result.contains("whole file would expose 65539 payload bytes")
+        assert result.contains("No envelope created, attempt reserved or permission granted")
+        assert !result.contains(args[9]) && !result.contains(args[10])
+        assert std.sys.Fs.read("vault/counter")? == counter_bytes(1)
+        assert std.sys.Fs.read("landing/item")? == data
+    }
+}
+
+test "envelope preflight refuses binary-only plans despite passing send preflight" {
+    let cases: Vec<(str, Vec<u8>)> = [("cedar724", [255]), ("cedar72", [97]), ("cedar724", Vec.filled(4194305, 97u8))]
+    for (id, bytes) in cases {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            let args = envelope_trial(id, bytes)?
+            assert local_result(args)?.contains("requires an 8-48 character ID and up to 4 MiB of UTF-8")
+        }
+    }
+}
+
+test "envelope preflight requires fresh sender evidence and an independent digest and limit" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let args = envelope_trial("cedar724", std.bytes.of_str("sprig"))?
+        let usage = "resume preflight envelope TX SOURCE ID FROM TO ATTEMPT PIN DIGEST MAX_PAYLOAD_BYTES"
+        let (code, help, _) = drill_capture(["resume", "--help"])?
+        assert code == 0 && help.contains(usage)
+        assert local_result(args.slice(0, 11), 2)?.contains(usage)
+        for (index, value) in [(10u64, "bad"), (11, "-1"), (11, "05"), (11, "18446744073709551616")] {
+            let bad = args.clone()
+            bad[index] = value.clone()
+            assert local_result(bad, 2)?.contains(usage)
+        }
+        let wrong_digest = args.clone()
+        wrong_digest[10] = args[9].clone()
+        let refusal = local_result(wrong_digest)?
+        assert refusal.contains("whole-file digest differs") && !refusal.contains(args[9]) && !refusal.contains(args[10])
+        for (index, value) in [(7u64, "ridge"), (9, args[10].clone())] {
+            let changed = args.clone()
+            changed[index] = value.clone()
+            assert local_result(changed)?.contains("binding mismatch")
+        }
+        let stale = args.clone()
+        stale[8] = "1"
+        assert local_result(stale)?.contains("saved counter")
+        std.sys.write_text("vault/expired", "stop")?
+        assert local_result(args)?.contains("stop marker")
+        std.sys.Fs.remove("vault/expired")?
+        std.sys.write_text("landing/item", "drift")?
+        assert local_result(args)?.contains("source file disagrees")
+    }
+}

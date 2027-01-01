@@ -14,10 +14,22 @@ Never split or re-encode an application export to make it fit.
 
 ## Bind the same bytes at both ends
 
-Use the [stream setup](stream.md#set-up-once) to build the CLI. These
-examples use separate private directories named `/tmp/parcel-demo` on
-each machine. Stop on any failed command. Set `DIGEST` independently at
-both ends to the 64 lowercase hex digits for the original file.
+Use separate private directories named `/tmp/parcel-demo` on each machine.
+From the repository root, build the CLI at both ends. The sender also
+needs `pending_stage` for offline delivery. Stop on any failed command.
+
+```sh
+blood --frozen build --offline link_lab.binary_cli.main -o /tmp/parcel-demo/binary_cli
+```
+
+On the sender, build the [staging helper](../docs/paired-link.md#stage-from-an-application).
+
+```sh
+blood --frozen build --offline link_lab.pending_stage.main -o /tmp/parcel-demo/pending_stage
+```
+
+Set `DIGEST` independently at both ends to the 64 lowercase hex digits
+for the original file.
 
 On the sender, prepare the selected file once.
 
@@ -46,15 +58,40 @@ labels, pin and local paths above. After a lost reply, stop both peers,
 preserve the stores and destination, and [check status](stream_status.md)
 with fresh approval and a higher attempt. Do not repeat setup.
 
-For an [offline envelope](../docs/paired-link.md#offline-handoff), verify
-the recipient and approve protection for the plaintext medium first.
-Keep the same ID, labels and reviewed digest. Use a fresh absolute path.
+For an [offline envelope](../docs/paired-link.md#offline-handoff), first
+check the stopped sender with exclusive access to its store and frozen
+source. Set `MAX_PAYLOAD_BYTES` to the independently approved disclosure
+limit in decimal bytes (1 through 4194304). An envelope exposes the
+entire file, even if the receiver already has most of it. Allow separately
+for the header and storage overhead. This example uses attempt 1 on fresh
+stores.
 
 ```sh
-circulation-link stage-file parcel-01 pad1 desk1 "$DIGEST" /tmp/parcel-demo/pending.env < /tmp/parcel-demo/item.bin
+/tmp/parcel-demo/binary_cli resume preflight envelope /tmp/parcel-demo/tx /tmp/parcel-demo/item.bin parcel-01 pad1 desk1 1 "$PIN" "$DIGEST" "$MAX_PAYLOAD_BYTES"
 ```
 
-Carry only the approved envelope to the initialized receiver. Use
+The check needs no receiver. It reads the sender's plan, counter and
+source, verifies the reviewed digest and reports the full payload size
+on success. It creates no envelope, reserves no attempt and grants no
+permission. On failure keep the file unsent and preserve the store.
+Exit 2 means invalid arguments, 3 means refusal and 1 means an I/O failure.
+
+Before staging, check both counters and the receiver's progress. Verify
+the recipient and obtain explicit approval for the route, protection of
+the plaintext medium, labels, original digest, limit and both absolute
+paths. Keep the source frozen and the parent directories private and
+stable. Choose a fresh pending path. Run both commands together so
+`pending_stage` rechecks the limit and digest only if preflight succeeds.
+
+```sh
+/tmp/parcel-demo/binary_cli resume preflight envelope /tmp/parcel-demo/tx /tmp/parcel-demo/item.bin parcel-01 pad1 desk1 1 "$PIN" "$DIGEST" "$MAX_PAYLOAD_BYTES" &&
+/tmp/parcel-demo/pending_stage parcel-01 pad1 desk1 "$DIGEST" "$MAX_PAYLOAD_BYTES" /tmp/parcel-demo/item.bin /tmp/parcel-demo/pending.env
+```
+
+Require both commands to succeed. If staging fails or its outcome is
+unknown, leave any draft in place and [inspect it](../docs/paired-link.md#inspect-an-interrupted-draft).
+Do not carry or receive it. Carry only a newly staged, approved envelope
+to the initialized receiver. Use
 [`resume receive-file`](parcel_receive.md) with the same reviewed digest
 and plan pin to fill missing pieces in the stream checkpoint.
 Creating the envelope leaves remote staging unknown. Never infer release,
@@ -68,7 +105,7 @@ on one host. During setup, before leaving the repository root, also build
 the envelope tool into the same private directory.
 
 ```sh
-blood --frozen build --offline link_lab.main -o "$work/link"
+blood --frozen build --offline link_lab.pending_stage.main -o "$work/pending_stage"
 ```
 
 With the invented labels and bytes from that exercise, follow the
@@ -77,25 +114,39 @@ through the local checks for attempt 2. Stop there, before restarting
 the stream. Expect only index 1 missing and no destination. Keep both
 stores, the original file and the reviewed pin and digest.
 
-Switch only with separate approval for the recipient, route and
-exposure of the **entire plaintext file**. The envelope carries all
-65,539 payload bytes, even though the receiver needs just three.
-If that disclosure is unacceptable, stop. Never switch automatically.
+At the sender, try the three-byte limit in this drill. Expect exit 3,
+empty stdout and no envelope. The receiver needs only three bytes,
+while the envelope would expose 65,539. Stop if that exceeds the actual
+limit. Never raise the limit just to pass the check.
 
 ```sh
-./link stage-file cedar724 pad desk "$digest" "$PWD/pending.env" <pad/item
-./cli resume receive-file desk/rx desk/out cedar724 pad desk 2 "$pin" "$digest" <pending.env
+./cli resume preflight envelope pad/tx "$PWD/pad/item" cedar724 pad desk 2 "$pin" "$digest" 3
+```
+
+Never switch routes automatically. Continue only with explicit approval
+to carry the **entire plaintext file** offline. Verify the recipient,
+protected medium, labels, original digest, 65,539-byte limit and both
+absolute paths. Confirm the pending path is fresh and obtain independent
+receiver approval for attempt 2.
+Run the block together so a refusal stops the next step.
+
+```sh
+./cli resume preflight envelope pad/tx "$PWD/pad/item" cedar724 pad desk 2 "$pin" "$digest" 65539 &&
+./pending_stage cedar724 pad desk "$digest" 65539 "$PWD/pad/item" "$PWD/pending.env" &&
+./cli resume receive-file desk/rx desk/out cedar724 pad desk 2 "$pin" "$digest" <"$PWD/pending.env" &&
 cmp pad/item desk/out
 ```
 
-Stop on any failure. The receiver should report one piece and three
-payload bytes written. The verified first piece stays in place. Only
-the receiver spent attempt 2. The sender still lacks confirmation.
+Stop on any failure. Never feed an existing draft to the receiver after
+failed staging. Expect preflight to report 65,539 payload bytes and the
+receiver to report one piece and three payload bytes written. The verified
+first piece stays in place. Only the receiver spent attempt 2. The sender
+still lacks confirmation.
 
 For a separate status check, inspect both stores with a higher attempt.
 
 ```sh
-./cli resume preflight send pad/tx pad/item cedar724 pad desk 3 "$pin"
+./cli resume preflight send pad/tx pad/item cedar724 pad desk 3 "$pin" &&
 ./cli resume preflight receive-json desk/rx desk/out cedar724 pad desk 3 "$pin"
 ```
 

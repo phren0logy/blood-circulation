@@ -1,6 +1,6 @@
 namespace link_lab
 
-priv const BINARY_CLI_USAGE: str = "usage: --help\n       resume prepare NEW_STORE SOURCE ID FROM TO [DIGEST]\n       resume init NEW_STORE DESTINATION ID FROM TO PIN [DIGEST] < PLAN\n       resume receive-file STORE DESTINATION ID FROM TO ATTEMPT PIN DIGEST < ENVELOPE\n       resume preflight send STORE SOURCE ID FROM TO ATTEMPT PIN\n       resume preflight receive STORE DESTINATION ID FROM TO ATTEMPT PIN\n       resume preflight receive-json STORE DESTINATION ID FROM TO ATTEMPT PIN\n       resume verify-staged RX DESTINATION ID FROM TO PIN DIGEST\n       resume inspect-local send|receive STORE SOURCE_OR_DEST ID FROM TO PIN\n       resume inspect-pair TX SOURCE RX DEST ID FROM TO PIN\n       resume stream send STORE SOURCE ID FROM TO ATTEMPT PIN\n       resume stream receive STORE DESTINATION ID FROM TO ATTEMPT PIN\n       resume stream query STORE SOURCE ID FROM TO ATTEMPT PIN\n       resume stream answer STORE DESTINATION ID FROM TO ATTEMPT PIN\n       resume send STORE SOURCE MAIL ID FROM TO ATTEMPT PIN\n       resume receive STORE DESTINATION MAIL ID FROM TO ATTEMPT PIN\n       resume query STORE SOURCE MAIL ID FROM TO ATTEMPT PIN\n       resume answer STORE DESTINATION MAIL ID FROM TO ATTEMPT PIN\n       fixture | prepare RUN MAIL | send|receive RUN MAIL 1|2 PIN | deny RUN MAIL 2 PIN | inspect RUN PIN | pieces RUN PIN | preflight send|receive RUN PIN\nExit codes: 0 success, 1 I/O failure or timeout, 2 usage error, 3 refused or unconfirmed."
+priv const BINARY_CLI_USAGE: str = "usage: --help\n       resume prepare NEW_STORE SOURCE ID FROM TO [DIGEST]\n       resume init NEW_STORE DESTINATION ID FROM TO PIN [DIGEST] < PLAN\n       resume receive-file STORE DESTINATION ID FROM TO ATTEMPT PIN DIGEST < ENVELOPE\n       resume preflight send STORE SOURCE ID FROM TO ATTEMPT PIN\n       resume preflight envelope TX SOURCE ID FROM TO ATTEMPT PIN DIGEST MAX_PAYLOAD_BYTES\n       resume preflight receive STORE DESTINATION ID FROM TO ATTEMPT PIN\n       resume preflight receive-json STORE DESTINATION ID FROM TO ATTEMPT PIN\n       resume verify-staged RX DESTINATION ID FROM TO PIN DIGEST\n       resume inspect-local send|receive STORE SOURCE_OR_DEST ID FROM TO PIN\n       resume inspect-pair TX SOURCE RX DEST ID FROM TO PIN\n       resume stream send STORE SOURCE ID FROM TO ATTEMPT PIN\n       resume stream receive STORE DESTINATION ID FROM TO ATTEMPT PIN\n       resume stream query STORE SOURCE ID FROM TO ATTEMPT PIN\n       resume stream answer STORE DESTINATION ID FROM TO ATTEMPT PIN\n       resume send STORE SOURCE MAIL ID FROM TO ATTEMPT PIN\n       resume receive STORE DESTINATION MAIL ID FROM TO ATTEMPT PIN\n       resume query STORE SOURCE MAIL ID FROM TO ATTEMPT PIN\n       resume answer STORE DESTINATION MAIL ID FROM TO ATTEMPT PIN\n       fixture | prepare RUN MAIL | send|receive RUN MAIL 1|2 PIN | deny RUN MAIL 2 PIN | inspect RUN PIN | pieces RUN PIN | preflight send|receive RUN PIN\nExit codes: 0 success, 1 I/O failure or timeout, 2 usage error, 3 refused or unconfirmed."
 
 priv const BINARY_CLI_HELP: str = """
 Binary transfer CLI for mailbox or stream staging (up to 5,242,880 bytes in 65,536-byte pieces).
@@ -37,6 +37,13 @@ Independent single-transfer commands (no fixed directory layout):
       Local staging gives no sender confirmation. On exit 3 (conflict, stop
       marker or exhausted counter), preserve the store and do not retry.
       Example: binary_cli resume inspect-local send tx item.bin parcel1 pad1 desk1 "$$pin"
+
+  resume preflight envelope TX SOURCE ID FROM TO ATTEMPT PIN DIGEST MAX_PAYLOAD_BYTES
+      Check the stopped sender and independent DIGEST without the receiver.
+      An envelope exposes the entire UTF-8 file (up to 4 MiB, ID length 8-48).
+      Supply a separate decimal byte limit (0 or positive, no leading zeros).
+      The count excludes header and media costs. No envelope, contact,
+      reservation or approval. Recheck before sending.
 
   resume preflight send STORE SOURCE ID FROM TO ATTEMPT PIN
   resume preflight receive STORE DESTINATION ID FROM TO ATTEMPT PIN
@@ -540,6 +547,32 @@ priv fn verify_staged(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fai
     0
 }
 
+priv fn preflight_envelope(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if args.len() != 12 || !valid_recovery_operand(args[3]) || !valid_recovery_operand(args[4]) ||
+        !valid_hex_digest(args[9]) || !valid_hex_digest(args[10]) { return 2 }
+    let .Some(scope) = parse_resume_scope(args, 5) else { return 2 }
+    let limit = if args[11] == "0" { 0u64 } else { positive_attempt(args[11]) ?? { return 2 } }
+    let ready = match check_sender_ready(args[3], args[4], scope)? {
+        .Ok(sender) => move sender,
+        .Err(failure) => { return report_resume_failure("envelope", true, failure) },
+    }
+    if ready.plan.review.digest != args[10] {
+        std.sys.Stdio.eprintln("Envelope preflight refused. The whole-file digest differs. Keep the file unsent and recheck the reviewed digest.")
+        return REFUSED
+    }
+    if !plan_supports_offline_envelope(ready.plan, ready.source.view_of()) {
+        std.sys.Stdio.eprintln("Envelope preflight refused. Keep the file unsent. An envelope requires an 8-48 character ID and up to 4 MiB of UTF-8.")
+        return REFUSED
+    }
+    let length = ready.plan.length
+    if length > limit {
+        std.sys.Stdio.eprintln("Envelope preflight refused. The whole file would expose $length payload bytes, above the disclosure limit. Keep the file unsent.")
+        return REFUSED
+    }
+    std.sys.Stdio.write_out("Local envelope check passed for attempt ${scope.attempt}. The whole file would expose $length payload bytes. No envelope created, attempt reserved or permission granted. Recheck before sending.\n")?
+    0
+}
+
 /// Experimental local preflight for a stopped, exclusively owned sender.
 /// Reads the saved store and frozen source only, without reserving the
 /// attempt, contacting a peer, or granting release, transfer or approval.
@@ -804,6 +837,7 @@ priv fn resume_dispatch(args: Vec<str>) -> u8
         return resume_init(args[2], args[3], peers, args[7], expected_digest)?
     }
     if op == "preflight" {
+        if args.get_view(2) == .Some("envelope") { return preflight_envelope(args.view_of())? }
         if args.len() != 10 || (args[2] != "send" && args[2] != "receive" && args[2] != "receive-json") ||
             !valid_operand_path(args[3]) || !valid_operand_path(args[4]) {
             return 2
