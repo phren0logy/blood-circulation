@@ -1,0 +1,131 @@
+namespace link_lab
+
+// Each fresh filesystem has only one endpoint. Keep the store and selected
+// file under the two directories covered by staged_files(), including on send.
+priv fn local_endpoint(role: str, data: Vec<u8>) -> Vec<str>
+    needs { std.sys.Fs, std.sys.Clock, std.r#test.Asserts } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.create_dir("landing")?
+    let plan = binary_plan("parcel1", data, "pad1", "desk1")
+    let pin = binary_pin(plan)
+    let file = if role == "send" { "landing/item.bin" } else { "landing/out.bin" }
+    if role == "send" {
+        std.sys.Fs.write(file, data)?
+        let (code, out, _) = drill_capture(["resume", "prepare", "vault", file.clone(), "parcel1", "pad1", "desk1"])?
+        assert code == 0 && out.trim() == pin
+        assert reserve_lookup("vault/counter", 7)?
+    } else {
+        let (code, _, _) = drill_capture(["resume", "init", "vault", file.clone(), "parcel1", "pad1", "desk1", pin.clone()],
+            std.bytes.of_str(std.json.encode(plan)))?
+        assert code == 0 && reserve_lookup("vault/counter", 3)?
+        std.sys.Fs.write("vault/0", data.slice(0, CHUNK_BYTES))?
+    }
+    ["resume", "inspect-local", role.clone(), "vault", file, "parcel1", "pad1", "desk1", pin]
+}
+
+priv fn local_result(args: Vec<str>, expected: u8 = 3) -> str
+    needs { std.sys.Fs, std.sys.Clock, std.r#test.Asserts } fails { std.sys.IoError, std.Malformed } {
+    let before = staged_files()?
+    let (code, out, err) = drill_capture(args)?
+    assert staged_files()? == before && std.sys.Fs.list(".")?.len() == 2
+    assert code == expected
+    if code == 0 {
+        assert err.is_empty()
+        return move out
+    }
+    assert out.is_empty() && !err.is_empty()
+    assert !err.contains("parcel1") && !err.contains("vault") && !err.contains("landing/")
+    if args.len() == 9 { assert !err.contains(args[8]) }
+    move err
+}
+
+test "inspect-local reports separate exact counters and leaves attempt selection to both owners" {
+    let data = two_piece_fixture()
+    for role in ["send", "receive"] {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            let args = local_endpoint(role, data)?
+            let result = local_result(args, 0)?
+            if role == "send" {
+                assert result == "Local send counter 7, 65539 bytes, 2 pieces. No attempt reserved. No sender confirmation or permission.\n"
+            } else {
+                assert result == "Local receive counter 3, missing [1] (3 bytes remaining), destination absent. No attempt reserved. No sender confirmation or permission.\n"
+            }
+            let preflight = args.slice(0, 8)
+            preflight[1] = "preflight"
+            preflight.push("8")
+            preflight.push(args[8].clone())
+            assert local_result(preflight, 0)?.contains("passed for attempt 8")
+            preflight[8] = if role == "send" { "7" } else { "3" }
+            assert local_result(preflight)?.contains("saved counter")
+
+            assert reserve_lookup("vault/counter", 9007199254740993)?
+            assert local_result(args, 0)?.starts_with("Local $role counter 9007199254740993,")
+            assert reserve_lookup("vault/counter", std.u64.MAX - 1)?
+            assert local_result(args, 0)?.starts_with("Local $role counter 18446744073709551614,")
+            assert reserve_lookup("vault/counter", std.u64.MAX)?
+            assert local_result(args)?.contains("Counter exhausted. Keep both peers stopped")
+        }
+    }
+}
+
+test "inspect-local distinguishes complete pieces and staged bytes without confirming the sender" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let data = two_piece_fixture()
+        let args = local_endpoint("receive", data)?
+        std.sys.Fs.write("vault/1", data.slice(CHUNK_BYTES, data.len()))?
+        assert local_result(args, 0)?.contains("missing [] (0 bytes remaining), destination absent")
+        std.sys.Fs.write(args[4], data)?
+        assert local_result(args, 0)?.contains("destination unmarked")
+        std.sys.write_text("vault/staged", chunk_hash(data))?
+        assert local_result(args, 0)? == "Local receive counter 3, missing [] (0 bytes remaining), destination staged. No attempt reserved. No sender confirmation or permission.\n"
+        std.sys.write_text(args[4], "drift")?
+        assert local_result(args)?.contains("destination conflicts")
+    }
+}
+
+test "inspect-local withholds results on invalid operands, unreadable or conflicting evidence" {
+    for role in ["send", "receive"] {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            let args = local_endpoint(role, two_piece_fixture())?
+            let (code, help, _) = drill_capture(["resume", "--help"])?
+            assert code == 0 && help.contains("resume inspect-local $role STORE")
+            assert local_result(args.slice(0, 8), 2)?.contains("resume inspect-local")
+            let extra = args.clone()
+            extra.push("8")
+            let _ = local_result(extra, 2)?
+            for (index, value) in [(2u64, "query"), (3, "bad/"), (4, "bad\0name"), (5, "bad/id")] {
+                let bad = args.clone()
+                bad[index] = value.clone()
+                let _ = local_result(bad, 2)?
+            }
+            let wrong = args.clone()
+            wrong[8] = chunk_hash("blue cone")
+            assert local_result(wrong)?.contains("binding mismatch")
+            let before = staged_files()?
+            provide { UnreadableCheckpoint } {
+                let (io, out, err) = drill_capture(args)?
+                assert io == 1 && out.is_empty() && err.contains("Local inspection unknown")
+            }
+            assert staged_files()? == before
+            for marker in ["closed", "expired"] {
+                std.sys.write_text("vault/$marker", "halt")?
+                assert local_result(args)?.contains("stop marker")
+                std.sys.Fs.remove("vault/$marker")?
+            }
+            let counter = std.sys.Fs.read("vault/counter")?
+            std.sys.Fs.remove("vault/counter")?
+            assert local_result(args)?.contains("missing or invalid")
+            for length in [7u64, 9] {
+                std.sys.Fs.write("vault/counter", Vec.filled(length, 0u8))?
+                assert local_result(args)?.contains("missing or invalid")
+            }
+            std.sys.Fs.write("vault/counter", counter)?
+            if role == "send" {
+                std.sys.write_text(args[4], "violet horn")?
+                assert local_result(args)?.contains("source file disagrees")
+            } else {
+                std.sys.write_text("vault/0", "broken")?
+                assert local_result(args)?.contains("pieces conflict")
+            }
+        }
+    }
+}

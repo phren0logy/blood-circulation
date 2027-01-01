@@ -1,0 +1,32 @@
+namespace link_lab
+
+// The owner keeps this endpoint stopped and its files stable across all reads.
+// There is no candidate attempt until both owners compare their observations.
+priv fn inspect_local(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if args.len() != 9 || (args[2] != "send" && args[2] != "receive") ||
+        !valid_recovery_operand(args[3]) || !valid_recovery_operand(args[4]) { return 2 }
+    let .Some(binding) = parse_peer_binding(args, 5) else { return 2 }
+    let role = args[2]
+    let store = args[3]
+    let progress = if role == "send" {
+        match check_sender_evidence(store, args[4], binding, args[8])? {
+            .Ok(ready) => "${ready.plan.length} bytes, ${ready.plan.hashes.len()} pieces",
+            .Err(failure) => { return report_resume_refusal("Local send inspection", failure) },
+        }
+    } else {
+        match check_receiver_evidence(store, args[4], binding, args[8])? {
+            .Ok(ready) => receiver_progress_text(ready.progress),
+            .Err(failure) => { return report_resume_refusal("Local receive inspection", failure) },
+        }
+    }
+    let .Some((counter, _)) = read_saved_counter_be(store)? else {
+        std.sys.Stdio.eprintln("Local inspection refused. The saved counter is missing or invalid. No files changed. Preserve the store and never reset or recreate the counter.")
+        return REFUSED
+    }
+    if counter == std.u64.MAX {
+        std.sys.Stdio.eprintln("Local inspection refused. Counter exhausted. Keep both peers stopped and preserve the unchanged store. Do not retry or reset the counter.")
+        return REFUSED
+    }
+    std.sys.Stdio.write_out("Local $role counter $counter, $progress. No attempt reserved. No sender confirmation or permission.\n")?
+    0
+}
