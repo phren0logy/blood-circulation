@@ -1,0 +1,155 @@
+namespace link_lab
+
+priv const ACCEPT_HEADER: str = r#"{"run":"picker-01","sender":"desk","receiver":"laptop","digest":"aa95faeede7041e63c6056bdcf10e6fbf709a355e539259da51a067e5dd27802"}"#
+
+priv fn pending_result(args: Vec<str>, code: u8, error: str) -> bool needs { std.sys.Fs } fails { std.Malformed } {
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+        for arg in args { std.sys.Env.Test.push_arg(arg) }
+        std.sys.Stdio.Capture.feed_text("unused")
+        accept_pending() == code && std.sys.Stdio.Capture.stdin_left() == 6 &&
+            std.sys.Stdio.Capture.stdout_bytes().is_empty() && std.sys.Stdio.Capture.stderr_text()? == error
+    }
+}
+
+// One independent review on a private MemFs. An existing exact output
+// cannot excuse a mismatched receiver, limit, header or body. No faults
+// or concurrent writers. Each edge varies one fixture choice.
+priv fn pending_case(bits: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let receiver = if bits & 1 == 0 { "laptop" } else { "loft" }
+    let limit = if bits & 2 == 0 { "4" } else { "3" }
+    let separator = if bits & 4 == 0 { "\n" } else { "\r\n" }
+    let body = if bits & 8 == 0 { "abc\n" } else { "abd\n" }
+    let existing = bits & 16 != 0
+    let staged = "$ACCEPT_HEADER$separator$body"
+    std.sys.write_text("/pending", staged)?
+    if existing { std.sys.write_text("/output", "abc\n")? }
+    let args: Vec<str> = ["picker-01", "desk", receiver, PENDING_DIGEST, limit, "/pending", "/output"]
+    let exact = bits & 15 == 0
+    if !pending_result(args, if exact { 0 } else { 3 }, if exact { "" } else { PENDING_REFUSAL })? { return false }
+    if std.sys.Fs.read_text("/pending")? != staged { return false }
+    if existing || exact { return std.sys.Fs.read_text("/output")? == "abc\n" }
+    !std.sys.Fs.exists("/output")?
+}
+
+@derive(Copy)
+priv struct PendingCases {}
+
+impl verify.Model<u64, u64> for PendingCases {
+    fn init(_m: PendingCases, mut out: Vec<u64>) { out.push(0) }
+    fn actions(_m: PendingCases, _s: u64, mut out: Vec<u64>) {
+        for bit in 0..5 { out.push(bit) }
+    }
+    fn step(_m: PendingCases, s: u64, bit: u64) -> Option<u64> { .Some(s ^ (1 << bit)) }
+    fn check(_m: PendingCases, bits: u64, mut broken: Vec<verify.FailureId>) {
+        provide { std.sys.MemFs } {
+            if !(pending_case(bits) ?? false) {
+                broken.push(verify.FailureId.invariant("pending_accept", .Custom("only current exact bytes within the reviewed limit")))
+            }
+        }
+    }
+}
+
+test "pending acceptance rechecks the bounded envelope even for an exact destination" {
+    let proof = verify.spec<PendingCases, u64, u64>(PendingCases {}).try_explore(verify.ExploreOptions {})
+    proof.verdict.assert_proved()
+    assert proof.space.is_exhausted()
+    assert proof.space.states_len() == 32 && proof.space.generated_edges() == 160
+}
+
+test "pending acceptance refuses an identical link after inspection and preserves a conflicting edit" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("pending-release")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.join("pending")?
+        let saved = tmp.join("saved")?
+        let output = tmp.join("output")?
+        let args: Vec<str> = ["picker-01", "desk", "laptop", PENDING_DIGEST, "4", path.clone(), output.clone()]
+        let staged = "$ACCEPT_HEADER\nabc\n"
+        std.sys.write_text(path, staged)?
+        let original = std.sys.Fs.stat(path)?.file_id()
+        expect_pending(args.slice(0, 6), 0, "Verified payload bytes: 4\n", "")?
+        std.sys.Fs.rename(path, saved)?
+        std.sys.Fs.symlink(saved, path)?
+        assert pending_result(args, 3, PENDING_REFUSAL)?
+        assert !std.sys.Fs.exists(output)? && std.sys.Fs.lstat(path)?.kind == .Symlink
+        std.sys.Fs.remove(path)?
+        std.sys.Fs.rename(saved, path)?
+        assert pending_result(args, 0, "")?
+        let released = std.sys.Fs.stat(output)?.file_id()
+        assert released.is_some() && std.sys.Fs.read_text(output)? == "abc\n"
+        assert pending_result(args, 0, "")?
+        assert std.sys.Fs.stat(output)?.file_id() == released && std.sys.Fs.read_text(output)? == "abc\n"
+        std.sys.write_text(output, "local")?
+        let edited = std.sys.Fs.stat(output)?.file_id()
+        assert pending_result(args, 3, "Destination differs. Preserve both copies for review.\n")?
+        assert std.sys.Fs.stat(output)?.file_id() == edited && std.sys.Fs.read_text(output)? == "local"
+        assert std.sys.Fs.stat(path)?.file_id() == original && std.sys.Fs.read_text(path)? == staged
+        assert std.sys.Fs.list(tmp.path())?.len() == 2
+    }
+}
+
+priv layer CountPendingOpens(count: std.sync.Atomic<u64>): std.sys.Fs needs { std.sys.Fs } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if path == "/pending" {
+            assert how == .ReadNonBlockNoFollow
+            let _ = count.fetch_add(1, .Relaxed)
+        }
+        std.sys.Fs.open(path, how)?
+    }
+    ..
+}
+
+priv fn check_pending_open(args: Vec<str>, count: std.sync.Atomic<u64>, within_limit: bool)
+    needs { std.sys.Fs } fails { std.Malformed } {
+    provide { CountPendingOpens(count) } {
+        if within_limit { assert pending_result(args, 0, "")? }
+        else { assert pending_result(args, 3, PENDING_REFUSAL)? }
+    }
+    assert count.load(.Relaxed) == 1
+}
+
+test "pending acceptance opens once and enforces the picker ceiling in payload bytes" {
+    provide { std.sys.MemFs } {
+        let body = std.text.repeat("é", 524288)
+        for extra in ["x", ""] {
+            let payload = "$body$extra"
+            let review = Decision { run: "picker-01", sender: "desk", receiver: "laptop", digest: payload_digest(payload) }
+            let .Some(staged) = stage_offline(review, payload) else { assert false; return }
+            std.sys.write_text("/pending", staged)?
+            let args: Vec<str> = ["picker-01", "desk", "laptop", review.digest.clone(), "1048576", "/pending", "/output"]
+            check_pending_open(args, std.sync.Atomic.new(0u64), extra.is_empty())?
+            if extra.is_empty() { assert std.sys.Fs.read_text("/output")? == payload }
+            else { assert !std.sys.Fs.exists("/output")? }
+            assert std.sys.Fs.read_text("/pending")? == staged
+        }
+    }
+}
+
+test "pending acceptance requires explicit paths and review again after an unconfirmed release" {
+    provide { std.sys.MemFs } {
+        let args: Vec<str> = ["picker-01", "desk", "laptop", PENDING_DIGEST, "4", "/pending", "/output"]
+        let usage = "$PENDING_ACCEPT_USAGE\n"
+        std.sys.write_text("/pending", "$ACCEPT_HEADER\nabc\n")?
+        assert pending_result(["--help"], 2, usage)?
+        assert pending_result(args.slice(0, 6), 2, usage)?
+        let same = args.clone()
+        same[6] = "/pending"
+        assert pending_result(same, 3, "Choose a separate destination and review both paths.\n")?
+        for (i, value) in [(4u64, "0"), (4, "4194305"), (5, "pending"), (5, "/pending/"), (6, "output"), (6, "/output/")] {
+            let wrong = args.clone()
+            wrong[i] = value.clone()
+            assert pending_result(wrong, 2, usage)?
+        }
+        assert !std.sys.Fs.exists("/output")?
+        provide { ReleaseFault(true, false) } {
+            assert pending_result(args, 1, "Release unconfirmed. Inspect the destination before retrying with fresh approval.\n")?
+        }
+        let id = std.sys.Fs.stat("/output")?.file_id()
+        assert id.is_some() && std.sys.Fs.read_text("/output")? == "abc\n"
+        let wrong = args.clone()
+        wrong[3] = payload_digest("abd\n")
+        assert pending_result(wrong, 3, PENDING_REFUSAL)?
+        assert pending_result(args, 0, "")?
+        assert std.sys.Fs.stat("/output")?.file_id() == id && std.sys.Fs.read_text("/output")? == "abc\n"
+    }
+}

@@ -2,7 +2,7 @@ namespace link_lab
 
 priv const PENDING_USAGE: str = "usage: pending_inspect RUN FROM TO DIGEST MAX_PAYLOAD_BYTES ABSOLUTE_PENDING\nSupply independent review values and a limit of 1 to 4194304 bytes. Read only. Recheck at release.\nExit 0 verified, 1 I/O failure, 2 usage or help, 3 refused."
 
-priv fn pending_size(path: str, move expected: Decision, limit: u64) -> Option<u64>
+priv fn read_pending(path: str, move expected: Decision, limit: u64) -> Option<str>
     needs { std.sys.Fs } fails { std.sys.IoError } {
     // Classify a final link as a refusal across hosts. Still enforce no-follow at open.
     if std.sys.Fs.lstat(path)?.kind != .File { return .None }
@@ -10,36 +10,47 @@ priv fn pending_size(path: str, move expected: Decision, limit: u64) -> Option<u
     let staged = bytes.to_str() ?? { return .None }
     let .Some(data) = accepted_bytes(.Some(move expected), staged) else { return .None }
     if data.len() > limit { return .None }
-    .Some(data.len())
+    .Some(move data)
 }
 
-priv fn inspect_pending() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+priv fn pending_arguments(count: u64) -> Option<(Vec<str>, u64)> needs { std.sys.Env } {
     let args: Vec<str> = []
     for raw in std.os.args_bytes() {
-        let arg = raw.to_str() ?? { std.sys.Stdio.eprintln(PENDING_USAGE); return 2 }
+        let arg = raw.to_str() ?? { return .None }
         args.push(move arg)
     }
-    if args.len() != 6 || !std.path.OsPath.from_str(args[5]).is_absolute() || args[5].ends_with("/") {
-        std.sys.Stdio.eprintln(PENDING_USAGE)
-        return 2
+    if args.len() != count { return .None }
+    for i in 5..count {
+        if !std.path.OsPath.from_str(args[i]).is_absolute() || args[i].ends_with("/") { return .None }
     }
     let limit = std.num.parse_u64(args[4]) ?? 0
-    if limit == 0 || limit > OFFLINE_LIMIT {
-        std.sys.Stdio.eprintln(PENDING_USAGE)
-        return 2
-    }
+    if limit == 0 || limit > OFFLINE_LIMIT { return .None }
+    .Some((move args, limit))
+}
+
+priv fn verified_pending(args: Vec<str>, limit: u64) -> Result<str, u8> needs { std.sys.Fs, std.sys.Stdio } {
     let expected = Decision { run: args[0].clone(), sender: args[1].clone(), receiver: args[2].clone(), digest: args[3].clone() }
-    let result = pending_size(args[5], move expected, limit) catch {
+    let result = read_pending(args[5], move expected, limit) catch {
         std.sys.IoError { kind: .NotFound, .. } => .None,
         std.sys.IoError { kind: .Invalid, .. } => .None,
         std.sys.IoError { kind: .IsDir, .. } => .None,
-        _ => { std.sys.Stdio.eprintln("Pending file unavailable. Stop and check access."); return 1 }
+        _ => { std.sys.Stdio.eprintln("Pending file unavailable. Stop and check access."); return .Err(1) }
     }
-    let .Some(size) = result else {
+    let .Some(data) = result else {
         std.sys.Stdio.eprintln("Pending file not verified. Check the file, review and limit.")
-        return REFUSED
+        return .Err(REFUSED)
     }
-    std.sys.Stdio.write_out("Verified payload bytes: $size\n") ?? { return 1 }
+    .Ok(move data)
+}
+
+priv fn inspect_pending() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let .Some((args, limit)) = pending_arguments(6) else { std.sys.Stdio.eprintln(PENDING_USAGE); return 2 }
+    let result = verified_pending(args, limit)
+    let data = match move result {
+        .Ok(body) => move body,
+        .Err(code) => { return code },
+    }
+    std.sys.Stdio.write_out("Verified payload bytes: ${data.len()}\n") ?? { return 1 }
     0
 }
 

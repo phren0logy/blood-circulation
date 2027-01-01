@@ -11,7 +11,7 @@ offers three exercises. Start with the offline one, which needs no network.
 
 | Exercise | What success establishes |
 | --- | --- |
-| [Offline handoff](#offline-handoff) | `stage-file` creates a new local envelope. `stage` streams the same envelope to stdout. With independent receiver approval, `accept` creates or confirms one exact file. None opens a socket. |
+| [Offline handoff](#offline-handoff) | `stage-file` creates a new local envelope. `stage` streams the same envelope to stdout. With independent receiver approval, `accept` reads stdin or [`pending_accept`](#release-directly-to-a-picker) checks a file against an application limit. Both create or confirm one exact file. None opens a socket. |
 | [Reviewed UDP export](#send-a-reviewed-export) | Two paired processes exercise replay on one approved route. Check both exits and compare the recovered bytes with the frozen review. |
 | [Synthetic UDP run](#run-locally) | Two or three processes exchange fixed test entries. Never use this mode for application data. |
 
@@ -337,23 +337,40 @@ export fits the general offline limit but fails this check.
 "${LAB:?}/pending_inspect" picker-01 desk laptop "${RECEIVER_REVIEW:?}" 1048576 "${PENDING:?}"
 ```
 
-After a match, confirm the exact destination and obtain fresh approval.
-Keep the file and its parents stable. The shell follows links on input
-redirection and `accept` checks the general offline limit. Stop if the
-path could change. Repeat the picker check immediately before release.
+Build the [release command](../link_lab/pending_accept.blood) separately.
 
 ```sh
-"${LAB:?}/pending_inspect" picker-01 desk laptop "${RECEIVER_REVIEW:?}" 1048576 "${PENDING:?}" &&
-  "$LINK" accept picker-01 desk laptop "${RECEIVER_REVIEW:?}" "${OUTPUT:?}" < "${PENDING:?}"
+blood --frozen build link_lab.pending_accept.main --opt 1 -o "${LAB:?}/pending_accept"
 ```
 
-Require both exits to be 0 and `accept` to emit nothing before opening
-the picker. On failure, stop. Inspect the destination after an uncertain
-result. With renewed approval and a fresh picker check, an exact `accept`
-retry can confirm matching bytes after a directory sync. A conflict
-leaves the destination alone. Once release succeeds, cancelling Fibril
-leaves the file in place. To review again, repeat only the picker
-command with the same path and approved digest.
+Keep both paths under exclusive control with trusted, stable parent
+directories. Use a separate absolute path for the destination. After
+inspection, obtain fresh receiver approval for the run, labels, digest,
+limit and both paths. Invoking this command supplies that approval.
+Never run it automatically after inspection.
+
+```sh
+"${LAB:?}/pending_accept" picker-01 desk laptop "${RECEIVER_REVIEW:?}" 1048576 "${PENDING:?}" "${OUTPUT:?}"
+```
+
+The command opens the pending file once without following a final
+symlink. It repeats the regular file, canonical header, digest and byte
+limit checks and publishes the verified body directly. It reads no stdin
+and never launches the picker. Require a silent exit 0 before continuing.
+Exit 2 prints usage, including for `--help`. Exit 3 means refusal.
+Preserve both files if the destination differs.
+
+On exit 1 (I/O failure) or interruption, stop. A complete file may
+already be visible even if the directory sync failed.
+[Inspect the destination](#inspect-an-interrupted-release) before retrying.
+With the original pending envelope and fresh approval, repeat the same
+`pending_accept` command. It checks the input again, creates the file if
+absent or confirms identical bytes without replacing the file, and syncs
+the directory. It cannot tell whether an operator renewed approval.
+
+Once release succeeds, cancelling Fibril leaves the file in place.
+To review again, repeat only the picker command with the same path
+and approved digest.
 
 Pass the same absolute path and **the digest retained at receiver
 approval** to the [Fibril picker](https://github.com/phren0logy/blood-fibril/blob/c086200bba12e08baaed42004534ec45a243ed5f/docs/picker.md#from-another-program).
