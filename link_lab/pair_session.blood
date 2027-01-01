@@ -86,7 +86,10 @@ priv fn pair_session(args: Vec<str>) -> u8
     }
     if offline_header(scope.decision).is_none() || !pair_protocol.valid_peer(scope.peer) ||
         !scope.dir.starts_with("/") { return 2 }
-    if scope.mode == .Offline { return REFUSED }
+    if scope.mode == .Offline {
+        std.sys.Stdio.eprintln("Offline pairing cannot listen. This command created no session directory or listener. Leave the adapter stopped. Use offline file handoff only if separately authorized.")
+        return REFUSED
+    }
     std.sys.Fs.create_dir_mode(scope.dir,448)?
     let envelope = receive_pair(scope)? ?? { return REFUSED }
     release_pair_copy(scope,envelope)?

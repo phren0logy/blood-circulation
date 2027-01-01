@@ -91,3 +91,38 @@ test "a final direct sample cannot conceal a dual transport declaration" {
         assert pair_review(scope,"$prefix\n$job").is_none()
     }
 }
+
+test "offline pairing explains refusal before any session or decision" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+            let dir = "/private/cedar"
+            std.sys.Fs.create_dir_mode("/private",448)?
+            let digest = std.text.repeat("c",64)
+            let peer = std.text.repeat("d",64)
+            let input = "stage\nrelease\n"
+            std.sys.Stdio.Capture.feed_text(input)
+            assert dispatch(["pair","cedar724","pad","desk",digest.clone(),peer.clone(),"offline",dir.clone()])? == 3
+            assert std.sys.Stdio.Capture.stderr_text()? == "Offline pairing cannot listen. This command created no session directory or listener. Leave the adapter stopped. Use offline file handoff only if separately authorized.\n"
+            std.sys.Stdio.Capture.clear_stderr()
+            assert dispatch(["pair","cedar724","pad","desk",digest.clone(),peer.clone(),"unknown",dir.clone()])? == 2
+            assert dispatch(["pair","cedar724","pad","desk",digest,peer.clone(),"offline","relative"])? == 2
+            assert dispatch(["--pair-offer",dir,"offline",peer,"direct"])? == 3
+            assert std.sys.Stdio.Capture.stderr_bytes().is_empty()
+            assert std.sys.Stdio.Capture.stdout_bytes().is_empty()
+            assert std.sys.Stdio.Capture.stdin_left() == input.len()
+            assert std.sys.Fs.list("/private")?.is_empty()
+        }
+    }
+}
+
+test "pair help explains offline mode before a receiver starts" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture } {
+            assert dispatch(["--help"])? == 0
+            let help = std.sys.Stdio.Capture.stdout_text()?
+            assert help.contains("Offline pairing cannot listen and exits 3 before creating a session directory or listener.")
+            assert help.contains("Leave the adapter stopped. Use offline file handoff only if separately authorized.")
+            assert std.sys.Stdio.Capture.stderr_bytes().is_empty()
+        }
+    }
+}
