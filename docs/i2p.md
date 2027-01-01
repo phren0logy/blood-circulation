@@ -157,6 +157,13 @@ and give no new public routing evidence.
 
 ### Run separate endpoints on two hosts
 
+**Tested offline only; live two-host routers untested.** Permanent
+[SimNet checks](#proved-for-bounded-frames) cover the split `receive`
+and `send` roles, and an earlier disposable two-process Linux run at
+`61dbf5b` exercised them across two separate `127.0.0.1` loopback
+bridges without live i2pd routers. Live two-host router execution has
+not been run, and live I2P remains unavailable for caller parcels.
+
 When two hosts each run their own disposable router, keep `--sam.address=127.0.0.1`
 on both machines and never expose or forward a SAM port over a network.
 Build the same revision on each host after package setup (`"$CLIENT" --help`
@@ -594,8 +601,10 @@ differs only by inlining a wrapper around the same receive loop.
 This is a manual, opt-in network experiment. It contacts public reseed
 servers and routers and publishes a transient receiver LeaseSet. Use only
 with explicit approval for that exposure. The [probe](../link_lab/i2p.blood)
-accepts no application data. It requires two distinct loopback SAM ports
-and `--two-hop-recovery` for public use. It cannot check which network a
+accepts no application data. In its single-process mode, it requires two
+distinct loopback SAM ports and `--two-hop-recovery` for public use; the
+split `receive` and `send` roles above have not been run against live
+routers. It cannot check which network a
 router uses. Never point it at a personal router.
 
 ### Observed on 2026-12-29

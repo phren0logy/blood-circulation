@@ -60,7 +60,7 @@ Applies when a change crosses repository boundaries:
 Applies before handoff or release:
 
 - Compare [the overview](blood-ecosystem.md) with the public copies in
-  Marrow, Fibril, Avidity, and Affinity.
+  Marrow and Hound (Fibril, Avidity and Affinity are archived).
 - Coordinate changes with their maintainers and copy the agreed text
   verbatim.
 - Verify byte equality and report any unavailable or differing copies.

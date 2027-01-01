@@ -222,8 +222,13 @@ only.
   lookup. With fresh destinations in the reverse direction, it detected
   EOF at 4,096 bytes and verified a new 64 KiB stream from byte zero.
   [Ten private trials](docs/i2p.md#router-restart-and-long-outages)
-  also recovered from router crashes and link outages. All tests ran
-  on one host. Anonymity was not tested.
+  also recovered from router crashes and link outages. All live router
+  tests ran on one host, and anonymity was not tested. The fixed-frame
+  probe also includes [split `receive` and `send` endpoint roles](docs/i2p.md#run-separate-endpoints-on-two-hosts)
+  checked offline in SimNet (with an earlier disposable two-process
+  loopback run at `61dbf5b` without routers); live two-host router
+  execution is untested and live I2P remains unavailable for caller
+  parcels.
 - [Slow-link reconciliation](docs/slow-link.md) looks for missing records with
   fewer back-and-forth messages. It runs two workers with
   separate stores. When a repair is too large or a concurrent edit makes
@@ -251,11 +256,14 @@ that use only the library do not need it.
 
 ## Where other projects fit
 
-Circulation does not need either of these applications.
+Circulation does not need either of these projects.
 
-- [Fibril](https://github.com/phren0logy/blood-fibril) is a catalogue that tags
-  and searches files. It uses Circulation to record its tag edits and to
-  exchange them offline. Fibril decides who may read each file.
+- [Hound](https://github.com/phren0logy/blood-hound) brings
+  [Fibril](https://github.com/phren0logy/blood-fibril), Avidity and
+  Affinity into one workspace for tagging and search. Its Tags package
+  uses Circulation for tag history and decides who may read each file;
+  the archived Fibril repository preserves earlier revisions referenced
+  by existing trials.
 - [Marrow](https://github.com/phren0logy/blood-marrow) is an offline scratchpad.
   In one [two-note trial](docs/paired-link.md#two-selected-notes) it hands a
   fixed export to a separate delivery program. Marrow keeps each draft's history
@@ -265,7 +273,7 @@ Weftbook is a separate set of rules for handling shared notes. The
 [rules for choosing and delivering records](docs/weftbook.md) are written here,
 so you do not need its repository.
 
-See [how the five Blood projects fit together](docs/blood-ecosystem.md).
+See [how the phren0logy Blood projects fit together](docs/blood-ecosystem.md).
 
 ## Verification
 
