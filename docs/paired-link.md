@@ -337,10 +337,12 @@ export fits the general offline limit but fails this check.
 "${LAB:?}/pending_inspect" picker-01 desk laptop "${RECEIVER_REVIEW:?}" 1048576 "${PENDING:?}"
 ```
 
-Build the [release command](../link_lab/pending_accept.blood) separately.
+Build the [release command](../link_lab/pending_accept.blood) and the
+[read-only comparison](../link_lab/pending_compare.blood) separately.
 
 ```sh
 blood --frozen build link_lab.pending_accept.main --opt 1 -o "${LAB:?}/pending_accept"
+blood --frozen build link_lab.pending_compare.main --opt 1 -o "${LAB:?}/pending_compare"
 ```
 
 Keep both paths under exclusive control with trusted, stable parent
@@ -360,13 +362,31 @@ and never launches the picker. Require a silent exit 0 before continuing.
 Exit 2 prints usage, including for `--help`. Exit 3 means refusal.
 Preserve both files if the destination differs.
 
-On exit 1 (I/O failure) or interruption, stop. A complete file may
-already be visible even if the directory sync failed.
-[Inspect the destination](#inspect-an-interrupted-release) before retrying.
-With the original pending envelope and fresh approval, repeat the same
-`pending_accept` command. It checks the input again, creates the file if
-absent or confirms identical bytes without replacing the file, and syncs
-the directory. It cannot tell whether an operator renewed approval.
+On exit 1 (I/O failure) or interruption, stop writers. A complete file
+may already be visible even if the directory sync failed. Keep both
+parent directories trusted and stable. Compare the original pending file
+and destination using the same seven values from the independent review.
+
+```sh
+"${LAB:?}/pending_compare" picker-01 desk laptop "${RECEIVER_REVIEW:?}" 1048576 "${PENDING:?}" "${OUTPUT:?}"
+```
+
+`pending_compare` checks the pending file and the picker's byte limit
+before opening the destination. It follows neither final symlink, reads
+no stdin, prints no payload and never writes, syncs or retries a release.
+Exit 0 means only that the visible bytes match. It cannot establish
+approval, ownership or durability. Exit 3 distinguishes a failed pending
+check, an absent destination and different bytes. Recheck the original
+review and limit if verification fails. Preserve both copies on conflict.
+Exit 1 means evidence is unavailable, including a destination symlink.
+Stop and check access and paths. Exit 2 prints usage, including for `--help`.
+
+If the destination is absent or matches and the paths and ownership
+are certain, obtain fresh receiver approval before retrying with the
+original pending envelope. Repeat the same `pending_accept` command.
+It checks the input again, creates the file if absent or confirms
+identical bytes without replacing the file, and syncs the directory.
+It cannot tell whether an operator renewed approval.
 
 Once release succeeds, cancelling Fibril leaves the file in place.
 To review again, repeat only the picker command with the same path
@@ -686,6 +706,10 @@ destination from the independent review. Inspect regular files without
 following links. A temporary-looking name, timestamp or matching content
 cannot establish ownership. Stop for review if a path is unexpected,
 symbolic or of uncertain ownership.
+
+For a picker release, use [`pending_compare`](#release-directly-to-a-picker)
+to retain the application limit and check the pending path directly.
+The stdin command below uses the general offline limit.
 
 With one original staged envelope and no checkpoint, the receiver can
 compare the destination without running `accept`. From the checkout,

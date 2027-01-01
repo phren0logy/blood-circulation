@@ -1,0 +1,98 @@
+namespace link_lab
+
+// Before verification even a destination lookup would inspect an unreviewed path.
+priv layer ComparisonOnly(pending: str, verified: bool): std.sys.Fs needs { std.sys.Fs } {
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        assert verified || path == pending
+        std.sys.Fs.stat(path)?
+    }
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        assert verified || path == pending
+        assert how == .ReadNonBlockNoFollow
+        std.sys.Fs.open(path, how)?
+    }
+    fn sync_dir_os(_dir: std.path.OsPath) fails { std.sys.IoError } { assert false }
+    fn sync(_fd: std.os.Fd, _how: std.os.SyncMode) fails { std.sys.IoError } { assert false }
+    ..
+}
+
+priv fn expect_comparison(args: Vec<str>, code: u8, diagnostic: str, verified: bool = false)
+    needs { std.sys.Fs } fails { std.Malformed } {
+    let pending = args.get_cloned(5) ?? ""
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture, ComparisonOnly(pending, verified) } {
+        for arg in args { std.sys.Env.Test.push_arg(arg) }
+        std.sys.Stdio.Capture.feed_text("unused")
+        assert compare_pending() == code
+        assert std.sys.Stdio.Capture.stdin_left() == 6
+        let expected = if code == 0 { "Destination bytes match. Prior acceptance unknown.\n" } else { "" }
+        assert std.sys.Stdio.Capture.stdout_text()? == expected
+        assert std.sys.Stdio.Capture.stderr_text()? == diagnostic
+    }
+}
+
+test "pending comparison after a failed directory sync respects the review before opening either output name" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("compare-pending")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.join("pending")?
+        let output = tmp.join("released")?
+        let staged = "$ACCEPT_HEADER\nabc\n"
+        std.sys.write_text(path, staged)?
+        let original = std.sys.Fs.stat(path)?.file_id()
+        let args: Vec<str> = ["picker-01", "desk", "laptop", PENDING_DIGEST, "4", path.clone(), output.clone()]
+        expect_comparison(args, 3, "Destination absent. Release unconfirmed.\n", true)?
+        assert !std.sys.Fs.exists(output)?
+        provide { ReleaseFault(true, false) } {
+            assert pending_result(args, 1, "Release unconfirmed. Inspect the destination before retrying with fresh approval.\n")?
+        }
+        let released = std.sys.Fs.stat(output)?.file_id()
+        assert original.is_some() && released.is_some()
+        expect_comparison(args, 0, "", true)?
+        let alias = tmp.join("pending-link")?
+        std.sys.Fs.symlink(path, alias)?
+        let wrong = args.clone()
+        wrong[5] = alias.clone()
+        expect_comparison(wrong, 3, PENDING_REFUSAL)?
+        wrong[5] = path.clone()
+        wrong[2] = "ridge"
+        expect_comparison(wrong, 3, PENDING_REFUSAL)?
+        let link = tmp.join("output-link")?
+        std.sys.Fs.symlink(output, link)?
+        for destination in [output.clone(), link.clone()] {
+            let limited = args.clone()
+            limited[6] = destination.clone()
+            limited[4] = "3"
+            expect_comparison(limited, 3, PENDING_REFUSAL)?
+        }
+        let linked = args.clone()
+        linked[6] = link.clone()
+        expect_comparison(linked, 1, "Destination unavailable.\n", true)?
+        assert std.sys.Fs.lstat(alias)?.kind == .Symlink && std.sys.Fs.lstat(link)?.kind == .Symlink
+        assert std.sys.Fs.stat(output)?.file_id() == released && std.sys.Fs.read_text(output)? == "abc\n"
+        std.sys.write_text(output, "abd\n")?
+        let edited = std.sys.Fs.stat(output)?.file_id()
+        expect_comparison(args, 3, "Destination differs. Preserve both copies for review.\n", true)?
+        assert edited.is_some() && std.sys.Fs.stat(output)?.file_id() == edited && std.sys.Fs.read_text(output)? == "abd\n"
+        assert std.sys.Fs.stat(path)?.file_id() == original && std.sys.Fs.read_text(path)? == staged
+        assert std.sys.Fs.list(tmp.path())?.len() == 4
+    }
+}
+
+test "pending comparison requires the release operands and separate absolute paths" {
+    provide { std.sys.MemFs } {
+        let args: Vec<str> = ["picker-01", "desk", "laptop", PENDING_DIGEST, "4", "/pending", "/output"]
+        let usage = "$PENDING_COMPARE_USAGE\n"
+        expect_comparison(["--help"], 2, usage)?
+        expect_comparison(args.slice(0, 6), 2, usage)?
+        for (i, value) in [(4u64, "0"), (4, "4194305"), (5, "pending"), (6, "output")] {
+            let wrong = args.clone()
+            wrong[i] = value.clone()
+            expect_comparison(wrong, 2, usage)?
+        }
+        let same = args.clone()
+        same[6] = "/pending"
+        expect_comparison(same, 3, "Choose a separate destination and review both paths.\n")?
+        expect_comparison(args, 3, PENDING_REFUSAL)?
+        assert !std.sys.Fs.exists("/pending")? && !std.sys.Fs.exists("/output")?
+    }
+}

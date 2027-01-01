@@ -1,0 +1,31 @@
+namespace link_lab
+
+priv const PENDING_COMPARE_USAGE: str = """
+usage: pending_compare RUN FROM TO DIGEST MAX_PAYLOAD_BYTES ABSOLUTE_PENDING ABSOLUTE_OUTPUT
+Compare a reviewed pending payload with an existing output. Supply independent
+review values and a limit of 1 to 4194304 payload bytes. Stop writers and use
+distinct absolute paths under trusted, stable parents. Final symlinks are refused.
+Read only. No stdin, payload output, release or sync. A match cannot establish
+approval, ownership or durability.
+Example: pending_compare picker-01 desk laptop DIGEST 1048576 /private/pending /private/output
+Exit 0 bytes match, 1 unavailable or I/O failure, 2 usage or help, 3 refused, absent or different.
+"""
+
+priv fn compare_pending() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let .Some((args, limit)) = pending_arguments(7) else { std.sys.Stdio.eprintln(PENDING_COMPARE_USAGE); return 2 }
+    if args[5] == args[6] {
+        std.sys.Stdio.eprintln("Choose a separate destination and review both paths.")
+        return REFUSED
+    }
+    let result = verified_pending(args, limit)
+    match move result {
+        .Ok(data) => compare_release(args[6], data),
+        .Err(code) => code,
+    }
+}
+
+namespace link_lab.pending_compare
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } { link_lab.compare_pending() }
+}

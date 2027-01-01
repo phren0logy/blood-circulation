@@ -27,7 +27,11 @@ priv fn inspect_envelope(target: Inspection) -> u8 needs { std.sys.Env, std.sys.
         std.sys.Stdio.eprintln("Envelope not verified.")
         return REFUSED
     }
-    let exact = matches_release(args[4], data) catch {
+    compare_release(args[4], data)
+}
+
+priv fn compare_release(path: str, data: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let exact = matches_release(path, data) catch {
         std.sys.IoError { kind: .NotFound, .. } => {
             std.sys.Stdio.eprintln("Destination absent. Release unconfirmed.")
             return REFUSED
