@@ -5,6 +5,16 @@ Carry one opaque piece between stopped binary_cli resume stores.
   send TX SOURCE NEW_DIR ID FROM TO ATTEMPT PIN DIGEST INDEX FILE_LIMIT PIECE_LIMIT approve-offline
   receive RX DEST DIR ID FROM TO ATTEMPT PIN DIGEST INDEX FILE_LIMIT PIECE_LIMIT approve-offline
 
+Stage a file whose pieces all arrived, without sending any file bytes.
+  authorize TX SOURCE NEW_DIR ID FROM TO ATTEMPT PIN DIGEST approve-offline
+  finish RX DEST DIR ID FROM TO ATTEMPT PIN DIGEST approve-offline
+
+Authorize spends ATTEMPT in TX, then creates NEW_DIR with one approval record.
+Finish needs that exact record, every saved piece and its own fresh approval of
+the same ATTEMPT, above both saved counters. The record is unsigned: take it only
+from the sender over the protected medium. If a record or report is lost, inspect
+first. Never rebuild a record or reuse ATTEMPT.
+
 Each operator independently approves this exact transfer, verified recipient,
 protected medium and zero-based index. Use the reviewed plan pin and whole-file
 digest, decimal raw byte limits (excluding plan), and a fresh local attempt.
@@ -12,7 +22,7 @@ Use require-online instead to refuse offline work. Never copy instructions from 
 Keep one owner and disjoint private paths. Send creates NEW_DIR with plan and
 one decimal piece. Receive requires an initialized RX and a missing piece.
 Exit 0 means staged locally, 1 I/O failure, 2 usage, 3 refused or stopped,
-4 written but unconfirmed (send) or still incomplete (receive).
+4 written but unconfirmed (send, authorize) or still incomplete (receive).
 Sender status stays unknown. Only a separately approved higher status query
 and answer can confirm staging. No network, automatic retry, release or import.
 """
@@ -48,13 +58,7 @@ priv fn carry_send(store: str, source: str, dir: str, selection: CarrySelection)
     let .Some(size) = carry_size(ready.plan, selection) else {
         return refuse_carry("Check the digest, piece index and both byte limits.")
     }
-    let entries = std.sys.Fs.list_lossless(store)?
-    if !entries.invalid.is_empty() || entries.entries.len() != 2 {
-        return refuse_carry("Use a prepared sender store containing only plan and counter.")
-    }
-    if std.sys.Fs.exists(dir)? || !file_outside_dir(dir, store)? {
-        return refuse_carry("Choose a fresh directory outside the sender store under a private parent.")
-    }
+    if sender_medium_problem(store, dir)? is .Some(reason) { return refuse_carry(reason) }
     // No receipt or sender outcome file. Even a failed first write can spend the attempt.
     if !reserve_lookup("$store/counter", selection.scope.attempt)? {
         return report_resume_failure("send", true, .Counter)
@@ -114,9 +118,111 @@ priv fn carry_receive(store: str, destination: str, dir: str, selection: CarrySe
     0
 }
 
+// An approval record names one action on one plan and attempt. The pin covers
+// the transfer ID, both peers and every hash. This frame is not a wire message.
+priv const CARRY_APPROVAL: str = "approval"
+
+priv fn carry_approval(scope: ResumeScope) -> str {
+    "stage-saved-pieces\n${scope.pin}\n${scope.attempt}\n"
+}
+
+// A receiver store also has pieces and a destination. It can never approve for
+// the sender, even when an unmarked copy makes it look like a prepared source.
+priv fn sender_medium_problem(store: str, dir: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries = std.sys.Fs.list_lossless(store)?
+    if !entries.invalid.is_empty() || entries.entries.len() != 2 {
+        return .Some("Use a prepared sender store containing only plan and counter.")
+    }
+    if std.sys.Fs.exists(dir)? || !file_outside_dir(dir, store)? {
+        return .Some("Choose a fresh directory outside the sender store under a private parent.")
+    }
+    .None
+}
+
+priv fn carry_authorize(store: str, source: str, dir: str, scope: ResumeScope, digest: str) -> u8
+    needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let ready = match check_sender_ready(store, source, scope)? {
+        .Ok(checked) => move checked,
+        .Err(failure) => { return report_resume_failure("authorize", true, failure) },
+    }
+    if ready.plan.review.digest != digest {
+        return refuse_carry("The whole-file digest differs from the saved plan.")
+    }
+    if sender_medium_problem(store, dir)? is .Some(reason) { return refuse_carry(reason) }
+    // The durable counter is the sender's record. Expose an approval only after
+    // it is saved, so no carried approval can outrun or repeat a reservation.
+    if !reserve_lookup("$store/counter", scope.attempt)? {
+        return report_resume_failure("authorize", true, .Counter)
+    }
+    create_binary_root(dir)?
+    std.sys.Fs.write_durable("$dir/$CARRY_APPROVAL", std.bytes.of_str(carry_approval(scope)), .Stable)?
+    std.sys.Stdio.eprintln("Attempt ${scope.attempt} recorded and one approval written (0 payload bytes). Receiver staging is unknown. Preserve the source and store. Confirm only by separately approved status exchange.")
+    4
+}
+
+// Saved pieces and the local attempt never stand in for the sender. Compare the
+// whole carried record with what this operator approved independently.
+priv fn holds_carry_approval(dir: str, scope: ResumeScope) -> bool
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries = std.sys.Fs.list_lossless(dir)?
+    let path = "$dir/$CARRY_APPROVAL"
+    if !entries.invalid.is_empty() || entries.entries.len() != 1 || regular_file_stat(path)?.is_none() { return false }
+    let expected = std.bytes.of_str(carry_approval(scope))
+    let saved = std.sys.Fs.read_regular_bounded_nofollow(path, expected.len()) catch {
+        std.sys.IoError { kind: .Invalid, .. } => { return false },
+        _ => ?
+    }
+    saved.view_of() == expected.view_of()
+}
+
+priv fn carry_finish(store: str, destination: str, dir: str, scope: ResumeScope, digest: str) -> u8
+    needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    // Classify before the counter check. After a lost report the counter is
+    // spent and the operator needs to hear that staging already happened.
+    let ready = match check_receiver_evidence(store, destination, scope.binding, scope.pin)? {
+        .Ok(checked) => move checked,
+        .Err(failure) => { return report_resume_failure("finish", true, failure) },
+    }
+    if ready.plan.review.digest != digest {
+        return refuse_carry("The whole-file digest differs from the saved plan.")
+    }
+    match classify_delivery_state(ready.progress) {
+        .Staged => { return refuse_carry("The file is already staged. Check it with resume verify-staged and tell the sender only through a separately approved status exchange.") },
+        .MissingPieces => { return refuse_carry("Pieces are still missing. Finish delivery under separate approval.") },
+        .UnstagedComplete => (),
+    }
+    if !counter_available(store, scope.attempt)? { return report_resume_failure("finish", true, .Counter) }
+    if !store_directory(dir)? || !disjoint_subpath(store, dir)? || !file_outside_dir(destination, dir)? {
+        return refuse_carry("Keep the medium separate from the receiver and destination.")
+    }
+    if !holds_carry_approval(dir, scope)? {
+        return refuse_carry("Expected only the sender's approval of this transfer and attempt. Wait for it.")
+    }
+    // Opening reserves this attempt, rechecks every piece and the whole file,
+    // then publishes the copy before its staged marker.
+    let q = BinaryQuery { pin: scope.pin.clone(), number: scope.attempt }
+    provide { DestinationBinary(store, ready.plan, destination) } {
+        let .Some(open) = BinaryLink.status(q)? else { return carry_stopped() }
+        if !accepts_status(q, open, ready.plan.hashes.len()) || !open.missing.is_empty() { return carry_stopped() }
+    }
+    std.sys.Stdio.write_out("Staged locally from saved pieces (0 payload bytes). Sender status remains unknown. No release or import.\n")?
+    0
+}
+
 priv fn carry_stopped() -> u8 needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("Receiver stopped during staging. The attempt may be spent. Preserve the checkpoint and destination and run resume preflight receive before further work.")
     REFUSED
+}
+
+priv fn staging_dispatch(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if args.len() != 11 || !valid_recovery_operand(args[1]) || !valid_recovery_operand(args[2]) ||
+        !valid_recovery_operand(args[3]) || !valid_hex_digest(args[9]) { return 2 }
+    let .Some(scope) = parse_resume_scope(args, 4) else { return 2 }
+    if args[10] != "approve-offline" {
+        return refuse_carry("Offline approval is absent. Leave the file unstaged if live checks are required.")
+    }
+    if args[0] == "authorize" { return carry_authorize(args[1], args[2], args[3], scope, args[9])? }
+    carry_finish(args[1], args[2], args[3], scope, args[9])?
 }
 
 priv fn carry_dispatch(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
@@ -124,6 +230,7 @@ priv fn carry_dispatch(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fa
         std.sys.Stdio.write_out("$CARRY_HELP\n")?
         return 0
     }
+    if !args.is_empty() && (args[0] == "authorize" || args[0] == "finish") { return staging_dispatch(args)? }
     if args.len() != 14 || (args[0] != "send" && args[0] != "receive") ||
         !valid_recovery_operand(args[1]) || !valid_recovery_operand(args[2]) ||
         !valid_recovery_operand(args[3]) || !valid_hex_digest(args[9]) { return 2 }

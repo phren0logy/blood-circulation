@@ -77,6 +77,57 @@ flush. Run them with the pinned release.
 BLOOD_JOBS=1 BLOOD_NO_VERDICT_CACHE=1 blood --frozen test --engine native link_lab/binary_carry_tests.blood
 ```
 
+## Stage a file whose pieces already arrived
+
+Use this when the last piece reached the receiver but the transfer stopped
+before staging. No file bytes cross again. If both stores are on one host,
+use [`recovery stage`](../link_lab/recovery.md#stage-from-saved-pieces)
+instead. If a live stream is available, use
+[`resume stream send` and `receive`](../link_lab/stream.md).
+
+Stop both endpoints and keep one owner per store. On the receiver, run
+`resume preflight receive` for the proposed attempt. Continue only if it
+reports no missing pieces and a destination that is `absent` or `unmarked`.
+Both operators then verify each other independently and approve the same
+transfer ID, peers, pin, whole-file digest and attempt. Choose an attempt
+above **both** saved counters. Here both are 2, so the attempt is 3.
+
+On the sender, choose a fresh name on the approved medium. The command
+rechecks the source and durably saves attempt 3 in its counter. Only then
+does it create `note` with one small `approval` file.
+
+```sh
+/tmp/reed/binary_carry authorize tx seed.bin note reed pad desk 3 "$PIN" "$DIGEST" approve-offline
+```
+
+**Exit 4** means the approval was written and the receiver's state is
+unknown. Carry just that directory. On the receiver, supply your own approval.
+
+```sh
+/tmp/reed/binary_carry finish rx copy.bin note reed pad desk 3 "$PIN" "$DIGEST" approve-offline
+```
+
+Finish checks every saved piece, the whole file, the bound destination and
+the exact approval before it spends the receiver's attempt. Exit 0 means
+staged locally. Without a matching approval it refuses, even though the
+receiver holds every byte. Wait for the sender. Never write or edit an
+approval on the receiver.
+
+| What was lost | What to do |
+| --- | --- |
+| Authorize failed or the medium was lost | Withhold any partial output. Attempt 3 may be spent and is never issued twice. Inspect both sides and approve attempt 4. |
+| Finish stopped before staging | Run `resume preflight receive`. If the file is still unstaged, both sides approve attempt 4. |
+| Finish staged the file but its report was lost | Repeating finish says it is already staged and spends nothing. Run `resume verify-staged`. |
+| The sender does not know the outcome | Use a separately approved [status query and answer](../link_lab/stream_status.md) above both counters. |
+
+The approval is **not signed**. It shows that the sender's command saved the
+attempt only if the medium stayed under the approved protection. Anyone who
+can write to the medium and knows the pin could forge one. If you cannot
+vouch for the medium, wait and use an authenticated stream. The receiver
+cannot read the sender's counter, so the operators must compare counters.
+Destroy an unused approval once a higher attempt replaces it. Staging grants
+no import, release or permission to disconnect the sender.
+
 ## Fixed full-file rehearsal
 
 Run the [native tests](../link_lab/binary_one_way_trial_tests.blood)

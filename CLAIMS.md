@@ -503,6 +503,41 @@ The tests assume independent approval of the recipient and medium. They
 do not establish peer identity, medium protection, live revocation or
 power-loss durability.
 
+### Stage saved pieces offline
+
+**Proved within bounds on Blood 0.0.30.** The [staging proofs](link_lab/binary_carry_tests.blood)
+run the actual `authorize` and `finish` commands on one-piece MemFs pairs
+with both counters at 2. They assume one owner per intact store, an
+approved medium that only the sender wrote, and collision-free digests.
+
+- **Both sides must approve.** Each role has seven requirements that can
+  be broken independently. Only a role with none broken spends its attempt
+  or writes. The receiver's seven include a spent counter, absent offline
+  approval, a missing sender approval, one for another attempt, a missing
+  piece and another destination. The proof exhausts 256 states and 2,048 edges.
+- **The sender records first.** A run is stopped before or after each
+  filesystem change, from no copy and from an unmarked copy. The approval
+  never exists, and the receiver never spends an attempt or stages, before
+  the sender's counter holds that attempt. A recorded attempt is never
+  issued again. A separately approved attempt 4 then stages the file, or
+  refuses without spending it if the file was already staged. The proof
+  exhausts 72 states and 70 edges.
+
+**Observed on Linux.** Two cut streams left both pieces of a 65,539-byte
+file saved and unstaged. The receiver waited until the sender authorized
+attempt 3, then staged an exact copy. Both pieces kept their file
+identities. A repeat spent nothing. A zero-payload status exchange on
+attempt 4 told the sender.
+
+**Negative controls.** Writing the approval before the counter failed the
+interruption proof. Skipping the approval check, or comparing only its
+length, failed the approval proof. Letting a receiver store authorize, and
+letting a staged file be finished again, each failed a proof and the Linux test.
+
+The approval is unsigned. These checks do not detect a forged approval from
+someone who can write the medium and knows the pin. They establish no peer
+identity, live transport, power-loss durability, release or import.
+
 ### Single-store binary trial
 
 **Proved for one retry.** With intact saved pieces and a single owner, a

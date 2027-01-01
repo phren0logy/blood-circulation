@@ -246,3 +246,299 @@ test "offline carry spends before exposure and cannot silently continue a partia
         assert !std.sys.Fs.exists("/yard/copy")? && !std.sys.Fs.exists("/yard/rx/staged")?
     }
 }
+
+@target(os: "linux")
+test "offline staging finishes saved pieces only after the sender records the same attempt" {
+    provide { std.sys.Host } {
+        let root = std.r#test.TempDir.with_prefix("reed")?
+        defer std.r#test.TempDir.close_quiet(move root)
+        let tx = root.join("tx")?
+        let rx = root.join("rx")?
+        let source = root.join("seed.bin")?
+        let destination = root.join("copy.bin")?
+        let medium = root.join("note")?
+        let bytes = stream_fixture_bytes()
+        let digest = chunk_hash(bytes)
+        std.sys.Fs.write(source, bytes)?
+        let (prep, output, _) = drill_capture(["resume", "prepare", tx.clone(), source.clone(), "reed", "pad", "desk"])?
+        let pin = output.trim()
+        let (init, _, _) = drill_capture(["resume", "init", rx.clone(), destination.clone(), "reed", "pad", "desk", pin.clone()], std.sys.Fs.read("$tx/plan")?)?
+        assert prep == 0 && init == 0
+
+        // Attempt 1 loses the stream after piece 0. Attempt 2 loses it after the
+        // last piece, before the closing query. Nothing is staged.
+        for index in 0u64..2 {
+            let q = BinaryQuery { pin: pin.clone(), number: index + 1 }
+            let start = index * CHUNK_BYTES
+            let piece = wire_piece(q, index, bytes[start..std.num.min(start + CHUNK_BYTES, bytes.len())]).get()?
+            let cut = stream_framed_packet(bound_packet(pin, wire_header(q, WIRE_OPEN)))
+            for byte in stream_framed_packet(bound_packet(pin, piece)) { cut.push(byte) }
+            let (rc, replies, _, _) = capture_stream(["resume", "stream", "receive", rx.clone(), destination.clone(),
+                "reed", "pad", "desk", "${index + 1}", pin.clone()], cut)?
+            assert rc == 1
+            let (sc, sent, _, _) = capture_stream(["resume", "stream", "send", tx.clone(), source.clone(),
+                "reed", "pad", "desk", "${index + 1}", pin.clone()], replies)?
+            assert sc == 1 && sent.view_of()[..cut.len()] == cut.view_of()
+        }
+        for store in [tx.clone(), rx.clone()] { assert std.sys.Fs.read("$store/counter")? == counter_bytes(2) }
+        assert !std.sys.Fs.exists(destination)? && !std.sys.Fs.exists("$rx/staged")?
+        let pieces = [std.sys.Fs.stat("$rx/0")?.file_id(), std.sys.Fs.stat("$rx/1")?.file_id()]
+
+        let authorize: Vec<str> = ["authorize", tx.clone(), source.clone(), medium.clone(), "reed", "pad", "desk",
+            "3", pin.clone(), digest.clone(), "approve-offline"]
+        let finish = authorize.clone()
+        finish[0] = "finish"
+        finish[1] = rx.clone()
+        finish[2] = destination.clone()
+
+        // The receiver has every byte and its own approval. It still waits.
+        expect_carry_refusal(finish)?
+        // Its interrupted copy cannot pose as a sender source either.
+        std.sys.Fs.write(destination, bytes)?
+        let posing = finish.clone()
+        posing[0] = "authorize"
+        expect_carry_refusal(posing)?
+        assert !std.sys.Fs.exists(medium)? && std.sys.Fs.read("$rx/counter")? == counter_bytes(2)
+        std.sys.Fs.remove(destination)?
+
+        let (authorized, out, err) = capture_carry(authorize)?
+        assert authorized == 4 && out == "" && err.contains("0 payload bytes") && err.contains("unknown")
+        assert std.sys.Fs.list(medium)?.len() == 1 && std.sys.Fs.list(tx)?.len() == 2
+        assert std.sys.Fs.read_text("$medium/approval")? == "stage-saved-pieces\n$pin\n3\n"
+        assert std.sys.Fs.read("$tx/counter")? == counter_bytes(3)
+        let again = authorize.clone()
+        again[3] = root.join("second")?
+        expect_carry_refusal(again)?
+        assert !std.sys.Fs.exists(again[3])?
+
+        // One changed saved byte blocks staging without spending the receiver's attempt.
+        std.sys.Fs.write("$rx/1", [0u8,128,254])?
+        expect_carry_refusal(finish)?
+        assert std.sys.Fs.read("$rx/counter")? == counter_bytes(2) && !std.sys.Fs.exists(destination)?
+        std.sys.Fs.write("$rx/1", [0u8,128,255])?
+        pieces[1] = std.sys.Fs.stat("$rx/1")?.file_id()
+
+        let (finished, report, error) = capture_carry(finish)?
+        assert finished == 0 && error == "" && report.contains("Sender status remains unknown")
+        assert std.sys.Fs.read(destination)? == bytes && std.sys.Fs.read_text("$rx/staged")? == digest
+        assert std.sys.Fs.read("$rx/counter")? == counter_bytes(3)
+        for index in 0u64..2 { assert std.sys.Fs.stat("$rx/$index")?.file_id() == pieces[index] }
+
+        // If that report was lost, neither the same nor a later attempt is counted.
+        let staged = std.sys.Fs.stat(destination)?.file_id()
+        for attempt in ["3", "4"] {
+            let repeated = finish.clone()
+            repeated[7] = attempt.clone()
+            let (code, _, message) = capture_carry(repeated)?
+            assert code == 3 && message.contains("already staged")
+        }
+        assert std.sys.Fs.read("$rx/counter")? == counter_bytes(3)
+        let query = BinaryQuery { pin: pin.clone(), number: 4 }
+        let exchange = run_status_exchange(
+            ["resume", "stream", "query", tx.clone(), source.clone(), "reed", "pad", "desk", "4", pin.clone()],
+            ["resume", "stream", "answer", rx.clone(), destination.clone(), "reed", "pad", "desk", "4", pin.clone()],
+            stream_framed_packet(bound_packet(pin, wire_header(query, WIRE_OPEN))))?
+        assert exchange.tx_code == 0 && exchange.rx_code == 0 && exchange.tx_err.contains("0 payload bytes sent")
+        assert std.sys.Fs.stat(destination)?.file_id() == staged && std.sys.Fs.read(source)? == bytes
+    }
+}
+
+// Each fixture is a stopped pair whose only piece arrived on attempt 2.
+// The receiver may already hold an exact copy without a staged marker.
+priv const SAVED_PIECE: Vec<u8> = [255, 0, 19]
+
+priv fn saved_piece_pair(unmarked: bool) -> ChunkManifest needs { std.sys.Fs } fails { std.sys.IoError } {
+    let plan = binary_plan("reed", SAVED_PIECE, "pad", "desk")
+    std.sys.Fs.make_dir_all("/yard")?
+    std.sys.Fs.write("/yard/source", SAVED_PIECE.clone())?
+    for store in ["/yard/tx", "/yard/rx"] {
+        prepare_binary_store(store, plan)?
+        std.sys.Fs.write("$store/counter", counter_bytes(2))?
+    }
+    std.sys.write_text("/yard/rx/destination", "/yard/copy")?
+    std.sys.Fs.write("/yard/rx/0", SAVED_PIECE.clone())?
+    if unmarked { std.sys.Fs.write("/yard/copy", SAVED_PIECE.clone())? }
+    plan
+}
+
+priv fn staging_args(sending: bool, dir: str, attempt: u64, plan: ChunkManifest) -> Vec<str> {
+    [
+        if sending { "authorize" } else { "finish" },
+        if sending { "/yard/tx" } else { "/yard/rx" },
+        if sending { "/yard/source" } else { "/yard/copy" },
+        dir.clone(), "reed", "pad", "desk", "$attempt", binary_pin(plan), plan.review.digest.clone(), "approve-offline",
+    ]
+}
+
+// Bit 0 selects the role. Every other bit breaks one requirement of that role.
+// Only a role with no broken requirement may spend its attempt or write.
+@derive(Copy)
+priv struct StagingReviewModel {}
+
+priv fn staging_review_case(bits: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let sending = bits & 1 == 0
+    let plan = saved_piece_pair(false)?
+    let args = staging_args(sending, "/yard/note", 3, plan)
+    let store = args[1].clone()
+    let saved: u8 = if bits & 2 != 0 { 3 } else { 2 }
+    std.sys.Fs.write("$store/counter", counter_bytes(saved))?
+    if bits & 4 != 0 { args[9] = chunk_hash("other") }
+    if bits & 8 != 0 { args[10] = "require-online" }
+    if sending {
+        if bits & 16 != 0 { std.sys.Fs.create_dir("/yard/note")? }
+        if bits & 32 != 0 { std.sys.Fs.write("/yard/source", [255u8, 0, 18])? }
+        if bits & 64 != 0 { std.sys.Fs.write("$store/0", SAVED_PIECE.clone())? }
+        if bits & 128 != 0 { args[6] = "plaza" }
+    } else {
+        std.sys.Fs.create_dir("/yard/note")?
+        let record = "stage-saved-pieces\n${binary_pin(plan)}\n${if bits & 32 != 0 { "4" } else { "3" }}\n"
+        if bits & 16 == 0 { std.sys.write_text("/yard/note/approval", record)? }
+        if bits & 64 != 0 { std.sys.Fs.remove("$store/0")? }
+        if bits & 128 != 0 { args[2] = "/yard/elsewhere" }
+    }
+    let noted = std.sys.Fs.exists("/yard/note/approval")?
+    let allowed = bits < 2
+    let (code, out, _) = capture_carry(args)?
+    let wanted: u8 = if !allowed { 3 } else if sending { 4 } else { 0 }
+    if code != wanted || out.is_empty() != (sending || !allowed) ||
+        std.sys.Fs.read("$store/counter")? != counter_bytes(if allowed { 3 } else { saved }) { return false }
+    if std.sys.Fs.exists("/yard/note/approval")? != (noted || (sending && allowed)) { return false }
+    let staged = !sending && allowed
+    if std.sys.Fs.exists("/yard/copy")? != staged || std.sys.Fs.exists("/yard/rx/staged")? != staged ||
+        std.sys.Fs.exists("/yard/elsewhere")? { return false }
+    !staged || std.sys.Fs.read("/yard/copy")? == SAVED_PIECE
+}
+
+impl verify.Model<u64, u64> for StagingReviewModel {
+    fn init(_m: StagingReviewModel, mut out: Vec<u64>) { out.push(0) }
+    fn actions(_m: StagingReviewModel, _s: u64, mut out: Vec<u64>) {
+        for bit in 0..8 { out.push(bit) }
+    }
+    fn step(_m: StagingReviewModel, s: u64, bit: u64) -> Option<u64> { .Some(s ^ (1 << bit)) }
+    fn check(_m: StagingReviewModel, s: u64, mut broken: Vec<verify.FailureId>) {
+        provide { std.sys.MemFs } {
+            if !(staging_review_case(s) ?? false) {
+                broken.push(verify.FailureId.invariant("both approvals before staging", .Custom("case $s")))
+            }
+        }
+    }
+}
+
+test "offline staging spends an attempt only when that side and the carried approval agree" {
+    let result = verify.spec<StagingReviewModel, u64, u64>(StagingReviewModel {}).try_explore(verify.ExploreOptions {})
+    result.verdict.assert_proved()
+    assert result.space.is_exhausted()
+    assert result.space.states_len() == 256 && result.space.generated_edges() == 2048
+}
+
+// Stop one run at each filesystem change, either before it or after it took
+// effect but its return was lost. Both commands run in order on attempt 3, even
+// if the first reported failure. Reads, closes and temporary cleanup are not cut.
+priv fn staging_boundary(index: std.sync.Atomic<u64>, cut: u64) fails { std.sys.IoError } {
+    if index.fetch_add(1, .Relaxed) == cut { fail std.sys.IoError { kind: .TimedOut, path: "cut" } }
+}
+
+priv layer StagingCut(index: std.sync.Atomic<u64>, cut: u64): std.sys.Fs needs { std.sys.Fs } {
+    fn create_dir_mode(path: str, mode: u32) fails { std.sys.IoError } {
+        staging_boundary(index, cut)?
+        std.sys.Fs.create_dir_mode(path, mode)?
+        staging_boundary(index, cut)?
+    }
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } {
+        staging_boundary(index, cut)?
+        std.sys.Fs.open_mode_os(path, how, mode)?
+    }
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        staging_boundary(index, cut)?
+        std.sys.Fs.write_all(fd, bytes)?
+        staging_boundary(index, cut)?
+    }
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        staging_boundary(index, cut)?
+        std.sys.Fs.sync(fd, how)?
+    }
+    fn rename_os(r#from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        staging_boundary(index, cut)?
+        std.sys.Fs.rename_os(r#from, to)?
+        staging_boundary(index, cut)?
+    }
+    fn link_os(r#from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        staging_boundary(index, cut)?
+        std.sys.Fs.link_os(r#from, to)?
+        staging_boundary(index, cut)?
+    }
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } {
+        staging_boundary(index, cut)?
+        std.sys.Fs.sync_dir_os(dir)?
+    }
+    ..
+}
+
+// Returns whether the cut was reached, after checking the saved state and a
+// separately approved attempt 4.
+priv fn staging_cut_case(unmarked: bool, cut: u64, index: std.sync.Atomic<u64>) -> Option<bool>
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let plan = saved_piece_pair(unmarked)?
+    let (sent, finished) = provide { StagingCut(index, cut) } {
+        let (first, _, _) = capture_carry(staging_args(true, "/yard/note", 3, plan))?
+        let (second, _, _) = capture_carry(staging_args(false, "/yard/note", 3, plan))?
+        (first, second)
+    }
+    let reached = index.load(.Relaxed) > cut
+    if reached == (sent == 4 && finished == 0) { return .None }
+    let recorded = std.sys.Fs.read("/yard/tx/counter")? == counter_bytes(3)
+    let spent = std.sys.Fs.read("/yard/rx/counter")? == counter_bytes(3)
+    let staged = std.sys.Fs.exists("/yard/rx/staged")?
+    let copied = std.sys.Fs.exists("/yard/copy")?
+    if (spent && !recorded) || (staged && !spent) || (copied && !unmarked && !spent) ||
+        (std.sys.Fs.exists("/yard/note/approval")? && !recorded) || (staged && !copied) { return .None }
+    // A recorded attempt is never issued twice, even to a new directory.
+    if recorded {
+        let (code, _, _) = capture_carry(staging_args(true, "/yard/twice", 3, plan))?
+        if code != 3 || std.sys.Fs.exists("/yard/twice")? { return .None }
+    }
+    let (authorized, _, _) = capture_carry(staging_args(true, "/yard/next", 4, plan))?
+    let (recovered, _, _) = capture_carry(staging_args(false, "/yard/next", 4, plan))?
+    // Already staged work refuses attempt 4 and leaves the saved counter alone.
+    let counter: u8 = if staged { 3 } else { 4 }
+    if authorized != 4 || recovered != (if staged { 3u8 } else { 0 }) ||
+        std.sys.Fs.read("/yard/rx/counter")? != counter_bytes(counter) ||
+        std.sys.Fs.read("/yard/copy")? != SAVED_PIECE ||
+        std.sys.Fs.read_text("/yard/rx/staged")? != plan.review.digest { return .None }
+    .Some(reached)
+}
+
+@derive(Copy)
+priv struct StagingCutModel {}
+
+// Even states start without a copy, odd states with an unmarked one. State / 2
+// is the cut. The last cut of each start lies beyond the trace.
+// A durable write has 7 cuts: create, both sides of write, flush, both sides of
+// rename and a directory flush. Authorize writes twice around a 3-cut mkdir (17).
+// Finish writes its counter and marker around publishing a copy (7 cuts) or
+// flushing the directory of an existing one (1).
+priv fn staging_cuts(state: u64) -> u64 { if state % 2 == 0 { 17 + 21 } else { 17 + 15 } }
+
+impl verify.Model<u64, u64> for StagingCutModel {
+    fn init(_m: StagingCutModel, mut out: Vec<u64>) { out.push(0); out.push(1) }
+    fn actions(_m: StagingCutModel, s: u64, mut out: Vec<u64>) {
+        if s / 2 < staging_cuts(s) { out.push(s + 2) }
+    }
+    fn step(_m: StagingCutModel, _s: u64, next: u64) -> Option<u64> { .Some(next) }
+    fn check(_m: StagingCutModel, s: u64, mut broken: Vec<verify.FailureId>) {
+        provide { std.sys.MemFs } {
+            let reached = staging_cut_case(s % 2 == 1, s / 2, std.sync.Atomic.new(0u64)) ?? .None
+            if reached != .Some(s / 2 < staging_cuts(s)) {
+                broken.push(verify.FailureId.invariant("sender record before staging", .Custom("state $s")))
+            }
+        }
+    }
+}
+
+test "offline staging never outruns the sender record and recovers after every cut" {
+    let proof = verify.spec<StagingCutModel, u64, u64>(StagingCutModel {}).try_explore(verify.ExploreOptions {})
+    proof.verdict.assert_proved()
+    assert proof.space.is_exhausted()
+    // 39 cuts from no copy and 33 from an unmarked one, each ending uninterrupted.
+    assert proof.space.states_len() == 72 && proof.space.generated_edges() == 70
+}
