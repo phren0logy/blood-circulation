@@ -86,24 +86,43 @@ control. Assume the existing durable-write and hard-link requirements.
 Require two zero exits and verify the exact staged bytes. Exit 1 indicates
 I/O or framing failure, 2 usage, and 3 refusal or missing confirmation.
 A broken pipe can leave an attempt spent or a destination already staged.
-Stop both peers, preserve everything and inspect both sides locally.
-Use an attempt higher than both saved counters. For example, after 1 run
-the first command on the sender and the second on the receiver.
+Stop both peers and preserve everything. Each owner must keep exclusive
+access to their store and file and keep them stable through inspection
+and preflight. Use the original labels and independently reviewed pin.
+Run the first command on the sender and the second on the receiver.
 
 ```sh
-/tmp/fern/binary_cli resume preflight send /tmp/fern/tx /tmp/fern/item.bin parcel1 pad1 desk1 2 "$pin"
-/tmp/fern/binary_cli resume preflight receive /tmp/fern/rx /tmp/fern/out.bin parcel1 pad1 desk1 2 "$pin"
+/tmp/fern/binary_cli resume inspect-local send /tmp/fern/tx /tmp/fern/item.bin parcel1 pad1 desk1 "$pin"
+/tmp/fern/binary_cli resume inspect-local receive /tmp/fern/rx /tmp/fern/out.bin parcel1 pad1 desk1 "$pin"
 ```
 
-Stop on a conflict. If the checks pass, ask for status before deciding
+Each command checks only local evidence and prints the exact decimal
+counter with source counts or receiver progress. Neither contacts a peer,
+writes files, chooses an attempt or grants permission. Even a local
+`staged` result gives no sender confirmation. On any failure, discard
+the output and keep both peers stopped for review. A stop marker or
+exhausted counter rules out a retry. Never reset a counter.
+
+After two zero exits, compare the values over a trusted channel. For
+example, if the sender reads 7 and the receiver reads 3, the owners can
+choose 8 because it exceeds both. Check that choice on each side.
+
+```sh
+/tmp/fern/binary_cli resume preflight send /tmp/fern/tx /tmp/fern/item.bin parcel1 pad1 desk1 8 "$pin"
+/tmp/fern/binary_cli resume preflight receive /tmp/fern/rx /tmp/fern/out.bin parcel1 pad1 desk1 8 "$pin"
+```
+
+Stop if either preflight fails. If all pieces are saved but the destination is absent
+or unmarked, skip the status exchange and review unfinished staging below.
+Otherwise, ask for status before deciding
 whether to resend. With fresh approval, have the launcher pair these
 two commands on a new stream under the [same safeguards](#pair-the-endpoints).
 Run the first on the sender and the second on the receiver. Neither
-command sends file bytes. The exchange spends attempt 2.
+command sends file bytes. The exchange spends attempt 8.
 
 ```sh
-/tmp/fern/binary_cli resume stream query /tmp/fern/tx /tmp/fern/item.bin parcel1 pad1 desk1 2 "$pin"
-/tmp/fern/binary_cli resume stream answer /tmp/fern/rx /tmp/fern/out.bin parcel1 pad1 desk1 2 "$pin"
+/tmp/fern/binary_cli resume stream query /tmp/fern/tx /tmp/fern/item.bin parcel1 pad1 desk1 8 "$pin"
+/tmp/fern/binary_cli resume stream answer /tmp/fern/rx /tmp/fern/out.bin parcel1 pad1 desk1 8 "$pin"
 ```
 
 Never pair a status role with a transfer role. Their opening frames
@@ -114,7 +133,7 @@ look alike. A transfer role can send bytes or stage a file.
   accepted a job or imported the file.
 - If both report matching missing indices and exit 3, delivery is
   unfinished. Check both stores again. Only with separate approval on a
-  higher attempt (here 3), finish transferring missing pieces on another
+  higher attempt (here 9), finish transferring missing pieces on another
   fresh stream (`resume stream send` and `receive`), in a fresh empty
   private mailbox on one host (`resume receive` and `send`), or via
   [`resume receive-file`](parcel_receive.md) from an approved
@@ -123,8 +142,9 @@ look alike. A transfer role can send bytes or stage a file.
   marker (`absent` or `unmarked`), delivery staging is unfinished:
   `answer` refuses with exit 3 without reserving the receiver counter
   while `query` may spend the sender counter and exit 1 on EOF. Stop
-  both peers, check both counters, and finish staging on an approved
-  transfer attempt above both counters rather than repeating `query`.
+  both peers and run `inspect-local` on each side again. Compare the
+  counters and preflight a higher attempt on both sides. Finish staging
+  only with fresh approval for that transfer attempt.
 - Exit 3 alone can also mean conflict or frame refusal. On disagreement,
   timeout or an incomplete answer, keep the outcome unknown. Stop and
   review the [status rules](stream_status.md). Never reset counters,
@@ -155,7 +175,7 @@ Confirming staging grants no permission to release, collect or import.
 From the workspace root, after building the CLI above, run
 
 ```sh
-BLOOD_NO_VERDICT_CACHE=1 blood --frozen test --engine native link_lab/binary*tests.blood link_lab/stream_tests.blood --skip-tag desktop
+BLOOD_NO_VERDICT_CACHE=1 blood --frozen test --engine native link_lab/binary*tests.blood link_lab/stream_tests.blood link_lab/local_inspection_tests.blood --skip-tag desktop
 blood --frozen run link_lab.stream_trial.main -- /tmp/fern/binary_cli
 ```
 
