@@ -53,6 +53,10 @@ priv fn inspect_draft(expected: Decision, path: str) -> u8 needs { std.sys.Fs, s
         std.sys.Stdio.eprintln("Original or review not verified.")
         return REFUSED
     }
+    compare_draft(path, staged)
+}
+
+priv fn compare_draft(path: str, staged: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     let pending = std.sys.Fs.read_regular_bounded_nofollow(path, ENVELOPE_LIMIT) catch {
         std.sys.IoError { kind: .NotFound, .. } => { std.sys.Stdio.eprintln("Draft absent."); return REFUSED },
         _ => { std.sys.Stdio.eprintln("Draft unavailable."); return 1 }
