@@ -232,8 +232,8 @@ test "stream status query and answer recover lost final reply for a staged desti
 
         // Attempt 2 explicit status query and answer confirm staged destination with 0 payload bytes and no writes.
         let q2 = BinaryQuery { pin: pin.clone(), number: 2 }
-        let expected_tx2 = stream_framed_packet(bound_packet(pin, wire_header(q2, WIRE_OPEN)))
-        let expected_rx2 = stream_framed_packet(bound_packet(pin, wire_header(q2, WIRE_PARTS)))
+        let expected_tx2 = stream_framed_packet(bound_packet(pin, wire_header(q2, WIRE_QUERY)))
+        let expected_rx2 = stream_framed_packet(bound_packet(pin, wire_header(q2, WIRE_ANSWER)))
         let exchange = run_status_exchange(query_cmd, answer_cmd, expected_tx2.view_of())?
         assert exchange.tx_code == 0 && exchange.rx_code == 0
         assert exchange.tx_wire.len() == 141
@@ -268,8 +268,8 @@ test "stream status reports partial without payload and never confirms or create
 
         // 1. Partial progress (piece 1 missing): 1 opening query, 1 status answer, 0 payload bytes, neither exits 0.
         let q2 = BinaryQuery { pin: pin.clone(), number: 2 }
-        let expected_open2 = stream_framed_packet(bound_packet(pin, wire_header(q2, WIRE_OPEN)))
-        let expected_parts2_body = wire_header(q2, WIRE_PARTS)
+        let expected_open2 = stream_framed_packet(bound_packet(pin, wire_header(q2, WIRE_QUERY)))
+        let expected_parts2_body = wire_header(q2, WIRE_ANSWER)
         expected_parts2_body.push_u64_be(1)
         let expected_parts2 = stream_framed_packet(bound_packet(pin, expected_parts2_body))
         let query2: Vec<str> = ["resume", "stream", "query", "left/tx", "left/seed.bin", "fern", "pad", "desk", "2", pin.clone()]
@@ -313,7 +313,7 @@ test "stream status reports partial without payload and never confirms or create
         }
         let absent_preflight = preflight_receiver("right/rx", "right/copy.bin", scope3)?.value()?
         assert absent_preflight.missing.is_empty() && absent_preflight.destination == .Absent
-        let open3_pkt = stream_framed_packet(bound_packet(pin, wire_header(q3, WIRE_OPEN)))
+        let open3_pkt = stream_framed_packet(bound_packet(pin, wire_header(q3, WIRE_QUERY)))
         let (absent_code, absent_out, absent_err, _) = capture_stream(answer3, open3_pkt.view_of())?
         assert absent_code == 3 && absent_out.is_empty()
         assert absent_err.contains("(absent)") && absent_err.contains("Delivery staging is unfinished, not a lost reply")
@@ -337,7 +337,7 @@ test "stream status reports partial without payload and never confirms or create
 
         // 5. Once independently marked staged, paired status query and answer confirm without touching the destination.
         std.sys.Fs.write_durable("right/rx/staged", std.bytes.of_str(plan.review.digest), .Stable)?
-        let expected_parts3 = stream_framed_packet(bound_packet(pin, wire_header(q3, WIRE_PARTS)))
+        let expected_parts3 = stream_framed_packet(bound_packet(pin, wire_header(q3, WIRE_ANSWER)))
         let query3: Vec<str> = ["resume", "stream", "query", "left/tx", "left/seed.bin", "fern", "pad", "desk", "3", pin.clone()]
         let ok_ex = run_status_exchange(query3, answer3, open3_pkt.view_of())?
         assert ok_ex.tx_code == 0 && ok_ex.rx_code == 0
@@ -376,15 +376,15 @@ test "stream status rejects stale misbound and malformed control frames before c
         let q2 = BinaryQuery { pin: pin.clone(), number: 2 }
         let q3 = BinaryQuery { pin: pin.clone(), number: 3 }
         let wrong_inner_q2 = BinaryQuery { pin: other_pin.clone(), number: 2 }
-        let open_head = wire_header(q2, WIRE_OPEN)
+        let open_head = wire_header(q2, WIRE_QUERY)
         let short_open = bound_packet(pin, open_head.view_of()[..16])
         let bad_requests: Vec<Vec<u8>> = [
-            stream_framed_packet(bound_packet(pin, wire_header(q1, WIRE_OPEN))),
-            stream_framed_packet(bound_packet(pin, wire_header(q3, WIRE_OPEN))),
-            stream_framed_packet(bound_packet(other_pin, wire_header(q2, WIRE_OPEN))),
-            stream_framed_packet(bound_packet(pin, wire_header(wrong_inner_q2, WIRE_OPEN))),
+            stream_framed_packet(bound_packet(pin, wire_header(q1, WIRE_QUERY))),
+            stream_framed_packet(bound_packet(pin, wire_header(q3, WIRE_QUERY))),
+            stream_framed_packet(bound_packet(other_pin, wire_header(q2, WIRE_QUERY))),
+            stream_framed_packet(bound_packet(pin, wire_header(wrong_inner_q2, WIRE_QUERY))),
             stream_framed_packet(short_open),
-            stream_framed_packet(bound_packet(pin, wire_header(q2, WIRE_PARTS))),
+            stream_framed_packet(bound_packet(pin, wire_header(q2, WIRE_ANSWER))),
             stream_framed_packet(bound_packet(pin, wire_header(BinaryQuery { pin: pin.clone(), number: 2, closing: true }, WIRE_FINAL))),
         ]
         for bad_req in bad_requests {
@@ -395,33 +395,33 @@ test "stream status rejects stale misbound and malformed control frames before c
         }
 
         // Sender query rejects stale attempt 1 empty-missing reply before claiming success.
-        let stale_reply = stream_framed_packet(bound_packet(pin, wire_header(q1, WIRE_PARTS)))
+        let stale_reply = stream_framed_packet(bound_packet(pin, wire_header(q1, WIRE_ANSWER)))
         let (stale_code, stale_out, stale_err, stale_left) = capture_stream(
             ["resume", "stream", "query", "left/tx", "left/seed.bin", "fern", "pad", "desk", "2", pin.clone()],
             stale_reply.view_of(),
         )?
         assert stale_code == 3 && stale_left == 0
-        assert stale_out == stream_framed_packet(bound_packet(pin, wire_header(q2, WIRE_OPEN))).view_of()
+        assert stale_out == stream_framed_packet(bound_packet(pin, wire_header(q2, WIRE_QUERY))).view_of()
         assert_private_stderr(stale_err, pin)
         assert std.sys.Fs.read("left/tx/counter")? == counter_bytes(2)
 
         // Sender query also rejects delayed WIRE_FINAL, delayed piece ACK, misbound outer/inner pins, and malformed bodies/indices.
         let attempt: u64 = 3
-        let out_of_range = wire_header(BinaryQuery { pin: pin.clone(), number: 8 }, WIRE_PARTS)
+        let out_of_range = wire_header(BinaryQuery { pin: pin.clone(), number: 8 }, WIRE_ANSWER)
         out_of_range.push_u64_be(2)
-        let duplicate_idx = wire_header(BinaryQuery { pin: pin.clone(), number: 9 }, WIRE_PARTS)
+        let duplicate_idx = wire_header(BinaryQuery { pin: pin.clone(), number: 9 }, WIRE_ANSWER)
         duplicate_idx.push_u64_be(0)
         duplicate_idx.push_u64_be(0)
-        let unsorted_idx = wire_header(BinaryQuery { pin: pin.clone(), number: 10 }, WIRE_PARTS)
+        let unsorted_idx = wire_header(BinaryQuery { pin: pin.clone(), number: 10 }, WIRE_ANSWER)
         unsorted_idx.push_u64_be(1)
         unsorted_idx.push_u64_be(0)
-        let ragged = wire_header(BinaryQuery { pin: pin.clone(), number: 7 }, WIRE_PARTS)
+        let ragged = wire_header(BinaryQuery { pin: pin.clone(), number: 7 }, WIRE_ANSWER)
         ragged.push_byte(0)
         let bad_replies: Vec<Vec<u8>> = [
             stream_framed_packet(bound_packet(pin, wire_header(BinaryQuery { pin: pin.clone(), number: 3, closing: true }, WIRE_FINAL))),
             stream_framed_packet(bound_packet(pin, std.bytes.of_str(piece_ack(q3, 0, plan.hashes[0])))),
-            stream_framed_packet(bound_packet(other_pin, wire_header(BinaryQuery { pin: pin.clone(), number: 5 }, WIRE_PARTS))),
-            stream_framed_packet(bound_packet(pin, wire_header(BinaryQuery { pin: other_pin.clone(), number: 6 }, WIRE_PARTS))),
+            stream_framed_packet(bound_packet(other_pin, wire_header(BinaryQuery { pin: pin.clone(), number: 5 }, WIRE_ANSWER))),
+            stream_framed_packet(bound_packet(pin, wire_header(BinaryQuery { pin: other_pin.clone(), number: 6 }, WIRE_ANSWER))),
             stream_framed_packet(bound_packet(pin, ragged)),
             stream_framed_packet(bound_packet(pin, out_of_range)),
             stream_framed_packet(bound_packet(pin, duplicate_idx)),
@@ -434,7 +434,7 @@ test "stream status rejects stale misbound and malformed control frames before c
                 bad_rep.view_of(),
             )?
             assert code == 3 && left == 0
-            assert out == stream_framed_packet(bound_packet(pin, wire_header(q_curr, WIRE_OPEN))).view_of()
+            assert out == stream_framed_packet(bound_packet(pin, wire_header(q_curr, WIRE_QUERY))).view_of()
             assert_private_stderr(err, pin)
             attempt += 1
         }
@@ -442,8 +442,8 @@ test "stream status rejects stale misbound and malformed control frames before c
 
         // A fresh higher attempt on a valid paired stream still confirms the intact staged destination.
         let q_final = BinaryQuery { pin: pin.clone(), number: attempt }
-        let expected_final_open = stream_framed_packet(bound_packet(pin, wire_header(q_final, WIRE_OPEN)))
-        let expected_final_parts = stream_framed_packet(bound_packet(pin, wire_header(q_final, WIRE_PARTS)))
+        let expected_final_open = stream_framed_packet(bound_packet(pin, wire_header(q_final, WIRE_QUERY)))
+        let expected_final_parts = stream_framed_packet(bound_packet(pin, wire_header(q_final, WIRE_ANSWER)))
         let final_query: Vec<str> = ["resume", "stream", "query", "left/tx", "left/seed.bin", "fern", "pad", "desk", "${attempt}", pin.clone()]
         let final_answer: Vec<str> = ["resume", "stream", "answer", "right/rx", "right/copy.bin", "fern", "pad", "desk", "${attempt}", pin.clone()]
         let ok_ex = run_status_exchange(final_query, final_answer, expected_final_open.view_of())?
@@ -452,4 +452,65 @@ test "stream status rejects stale misbound and malformed control frames before c
         assert_private_stderr(ok_ex.tx_err, pin)
         assert_private_stderr(ok_ex.rx_err, pin)
     }
+}
+
+// Fresh stores, same pin and attempt. Feed each initiator a reply from the
+// wrong operation even if the actual responder would shut down first.
+@derive(Copy)
+priv struct MixedStreamModel {}
+
+priv fn mixed_stream_case(bits: u64) -> bool
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let querying = bits & 1 != 0
+    let complete = bits & 2 != 0
+    let data: Vec<u8> = [255,0,37]
+    std.sys.Fs.make_dir_all("left")?
+    std.sys.Fs.make_dir_all("right")?
+    std.sys.Fs.write("left/seed", data)?
+    let (prep, output, _) = drill_capture(["resume", "prepare", "left/tx", "left/seed", "fern", "pad", "desk"])?
+    if prep != 0 { return false }
+    let pin = output.trim()
+    let plan = std.sys.Fs.read("left/tx/plan")?
+    let (init, _, _) = drill_capture(["resume", "init", "right/rx", "right/copy", "fern", "pad", "desk", pin.clone()], plan)?
+    if init != 0 { return false }
+    if complete { std.sys.Fs.write_durable("right/rx/0", data, .Stable)? }
+
+    let tx = if querying { "query" } else { "send" }
+    let rx = if querying { "receive" } else { "answer" }
+    let q = BinaryQuery { pin: pin.clone(), number: 1 }
+    let reply = wire_header(q, if querying { WIRE_PARTS } else { WIRE_ANSWER })
+    if !complete { reply.push_u64_be(0) }
+    let (sent, request, _, left) = capture_stream(
+        ["resume", "stream", tx, "left/tx", "left/seed", "fern", "pad", "desk", "1", pin.clone()],
+        stream_framed_packet(bound_packet(pin, reply)))?
+    let (received, response, _, _) = capture_stream(
+        ["resume", "stream", rx, "right/rx", "right/copy", "fern", "pad", "desk", "1", pin.clone()],
+        request.view_of())?
+    let opening = wire_header(q, if querying { WIRE_QUERY } else { WIRE_OPEN })
+    sent == REFUSED && left == 0 && request == stream_framed_packet(bound_packet(pin, opening)) &&
+        received == REFUSED && response.is_empty() &&
+        std.sys.Fs.read("left/tx/counter")? == counter_bytes(1) &&
+        std.sys.Fs.read("right/rx/counter")? == counter_bytes(0) &&
+        !std.sys.Fs.exists("right/copy")? && !std.sys.Fs.exists("right/rx/staged")? &&
+        std.sys.Fs.exists("right/rx/0")? == complete
+}
+
+impl verify.Model<u64, u64> for MixedStreamModel {
+    fn init(_m: MixedStreamModel, mut out: Vec<u64>) { out.push(0) }
+    fn actions(_m: MixedStreamModel, _s: u64, mut out: Vec<u64>) { out.push(0); out.push(1) }
+    fn step(_m: MixedStreamModel, s: u64, bit: u64) -> Option<u64> { .Some(s ^ (1 << bit)) }
+    fn check(_m: MixedStreamModel, s: u64, mut broken: Vec<verify.FailureId>) {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            if !(mixed_stream_case(s) ?? false) {
+                broken.push(verify.FailureId.invariant("mixed stream roles", .Custom("case $s")))
+            }
+        }
+    }
+}
+
+test "mixed stream roles refuse before payload and staging" {
+    let result = verify.spec<MixedStreamModel, u64, u64>(MixedStreamModel {}).try_explore(verify.ExploreOptions {})
+    result.verdict.assert_proved()
+    assert result.space.is_exhausted()
+    assert result.space.states_len() == 4 && result.space.generated_edges() == 8
 }

@@ -11,6 +11,8 @@ priv const WIRE_CLOSE: u8 = 2
 priv const WIRE_PUT: u8 = 3
 priv const WIRE_PARTS: u8 = 4
 priv const WIRE_FINAL: u8 = 5
+priv const WIRE_QUERY: u8 = 6
+priv const WIRE_ANSWER: u8 = 7
 
 priv fn wire_header(q: BinaryQuery, tag: u8) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.new()
@@ -53,9 +55,10 @@ priv fn wire_exchange(frame: [u8]) -> Option<Vec<u8>> needs { BinaryLink } fails
     .Some(out.into_vec())
 }
 
-priv fn wire_status(q: BinaryQuery, frame: [u8]) -> Option<BinaryReply> {
+priv fn wire_status(q: BinaryQuery, frame: [u8], inspection: bool = false) -> Option<BinaryReply> {
     if frame.len() < WIRE_HEADER || frame.len() > WIRE_HEADER + 8 * WIRE_PIECES { return .None }
-    if frame[0] != WIRE_PARTS && frame[0] != WIRE_FINAL { return .None }
+    let expected = if inspection { WIRE_ANSWER } else if q.closing { WIRE_FINAL } else { WIRE_PARTS }
+    if frame[0] != expected { return .None }
     let query = wire_query(frame) ?? { return .None }
     let missing: Vec<u64> = []
     let indices = std.bytes.Reader.new(frame[WIRE_HEADER..])

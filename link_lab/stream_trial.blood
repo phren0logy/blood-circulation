@@ -33,8 +33,8 @@ priv fn assert_wire_header(frame: [u8], tag: u8, pin: [u8], attempt: u64) {
     assert std.bytes.load_u64_be(frame, 133) == attempt
 }
 
-priv fn missing_indices(reply: [u8], pin: [u8], attempt: u64) -> Vec<u64> {
-    assert_wire_header(reply, 4, pin, attempt)
+priv fn missing_indices(reply: [u8], pin: [u8], attempt: u64, status_only: bool) -> Vec<u64> {
+    assert_wire_header(reply, if status_only { 7 } else { 4 }, pin, attempt)
     assert (reply.len() - 141) % 8 == 0
     let missing: Vec<u64> = []
     let at: u64 = 141
@@ -113,7 +113,8 @@ priv fn relay(t: Trial, mode: Run) needs { std.sys.Process } fails { std.sys.IoE
     let tags: Vec<u8> = match mode {
         .Cut => [1, 3, 3],
         .Resume => [1, 3, 2],
-        .PartialQuery | .Query | .Replay => [1],
+        .PartialQuery | .Query => [6],
+        .Replay => [1],
         .Complete | .LostFinal => [1, 3, 3, 2],
     }
     let payload: u64 = 0
@@ -122,7 +123,7 @@ priv fn relay(t: Trial, mode: Run) needs { std.sys.Process } fails { std.sys.IoE
         let request = packet(mut tx, req_limit)?
         let bytes = request.view_of()
         assert_wire_header(bytes, tag, pin_bytes.view_of(), attempt_num)
-        if tag == 1 || tag == 2 {
+        if tag != 3 {
             assert bytes.len() == 141
         }
         if tag == 3 {
@@ -141,13 +142,13 @@ priv fn relay(t: Trial, mode: Run) needs { std.sys.Process } fails { std.sys.IoE
         rx.write_all(bytes[1..])?
         let reply = packet(mut rx, 777)?
         let reply_bytes = reply.view_of()
-        if tag == 1 {
+        if tag == 1 || tag == 6 {
             let expected_missing: Vec<u64> = match mode {
                 .Cut | .Complete | .LostFinal => [0, 1],
                 .PartialQuery | .Resume => [1],
                 .Replay | .Query => [],
             }
-            assert missing_indices(reply_bytes, pin_bytes.view_of(), attempt_num) == expected_missing
+            assert missing_indices(reply_bytes, pin_bytes.view_of(), attempt_num, status_only) == expected_missing
             assert reply_bytes.len() == 141 + 8 * expected_missing.len()
         }
         if tag == 2 {

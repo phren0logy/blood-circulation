@@ -111,10 +111,9 @@ Independent single-transfer commands (no fixed directory layout):
   resume stream answer STORE DESTINATION ID FROM TO ATTEMPT PIN
       To check staging after a lost or uncertain reply, use a fresh approved
       stream and an ATTEMPT above both saved counters. The trusted launcher must
-      pair query with answer. The opening packet is the same as for a transfer.
-      Mixing roles can cause send to transmit file bytes or receive to stage a
-      file. This pair spends an attempt without sending file bytes or staging a
-      copy. Check both exits: two zero exits confirm staging (stop without
+      pair query with answer. Distinct stream tags reject mixed roles before
+      payload or staging. The sender may still spend the attempt. Check both
+      exits. Two zero exits confirm staging (stop without
       resending); two matching partial exit-3 reports show unfinished delivery
       (get fresh approval for a higher ATTEMPT via stream send/receive, mailbox
       receive/send, or receive-file when UTF-8 <= 4 MiB with an 8-48 character ID);

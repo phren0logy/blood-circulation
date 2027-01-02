@@ -125,8 +125,9 @@ command sends file bytes. The exchange spends attempt 8.
 /tmp/fern/binary_cli resume stream answer /tmp/fern/rx /tmp/fern/out.bin parcel1 pad1 desk1 8 "$pin"
 ```
 
-Never pair a status role with a transfer role. Their opening frames
-look alike. A transfer role can send bytes or stage a file.
+Pair each status role with its status counterpart. Distinct request and
+reply tags reject mixed roles before sending payload or staging a file.
+The sender may still spend its attempt. Check both counters before retrying.
 
 - If both exit 0, a lost reply is confirmed and staging is complete.
   Stop without resending. This gives no evidence that an application

@@ -46,11 +46,11 @@ Run its counterpart on the receiver.
 /tmp/fern/binary_cli resume stream answer /tmp/fern/rx /tmp/fern/out.bin parcel1 pad1 desk1 2 "$pin"
 ```
 
-**Do not mix status and transfer roles on a stream.** `query` and `answer`
-reuse the same `WIRE_OPEN` and `WIRE_PARTS` wire opening as ordinary `send`
-and `receive`. If an ordinary stream sender gets a list of missing pieces
-from `answer`, it can start sending file bytes after `answer` has finished.
-An ordinary stream receiver can stage a file in response to `query`.
+Use matching builds at both ends. A stream query uses tag 6 (`WIRE_QUERY`)
+and its answer uses tag 7 (`WIRE_ANSWER`). Transfer openings use tags 1 and 4.
+A mixed pair stops before payload or staging. The receiver refuses before
+reserving the attempt. The sender may spend it and see an early stream
+close. Stop both peers and check both counters before a fresh attempt.
 
 ### Fresh private local mailbox
 
@@ -95,22 +95,22 @@ whenever untrusted actors could access the directory.
 ## Exchange rules, reservations and exit codes
 
 Both routes share the same status validation in
-[stream_status.blood](stream_status.blood) without changing wire frames or
+[stream_status.blood](stream_status.blood) with the same
 store layout:
 
 - On a stream, standard output carries only the length-framed wire packet
-  (one 137-byte `WIRE_OPEN` request and at most one `WIRE_PARTS` reply of
+  (one 137-byte `WIRE_QUERY` request and at most one `WIRE_ANSWER` reply of
   137 to 777 bytes, excluding the four-byte big-endian length prefix), and
   human-readable summaries go to standard error.
 - On a mailbox, wire packets travel only through `MAIL/status-request` and
-  `MAIL/status-reply`; exit-0 confirmation goes to standard output and
+  `MAIL/status-reply` using `WIRE_OPEN` and `WIRE_PARTS`. An exit-0 confirmation goes to standard output and
   non-zero diagnostics go to standard error with empty standard output.
   Diagnostics omit private pins, peer labels and paths.
 - `query` checks sender readiness (and disjoint `MAIL` / outside-`MAIL`
   `SOURCE` on a mailbox) before reserving `STORE/counter`, sends zero
   payload bytes, never retries implicitly, and validates outer and inner
-  `PIN`, `WIRE_PARTS` opening tag, exact active attempt (rejecting delayed
-  `WIRE_FINAL` and stale or future `WIRE_PARTS` replies) and sorted piece
+  `PIN`, the route-specific reply tag, exact active attempt (rejecting delayed
+  `WIRE_FINAL` and stale or future replies) and sorted piece
   bounds.
 - `answer` checks receiver readiness (and disjoint `MAIL` / outside-`MAIL`
   bound `DESTINATION` on a mailbox), rejects `absent` or `unmarked`

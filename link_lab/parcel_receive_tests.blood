@@ -456,7 +456,7 @@ test "parcel receive-file preserves uncertain I/O outcomes and leaves sender unc
 
         // Stream status answer on unmarked destination still refuses to claim staged before marker completion.
         let q3_probe = BinaryQuery { pin: pin.clone(), number: 3 }
-        let open3_pkt = stream_framed_packet(bound_packet(pin, wire_header(q3_probe, WIRE_OPEN)))
+        let open3_pkt = stream_framed_packet(bound_packet(pin, wire_header(q3_probe, WIRE_QUERY)))
         let (ans_unmarked, ans_wire, _, _) = capture_stream(
             ["resume", "stream", "answer", "receiver/rx", "landing/doc.md", "parcel-01", "pad-node", "desk-node", "3", pin.clone()],
             open3_pkt.view_of(),
@@ -493,8 +493,8 @@ test "parcel receive-file preserves uncertain I/O outcomes and leaves sender unc
         assert rp4_out == "{\"version\":1,\"attempt\":4,\"missing\":[],\"remaining_bytes\":0,\"destination\":\"staged\"}\n"
 
         let q4 = BinaryQuery { pin: pin.clone(), number: 4 }
-        let expected_open4 = stream_framed_packet(bound_packet(pin, wire_header(q4, WIRE_OPEN)))
-        let expected_parts4 = stream_framed_packet(bound_packet(pin, wire_header(q4, WIRE_PARTS)))
+        let expected_open4 = stream_framed_packet(bound_packet(pin, wire_header(q4, WIRE_QUERY)))
+        let expected_parts4 = stream_framed_packet(bound_packet(pin, wire_header(q4, WIRE_ANSWER)))
         let status_ex = run_status_exchange(
             ["resume", "stream", "query", "sender/tx", "sender/doc.md", "parcel-01", "pad-node", "desk-node", "4", pin.clone()],
             ["resume", "stream", "answer", "receiver/rx", "landing/doc.md", "parcel-01", "pad-node", "desk-node", "4", pin.clone()],

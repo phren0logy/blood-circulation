@@ -58,16 +58,13 @@ priv fn stream_status_query(store: str, source_path: str, scope: ResumeScope, ma
         return report_resume_failure(role, false, .Counter)
     }
     let query = BinaryQuery { pin: scope.pin.clone(), number: scope.attempt }
-    let request = wire_header(query, WIRE_OPEN)
+    let request = wire_header(query, if mailbox { WIRE_OPEN } else { WIRE_QUERY })
     DrillRoute.post_status(.Request, bound_packet(scope.pin, request))?
     let packet = DrillRoute.read_status(.Reply, scope.pin.len() + DRILL_REPLY_FRAME)?
     let .Some(frame) = bound_frame(packet, scope.pin, DRILL_REPLY_FRAME) else {
         return refuse_query_reply(scope.attempt, "a misbound reply", mailbox)
     }
-    if frame.is_empty() || frame[0] != WIRE_PARTS {
-        return refuse_query_reply(scope.attempt, "an unexpected reply tag", mailbox)
-    }
-    let .Some(reply) = wire_status(query, frame) else {
+    let .Some(reply) = wire_status(query, frame, !mailbox) else {
         return refuse_query_reply(scope.attempt, "a stale, misbound or malformed status reply", mailbox)
     }
     if !accepts_status(query, reply, ready.plan.hashes.len()) {
@@ -126,7 +123,8 @@ priv fn stream_status_answer(store: str, destination: str, scope: ResumeScope, m
     let .Some(open_frame) = bound_frame(open_packet, scope.pin, WIRE_HEADER) else {
         return refuse_answer_open("a misbound opening packet", mailbox)
     }
-    if open_frame.len() != WIRE_HEADER || open_frame[0] != WIRE_OPEN {
+    let expected = if mailbox { WIRE_OPEN } else { WIRE_QUERY }
+    if open_frame.len() != WIRE_HEADER || open_frame[0] != expected {
         return refuse_answer_open("a non-opening or malformed status frame", mailbox)
     }
     let .Some(open_query) = wire_query(open_frame) else {
@@ -166,7 +164,7 @@ priv fn stream_status_answer(store: str, destination: str, scope: ResumeScope, m
             destination_copy(destination, ready.plan)? != .Some(true) {
             return refuse_answer_state(scope.attempt, "destination is not durably staged with a verified marker", mailbox)
         }
-        let reply = wire_header(open_query, WIRE_PARTS)
+        let reply = wire_header(open_query, if mailbox { WIRE_PARTS } else { WIRE_ANSWER })
         DrillRoute.post_status(.Reply, bound_packet(scope.pin, reply))?
         if mailbox {
             let confirmed = "Confirmed staged destination for attempt ${scope.attempt}: missing [] (0 payload bytes accepted). No staging writes or application import performed.\n"
@@ -180,7 +178,7 @@ priv fn stream_status_answer(store: str, destination: str, scope: ResumeScope, m
     if state.recorded || state.present {
         return refuse_answer_state(scope.attempt, "partial pieces conflict with destination evidence", mailbox)
     }
-    let reply = wire_header(open_query, WIRE_PARTS)
+    let reply = wire_header(open_query, if mailbox { WIRE_PARTS } else { WIRE_ANSWER })
     for index in state.missing {
         reply.push_u64_be(index)
     }

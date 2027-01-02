@@ -117,9 +117,9 @@ test "offline carry repairs only the opaque tail after a cut and requires separa
         let exchange = run_status_exchange(
             ["resume", "stream", "query", tx.clone(), source.clone(), "reed", "pad", "desk", "3", pin.clone()],
             ["resume", "stream", "answer", rx.clone(), destination.clone(), "reed", "pad", "desk", "3", pin.clone()],
-            stream_framed_packet(bound_packet(pin, wire_header(query, WIRE_OPEN))))?
+            stream_framed_packet(bound_packet(pin, wire_header(query, WIRE_QUERY))))?
         assert exchange.tx_code == 0 && exchange.rx_code == 0 && exchange.tx_err.contains("0 payload bytes sent")
-        assert exchange.rx_wire == stream_framed_packet(bound_packet(pin, wire_header(query, WIRE_PARTS)))
+        assert exchange.rx_wire == stream_framed_packet(bound_packet(pin, wire_header(query, WIRE_ANSWER)))
         assert std.sys.Fs.stat(destination)?.file_id() == staged && std.sys.Fs.read(destination)? == bytes
         assert source_id.is_some() && std.sys.Fs.stat(source)?.file_id() == source_id && std.sys.Fs.read(source)? == bytes
     }
@@ -344,7 +344,7 @@ test "offline staging finishes saved pieces only after the sender records the sa
         let exchange = run_status_exchange(
             ["resume", "stream", "query", tx.clone(), source.clone(), "reed", "pad", "desk", "4", pin.clone()],
             ["resume", "stream", "answer", rx.clone(), destination.clone(), "reed", "pad", "desk", "4", pin.clone()],
-            stream_framed_packet(bound_packet(pin, wire_header(query, WIRE_OPEN))))?
+            stream_framed_packet(bound_packet(pin, wire_header(query, WIRE_QUERY))))?
         assert exchange.tx_code == 0 && exchange.rx_code == 0 && exchange.tx_err.contains("0 payload bytes sent")
         assert std.sys.Fs.stat(destination)?.file_id() == staged && std.sys.Fs.read(source)? == bytes
     }

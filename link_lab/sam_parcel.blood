@@ -18,6 +18,8 @@ priv const WIRE_CLOSE: u8 = 2
 priv const WIRE_PUT: u8 = 3
 priv const WIRE_PARTS: u8 = 4
 priv const WIRE_FINAL: u8 = 5
+priv const WIRE_QUERY: u8 = 6
+priv const WIRE_ANSWER: u8 = 7
 
 priv const SAM_PARCEL_USAGE: str = "usage: --help\n       CLI_ABSOLUTE send|query|drop-final|cut-piece TX SOURCE RX DEST ID FROM TO ATTEMPT PIN APPROVED OBSERVED\nExit codes: 0 staged (no release/import/responsibility), 1 unknown/I/O/timeout, 2 usage, 3 refused, 4 partial."
 
@@ -517,7 +519,7 @@ priv fn relay_children(
         .Ok(pkt) => move pkt,
         .Err(fault) => { return fault_to_unknown(fault, query_only) },
     }
-    if !verify_wire_header(open_req.view_of(), req.scope.pin, req.scope.attempt, WIRE_OPEN) {
+    if !verify_wire_header(open_req.view_of(), req.scope.pin, req.scope.attempt, if query_only { WIRE_QUERY } else { WIRE_OPEN }) {
         return .Unknown { reason: "opening wire frame failed header validation", query_only }
     }
     if write_bounded_packet(mut rx, open_req.view_of(), timer, deadline_ns) is .Err(fault) {
@@ -543,7 +545,7 @@ priv fn relay_children(
         open_reply.view_of(),
         req.scope.pin,
         req.scope.attempt,
-        WIRE_PARTS,
+        if query_only { WIRE_ANSWER } else { WIRE_PARTS },
         counts.pieces,
     ) else {
         return .Unknown { reason: "opening status reply failed wire validation", query_only }
