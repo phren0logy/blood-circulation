@@ -37,9 +37,9 @@ priv fn parcel_receive_dispatch(args: Vec<str>) -> u8
         return refuse_parcel_input("expected digest disagrees with the saved plan")
     }
     let expected = Decision {
-        run: scope.binding.id.clone(),
-        sender: scope.binding.sender.clone(),
-        receiver: scope.binding.receiver.clone(),
+        run: scope.binding.id.text.clone(),
+        sender: scope.binding.sender.text.clone(),
+        receiver: scope.binding.receiver.text.clone(),
         digest: digest.clone(),
     }
     let .Some(header) = offline_header(expected) else {
@@ -65,7 +65,7 @@ priv fn parcel_receive_dispatch(args: Vec<str>) -> u8
         return refuse_parcel_input("stage-file envelope failed header or digest verification")
     }
     let body = std.bytes.of_str(payload_text)
-    let rebuilt = binary_plan(scope.binding.id, body.view_of(), scope.binding.sender, scope.binding.receiver)
+    let rebuilt = binary_plan(scope.binding.id.text, body.view_of(), scope.binding.sender.text, scope.binding.receiver.text)
     // Compare every piece hash via the canonical saved plan before spending the attempt.
     if binary_pin(rebuilt) != scope.pin || !binary_matches(store, rebuilt)? {
         return refuse_parcel_input("rebuilt piece plan disagrees with the saved manifest")

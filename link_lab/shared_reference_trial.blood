@@ -67,7 +67,7 @@ priv fn change_references(root: std.r#test.TempDir, authority: ReferenceAuthorit
     -> Option<ReferenceBytes> needs { std.sys.Fs } fails { std.sys.IoError } {
     if !authority.exclusive || !authority.stopped || !authority.disposable || !authority.approved { return .None }
     let .Some(refs) = authority.inventory else { return .None }
-    if refs.a == refs.b || !label_valid(refs.queue) { return .None }
+    if refs.a == refs.b || !label.is_valid(refs.queue) { return .None }
     if action == .ReleaseQueue && authority.release_queue != .Some(refs.queue.clone()) { return .None }
     let phase = reference_progress(root, refs)? ?? { return .None }
     let first = root.join("A")?

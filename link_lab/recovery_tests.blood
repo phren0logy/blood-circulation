@@ -74,8 +74,15 @@ priv struct RecoveryPaths {
     new_mail: str
 }
 
-priv fn test_binding(id: str = TEST_ID, from: str = TEST_FROM, to: str = TEST_TO) -> link_lab.PeerBinding {
-    link_lab.PeerBinding {
+// Raw command-line text, so refusal cases can hold values PeerBinding cannot.
+priv struct ArgvPeers {
+    id: str
+    sender: str
+    receiver: str
+}
+
+priv fn test_binding(id: str = TEST_ID, from: str = TEST_FROM, to: str = TEST_TO) -> ArgvPeers {
+    ArgvPeers {
         id: id.clone(),
         sender: from.clone(),
         receiver: to.clone(),
@@ -84,7 +91,7 @@ priv fn test_binding(id: str = TEST_ID, from: str = TEST_FROM, to: str = TEST_TO
 
 priv fn build_confirm_args(
     paths: RecoveryPaths,
-    binding: link_lab.PeerBinding,
+    binding: ArgvPeers,
     pin: str,
     approved_attempt: str,
 ) -> Vec<str> {

@@ -10,18 +10,9 @@ priv struct Decision { run: str, sender: str, receiver: str, digest: str }
 priv const OFFLINE_LIMIT: u64 = 4194304
 priv const ENVELOPE_LIMIT: u64 = OFFLINE_LIMIT + 257
 
-priv fn label_valid(label: str) -> bool {
-    if label.is_empty() || label.len() > 48 { return false }
-    for i in 0..label.len() {
-        let b = label.byte(i)
-        if !std.text.is_ascii_alnum(b) && b != 45 && b != 95 { return false }
-    }
-    true
-}
-
 priv fn offline_header(d: Decision) -> Option<str> {
-    if d.run.len() < 8 || !label_valid(d.run) || !label_valid(d.sender) ||
-        !label_valid(d.receiver) || d.sender == d.receiver { return .None }
+    if d.run.len() < 8 || !label.is_valid(d.run) || !label.is_valid(d.sender) ||
+        !label.is_valid(d.receiver) || d.sender == d.receiver { return .None }
     if d.digest.len() != 64 || !std.enc.is_lower_hex(d.digest) { return .None }
     .Some("${std.json.encode(d)}\n")
 }

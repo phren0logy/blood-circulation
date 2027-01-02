@@ -37,7 +37,7 @@ priv fn assert_redacted_pair_stderr(
 ) needs { std.r#test.Asserts } {
     assert !err.is_empty()
     assert !err.contains(tx) && !err.contains(source) && !err.contains(rx) && !err.contains(dest)
-    assert !err.contains(binding.id) && !err.contains(binding.sender) && !err.contains(binding.receiver)
+    assert !err.contains(binding.id.text) && !err.contains(binding.sender.text) && !err.contains(binding.receiver.text)
     assert !err.contains(pin) && !err.contains(digest)
     assert err.contains("No files changed and no attempt was reserved")
 }
@@ -256,21 +256,17 @@ test "inspect-pair refuses counter exhaustion corruption binding conflicts isola
         let dst = "iso/dst_dir/secret_target.bin"
         std.sys.Fs.write(src, data)?
 
-        let binding = PeerBinding {
-            id: "xfer-priv-91",
-            sender: "alpha-priv",
-            receiver: "omega-priv",
-        }
+        let binding = PeerBinding.parse("xfer-priv-91", "alpha-priv", "omega-priv").get()?
         let (prep_code, prep_out, _) = drill_capture(
-            ["resume", "prepare", tx.clone(), src.clone(), binding.id.clone(), binding.sender.clone(), binding.receiver.clone()],
+            ["resume", "prepare", tx.clone(), src.clone(), binding.id.text.clone(), binding.sender.text.clone(), binding.receiver.text.clone()],
         )?
         assert prep_code == 0
         let pin = prep_out.trim()
-        let plan = binary_plan(binding.id, data.view_of(), binding.sender, binding.receiver)
+        let plan = binary_plan(binding.id.text, data.view_of(), binding.sender.text, binding.receiver.text)
         let digest = plan.review.digest.clone()
         let plan_bytes = std.sys.Fs.read("$tx/plan")?
         let (init_code, _, _) = drill_capture(
-            ["resume", "init", rx.clone(), dst.clone(), binding.id.clone(), binding.sender.clone(), binding.receiver.clone(), pin.clone()],
+            ["resume", "init", rx.clone(), dst.clone(), binding.id.text.clone(), binding.sender.text.clone(), binding.receiver.text.clone(), pin.clone()],
             plan_bytes.view_of(),
         )?
         assert init_code == 0
@@ -287,7 +283,7 @@ test "inspect-pair refuses counter exhaustion corruption binding conflicts isola
         let snap = take_pair_snapshot(tx, src, rx)?
         let base_cmd: Vec<str> = [
             "resume", "inspect-pair", tx.clone(), src.clone(), rx.clone(), dst.clone(),
-            binding.id.clone(), binding.sender.clone(), binding.receiver.clone(), pin.clone(),
+            binding.id.text.clone(), binding.sender.text.clone(), binding.receiver.text.clone(), pin.clone(),
         ]
 
         // 1. I/O failure returns exit 1 with empty stdout, redacted stderr, and unchanged state.
@@ -337,16 +333,16 @@ test "inspect-pair refuses counter exhaustion corruption binding conflicts isola
         assert_pair_snapshot(tx, src, rx, dst, snap)?
 
         // 3. Binding, PIN, divergent plans, and closed/expired store refusals.
-        let other_pin = binary_pin(binary_plan(binding.id, [9u8, 8, 7], binding.sender, binding.receiver))
+        let other_pin = binary_pin(binary_plan(binding.id.text, [9u8, 8, 7], binding.sender.text, binding.receiver.text))
         let binding_cmds: Vec<Vec<str>> = [
-            ["resume", "inspect-pair", tx.clone(), src.clone(), rx.clone(), dst.clone(), "other-id", binding.sender.clone(), binding.receiver.clone(), pin.clone()],
-            ["resume", "inspect-pair", tx.clone(), src.clone(), rx.clone(), dst.clone(), binding.id.clone(), "other-from", binding.receiver.clone(), pin.clone()],
-            ["resume", "inspect-pair", tx.clone(), src.clone(), rx.clone(), dst.clone(), binding.id.clone(), binding.sender.clone(), "other-to", pin.clone()],
-            ["resume", "inspect-pair", tx.clone(), src.clone(), rx.clone(), dst.clone(), binding.id.clone(), binding.sender.clone(), binding.sender.clone(), pin.clone()],
-            ["resume", "inspect-pair", tx.clone(), src.clone(), rx.clone(), dst.clone(), binding.id.clone(), binding.sender.clone(), binding.receiver.clone(), "not-a-64-hex-pin"],
-            ["resume", "inspect-pair", tx.clone(), src.clone(), rx.clone(), dst.clone(), binding.id.clone(), binding.sender.clone(), binding.receiver.clone(), other_pin.clone()],
-            ["resume", "inspect-pair", "iso/missing_tx", src.clone(), rx.clone(), dst.clone(), binding.id.clone(), binding.sender.clone(), binding.receiver.clone(), pin.clone()],
-            ["resume", "inspect-pair", tx.clone(), src.clone(), "iso/missing_rx", dst.clone(), binding.id.clone(), binding.sender.clone(), binding.receiver.clone(), pin.clone()],
+            ["resume", "inspect-pair", tx.clone(), src.clone(), rx.clone(), dst.clone(), "other-id", binding.sender.text.clone(), binding.receiver.text.clone(), pin.clone()],
+            ["resume", "inspect-pair", tx.clone(), src.clone(), rx.clone(), dst.clone(), binding.id.text.clone(), "other-from", binding.receiver.text.clone(), pin.clone()],
+            ["resume", "inspect-pair", tx.clone(), src.clone(), rx.clone(), dst.clone(), binding.id.text.clone(), binding.sender.text.clone(), "other-to", pin.clone()],
+            ["resume", "inspect-pair", tx.clone(), src.clone(), rx.clone(), dst.clone(), binding.id.text.clone(), binding.sender.text.clone(), binding.sender.text.clone(), pin.clone()],
+            ["resume", "inspect-pair", tx.clone(), src.clone(), rx.clone(), dst.clone(), binding.id.text.clone(), binding.sender.text.clone(), binding.receiver.text.clone(), "not-a-64-hex-pin"],
+            ["resume", "inspect-pair", tx.clone(), src.clone(), rx.clone(), dst.clone(), binding.id.text.clone(), binding.sender.text.clone(), binding.receiver.text.clone(), other_pin.clone()],
+            ["resume", "inspect-pair", "iso/missing_tx", src.clone(), rx.clone(), dst.clone(), binding.id.text.clone(), binding.sender.text.clone(), binding.receiver.text.clone(), pin.clone()],
+            ["resume", "inspect-pair", tx.clone(), src.clone(), "iso/missing_rx", dst.clone(), binding.id.text.clone(), binding.sender.text.clone(), binding.receiver.text.clone(), pin.clone()],
         ]
         for b_cmd in binding_cmds {
             let (b_code, b_out, b_err) = drill_capture(b_cmd)?
@@ -360,13 +356,13 @@ test "inspect-pair refuses counter exhaustion corruption binding conflicts isola
         let alt_dst = "iso/other/alt_target.bin"
         std.sys.Fs.write(alt_src, [42u8, 43, 44, 45])?
         let (ap_code, ap_out, _) = drill_capture(
-            ["resume", "prepare", alt_tx.clone(), alt_src.clone(), binding.id.clone(), binding.sender.clone(), binding.receiver.clone()],
+            ["resume", "prepare", alt_tx.clone(), alt_src.clone(), binding.id.text.clone(), binding.sender.text.clone(), binding.receiver.text.clone()],
         )?
         assert ap_code == 0
         let alt_pin = ap_out.trim()
         let alt_plan = std.sys.Fs.read("$alt_tx/plan")?
         let (ai_code, _, _) = drill_capture(
-            ["resume", "init", alt_rx.clone(), alt_dst.clone(), binding.id.clone(), binding.sender.clone(), binding.receiver.clone(), alt_pin.clone()],
+            ["resume", "init", alt_rx.clone(), alt_dst.clone(), binding.id.text.clone(), binding.sender.text.clone(), binding.receiver.text.clone(), alt_pin.clone()],
             alt_plan.view_of(),
         )?
         assert ai_code == 0
@@ -438,7 +434,7 @@ test "inspect-pair refuses counter exhaustion corruption binding conflicts isola
             }
             assert inspect_recovery_pair(iso_paths, binding, pin)?.err() == .Some(.Isolation)
             let (i_code, i_out, i_err) = drill_capture(
-                ["resume", "inspect-pair", c_tx.clone(), c_src.clone(), c_rx.clone(), c_dst.clone(), binding.id.clone(), binding.sender.clone(), binding.receiver.clone(), pin.clone()],
+                ["resume", "inspect-pair", c_tx.clone(), c_src.clone(), c_rx.clone(), c_dst.clone(), binding.id.text.clone(), binding.sender.text.clone(), binding.receiver.text.clone(), pin.clone()],
             )?
             assert i_code == 3 && i_out == "" && i_err.contains("alias or overlap")
             assert_redacted_pair_stderr(i_err, tx, src, rx, dst, binding, pin, digest)
@@ -611,14 +607,14 @@ test "classify_delivery_state and offline_envelope distinguish lost reply unfini
         let utf8_dst = "route/out/note.md"
         std.sys.Fs.write(utf8_src, utf8_bytes)?
 
-        let utf8_binding = PeerBinding { id: "parcel-08", sender: "pad-east", receiver: "desk-west" }
+        let utf8_binding = PeerBinding.parse("parcel-08", "pad-east", "desk-west").get()?
         let (p_code, p_out, _) = drill_capture(
-            ["resume", "prepare", utf8_tx.clone(), utf8_src.clone(), utf8_binding.id.clone(), utf8_binding.sender.clone(), utf8_binding.receiver.clone(), utf8_digest.clone()],
+            ["resume", "prepare", utf8_tx.clone(), utf8_src.clone(), utf8_binding.id.text.clone(), utf8_binding.sender.text.clone(), utf8_binding.receiver.text.clone(), utf8_digest.clone()],
         )?
         assert p_code == 0
         let utf8_pin = p_out.trim()
         let (i_code, _, _) = drill_capture(
-            ["resume", "init", utf8_rx.clone(), utf8_dst.clone(), utf8_binding.id.clone(), utf8_binding.sender.clone(), utf8_binding.receiver.clone(), utf8_pin.clone(), utf8_digest.clone()],
+            ["resume", "init", utf8_rx.clone(), utf8_dst.clone(), utf8_binding.id.text.clone(), utf8_binding.sender.text.clone(), utf8_binding.receiver.text.clone(), utf8_pin.clone(), utf8_digest.clone()],
             std.sys.Fs.read("$utf8_tx/plan")?.view_of(),
         )?
         assert i_code == 0
@@ -641,11 +637,11 @@ test "classify_delivery_state and offline_envelope distinguish lost reply unfini
         // Switch route to offline stage-file + receive-file on attempt 2 (saves only piece 1, advances only receiver counter).
         provide { std.sys.Stdio.Capture } {
             std.sys.Stdio.Capture.feed_text(utf8_text)
-            assert offline(["stage-file", utf8_binding.id.clone(), utf8_binding.sender.clone(), utf8_binding.receiver.clone(), utf8_digest.clone(), "/envelopes/parcel08.env"])? == 0
+            assert offline(["stage-file", utf8_binding.id.text.clone(), utf8_binding.sender.text.clone(), utf8_binding.receiver.text.clone(), utf8_digest.clone(), "/envelopes/parcel08.env"])? == 0
         }
         let env_bytes = std.sys.Fs.read("/envelopes/parcel08.env")?
         let (rf_code, rf_out, rf_err) = drill_capture(
-            ["resume", "receive-file", utf8_rx.clone(), utf8_dst.clone(), utf8_binding.id.clone(), utf8_binding.sender.clone(), utf8_binding.receiver.clone(), "2", utf8_pin.clone(), utf8_digest.clone()],
+            ["resume", "receive-file", utf8_rx.clone(), utf8_dst.clone(), utf8_binding.id.text.clone(), utf8_binding.sender.text.clone(), utf8_binding.receiver.text.clone(), "2", utf8_pin.clone(), utf8_digest.clone()],
             env_bytes.view_of(),
         )?
         assert rf_code == 0 && rf_err == "" && rf_out.contains("received 1 pieces")
@@ -661,8 +657,8 @@ test "classify_delivery_state and offline_envelope distinguish lost reply unfini
         // Confirm status to sender on attempt 3 via mailbox query/answer with 0 payload bytes and preserved FileIds.
         let confirm_run = run_mail_status_pair(
             "route/mail",
-            ["resume", "query", utf8_tx.clone(), utf8_src.clone(), "route/mail", utf8_binding.id.clone(), utf8_binding.sender.clone(), utf8_binding.receiver.clone(), "3", utf8_pin.clone()],
-            ["resume", "answer", utf8_rx.clone(), utf8_dst.clone(), "route/mail", utf8_binding.id.clone(), utf8_binding.sender.clone(), utf8_binding.receiver.clone(), "3", utf8_pin.clone()],
+            ["resume", "query", utf8_tx.clone(), utf8_src.clone(), "route/mail", utf8_binding.id.text.clone(), utf8_binding.sender.text.clone(), utf8_binding.receiver.text.clone(), "3", utf8_pin.clone()],
+            ["resume", "answer", utf8_rx.clone(), utf8_dst.clone(), "route/mail", utf8_binding.id.text.clone(), utf8_binding.sender.text.clone(), utf8_binding.receiver.text.clone(), "3", utf8_pin.clone()],
         )?
         assert confirm_run.tx_code == 0 && confirm_run.rx_code == 0
         assert std.sys.Fs.lstat(utf8_dst)?.file_id() == staged_dst_id
@@ -681,10 +677,10 @@ test "classify_delivery_state and offline_envelope distinguish lost reply unfini
         // 2. Ineligible offline-envelope cases: <8-char ID, invalid UTF-8 binary, and >4 MiB UTF-8 payload.
         let short_src = "route/src/short.txt"
         std.sys.write_text(short_src, "hello\n")?
-        let short_bind = PeerBinding { id: "xfer-07", sender: "pad-east", receiver: "desk-west" }
-        let (_, sp_out, _) = drill_capture(["resume", "prepare", "route/tx/short", short_src.clone(), short_bind.id.clone(), short_bind.sender.clone(), short_bind.receiver.clone()])?
+        let short_bind = PeerBinding.parse("xfer-07", "pad-east", "desk-west").get()?
+        let (_, sp_out, _) = drill_capture(["resume", "prepare", "route/tx/short", short_src.clone(), short_bind.id.text.clone(), short_bind.sender.text.clone(), short_bind.receiver.text.clone()])?
         let short_pin = sp_out.trim()
-        let _ = drill_capture(["resume", "init", "route/rx/short", "route/out/short.txt", short_bind.id.clone(), short_bind.sender.clone(), short_bind.receiver.clone(), short_pin.clone()], std.sys.Fs.read("route/tx/short/plan")?.view_of())?
+        let _ = drill_capture(["resume", "init", "route/rx/short", "route/out/short.txt", short_bind.id.text.clone(), short_bind.sender.text.clone(), short_bind.receiver.text.clone(), short_pin.clone()], std.sys.Fs.read("route/tx/short/plan")?.view_of())?
         let short_plan = inspect_recovery_pair(
             PairPaths { tx_store: "route/tx/short", source_path: short_src, rx_store: "route/rx/short", destination: "route/out/short.txt" },
             short_bind,
@@ -694,10 +690,10 @@ test "classify_delivery_state and offline_envelope distinguish lost reply unfini
 
         let bin_src = "route/src/raw.bin"
         std.sys.Fs.write(bin_src, [0u8, 255, 128])?
-        let bin_bind = PeerBinding { id: "binary08", sender: "pad-east", receiver: "desk-west" }
-        let (_, bp_out, _) = drill_capture(["resume", "prepare", "route/tx/bin", bin_src.clone(), bin_bind.id.clone(), bin_bind.sender.clone(), bin_bind.receiver.clone()])?
+        let bin_bind = PeerBinding.parse("binary08", "pad-east", "desk-west").get()?
+        let (_, bp_out, _) = drill_capture(["resume", "prepare", "route/tx/bin", bin_src.clone(), bin_bind.id.text.clone(), bin_bind.sender.text.clone(), bin_bind.receiver.text.clone()])?
         let bin_pin = bp_out.trim()
-        let _ = drill_capture(["resume", "init", "route/rx/bin", "route/out/raw.bin", bin_bind.id.clone(), bin_bind.sender.clone(), bin_bind.receiver.clone(), bin_pin.clone()], std.sys.Fs.read("route/tx/bin/plan")?.view_of())?
+        let _ = drill_capture(["resume", "init", "route/rx/bin", "route/out/raw.bin", bin_bind.id.text.clone(), bin_bind.sender.text.clone(), bin_bind.receiver.text.clone(), bin_pin.clone()], std.sys.Fs.read("route/tx/bin/plan")?.view_of())?
         let bin_plan = inspect_recovery_pair(
             PairPaths { tx_store: "route/tx/bin", source_path: bin_src, rx_store: "route/rx/bin", destination: "route/out/raw.bin" },
             bin_bind,
@@ -707,10 +703,10 @@ test "classify_delivery_state and offline_envelope distinguish lost reply unfini
 
         let big_src = "route/src/over4m.txt"
         std.sys.Fs.write(big_src, Vec.filled(OFFLINE_LIMIT + 1, 'a'))?
-        let big_bind = PeerBinding { id: "over4mib", sender: "pad-east", receiver: "desk-west" }
-        let (_, gp_out, _) = drill_capture(["resume", "prepare", "route/tx/big", big_src.clone(), big_bind.id.clone(), big_bind.sender.clone(), big_bind.receiver.clone()])?
+        let big_bind = PeerBinding.parse("over4mib", "pad-east", "desk-west").get()?
+        let (_, gp_out, _) = drill_capture(["resume", "prepare", "route/tx/big", big_src.clone(), big_bind.id.text.clone(), big_bind.sender.text.clone(), big_bind.receiver.text.clone()])?
         let big_pin = gp_out.trim()
-        let _ = drill_capture(["resume", "init", "route/rx/big", "route/out/over4m.txt", big_bind.id.clone(), big_bind.sender.clone(), big_bind.receiver.clone(), big_pin.clone()], std.sys.Fs.read("route/tx/big/plan")?.view_of())?
+        let _ = drill_capture(["resume", "init", "route/rx/big", "route/out/over4m.txt", big_bind.id.text.clone(), big_bind.sender.text.clone(), big_bind.receiver.text.clone(), big_pin.clone()], std.sys.Fs.read("route/tx/big/plan")?.view_of())?
         let big_plan = inspect_recovery_pair(
             PairPaths { tx_store: "route/tx/big", source_path: big_src, rx_store: "route/rx/big", destination: "route/out/over4m.txt" },
             big_bind,

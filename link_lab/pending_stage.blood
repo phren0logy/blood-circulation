@@ -29,8 +29,8 @@ priv fn stage_pending() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
         return 2
     }
     if reviewing {
-        if args[0].len() < 8 || !label_valid(args[0]) || !label_valid(args[1]) ||
-            !label_valid(args[2]) || args[1] == args[2] {
+        if args[0].len() < 8 || !label.is_valid(args[0]) || !label.is_valid(args[1]) ||
+            !label.is_valid(args[2]) || args[1] == args[2] {
             std.sys.Stdio.eprintln("Check the run and choose distinct valid sender and receiver labels.")
             return REFUSED
         }

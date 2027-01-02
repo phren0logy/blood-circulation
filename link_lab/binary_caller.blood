@@ -204,10 +204,19 @@ Exit codes: 0 success, 1 I/O failure or timeout (outcome may be unknown),
 priv const DESTINATION_PATH_LIMIT: u64 = 4096
 
 /// Expected transfer ID and peers, supplied independently of the checkpoint.
+/// Checked labels only. Each operation still refuses equal peers itself.
 pub struct PeerBinding {
-    pub id: str
-    pub sender: str
-    pub receiver: str
+    pub id: label.Label
+    pub sender: label.Label
+    pub receiver: label.Label
+}
+
+pub fn PeerBinding.parse(id: str, sender: str, receiver: str) -> Option<PeerBinding> {
+    .Some(PeerBinding {
+        id: label.Label.parse(id)?,
+        sender: label.Label.parse(sender)?,
+        receiver: label.Label.parse(receiver)?,
+    })
 }
 
 /// The proposed attempt must exceed the saved counter. Use the reviewed plan pin.
@@ -296,11 +305,7 @@ priv fn positive_attempt(text: str) -> Option<u64> {
 
 priv fn parse_peer_binding(args: [str], start: u64) -> Option<PeerBinding> {
     if start + 3 > args.len() { return .None }
-    let id = args[start]
-    let sender = args[start + 1]
-    let receiver = args[start + 2]
-    if !label_valid(id) || !label_valid(sender) || !label_valid(receiver) { return .None }
-    .Some(PeerBinding { id: id.clone(), sender: sender.clone(), receiver: receiver.clone() })
+    PeerBinding.parse(args[start], args[start + 1], args[start + 2])
 }
 
 priv fn valid_hex_digest(value: str) -> bool {
@@ -316,8 +321,8 @@ priv fn parse_optional_digest(args: [str], index: u64) -> Option<Option<str>> {
 }
 
 priv fn valid_binary_manifest(plan: ChunkManifest) -> bool {
-    if !label_valid(plan.review.run) || !label_valid(plan.review.sender) ||
-        !label_valid(plan.review.receiver) || plan.review.sender == plan.review.receiver ||
+    if !label.is_valid(plan.review.run) || !label.is_valid(plan.review.sender) ||
+        !label.is_valid(plan.review.receiver) || plan.review.sender == plan.review.receiver ||
         !valid_hex_digest(plan.review.digest) ||
         plan.length == 0 || plan.length > BINARY_LIMIT ||
         plan.hashes.len() != 1 + (plan.length - 1) / CHUNK_BYTES {
@@ -336,7 +341,8 @@ priv fn decode_bound_manifest(raw: [u8], binding: PeerBinding, pin: str) -> Opti
     let text = std.text.from_utf8_slice(raw) catch { std.Malformed { .. } => { return .None } }
     let plan = std.json.decode<ChunkManifest>(text) catch { std.json.Bad { .. } => { return .None } }
     if !valid_binary_manifest(plan) || std.json.encode(plan) != text ||
-        plan.review.run != binding.id || plan.review.sender != binding.sender || plan.review.receiver != binding.receiver {
+        plan.review.run != binding.id.text || plan.review.sender != binding.sender.text ||
+        plan.review.receiver != binding.receiver.text {
         return .None
     }
     .Some(move plan)
@@ -476,7 +482,7 @@ priv fn check_sender_evidence(store: str, source_path: str, peers: PeerBinding, 
         _ => ?
     }
     if raw.is_empty() { return .Err(.Source) }
-    let rebuilt = binary_plan(peers.id, raw.view_of(), peers.sender, peers.receiver)
+    let rebuilt = binary_plan(peers.id.text, raw.view_of(), peers.sender.text, peers.receiver.text)
     if std.json.encode(rebuilt) != std.json.encode(plan) { return .Err(.Source) }
     .Ok(SenderReady { plan, source: raw.into_vec() })
 }
@@ -652,7 +658,7 @@ priv fn resume_prepare(store: str, source_path: str, peers: PeerBinding, expecte
         std.sys.Stdio.eprintln("Sender store preparation refused. Nothing was created or reserved. Supply a non-empty regular source file up to 5242880 bytes.")
         return REFUSED
     }
-    let plan = binary_plan(peers.id, data.view_of(), peers.sender, peers.receiver)
+    let plan = binary_plan(peers.id.text, data.view_of(), peers.sender.text, peers.receiver.text)
     if expected_digest is .Some(digest) {
         if plan.review.digest != digest {
             std.sys.Stdio.eprintln("Sender store preparation refused: source payload digest does not match the expected digest. Nothing was created or reserved. Recheck the frozen source file and reviewed BLAKE3 payload digest.")

@@ -264,8 +264,10 @@ test "sam parcel help usage and pre-spawn binding or readiness refusals spend no
         wrong_dest[5] = "landing/other.bin"
         let same_stores = base.clone()
         same_stores[4] = "left/tx"
+        let same_peers = base.clone()
+        same_peers[8] = same_peers[7].clone()
 
-        for refusal_case in [missing_cli, dir_cli, bad_pin, short_pin, wrong_dest, same_stores] {
+        for refusal_case in [missing_cli, dir_cli, bad_pin, short_pin, wrong_dest, same_stores, same_peers] {
             let (r_code, r_out, r_err) = capture_sam(refusal_case)?
             assert r_code == 3 && r_out == "" && r_err.contains("refused")
             assert_no_private_leak(r_err, pin, mem_paths)

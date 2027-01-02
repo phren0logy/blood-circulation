@@ -381,15 +381,6 @@ priv fn valid_operand_path(path: str) -> bool {
     !path.is_empty() && !path.ends_with("/") && !has_nul(path)
 }
 
-priv fn valid_label(label: str) -> bool {
-    if label.is_empty() || label.len() > 48 { return false }
-    for i in 0..label.len() {
-        let b = label.byte(i)
-        if !std.text.is_ascii_alnum(b) && b != '-' && b != '_' { return false }
-    }
-    true
-}
-
 priv fn parse_positive_u64(text: str) -> Option<u64> {
     if text.is_empty() || text.byte(0) < '1' || text.byte(0) > '9' { return .None }
     for i in 1..text.len() {
@@ -422,9 +413,7 @@ priv fn parse_request(args: [str]) -> Option<Request> {
         !valid_operand_path(args[6]) {
         return .None
     }
-    if !valid_label(args[7]) || !valid_label(args[8]) || !valid_label(args[9]) {
-        return .None
-    }
+    let .Some(binding) = link_lab.PeerBinding.parse(args[7], args[8], args[9]) else { return .None }
     let .Some(attempt) = parse_positive_u64(args[11]) else { return .None }
     .Some(Request {
         action,
@@ -435,11 +424,7 @@ priv fn parse_request(args: [str]) -> Option<Request> {
         dest_path: args[5].clone(),
         new_mail: args[6].clone(),
         scope: link_lab.ResumeScope {
-            binding: link_lab.PeerBinding {
-                id: args[7].clone(),
-                sender: args[8].clone(),
-                receiver: args[9].clone(),
-            },
+            binding,
             attempt,
             pin: args[10].clone(),
         },
@@ -765,9 +750,9 @@ priv fn inspect_pair_args(req: Request) -> Vec<str> {
         req.source_path.clone(),
         req.rx_store.clone(),
         req.dest_path.clone(),
-        req.scope.binding.id.clone(),
-        req.scope.binding.sender.clone(),
-        req.scope.binding.receiver.clone(),
+        req.scope.binding.id.text.clone(),
+        req.scope.binding.sender.text.clone(),
+        req.scope.binding.receiver.text.clone(),
         req.scope.pin.clone(),
     ]
 }
@@ -785,9 +770,9 @@ priv fn endpoint_args(receiver: bool, req: Request) -> Vec<str> {
         store,
         file_path,
         req.new_mail.clone(),
-        req.scope.binding.id.clone(),
-        req.scope.binding.sender.clone(),
-        req.scope.binding.receiver.clone(),
+        req.scope.binding.id.text.clone(),
+        req.scope.binding.sender.text.clone(),
+        req.scope.binding.receiver.text.clone(),
         "${req.scope.attempt}",
         req.scope.pin.clone(),
     ]
@@ -1226,17 +1211,17 @@ priv fn review_pair(paths: link_lab.PairPaths, binding: link_lab.PeerBinding, pi
 
 priv fn run_review(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     if args.len() != 9 || !valid_operand_path(args[1]) || !valid_operand_path(args[2]) ||
-        !valid_operand_path(args[3]) || !valid_operand_path(args[4]) ||
-        !valid_label(args[5]) || !valid_label(args[6]) || !valid_label(args[7]) || has_nul(args[8]) {
+        !valid_operand_path(args[3]) || !valid_operand_path(args[4]) || has_nul(args[8]) {
+        std.sys.Stdio.eprintln(RECOVERY_USAGE)
+        return EXIT_USAGE
+    }
+    let .Some(binding) = link_lab.PeerBinding.parse(args[5], args[6], args[7]) else {
         std.sys.Stdio.eprintln(RECOVERY_USAGE)
         return EXIT_USAGE
     }
     let paths = link_lab.PairPaths {
         tx_store: args[1].clone(), source_path: args[2].clone(),
         rx_store: args[3].clone(), destination: args[4].clone(),
-    }
-    let binding = link_lab.PeerBinding {
-        id: args[5].clone(), sender: args[6].clone(), receiver: args[7].clone(),
     }
     let result = review_pair(paths, binding, args[8]) catch {
         std.sys.IoError { .. } => {

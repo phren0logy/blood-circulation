@@ -110,7 +110,7 @@ test "parcel receive-file stages a stage-file UTF-8 envelope across fresh sparse
         let p2_id = std.sys.Fs.stat("receiver/rx_part/2")?.file_id()
 
         let scope2 = ResumeScope {
-            binding: PeerBinding { id: "parcel-01", sender: "pad-node", receiver: "desk-node" },
+            binding: PeerBinding.parse("parcel-01", "pad-node", "desk-node").get()?,
             attempt: 2,
             pin: pin.clone(),
         }

@@ -307,7 +307,7 @@ test "stream status reports partial without payload and never confirms or create
         // 3. All pieces present with absent destination: answer refuses without reserving, posting empty missing or creating files.
         std.sys.Fs.write_durable("right/rx/1", data[CHUNK_BYTES..], .Stable)?
         let scope3 = ResumeScope {
-            binding: PeerBinding { id: "fern", sender: "pad", receiver: "desk" },
+            binding: PeerBinding.parse("fern", "pad", "desk").get()?,
             attempt: 3,
             pin: pin.clone(),
         }

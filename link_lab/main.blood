@@ -202,7 +202,7 @@ priv fn read_export(limit: u64 = EXPORT_LIMIT) -> Option<str> needs { std.sys.St
 
 priv fn digest_export(id: str, local: bool = false) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     let .Some(run) = wire_run(id, true) else { std.sys.Stdio.eprintln("expected an 8–48 byte run ID"); return 2 }
-    if local && !label_valid(id) { return 2 }
+    if local && !label.is_valid(id) { return 2 }
     let .Some(data) = read_export(if local { OFFLINE_LIMIT } else { EXPORT_LIMIT })? else { return REFUSED }
     let digest = payload_digest(data)
     if !local && !fits_exchange(Review { payload: .Some(move data) }, run) {

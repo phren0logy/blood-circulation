@@ -262,7 +262,7 @@ test "resume prepare and init bind optional payload digest without writing on ma
         assert std.sys.Fs.exists("$rx/destination")? && !std.sys.Fs.exists(dest)?
 
         let scope = ResumeScope {
-            binding: PeerBinding { id: "parcel-9", sender: "pad-1", receiver: "desk-1" },
+            binding: PeerBinding.parse("parcel-9", "pad-1", "desk-1").get()?,
             attempt: 1,
             pin: pin.clone(),
         }
@@ -297,7 +297,7 @@ test "sender preflight reports repeatable minimal counts and refuses source chan
         assert reserve_lookup("$store/counter", 1)?
 
         let scope = ResumeScope {
-            binding: PeerBinding { id: "lantern", sender: "loom", receiver: "quay" },
+            binding: PeerBinding.parse("lantern", "loom", "quay").get()?,
             attempt: 2,
             pin: pin.clone(),
         }
@@ -365,7 +365,7 @@ test "receiver preflight distinguishes missing payload from an unfinished local 
         let data = caller_fixture()
         let plan = binary_plan("cairn", data, "kite", "arch")
         let scope = ResumeScope {
-            binding: PeerBinding { id: "cairn", sender: "kite", receiver: "arch" },
+            binding: PeerBinding.parse("cairn", "kite", "arch").get()?,
             attempt: 2,
             pin: binary_pin(plan),
         }

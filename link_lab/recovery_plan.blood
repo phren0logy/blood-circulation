@@ -225,8 +225,7 @@ pub fn inspect_recovery_pair(
     if !valid_recovery_operand(destination) {
         return .Err(.Destination)
     }
-    if !label_valid(binding.id) || !label_valid(binding.sender) || !label_valid(binding.receiver) ||
-        binding.sender == binding.receiver || !valid_hex_digest(pin) {
+    if binding.sender == binding.receiver || !valid_hex_digest(pin) {
         return .Err(.Binding)
     }
     let .Some(tx_dir_stat) = directory_stat(tx_store)? else { return .Err(.Binding) }

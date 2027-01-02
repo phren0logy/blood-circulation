@@ -1,0 +1,27 @@
+namespace link_lab.label
+
+priv const LABEL_MAX_BYTES: u64 = 48
+
+/// A transfer ID or device label that passed `is_valid`. Only this namespace can build one.
+/// A valid label identifies nobody and grants nothing. Each operation still decides
+/// whether two peers must differ, how long a run ID must be and what was approved.
+/// Saved records hold plain text, so check text read from disk again.
+@derive(Eq)
+pub struct Label {
+    priv text: str
+}
+
+/// Accepts 1 to 48 ASCII letters, digits, '-' or '_'.
+pub fn is_valid(text: str) -> bool {
+    if text.is_empty() || text.len() > LABEL_MAX_BYTES { return false }
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '-' && b != '_' { return false }
+    }
+    true
+}
+
+pub fn Label.parse(text: str) -> Option<Label> {
+    if !is_valid(text) { return .None }
+    .Some(Label { text: text.clone() })
+}

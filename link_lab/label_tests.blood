@@ -1,0 +1,15 @@
+namespace link_lab.label
+
+test "labels accept 1 to 48 ASCII letters digits hyphens or underscores" {
+    let longest = "aB3-_678901234567890123456789012345678901234567z"
+    assert longest.len() == 48
+    for text in ["a", "Z", "0", "-", "_", "azAZ09-_", longest.clone()] {
+        assert is_valid(text) && Label.parse(text) is .Some(label) && label.text == text
+    }
+    // Each rejected character sits beside an accepted range or has meaning in a path or record.
+    for text in [
+        "", "${longest}a", "/", ":", "@", "[", "`", "{", "a b", "a.b", "a\n", "a\0", "é", "..",
+    ] {
+        assert !is_valid(text) && Label.parse(text).is_none()
+    }
+}
