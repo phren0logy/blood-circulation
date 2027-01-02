@@ -935,45 +935,14 @@ the independent review. Sender and receiver reported 296 bytes.
 
 #### Repeat the fixed two-note example
 
-Use these commands only for the invented 296-byte array above. Marrow’s
-bare `export` creates that fixture in a disposable store. Its `receive`
-and Fibril’s `received` check that exact example. Neither takes a profile.
+Marrow retired the fixed 296-byte example in `6ee2887`. The [original
+commands](https://github.com/phren0logy/blood-circulation/blob/e84744c/docs/paired-link.md#repeat-the-fixed-two-note-example)
+apply only to the historical builds below.
 
-For drafts you choose, follow [Marrow’s reviewed Inbox snapshots](https://github.com/phren0logy/blood-marrow/blob/d855b364ed0f424591ba3cebe32cff96cb0ed7fc/docs/transfer.md)
-instead. That workflow uses `--profile` and a versioned object. The sender
-reviews and approves the export. The recipient independently previews and
-approves import. Do not feed that object to either fixture checker.
-Delivery alone grants no access and resolves no conflicting edits.
-
-For the fixed trial, build in a private disposable Marrow checkout on each
-host. Set `MARROW="$PWD/marrow-transfer"` at that checkout's root and run
-`blood build cli.transfer.main --opt 1 -o "$MARROW"`. In a fresh private
-sender directory, run `"$MARROW" export "$PWD/selected.json"` with a new path.
-Stop on failure. Both parties must independently approve the exact bytes,
-recipient, purpose, route and fresh run ID before using the
-[paired commands](#send-a-reviewed-export). The recorded digests above
-are historical evidence only.
-
-Check both exits, the rename and the final bytes against the independent
-review. Stop on any discrepancy. With receiver approval for the local
-checks, set `received` in the hub's working directory using the actual
-run directory below. Keep that absolute path when changing directories.
-Check each command’s exit separately. Never use `received.partial`.
-
-The original
-[local retrieval check](https://github.com/phren0logy/blood-fibril/tree/35ed9d645d054ee3cea1e693b228f80424004544)
-used Fibril revision `35ed9d6`. The later
-[Fibril revision `273be88`](https://github.com/phren0logy/blood-fibril/tree/273be880c14c22e66cdd7ebe70be1fb9701bd7d3)
-used `./build/fibril` as below.
-
-```sh
-received="$PWD/${RUN:?set RUN to the approved run directory name}/received.json"
-"${MARROW:?}" receive "$received"
-# After success, from a disposable Fibril root in the same shell
-mkdir -p build &&
-blood build cli.main --opt 1 -o build/fibril &&
-blood run workflow.main -- received "$received"
-```
+For current [Marrow Inbox snapshots](https://github.com/phren0logy/blood-marrow/blob/6ee2887/docs/transfer.md),
+use the profile workflow. The sender approves the export and the recipient
+previews and approves the import independently. Delivery grants no access
+and resolves no conflicting edits.
 
 Local check with Blood 0.0.26, Marrow `d855b36` and Fibril `3528e66` on
 Linux. Both commands exited 0 for the original export and 1 for a copy
