@@ -142,6 +142,12 @@ either follow command to also request Linux desktop popups via
 Leave it off for sensitive topics. A failed popup leaves the alert unread.
 Restarting the follower presents unread alerts again.
 
+`follow --from` checks the subscription before each feed read, even when
+the file is missing or unchanged. If it sees that you unsubscribed, it
+exits with status 3 without importing or showing more alerts. A read
+already in progress can finish. Unsubscribing keeps the topic history.
+To resume, subscribe again and start a new follower.
+
 The two processes check for changes every half second. Only the selected
 topic goes into the feed. For separate machines, carry the exported file
 over an approved channel or arrange for an existing trusted file carrier

@@ -56,7 +56,7 @@ test "retained separators stay on one line and review JSON preserves literal esc
             assert std.sys.Stdio.Capture.stdout_text()? == "17-1 ${line}17-2 $line"
         }
         provide { std.sys.Stdio.Capture, std.sys.Process.Test, std.sys.Clock.Test } {
-            let stopped = provide { OnePass } {
+            let stopped = provide { OnePass("") } {
                 run(["--store", dir.clone(), "follow"]) catch {
                     std.sys.IoError { kind: .TimedOut, .. } => 9,
                     _ => ?
@@ -191,16 +191,25 @@ test "notification commands keep rejected input out of the store and surface onl
             assert std.sys.Fs.read("$dir/state")? == before
             assert run(["--store", dir.clone(), "unsubscribe", "builds"])? == 0
             assert load(dir)?.unread(0)?.is_empty()
+            // The first observation can also be the display reload after a feed read.
+            let seen: Set<str> = Set.new()
+            let refused = try {
+                display(dir, 0, true, mut seen, .Some("builds"))?
+                false
+            } catch { circulation.InvalidNotice {} => true, _ => ? }
+            assert refused
+            assert std.sys.Stdio.Capture.stdout_text()? == "41-1\n"
         }
     }
 }
 
-// Stop the real follow loop on its first read after sleeping. No real
-// desktop command runs: the recorder delegates only to Process.Test.
-priv layer OnePass: std.sys.Fs needs { std.sys.Fs, std.sys.Clock } {
+// After sleep, allow only a state read observing the prepared unsubscribe.
+// Plain follow has no withdrawal and stops at the first read instead.
+priv layer OnePass(state: str): std.sys.Fs needs { std.sys.Fs, std.sys.Clock } {
     fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
         if std.sys.Clock.now() >= 500000000 {
-            fail std.sys.IoError { kind: .TimedOut, path: "end of pass" }
+            if path != state { fail std.sys.IoError { kind: .TimedOut, path: "end of pass" } }
+            std.sys.Fs.rename("$state.withdrawn", state)?
         }
         std.sys.Fs.open(path, how)?
     }
@@ -215,12 +224,12 @@ priv layer RecordAlerts(calls: std.sync.Mutex<Vec<str>>): std.sys.Process needs 
     ..
 }
 
-priv fn follow_pass(args: [str], calls: std.sync.Mutex<Vec<str>>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process } fails { std.sys.IoError, circulation.InvalidNotice } {
-    provide { OnePass, RecordAlerts(calls) } { run(args)? }
+priv fn follow_pass(args: [str], calls: std.sync.Mutex<Vec<str>>, state: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process } fails { std.sys.IoError, circulation.InvalidNotice } {
+    provide { OnePass(state), RecordAlerts(calls) } { run(args)? }
 }
 
 @timeout(ms: 5000)
-test "follow limits both display paths to the selected topic online and offline while plain follow shows all" {
+test "follow stops before reading a missing or unchanged feed after withdrawal while plain follow shows all" {
     provide { std.sys.Host } {
         let root = std.r#test.TempDir.with_prefix("follow")?
         defer std.r#test.TempDir.close_quiet(move root)
@@ -243,15 +252,24 @@ test "follow limits both display paths to the selected topic online and offline 
                 args.push(path.clone())
             }
             args.push("--desktop")
-            if mode == "present" { std.sys.Fs.write(path, std.bytes.of_str(source.export_topic("builds")?))? }
+            if mode == "present" {
+                let feed = source.export_topic("builds")?
+                std.sys.Fs.write(path, std.bytes.of_str(feed))?
+                let _ = box.import_topic("builds", feed)?
+            }
+            let state = if mode == "all" { "" } else { "$dir/state" }
+            if mode != "all" {
+                box.unsubscribe("builds")?
+                std.sys.Fs.write("$state.withdrawn", std.bytes.of_str(box.snapshot()))?
+            }
             let calls = std.sync.Mutex.new(Vec.new<str>())
             defer { let _ = std.sync.Mutex.into_inner(move calls) }
             provide { std.sys.Clock.Test, std.sys.Stdio.Capture, std.sys.Process.Test } {
-                let stopped = follow_pass(args, calls) catch {
+                let stopped = follow_pass(args, calls, state) catch {
                     std.sys.IoError { kind: .TimedOut, .. } => 9,
                     _ => ?
                 }
-                assert stopped == 9
+                assert stopped == (if mode == "all" { 9 } else { 3 })
                 let out = std.sys.Stdio.Capture.stdout_text()?
                 assert out.contains("queued")
                 assert out.contains("fresh") == (mode != "missing")
@@ -260,6 +278,11 @@ test "follow limits both display paths to the selected topic online and offline 
                 assert titles.contains("Circulation · notes") == (mode == "all")
                 assert titles.len() == (if mode == "missing" { 1 } else if mode == "present" { 2 } else { 3 })
                 assert titles.contains("Circulation · builds")
+            }
+            if mode != "all" {
+                assert load(dir)?.snapshot() == box.snapshot()
+                box.subscribe("builds")?
+                assert change(dir, ["subscribe", "builds"], 0)? == 0
             }
             assert load(dir)?.unread(0)?.any({ item => item.topic == "notes" })
         }
