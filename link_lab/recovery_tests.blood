@@ -134,96 +134,11 @@ priv fn assert_redacted_output(
     }
 }
 
-/// Computes what `binary_cli resume inspect-pair` reports on stopped local checkpoints,
-/// using only read-only `link_lab` preflight and counter inspection so tests work on a
-/// base revision where `binary_cli` does not yet implement `resume inspect-pair`.
-priv fn simulate_inspect_pair_on_fs(args: [str]) -> (u8, Vec<u8>, Vec<u8>)
-    needs { std.sys.Fs } {
-    if args.len() != 10 || args[0] != "resume" || args[1] != "inspect-pair" {
-        return (2, [], std.bytes.of_str("usage"))
-    }
-    let tx = args[2]
-    let source = args[3]
-    let rx = args[4]
-    let dest = args[5]
-    let id = args[6]
-    let from = args[7]
-    let to = args[8]
-    let pin = args[9]
-    if !valid_operand_path(tx) || !valid_operand_path(source) ||
-        !valid_operand_path(rx) || !valid_operand_path(dest) ||
-        !valid_label(id) || !valid_label(from) || !valid_label(to) {
-        return (2, [], std.bytes.of_str("usage"))
-    }
-    if from == to || !valid_pin(pin) {
-        return (3, [], std.bytes.of_str("inspect-pair refused binding"))
-    }
-    let outcome: Result<(u8, Vec<u8>, Vec<u8>), bool> = try {
-        let .Some(real_tx) = resolve_existing_dir(tx)? else {
-            return (3, [], std.bytes.of_str("inspect-pair refused tx"))
-        }
-        let .Some(real_rx) = resolve_existing_dir(rx)? else {
-            return (3, [], std.bytes.of_str("inspect-pair refused rx"))
-        }
-        let .Some(real_src) = canonical_target_in_existing_dir(source)? else {
-            return (3, [], std.bytes.of_str("inspect-pair refused source"))
-        }
-        let .Some(real_dst) = canonical_target_in_existing_dir(dest)? else {
-            return (3, [], std.bytes.of_str("inspect-pair refused dest"))
-        }
-        if !paths_disjoint(real_tx, real_rx) || !paths_disjoint(real_tx, real_src) ||
-            !paths_disjoint(real_rx, real_src) || !paths_disjoint(real_tx, real_dst) ||
-            !paths_disjoint(real_rx, real_dst) || !paths_disjoint(real_src, real_dst) {
-            return (3, [], std.bytes.of_str("inspect-pair refused overlap"))
-        }
-        let .Some(tx_counter) = read_store_counter(tx)? else {
-            return (3, [], std.bytes.of_str("inspect-pair refused tx counter"))
-        }
-        let .Some(rx_counter) = read_store_counter(rx)? else {
-            return (3, [], std.bytes.of_str("inspect-pair refused rx counter"))
-        }
-        if tx_counter == std.u64.MAX || rx_counter == std.u64.MAX {
-            return (3, [], std.bytes.of_str("inspect-pair refused exhausted counter"))
-        }
-        let next_attempt = std.num.max(tx_counter, rx_counter) + 1
-        let scope = link_lab.ResumeScope {
-            binding: link_lab.PeerBinding {
-                id: id.clone(),
-                sender: from.clone(),
-                receiver: to.clone(),
-            },
-            attempt: next_attempt,
-            pin: pin.clone(),
-        }
-        let .Ok(_) = link_lab.preflight_sender(tx, source, scope)? else {
-            return (3, [], std.bytes.of_str("inspect-pair refused sender"))
-        }
-        let .Ok(rx_prog) = link_lab.preflight_receiver(rx, dest, scope)? else {
-            return (3, [], std.bytes.of_str("inspect-pair refused receiver"))
-        }
-        let report = PairInspectionReport {
-            version: 1,
-            sender_counter: tx_counter,
-            receiver_counter: rx_counter,
-            next_attempt,
-            missing: rx_prog.missing,
-            remaining_bytes: rx_prog.remaining_bytes,
-            destination: destination_label(rx_prog.destination),
-        }
-        .Ok((0, std.bytes.of_str("${std.json.encode(report)}\n"), []))
-    } catch {
-        std.sys.IoError { .. } => .Err(false),
-    }
-    match outcome {
-        .Ok(res) => move res,
-        .Err(_) => (1, [], std.bytes.of_str("inspect-pair io error")),
-    }
-}
-
 priv struct SimControl {
     inspect_calls: u64 = 0
     pair_calls: u64 = 0
     last_inspect_args: Vec<str> = []
+    last_inspect_report: Vec<u8> = []
     last_answer_args: Vec<str> = []
     last_query_args: Vec<str> = []
     inspect_fault: Option<ExecFault> = .None
@@ -236,7 +151,7 @@ priv struct SimControl {
 }
 
 priv layer SimRecoveryRunner(ctrl: std.sync.Mutex<SimControl>):
-    RecoveryRunner needs { std.sys.Fs, std.sys.Process } {
+    RecoveryRunner needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
     fn run_inspect(
         cli: str,
         move args: Vec<str>,
@@ -267,8 +182,10 @@ priv layer SimRecoveryRunner(ctrl: std.sync.Mutex<SimControl>):
             }
         }
         if override_cap is .Some(cap) { return .Ok(move cap) }
-        let (code, out, err) = simulate_inspect_pair_on_fs(args.view_of())
-        .Ok(ChildCapture { status: .Code { code }, stdout: move out, stderr: move err })
+        let (code, out, err) = capture_drill(args) catch { std.Malformed { .. } => { return .Err(.Io) } }
+        let report = std.bytes.of_str(out)
+        ctrl.with { mut c => c.last_inspect_report = report.clone() }
+        .Ok(ChildCapture { status: .Code { code }, stdout: move report, stderr: std.bytes.of_str(err) })
     }
 
     fn run_pair(
@@ -305,19 +222,9 @@ priv layer SimRecoveryRunner(ctrl: std.sync.Mutex<SimControl>):
             std.Malformed { .. } | std.Overflow { .. } => { return .Err(.Io) },
         }
 
-        let (_, inspect_out, _) = simulate_inspect_pair_on_fs([
-            "resume",
-            "inspect-pair",
-            tx_store.clone(),
-            query_args[3].clone(),
-            rx_store.clone(),
-            answer_args[3].clone(),
-            answer_args[5].clone(),
-            answer_args[6].clone(),
-            answer_args[7].clone(),
-            answer_args[9].clone(),
-        ])
-        let .Some(report) = decode_canonical_pair_report(inspect_out.view_of()) else {
+        // Nothing has changed since run_inspect, so reuse its report.
+        let inspected = ctrl.with { c => c.last_inspect_report.clone() }
+        let .Some(report) = decode_canonical_pair_report(inspected.view_of()) else {
             return .Err(.Io)
         }
 
@@ -399,7 +306,7 @@ priv fn capture_sim_recovery(
     stdin: [u8] = [],
     budget_ns: u64 = DEFAULT_BUDGET_NS,
 ) -> (u8, str, str, u64)
-    needs { std.sys.Fs, std.sys.Process } fails { std.Malformed } {
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.Malformed } {
     provide { SimRecoveryRunner(ctrl) } {
         capture_recovery(args, stdin, budget_ns)?
     }
@@ -465,21 +372,9 @@ test "recovery help usage and pre-exchange refusals spend no counter create no m
         }
 
         // Canonical initial inspect-pair report matches the exact wire schema and key order.
-        let (insp_code, reviewed_initial, _) = simulate_inspect_pair_on_fs([
-            "resume",
-            "inspect-pair",
-            paths.tx_store.clone(),
-            paths.source_path.clone(),
-            paths.rx_store.clone(),
-            paths.dest_path.clone(),
-            TEST_ID,
-            TEST_FROM,
-            TEST_TO,
-            pin.clone(),
-        ])
-        assert insp_code == 0
+        let reviewed_initial = reviewed_pair(paths, pin)?
         let expected_wire = "{\"version\":1,\"sender_counter\":0,\"receiver_counter\":0,\"next_attempt\":1,\"missing\":[0,1],\"remaining_bytes\":65539,\"destination\":\"absent\"}\n"
-        assert reviewed_initial == std.bytes.of_str(expected_wire)
+        assert reviewed_initial == expected_wire
 
         let base = build_confirm_args(paths, test_binding(), pin, "1")
 
@@ -524,7 +419,7 @@ test "recovery help usage and pre-exchange refusals spend no counter create no m
             neg_attempt,
             overflow_attempt,
         ] {
-            let (u_code, u_out, u_err, u_left) = capture_sim_recovery(ctrl, bad_usage, reviewed_initial.view_of())?
+            let (u_code, u_out, u_err, u_left) = capture_sim_recovery(ctrl, bad_usage, std.bytes.of_str(reviewed_initial))?
             assert u_code == 2 && u_out == "" && u_err.contains("usage:")
             assert u_left == reviewed_initial.len()
             assert_redacted_output(u_err, pin, paths)
@@ -591,7 +486,7 @@ test "recovery help usage and pre-exchange refusals spend no counter create no m
         let upper_pin = build_confirm_args(paths, test_binding(), std.text.repeat("A", 64), "1")
         let wrong_pin = build_confirm_args(paths, test_binding(), std.text.repeat("0", 64), "1")
         for bad_arg_case in [unreviewed_higher, same_peers, short_pin, upper_pin, wrong_pin] {
-            let (r_code, r_out, r_err, _) = capture_sim_recovery(ctrl, bad_arg_case, reviewed_initial.view_of())?
+            let (r_code, r_out, r_err, _) = capture_sim_recovery(ctrl, bad_arg_case, std.bytes.of_str(reviewed_initial))?
             assert r_code == 3 && r_out == "" && r_err.contains("refused before exchange")
             assert_redacted_output(r_err, pin, paths)
             assert !std.sys.Fs.exists(paths.new_mail)?
@@ -620,7 +515,7 @@ test "recovery help usage and pre-exchange refusals spend no counter create no m
             build_confirm_args(RecoveryPaths { cli: TEST_CLI, tx_store: paths.tx_store.clone(), source_path: paths.source_path.clone(), rx_store: "sender-root/tx", dest_path: paths.dest_path.clone(), new_mail: paths.new_mail.clone() }, test_binding(), pin, "1"),
         ]
         for bad_path_args in bad_path_cases {
-            let (p_code, p_out, p_err, _) = capture_sim_recovery(ctrl, bad_path_args, reviewed_initial.view_of())?
+            let (p_code, p_out, p_err, _) = capture_sim_recovery(ctrl, bad_path_args, std.bytes.of_str(reviewed_initial))?
             assert p_code == 3 && p_out == "" && p_err.contains("refused before exchange")
             assert_redacted_output(p_err, pin, paths, ["occupied-dir", "occupied-file", "dangling-link", "cli-symlink"])
         }
@@ -633,7 +528,7 @@ test "recovery help usage and pre-exchange refusals spend no counter create no m
         //    inspect-pair exit 3, exhausted live counters, and empty missing without staged all refuse (exit 3)
         //    before creating NEW_MAIL; inspect-pair exit 1 / timeout fail closed with exit 1 without creating NEW_MAIL.
         std.sys.Fs.write_durable("sender-root/tx/counter", counter_u64_bytes(1).view_of(), .Stable)?
-        let (stale_code, stale_out, stale_err, _) = capture_sim_recovery(ctrl, base, reviewed_initial.view_of())?
+        let (stale_code, stale_out, stale_err, _) = capture_sim_recovery(ctrl, base, std.bytes.of_str(reviewed_initial))?
         assert stale_code == 3 && stale_out == "" && stale_err.contains("refused before exchange")
         assert_redacted_output(stale_err, pin, paths)
         assert !std.sys.Fs.exists(paths.new_mail)?
@@ -646,7 +541,7 @@ test "recovery help usage and pre-exchange refusals spend no counter create no m
                 stderr: std.bytes.of_str("private-child-inspect=$pin"),
             })
         }
-        let (nc_code, nc_out, nc_err, _) = capture_sim_recovery(ctrl, base, reviewed_initial.view_of())?
+        let (nc_code, nc_out, nc_err, _) = capture_sim_recovery(ctrl, base, std.bytes.of_str(reviewed_initial))?
         assert nc_code == 3 && nc_out == ""
         assert_redacted_output(nc_err, pin, paths, ["private-child-inspect"])
         assert !std.sys.Fs.exists(paths.new_mail)?
@@ -658,7 +553,7 @@ test "recovery help usage and pre-exchange refusals spend no counter create no m
                 stderr: std.bytes.of_str("secret-inspect-refusal=${paths.tx_store}"),
             })
         }
-        let (ir_code, ir_out, ir_err, _) = capture_sim_recovery(ctrl, base, reviewed_initial.view_of())?
+        let (ir_code, ir_out, ir_err, _) = capture_sim_recovery(ctrl, base, std.bytes.of_str(reviewed_initial))?
         assert ir_code == 3 && ir_out == ""
         assert_redacted_output(ir_err, pin, paths, ["secret-inspect-refusal"])
         assert !std.sys.Fs.exists(paths.new_mail)?
@@ -670,7 +565,7 @@ test "recovery help usage and pre-exchange refusals spend no counter create no m
                 stderr: std.bytes.of_str("secret-inspect-io=$pin"),
             })
         }
-        let (io_code, io_out, io_err, _) = capture_sim_recovery(ctrl, base, reviewed_initial.view_of())?
+        let (io_code, io_out, io_err, _) = capture_sim_recovery(ctrl, base, std.bytes.of_str(reviewed_initial))?
         assert io_code == 1 && io_out == "" && io_err.contains("unknown before mailbox creation")
         assert_redacted_output(io_err, pin, paths, ["secret-inspect-io"])
         assert !std.sys.Fs.exists(paths.new_mail)?
@@ -679,7 +574,7 @@ test "recovery help usage and pre-exchange refusals spend no counter create no m
             c.inspect_override = .None
             c.inspect_fault = .Some(.TimedOut)
         }
-        let (to_code, to_out, to_err, _) = capture_sim_recovery(ctrl, base, reviewed_initial.view_of())?
+        let (to_code, to_out, to_err, _) = capture_sim_recovery(ctrl, base, std.bytes.of_str(reviewed_initial))?
         assert to_code == 1 && to_out == "" && to_err.contains("unknown before mailbox creation")
         assert_redacted_output(to_err, pin, paths)
         assert !std.sys.Fs.exists(paths.new_mail)?
@@ -687,7 +582,7 @@ test "recovery help usage and pre-exchange refusals spend no counter create no m
 
         // Exhausted counter on disk refuses before creating NEW_MAIL.
         std.sys.Fs.write_durable("sender-root/tx/counter", counter_u64_bytes(std.u64.MAX).view_of(), .Stable)?
-        let (ex_code, ex_out, ex_err, _) = capture_sim_recovery(ctrl, base, reviewed_initial.view_of())?
+        let (ex_code, ex_out, ex_err, _) = capture_sim_recovery(ctrl, base, std.bytes.of_str(reviewed_initial))?
         assert ex_code == 3 && ex_out == ""
         assert_redacted_output(ex_err, pin, paths)
         assert !std.sys.Fs.exists(paths.new_mail)?
@@ -696,12 +591,8 @@ test "recovery help usage and pre-exchange refusals spend no counter create no m
         // All pieces saved in RX without rx/staged (absent and unmarked) refuse before creating NEW_MAIL.
         std.sys.Fs.write_durable("receiver-root/rx/0", data.view_of()[..PIECE_MAX_BYTES], .Stable)?
         std.sys.Fs.write_durable("receiver-root/rx/1", data.view_of()[PIECE_MAX_BYTES..], .Stable)?
-        let (abs_i_code, abs_reviewed, _) = simulate_inspect_pair_on_fs([
-            "resume", "inspect-pair", paths.tx_store.clone(), paths.source_path.clone(),
-            paths.rx_store.clone(), paths.dest_path.clone(), TEST_ID, TEST_FROM, TEST_TO, pin.clone(),
-        ])
-        assert abs_i_code == 0
-        let (abs_code, abs_out, abs_err, _) = capture_sim_recovery(ctrl, base, abs_reviewed.view_of())?
+        let abs_reviewed = reviewed_pair(paths, pin)?
+        let (abs_code, abs_out, abs_err, _) = capture_sim_recovery(ctrl, base, std.bytes.of_str(abs_reviewed))?
         assert abs_code == 3 && abs_out == "" && abs_err.contains("without a verified staged destination")
         assert abs_err.contains("Delivery staging is unfinished, not a lost reply")
         assert abs_err.contains("status-only confirmation never writes the destination or staged marker")
@@ -710,12 +601,8 @@ test "recovery help usage and pre-exchange refusals spend no counter create no m
         assert !std.sys.Fs.exists(paths.new_mail)?
 
         std.sys.Fs.write_durable("landing/dest.bin", data.view_of(), .Stable)?
-        let (unm_i_code, unm_reviewed, _) = simulate_inspect_pair_on_fs([
-            "resume", "inspect-pair", paths.tx_store.clone(), paths.source_path.clone(),
-            paths.rx_store.clone(), paths.dest_path.clone(), TEST_ID, TEST_FROM, TEST_TO, pin.clone(),
-        ])
-        assert unm_i_code == 0
-        let (unm_code, unm_out, unm_err, _) = capture_sim_recovery(ctrl, base, unm_reviewed.view_of())?
+        let unm_reviewed = reviewed_pair(paths, pin)?
+        let (unm_code, unm_out, unm_err, _) = capture_sim_recovery(ctrl, base, std.bytes.of_str(unm_reviewed))?
         assert unm_code == 3 && unm_out == "" && unm_err.contains("without a verified staged destination")
         assert unm_err.contains("(unmarked)") && unm_err.contains("Delivery staging is unfinished, not a lost reply")
         assert unm_err.contains("stage-file and receive-file are unavailable")
@@ -763,14 +650,11 @@ test "recovery distinguishes verified staged verified partial and fail-closed am
             dest_path: "out/blob.bin",
             new_mail: "boxes/m1",
         }
-        let (_, rev1, _) = simulate_inspect_pair_on_fs([
-            "resume", "inspect-pair", p1.tx_store.clone(), p1.source_path.clone(),
-            p1.rx_store.clone(), p1.dest_path.clone(), TEST_ID, TEST_FROM, TEST_TO, pin.clone(),
-        ])
+        let rev1 = reviewed_pair(p1, pin)?
         let (c1, o1, e1, _) = capture_sim_recovery(
             ctrl,
             build_confirm_args(p1, test_binding(), pin, "1"),
-            rev1.view_of(),
+            std.bytes.of_str(rev1),
         )?
         assert c1 == 4 && o1 == ""
         assert e1.contains("verified partial: 1 missing pieces (65536 payload bytes remaining, 0 payload bytes transferred)")
@@ -804,10 +688,7 @@ test "recovery distinguishes verified staged verified partial and fail-closed am
             cli: TEST_CLI, tx_store: "left/tx", source_path: "left/blob.bin",
             rx_store: "right/rx", dest_path: "out/blob.bin", new_mail: "boxes/m2",
         }
-        let (_, rev2, _) = simulate_inspect_pair_on_fs([
-            "resume", "inspect-pair", p2.tx_store.clone(), p2.source_path.clone(),
-            p2.rx_store.clone(), p2.dest_path.clone(), TEST_ID, TEST_FROM, TEST_TO, pin.clone(),
-        ])
+        let rev2 = reviewed_pair(p2, pin)?
         ctrl.with { mut c =>
             c.pair_override = .Some((
                 ChildCapture {
@@ -825,7 +706,7 @@ test "recovery distinguishes verified staged verified partial and fail-closed am
         let (c2, o2, e2, _) = capture_sim_recovery(
             ctrl,
             build_confirm_args(p2, test_binding(), pin, "2"),
-            rev2.view_of(),
+            std.bytes.of_str(rev2),
         )?
         assert c2 == 1 && o2 == "" && e2.contains("outcome unknown")
         assert_redacted_output(e2, pin, p2, ["secret="])
@@ -836,10 +717,7 @@ test "recovery distinguishes verified staged verified partial and fail-closed am
             cli: TEST_CLI, tx_store: "left/tx", source_path: "left/blob.bin",
             rx_store: "right/rx", dest_path: "out/blob.bin", new_mail: "boxes/m3",
         }
-        let (_, rev3, _) = simulate_inspect_pair_on_fs([
-            "resume", "inspect-pair", p3.tx_store.clone(), p3.source_path.clone(),
-            p3.rx_store.clone(), p3.dest_path.clone(), TEST_ID, TEST_FROM, TEST_TO, pin.clone(),
-        ])
+        let rev3 = reviewed_pair(p3, pin)?
         ctrl.with { mut c =>
             c.pair_override = .Some((
                 ChildCapture {
@@ -857,7 +735,7 @@ test "recovery distinguishes verified staged verified partial and fail-closed am
         let (c3, o3, e3, _) = capture_sim_recovery(
             ctrl,
             build_confirm_args(p3, test_binding(), pin, "3"),
-            rev3.view_of(),
+            std.bytes.of_str(rev3),
         )?
         assert c3 == 1 && o3 == "" && e3.contains("outcome unknown")
         assert_redacted_output(e3, pin, p3)
@@ -868,10 +746,7 @@ test "recovery distinguishes verified staged verified partial and fail-closed am
             cli: TEST_CLI, tx_store: "left/tx", source_path: "left/blob.bin",
             rx_store: "right/rx", dest_path: "out/blob.bin", new_mail: "boxes/m4",
         }
-        let (_, rev4, _) = simulate_inspect_pair_on_fs([
-            "resume", "inspect-pair", p4.tx_store.clone(), p4.source_path.clone(),
-            p4.rx_store.clone(), p4.dest_path.clone(), TEST_ID, TEST_FROM, TEST_TO, pin.clone(),
-        ])
+        let rev4 = reviewed_pair(p4, pin)?
         ctrl.with { mut c =>
             c.pair_override = .Some((
                 ChildCapture { status: .Code { code: 3 }, stdout: [], stderr: [] },
@@ -881,7 +756,7 @@ test "recovery distinguishes verified staged verified partial and fail-closed am
         let (c4, o4, e4, _) = capture_sim_recovery(
             ctrl,
             build_confirm_args(p4, test_binding(), pin, "4"),
-            rev4.view_of(),
+            std.bytes.of_str(rev4),
         )?
         assert c4 == 1 && o4 == "" && e4.contains("outcome unknown")
         assert_redacted_output(e4, pin, p4)
@@ -891,10 +766,7 @@ test "recovery distinguishes verified staged verified partial and fail-closed am
             cli: TEST_CLI, tx_store: "left/tx", source_path: "left/blob.bin",
             rx_store: "right/rx", dest_path: "out/blob.bin", new_mail: "boxes/m5",
         }
-        let (_, rev5, _) = simulate_inspect_pair_on_fs([
-            "resume", "inspect-pair", p5.tx_store.clone(), p5.source_path.clone(),
-            p5.rx_store.clone(), p5.dest_path.clone(), TEST_ID, TEST_FROM, TEST_TO, pin.clone(),
-        ])
+        let rev5 = reviewed_pair(p5, pin)?
         ctrl.with { mut c =>
             c.pair_override = .None
             c.leave_mail_file = true
@@ -902,7 +774,7 @@ test "recovery distinguishes verified staged verified partial and fail-closed am
         let (c5, o5, e5, _) = capture_sim_recovery(
             ctrl,
             build_confirm_args(p5, test_binding(), pin, "5"),
-            rev5.view_of(),
+            std.bytes.of_str(rev5),
         )?
         assert c5 == 1 && o5 == "" && e5.contains("outcome unknown")
         assert std.sys.Fs.read("boxes/m5/status-request")? == [1u8, 2, 3]
@@ -912,15 +784,12 @@ test "recovery distinguishes verified staged verified partial and fail-closed am
             cli: TEST_CLI, tx_store: "left/tx", source_path: "left/blob.bin",
             rx_store: "right/rx", dest_path: "out/blob.bin", new_mail: "boxes/m6",
         }
-        let (_, rev6, _) = simulate_inspect_pair_on_fs([
-            "resume", "inspect-pair", p6.tx_store.clone(), p6.source_path.clone(),
-            p6.rx_store.clone(), p6.dest_path.clone(), TEST_ID, TEST_FROM, TEST_TO, pin.clone(),
-        ])
+        let rev6 = reviewed_pair(p6, pin)?
         ctrl.with { mut c => c.skip_rx_counter = true }
         let (c6, o6, e6, _) = capture_sim_recovery(
             ctrl,
             build_confirm_args(p6, test_binding(), pin, "6"),
-            rev6.view_of(),
+            std.bytes.of_str(rev6),
         )?
         assert c6 == 1 && o6 == "" && e6.contains("outcome unknown")
         ctrl.with { mut c => c.skip_rx_counter = false }
@@ -930,10 +799,7 @@ test "recovery distinguishes verified staged verified partial and fail-closed am
             cli: TEST_CLI, tx_store: "left/tx", source_path: "left/blob.bin",
             rx_store: "right/rx", dest_path: "out/blob.bin", new_mail: "boxes/m7",
         }
-        let (_, rev7, _) = simulate_inspect_pair_on_fs([
-            "resume", "inspect-pair", p7.tx_store.clone(), p7.source_path.clone(),
-            p7.rx_store.clone(), p7.dest_path.clone(), TEST_ID, TEST_FROM, TEST_TO, pin.clone(),
-        ])
+        let rev7 = reviewed_pair(p7, pin)?
         ctrl.with { mut c =>
             c.pair_override = .Some((
                 ChildCapture { status: .Code { code: 0 }, stdout: expected_staged_answer_stdout(7), stderr: [] },
@@ -943,7 +809,7 @@ test "recovery distinguishes verified staged verified partial and fail-closed am
         let (c7, o7, e7, _) = capture_sim_recovery(
             ctrl,
             build_confirm_args(p7, test_binding(), pin, "7"),
-            rev7.view_of(),
+            std.bytes.of_str(rev7),
         )?
         assert c7 == 1 && o7 == "" && e7.contains("outcome unknown")
         ctrl.with { mut c => c.pair_override = .None }
@@ -959,10 +825,7 @@ test "recovery distinguishes verified staged verified partial and fail-closed am
             cli: TEST_CLI, tx_store: "left/tx", source_path: "left/blob.bin",
             rx_store: "right/rx", dest_path: "out/blob.bin", new_mail: "boxes/m8",
         }
-        let (_, rev8, _) = simulate_inspect_pair_on_fs([
-            "resume", "inspect-pair", p8.tx_store.clone(), p8.source_path.clone(),
-            p8.rx_store.clone(), p8.dest_path.clone(), TEST_ID, TEST_FROM, TEST_TO, pin.clone(),
-        ])
+        let rev8 = reviewed_pair(p8, pin)?
         ctrl.with { mut c =>
             c.pair_override = .Some((
                 ChildCapture { status: .Code { code: 0 }, stdout: expected_staged_answer_stdout(8), stderr: std.bytes.of_str("noisy-child=$pin") },
@@ -972,7 +835,7 @@ test "recovery distinguishes verified staged verified partial and fail-closed am
         let (c8, o8, e8, _) = capture_sim_recovery(
             ctrl,
             build_confirm_args(p8, test_binding(), pin, "8"),
-            rev8.view_of(),
+            std.bytes.of_str(rev8),
         )?
         assert c8 == 1 && o8 == ""
         assert_redacted_output(e8, pin, p8, ["noisy-child"])
@@ -982,14 +845,11 @@ test "recovery distinguishes verified staged verified partial and fail-closed am
             cli: TEST_CLI, tx_store: "left/tx", source_path: "left/blob.bin",
             rx_store: "right/rx", dest_path: "out/blob.bin", new_mail: "boxes/m9",
         }
-        let (_, rev9, _) = simulate_inspect_pair_on_fs([
-            "resume", "inspect-pair", p9.tx_store.clone(), p9.source_path.clone(),
-            p9.rx_store.clone(), p9.dest_path.clone(), TEST_ID, TEST_FROM, TEST_TO, pin.clone(),
-        ])
+        let rev9 = reviewed_pair(p9, pin)?
         let (c9, o9, e9, _) = capture_sim_recovery(
             ctrl,
             build_confirm_args(p9, test_binding(), pin, "9"),
-            rev9.view_of(),
+            std.bytes.of_str(rev9),
         )?
         assert c9 == 0 && e9 == ""
         assert o9 == "Recovery confirmation staged: confirmed 0 missing pieces (0 payload bytes transferred, no staging writes). Staged only; no acceptance, release, collection, or import performed.\n"
@@ -1004,15 +864,12 @@ test "recovery distinguishes verified staged verified partial and fail-closed am
             cli: TEST_CLI, tx_store: "left/tx", source_path: "left/blob.bin",
             rx_store: "right/rx", dest_path: "out/blob.bin", new_mail: "boxes/m12",
         }
-        let (_, rev12, _) = simulate_inspect_pair_on_fs([
-            "resume", "inspect-pair", p12.tx_store.clone(), p12.source_path.clone(),
-            p12.rx_store.clone(), p12.dest_path.clone(), TEST_ID, TEST_FROM, TEST_TO, pin.clone(),
-        ])
-        assert std.text.from_utf8_slice(rev12.view_of())?.contains("\"sender_counter\":11,\"receiver_counter\":9,\"next_attempt\":12")
+        let rev12 = reviewed_pair(p12, pin)?
+        assert rev12.contains("\"sender_counter\":11,\"receiver_counter\":9,\"next_attempt\":12")
         let (c12, o12, e12, _) = capture_sim_recovery(
             ctrl,
             build_confirm_args(p12, test_binding(), pin, "12"),
-            rev12.view_of(),
+            std.bytes.of_str(rev12),
         )?
         assert c12 == 0 && e12 == "" && o12.contains("Recovery confirmation staged")
         assert std.sys.Fs.read("left/tx/counter")? == counter_u64_bytes(12)
@@ -1044,14 +901,11 @@ test "recovery distinguishes verified staged verified partial and fail-closed am
             dest_path: "utf8-out/note.md",
             new_mail: "boxes/m_utf8_1",
         }
-        let (_, utf8_rev_part, _) = simulate_inspect_pair_on_fs([
-            "resume", "inspect-pair", utf8_partial_paths.tx_store.clone(), utf8_partial_paths.source_path.clone(),
-            utf8_partial_paths.rx_store.clone(), utf8_partial_paths.dest_path.clone(), TEST_ID, TEST_FROM, TEST_TO, utf8_pin.clone(),
-        ])
+        let utf8_rev_part = reviewed_pair(utf8_partial_paths, utf8_pin)?
         let (uc1, uo1, ue1, _) = capture_sim_recovery(
             ctrl,
             build_confirm_args(utf8_partial_paths, test_binding(), utf8_pin, "1"),
-            utf8_rev_part.view_of(),
+            std.bytes.of_str(utf8_rev_part),
         )?
         assert uc1 == 4 && uo1 == ""
         assert ue1.contains("Delivery is unfinished, not a lost reply")
@@ -1068,14 +922,11 @@ test "recovery distinguishes verified staged verified partial and fail-closed am
             dest_path: "utf8-out/note.md",
             new_mail: "boxes/m_utf8_2",
         }
-        let (_, utf8_rev_abs, _) = simulate_inspect_pair_on_fs([
-            "resume", "inspect-pair", utf8_unm_paths.tx_store.clone(), utf8_unm_paths.source_path.clone(),
-            utf8_unm_paths.rx_store.clone(), utf8_unm_paths.dest_path.clone(), TEST_ID, TEST_FROM, TEST_TO, utf8_pin.clone(),
-        ])
+        let utf8_rev_abs = reviewed_pair(utf8_unm_paths, utf8_pin)?
         let (uc2, uo2, ue2, _) = capture_sim_recovery(
             ctrl,
             build_confirm_args(utf8_unm_paths, test_binding(), utf8_pin, "2"),
-            utf8_rev_abs.view_of(),
+            std.bytes.of_str(utf8_rev_abs),
         )?
         assert uc2 == 3 && uo2 == ""
         assert ue2.contains("Delivery staging is unfinished, not a lost reply")
@@ -1135,6 +986,11 @@ priv fn recovery_child_entry() -> bool
         args.push(std.sys.Env.var("CIRCULATION_RECOVERY_ARG_$i") ?? "")
     }
     let op = args.get_cloned(1) ?? ""
+    if fault == "wrong_program" {
+        std.sys.Stdio.write_out("unrelated program\n")?
+        std.sys.Process.exit(0)
+        return true
+    }
     if (op == "receive" && fault == "wrong_received") || (op == "send" && fault == "wrong_sent") {
         let (code, out, _) = capture_drill(args)?
         std.sys.Stdio.write_out(out.replace("(0 payload bytes)", "(1 payload bytes)"))?
@@ -1219,11 +1075,11 @@ priv fn run_live_case(
     }
 }
 
-priv fn reviewed_pair(paths: RecoveryPaths, pin: str) -> str
+priv fn reviewed_pair(paths: RecoveryPaths, pin: str, id: str = TEST_ID) -> str
     needs { std.sys.Fs, std.sys.Clock, std.r#test.Asserts } fails { std.Malformed } {
     let (code, out, err) = capture_drill([
         "resume", "inspect-pair", paths.tx_store.clone(), paths.source_path.clone(),
-        paths.rx_store.clone(), paths.dest_path.clone(), TEST_ID, TEST_FROM, TEST_TO, pin.clone(),
+        paths.rx_store.clone(), paths.dest_path.clone(), id.clone(), TEST_FROM, TEST_TO, pin.clone(),
     ])?
     assert code == 0 && err.is_empty()
     out
@@ -1286,7 +1142,7 @@ priv fn review_evidence(paths: RecoveryPaths) -> Vec<(str, Vec<u8>)>
 }
 
 priv fn checked_review(paths: RecoveryPaths, pin: str, report: str, expected: u8 = 0) -> str
-    needs { std.sys.Fs, std.r#test.Asserts } fails { std.Malformed, std.sys.IoError } {
+    needs { std.sys.Fs, std.sys.Clock, std.r#test.Asserts } fails { std.Malformed, std.sys.IoError } {
     let before = review_evidence(paths)?
     let ctrl = std.sync.Mutex.new(SimControl {})
     defer { let _ = std.sync.Mutex.into_inner(move ctrl) }
@@ -1396,6 +1252,39 @@ test "recovery review refuses stale malformed and conflicting evidence without a
         let asymmetric = reviewed_pair(paths, pin)?
         std.sys.Fs.write("$tx/counter", counter_u64_bytes(std.u64.MAX))?
         let _ = checked_review(paths, pin, asymmetric, 3)?
+    }
+}
+
+@target(os: "linux")
+@timeout(ms: 30000)
+test "recovery refuses a wrong program before creating a mailbox or spending an attempt" {
+    provide { std.sys.Host } {
+        if recovery_child_entry()? { return }
+        let root = std.r#test.TempDir.with_prefix("wrong-program")?
+        defer std.r#test.TempDir.close_quiet(move root)
+        let data = two_piece_65539_fixture()
+        let (paths, pin, _) = prepare_transfer(root, data)?
+        std.sys.Fs.write("${paths.rx_store}/0", data.slice(0, PIECE_MAX_BYTES))?
+        let args = build_confirm_args(paths, test_binding(), pin, "1")
+        for action in ["confirm", "finish", "stage"] {
+            if action == "stage" {
+                std.sys.Fs.write("${paths.rx_store}/1", data.slice(PIECE_MAX_BYTES, data.len()))?
+            }
+            args[0] = action.clone()
+            let review = reviewed_pair(paths, pin)?
+            let before = review_evidence(paths)?
+            let pids = std.sync.Mutex.new(Vec.new<u32>())
+            defer { let _ = std.sync.Mutex.into_inner(move pids) }
+            let (code, out, err, _) = run_live_case(
+                std.os.args(), "wrong_program", pids, "", args, std.bytes.of_str(review),
+            )?
+            // The evidence includes both counters.
+            assert !std.sys.Fs.exists(paths.new_mail)?
+            assert review_evidence(paths)? == before
+            assert code == 3 && out.is_empty() && err.contains("refused before exchange")
+            assert_redacted_output(err, pin, paths)
+            assert_pids_reaped(pids, 1)
+        }
     }
 }
 
@@ -1660,11 +1549,6 @@ test "recovery creates exclusive 0700 mailbox under private parent and runs conc
         let piece0_id = std.sys.Fs.stat("$rx_a/0")?.file_id()
         let piece2_id = std.sys.Fs.stat("$rx_a/2")?.file_id()
 
-        let (_, reviewed_partial, _) = simulate_inspect_pair_on_fs([
-            "resume", "inspect-pair", tx_a.clone(), source.clone(),
-            rx_a.clone(), dest_a.clone(), TEST_ID, TEST_FROM, TEST_TO, pin_a.clone(),
-        ])
-
         // 1. Non-private parent directory (0755) is refused with exit 3 before spawning any child or creating NEW_MAIL.
         let public_paths = RecoveryPaths {
             cli: self_exe.clone(),
@@ -1674,6 +1558,7 @@ test "recovery creates exclusive 0700 mailbox under private parent and runs conc
             dest_path: dest_a.clone(),
             new_mail: "$shared_boxes/mail-2",
         }
+        let reviewed_partial = reviewed_pair(public_paths, pin_a)?
         let pids_pub = std.sync.Mutex.new(Vec.new<u32>())
         defer { let _ = std.sync.Mutex.into_inner(move pids_pub) }
         let (pub_code, pub_out, pub_err, _) = run_live_case(
@@ -1682,7 +1567,7 @@ test "recovery creates exclusive 0700 mailbox under private parent and runs conc
             pids_pub,
             "",
             build_confirm_args(public_paths, test_binding(), pin_a, "2"),
-            reviewed_partial.view_of(),
+            std.bytes.of_str(reviewed_partial),
         )?
         assert pub_code == 3 && pub_out == "" && pub_err.contains("private directory")
         assert_redacted_output(pub_err, pin_a, public_paths)
@@ -1708,7 +1593,7 @@ test "recovery creates exclusive 0700 mailbox under private parent and runs conc
             pids_partial,
             order_marker,
             build_confirm_args(partial_paths, test_binding(), pin_a, "2"),
-            reviewed_partial.view_of(),
+            std.bytes.of_str(reviewed_partial),
         )?
         assert part_code == 4 && part_out == ""
         assert part_err.contains("verified partial: 1 missing pieces (65536 payload bytes remaining, 0 payload bytes transferred)")
@@ -1741,7 +1626,7 @@ test "recovery creates exclusive 0700 mailbox under private parent and runs conc
             pids_stale,
             "",
             build_confirm_args(stale_paths, test_binding(), pin_a, "2"),
-            reviewed_partial.view_of(),
+            std.bytes.of_str(reviewed_partial),
         )?
         assert st_code == 3 && st_out == ""
         assert_redacted_output(st_err, pin_a, stale_paths)
@@ -1756,10 +1641,6 @@ test "recovery creates exclusive 0700 mailbox under private parent and runs conc
             ("stall_query", "$priv_boxes/mail-fault-stall", "4", 300000000),
         ]
         for (fault_name, fault_mail, attempt_text, budget) in fault_cases {
-            let (_, rev_fault, _) = simulate_inspect_pair_on_fs([
-                "resume", "inspect-pair", tx_a.clone(), source.clone(),
-                rx_a.clone(), dest_a.clone(), TEST_ID, TEST_FROM, TEST_TO, pin_a.clone(),
-            ])
             let f_paths = RecoveryPaths {
                 cli: self_exe.clone(),
                 tx_store: tx_a.clone(),
@@ -1768,6 +1649,7 @@ test "recovery creates exclusive 0700 mailbox under private parent and runs conc
                 dest_path: dest_a.clone(),
                 new_mail: fault_mail.clone(),
             }
+            let rev_fault = reviewed_pair(f_paths, pin_a)?
             let pids_f = std.sync.Mutex.new(Vec.new<u32>())
             defer { let _ = std.sync.Mutex.into_inner(move pids_f) }
             let (f_code, f_out, f_err, _) = run_live_case(
@@ -1776,7 +1658,7 @@ test "recovery creates exclusive 0700 mailbox under private parent and runs conc
                 pids_f,
                 "",
                 build_confirm_args(f_paths, test_binding(), pin_a, attempt_text),
-                rev_fault.view_of(),
+                std.bytes.of_str(rev_fault),
                 budget,
             )?
             assert f_code == 1 && f_out == "" && f_err.contains("outcome unknown")
@@ -1799,10 +1681,6 @@ test "recovery creates exclusive 0700 mailbox under private parent and runs conc
         let dest_a_id = std.sys.Fs.stat(dest_a)?.file_id()
         let marker_a_id = std.sys.Fs.stat("$rx_a/staged")?.file_id()
 
-        let (_, reviewed_staged, _) = simulate_inspect_pair_on_fs([
-            "resume", "inspect-pair", tx_a.clone(), source.clone(),
-            rx_a.clone(), dest_a.clone(), TEST_ID, TEST_FROM, TEST_TO, pin_a.clone(),
-        ])
         let staged_mail = "$priv_boxes/mail-5"
         let staged_paths = RecoveryPaths {
             cli: self_exe.clone(),
@@ -1812,6 +1690,7 @@ test "recovery creates exclusive 0700 mailbox under private parent and runs conc
             dest_path: dest_a.clone(),
             new_mail: staged_mail.clone(),
         }
+        let reviewed_staged = reviewed_pair(staged_paths, pin_a)?
         let pids_staged = std.sync.Mutex.new(Vec.new<u32>())
         defer { let _ = std.sync.Mutex.into_inner(move pids_staged) }
         let (ok_code, ok_out, ok_err, _) = run_live_case(
@@ -1820,7 +1699,7 @@ test "recovery creates exclusive 0700 mailbox under private parent and runs conc
             pids_staged,
             "",
             build_confirm_args(staged_paths, test_binding(), pin_a, "5"),
-            reviewed_staged.view_of(),
+            std.bytes.of_str(reviewed_staged),
         )?
         assert ok_code == 0 && ok_err == ""
         assert ok_out == "Recovery confirmation staged: confirmed 0 missing pieces (0 payload bytes transferred, no staging writes). Staged only; no acceptance, release, collection, or import performed.\n"
@@ -1835,10 +1714,6 @@ test "recovery creates exclusive 0700 mailbox under private parent and runs conc
         assert std.sys.Fs.stat("$rx_a/staged")?.file_id() == marker_a_id
 
         // Transfer B of identical bytes remains independent: cross-pin refuses without creating mailbox, and its own report is partial (exit 4).
-        let (_, reviewed_b, _) = simulate_inspect_pair_on_fs([
-            "resume", "inspect-pair", tx_b.clone(), source.clone(),
-            rx_b.clone(), dest_b.clone(), TEST_ID_B, TEST_FROM, TEST_TO, pin_b.clone(),
-        ])
         let cross_b_paths = RecoveryPaths {
             cli: self_exe.clone(),
             tx_store: tx_b.clone(),
@@ -1847,6 +1722,7 @@ test "recovery creates exclusive 0700 mailbox under private parent and runs conc
             dest_path: dest_b.clone(),
             new_mail: "$priv_boxes/mail-b-cross",
         }
+        let reviewed_b = reviewed_pair(cross_b_paths, pin_b, TEST_ID_B)?
         let pids_cross = std.sync.Mutex.new(Vec.new<u32>())
         defer { let _ = std.sync.Mutex.into_inner(move pids_cross) }
         let (xb_code, xb_out, xb_err, _) = run_live_case(
@@ -1855,7 +1731,7 @@ test "recovery creates exclusive 0700 mailbox under private parent and runs conc
             pids_cross,
             "",
             build_confirm_args(cross_b_paths, test_binding(TEST_ID_B), pin_a, "1"),
-            reviewed_b.view_of(),
+            std.bytes.of_str(reviewed_b),
         )?
         assert xb_code == 3 && xb_out == ""
         assert_redacted_output(xb_err, pin_a, cross_b_paths, [pin_b.clone()])
@@ -1877,7 +1753,7 @@ test "recovery creates exclusive 0700 mailbox under private parent and runs conc
             pids_b,
             "",
             build_confirm_args(b_paths, test_binding(TEST_ID_B), pin_b, "1"),
-            reviewed_b.view_of(),
+            std.bytes.of_str(reviewed_b),
         )?
         assert b_code == 4 && b_out == ""
         assert b_err.contains("verified partial: 3 missing pieces")
