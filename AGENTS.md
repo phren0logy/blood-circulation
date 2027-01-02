@@ -52,6 +52,14 @@ Applies to every task at start and after any handoff:
   format changes, add no compatibility or migration code, and never reset
   live user data.
 
+## Keep routes replaceable
+
+Keep route handles and network errors inside the transport adapter.
+Expose transfer identity and verified progress in Circulation terms.
+Check a completed transfer and a lost reply. After fresh approval, a
+different route must preserve the same transfer and must never turn
+a staging confirmation into permission to import or delete.
+
 ## By task
 
 | When your task is | Follow |
